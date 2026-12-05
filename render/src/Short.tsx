@@ -30,7 +30,7 @@ export type Theme = {
   captionTop?: number;
 };
 const DEFAULTS: Required<Theme> = {
-  font: "Barlow", italic: true, outline: 7, outlineColor: "#000000", fontFile: "", accent: "#D7262E", text: "#FFFFFF", uppercase: true, titleTop: 240, captionTop: 1180,
+  font: "Barlow", italic: false, outline: 7, outlineColor: "#000000", fontFile: "", accent: "#D7262E", text: "#FFFFFF", uppercase: true, titleTop: 240, captionTop: 1180,
 };
 const ThemeCtx = React.createContext<Required<Theme> & { family: string }>({ ...DEFAULTS, family: montserrat });
 const useTheme = () => React.useContext(ThemeCtx);

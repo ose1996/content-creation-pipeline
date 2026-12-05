@@ -18,7 +18,7 @@
     "uppercase": true,
     "titleTop": 240,
     "captionTop": 1180,
-    "italic": true,
+    "italic": false,
     "outline": 7,
     "outlineColor": "#000000"
   },
