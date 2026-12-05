@@ -1,0 +1,22 @@
+# machine settings and secrets
+local.env
+*.env
+!*.env.example
+
+# working files: footage, transcripts, databases, drafts, renders
+workspace/
+render/public/jobs/
+render/out/
+render/node_modules/
+
+# installed tools (setup.sh rebuilds these)
+.venv/
+tools/
+
+# pipelines are private by default — only the example is part of the engine repo.
+# A pipeline can be its own git repo inside pipelines/<name>/ (share it separately).
+pipelines/*
+!pipelines/example/
+
+.DS_Store
+__pycache__/

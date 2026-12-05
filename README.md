@@ -1,0 +1,80 @@
+# Content studio
+
+Record a video on your phone → get back a finished, captioned short-form draft. Runs on your own Mac;
+nothing runs on GitHub. One shared engine, any number of **pipelines** (one per channel/brand).
+
+## What you do
+
+1. Film yourself talking.
+2. Upload it to your pipeline's Google Drive inbox folder (e.g. `My Drive/My Channel Inbox`).
+3. ~10 min later you get a notification; the draft and a "check before posting" note are in the ready folder
+   (e.g. `My Drive/My Channel Ready`). Post it or skip it.
+
+## What the Mac does (every minute, in the background)
+
+`engine/watch.sh <pipeline>` copies new videos from the Drive inbox (originals move to `Processed/`),
+optionally pulls an iCloud Photos album, then:
+
+| Step | Script |
+|---|---|
+| Transcribe (Whisper, local), contact sheet, metadata | `engine/ingest.py` |
+| Cut dead air (words kept verbatim) → Claude writes title, subtitle, data card, caption fixes, flags, tags → render → deliver | `engine/autoedit.py` |
+| Template (word-by-word captions, title, data card, fades), themed per pipeline | `render/src/Short.tsx` |
+
+Status messages go to a macOS notification and, if `NOTIFY_CMD` is set, anywhere else (e.g. Hermes → Telegram).
+
+## Layout
+
+```
+engine/            shared scripts (this repo)
+render/            shared Remotion template (this repo)
+pipelines/
+  example/         copy this to start a pipeline (this repo)
+  <name>/          pipeline.json, style-notes.md, local.env (NOT in this repo; own repo if shared)
+workspace/<name>/  inbox, transcripts, database, drafts, renders (never committed)
+local.env          this machine's settings (never committed)
+```
+
+Pipeline folders are private by default (`.gitignore`). To share one pipeline with a partner, make
+`pipelines/<name>/` its own git repo and give them access to that one plus this engine repo.
+
+## Set up on a new Mac
+
+```sh
+git clone <engine repo> content-studio && cd content-studio
+./setup.sh                                   # tools: Python env, ffmpeg, Whisper, renderer; writes local.env
+cp -R pipelines/example pipelines/<name>     # or: git clone <pipeline repo> pipelines/<name>
+#   edit pipelines/<name>/pipeline.json      creator, sign-off, CTA rules, Drive folder names, theme
+cp pipelines/example/local.env.example pipelines/<name>/local.env   # set DRIVE_ROOT
+./setup.sh <name>                            # turns on the background watcher
+```
+
+Also needed: Google Drive for desktop signed in, and Claude Code signed in (run `claude` once). The
+auto-editor uses Claude for titles and flags; without it, it falls back to first-sentence titles.
+
+## Pipeline config (`pipelines/<name>/pipeline.json`)
+
+- `creator`: who's talking, to whom, how they sound. Claude reads it before titling every video.
+- `product`, `cta_rules`, `signoff`: what to check for and flag.
+- `drive.inbox` / `drive.ready`: folder names under the machine's `DRIVE_ROOT`.
+- `photos`: optional iCloud Photos album route (`USE_PHOTOS=1` in the pipeline's `local.env`; slow).
+- `theme`: `font` (or `fontFile` in the pipeline folder), `accent`, `text`, `uppercase`, `titleTop`, `captionTop`.
+
+`style-notes.md` holds plain-language editing rules ("titles under 30 characters", …). Feedback gets appended
+there and applies to every future draft. Each draft records a `style_version` so results can be compared per version.
+
+## Day-to-day
+
+```sh
+bash engine/install-watcher.sh <name>            # start (survives restarts)
+bash engine/install-watcher.sh <name> --remove   # stop
+tail -f workspace/<name>/data/watch.log          # what it's doing
+python3 engine/autoedit.py <name> --only src_xxx # redo one draft
+```
+
+## Notes for this Mac (macOS 12, Intel, 2016)
+
+- Node 22 via nvm; Remotion pinned to 4.0.250 (later versions need macOS 13+); TypeScript 5.x.
+- `RENDER_BROWSER` = installed Chrome (Remotion's own headless browser crashes on macOS 12).
+- A 45 s draft takes ~10 min to render here; a recent Mac is several times faster.
+- Background jobs can't download online-only Drive files by default; `engine/fetch.py` handles that.

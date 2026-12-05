@@ -1,0 +1,190 @@
+// Shared short-form template: hook shot + title → footage under the voice → optional data card,
+// with word-by-word captions (the spoken word is boxed in the accent colour as it's said). Voice-only.
+// Each pipeline sets its look with `theme` (pipelines/<name>/pipeline.json). Defaults: bold white uppercase captions, red highlight.
+import React from "react";
+import {
+  AbsoluteFill, Audio, Easing, OffthreadVideo, Sequence, continueRender, delayRender, interpolate, spring,
+  staticFile, useCurrentFrame, useVideoConfig,
+} from "remotion";
+import { loadFont } from "@remotion/google-fonts/Montserrat";
+
+const { fontFamily: montserrat } = loadFont("normal", { weights: ["500", "600", "800"], subsets: ["latin"] });
+
+export const FPS = 30;
+
+export type Theme = {
+  font?: string;       // "Montserrat" (bundled) or any font name installed on the rendering machine
+  fontFile?: string;   // optional brand font file (.ttf/.otf/.woff2) shipped with the job; overrides `font`
+  accent?: string;     // highlight box behind the spoken word
+  text?: string;       // caption/title colour
+  uppercase?: boolean;
+  titleTop?: number;   // px from top (frame is 1080×1920)
+  captionTop?: number;
+};
+const DEFAULTS: Required<Theme> = {
+  font: "Montserrat", fontFile: "", accent: "#D7262E", text: "#FFFFFF", uppercase: true, titleTop: 240, captionTop: 1180,
+};
+const ThemeCtx = React.createContext<Required<Theme> & { family: string }>({ ...DEFAULTS, family: montserrat });
+const useTheme = () => React.useContext(ThemeCtx);
+
+// Load a brand font file before the first frame renders.
+function useFontFile(file: string): boolean {
+  const [handle] = React.useState(() => (file ? delayRender("brand font") : null));
+  const [ok, setOk] = React.useState(false);
+  React.useEffect(() => {
+    if (!file || handle === null) return;
+    new FontFace("BrandFont", `url(${staticFile(file)})`).load()
+      .then((f) => { document.fonts.add(f); setOk(true); })
+      .catch(() => setOk(false))
+      .finally(() => continueRender(handle));
+  }, [file, handle]);
+  return ok;
+}
+
+export type Word = { w: string; start: number; end: number };
+// A shot starts at `at` seconds (aligned to a sentence start by the director) and runs until the next shot.
+export type Shot = { src: string; at: number; startFrom?: number; why?: string };
+export type ShortProps = {
+  durationInSeconds: number;
+  theme?: Theme;
+  voice: string | null; // path under public/
+  hook: {
+    src: string; startFrom?: number; end: number;
+    title: string; subtitle?: string; stamp?: string[];
+    persistTitle?: boolean; // keep title + subtitle on screen for the whole video
+  };
+  shots: Shot[];
+  words: Word[]; // verbatim transcript, word timestamps in seconds
+  dataCard?: { lines: string[]; from: number };
+};
+
+const shadow = "0 2px 6px rgba(0,0,0,0.85), 0 0 2px rgba(0,0,0,0.9)";
+
+type Group = { words: Word[]; start: number; end: number };
+
+// Caption groups: ~2 short lines; break at sentence ends, pauses, commas (2+ words), or 5 words.
+export function groupWords(words: Word[]): Group[] {
+  const groups: Group[] = [];
+  let cur: Word[] = [];
+  const flush = () => {
+    if (cur.length) groups.push({ words: cur, start: cur[0].start, end: cur[cur.length - 1].end });
+    cur = [];
+  };
+  // Words left until the next clause end (., ?, ! or comma), counting from index i.
+  const toClauseEnd = (i: number) => {
+    let n = 0;
+    for (let j = i; j < words.length; j++) { n++; if (/[.?!,]$/.test(words[j].w)) break; }
+    return n;
+  };
+  words.forEach((w, i) => {
+    const prev = words[i - 1];
+    // At the 5-word cap, keep going (up to 7) rather than strand 1–2 words before a clause end ("9 to 5,").
+    const full = cur.length >= 7 || (cur.length >= 5 && toClauseEnd(i) > 2);
+    if (cur.length && (full || w.start - prev.end > 0.5 || /[.?!]$/.test(prev.w) || (/,$/.test(prev.w) && cur.length >= 2))) flush();
+    cur.push(w);
+  });
+  flush();
+  // Hold each caption until the next one starts if the gap is short (no flicker).
+  groups.forEach((g, i) => {
+    const next = groups[i + 1];
+    g.end = next ? (next.start - g.end < 0.6 ? next.start : g.end + 0.3) : g.end + 0.4;
+  });
+  return groups;
+}
+
+const Captions: React.FC<{ words: Word[] }> = ({ words }) => {
+  const th = useTheme();
+  const frame = useCurrentFrame();
+  const t = frame / FPS;
+  const groups = React.useMemo(() => groupWords(words), [words]);
+  const g = groups.find((x) => t >= x.start && t < x.end);
+  if (!g) return null;
+  // Active word = the last word that has started; stays lit through short pauses.
+  let active = -1;
+  g.words.forEach((w, i) => { if (t >= w.start) active = i; });
+  const pop = spring({ frame: frame - Math.round(g.start * FPS), fps: FPS, config: { damping: 14, stiffness: 220 }, durationInFrames: 6 });
+  return (
+    <div style={{
+      position: "absolute", top: th.captionTop, left: 130, right: 130, textAlign: "center",
+      fontFamily: th.family, fontWeight: 800, fontSize: 62, lineHeight: 1.25, color: th.text,
+      textTransform: th.uppercase ? "uppercase" : "none", textShadow: shadow, letterSpacing: 0.5,
+      transform: `scale(${interpolate(pop, [0, 1], [0.88, 1])})`, opacity: interpolate(pop, [0, 1], [0.4, 1]),
+    }}>
+      {g.words.map((w, i) => (
+        <React.Fragment key={i}>
+          <span style={i === active ? {
+            background: th.accent, padding: "0 10px", borderRadius: 8, textShadow: "none",
+            boxDecorationBreak: "clone", WebkitBoxDecorationBreak: "clone",
+          } : { padding: "0 10px" }}>{w.w}</span>{" "}
+        </React.Fragment>
+      ))}
+    </div>
+  );
+};
+
+// Fade + slight rise, used for title, subtitle, stamp and each data-card line.
+const Reveal: React.FC<{ delay?: number; children: React.ReactNode }> = ({ delay = 0, children }) => {
+  const frame = useCurrentFrame();
+  const p = interpolate(frame - delay, [0, 9], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp", easing: Easing.out(Easing.cubic) });
+  return <div style={{ opacity: p, transform: `translateY(${(1 - p) * 18}px)` }}>{children}</div>;
+};
+
+const Fill: React.FC<{ src: string; startFrom?: number }> = ({ src, startFrom = 0 }) => (
+  <OffthreadVideo src={staticFile(src)} muted startFrom={Math.round(startFrom * FPS)}
+    style={{ width: "100%", height: "100%", objectFit: "cover" }} />
+);
+
+export const Short: React.FC<ShortProps> = (p) => {
+  const { durationInFrames } = useVideoConfig();
+  const t = { ...DEFAULTS, ...(p.theme || {}) };
+  const brandLoaded = useFontFile(t.fontFile);
+  const family = brandLoaded ? "BrandFont" : t.font === "Montserrat" ? montserrat : `"${t.font}", ${montserrat}`;
+  const th = { ...t, family };
+  const fontFamily = family;
+  const hookFrames = Math.round(p.hook.end * FPS);
+  const shots = [...p.shots].sort((a, b) => a.at - b.at);
+  const titleFrames = p.hook.persistTitle ? durationInFrames : hookFrames;
+
+  return (
+    <ThemeCtx.Provider value={th}>
+    <AbsoluteFill style={{ backgroundColor: "black" }}>
+      <Sequence durationInFrames={hookFrames}>
+        <Fill src={p.hook.src} startFrom={p.hook.startFrom} />
+      </Sequence>
+
+      {shots.map((s, i) => {
+        const from = Math.max(hookFrames, Math.round(s.at * FPS));
+        const to = i + 1 < shots.length ? Math.round(shots[i + 1].at * FPS) : durationInFrames;
+        return to > from ? (
+          <Sequence key={i} from={from} durationInFrames={to - from}>
+            <Fill src={s.src} startFrom={s.startFrom} />
+          </Sequence>
+        ) : null;
+      })}
+
+      <Sequence durationInFrames={titleFrames}>
+        <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text, textShadow: shadow }}>
+          <Reveal><div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15 }}>{p.hook.title}</div></Reveal>
+          {p.hook.subtitle && <Reveal delay={5}><div style={{ fontWeight: 600, fontSize: 42, marginTop: 12 }}>{p.hook.subtitle}</div></Reveal>}
+        </div>
+        {p.hook.stamp && (
+          <div style={{ position: "absolute", top: th.titleTop + 280, right: 140, textAlign: "center", fontFamily, fontWeight: 700, fontSize: 40, lineHeight: 1.2, color: th.text, textShadow: shadow }}>
+            <Reveal delay={8}>{p.hook.stamp.map((s) => <div key={s}>{s}</div>)}</Reveal>
+          </div>
+        )}
+      </Sequence>
+
+      {p.dataCard && (
+        <Sequence from={Math.round(p.dataCard.from * FPS)}>
+          <div style={{ position: "absolute", top: 820, left: 100, right: 100, textAlign: "center", fontFamily, fontWeight: 700, fontSize: 44, lineHeight: 1.6, color: th.text, textShadow: shadow }}>
+            {p.dataCard.lines.map((l, i) => <Reveal key={l} delay={i * 8}>{l}</Reveal>)}
+          </div>
+        </Sequence>
+      )}
+
+      <Captions words={p.words} />
+      {p.voice && <Audio src={staticFile(p.voice)} />}
+    </AbsoluteFill>
+    </ThemeCtx.Provider>
+  );
+};

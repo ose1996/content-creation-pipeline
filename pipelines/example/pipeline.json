@@ -1,0 +1,19 @@
+{
+  "display_name": "My Channel",
+  "creator": "Who is talking, to whom, and how they sound. The auto-editor reads this before titling every video. Example: 'Sam, a home cook, showing busy parents 15-minute dinners. Casual, upbeat, gives exact quantities and times.'",
+  "product": "",
+  "cta_rules": "How (or whether) to mention a product or call to action. Leave empty for none.",
+  "signoff": "",
+  "title_max_chars": 38,
+  "drive": { "inbox": "My Channel Inbox", "ready": "My Channel Ready" },
+  "photos": null,
+  "theme": {
+    "font": "Montserrat",
+    "fontFile": "",
+    "accent": "#2E6BD7",
+    "text": "#FFFFFF",
+    "uppercase": true,
+    "titleTop": 240,
+    "captionTop": 1180
+  }
+}
