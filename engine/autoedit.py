@@ -252,7 +252,7 @@ def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | N
                       "tags": d.get("tags") or {},
                       "variant": {"music": False, "data_card": bool(props.get("dataCard"))}}
 
-    out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(d.get('title') or sid)}.mp4"
+    out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(d.get('title') or sid)}_{sid[4:10]}.mp4"  # id keeps same-title drafts apart
     render(cfg, job, props, out)
     album = (cfg.get("photos") or {}).get("ready_album")
     imported = to_photos(out, album) if photos and album else False
