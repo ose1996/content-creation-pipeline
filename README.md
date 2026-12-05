@@ -21,6 +21,12 @@ optionally pulls an iCloud Photos album, then:
 | Cut dead air (words kept verbatim) → Claude writes title, subtitle, data card, caption fixes, flags, tags → render → deliver | `engine/autoedit.py` |
 | Template (word-by-word captions, title, data card, fades), themed per pipeline | `render/src/Short.tsx` |
 
+Then `engine/publish.py` puts each draft into **Metricool as an unpublished draft** with proposed captions
+(TikTok title/text, YouTube Shorts title/description/tags) for the pipeline's reviewer to edit, approve and schedule.
+Nothing is published automatically. Needs `metricool.brand_id` in `pipeline.json`, the Metricool connector
+authenticated in Claude Code (`claude mcp add --transport http --scope user metricool https://ai.metricool.com/mcp`,
+then `/mcp` → Authenticate), and Google Drive linked inside Metricool so it can read the video.
+
 Status messages go to a macOS notification and, if `NOTIFY_CMD` is set, anywhere else (e.g. Hermes → Telegram).
 
 ## Layout

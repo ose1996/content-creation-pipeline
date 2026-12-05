@@ -12,5 +12,14 @@
   "photos": null,
   "theme": {
     "accent": "#2E6BD7"
+  },
+  "metricool": {
+    "brand_id": "",
+    "timezone": "America/New_York",
+    "networks": [
+      "tiktok",
+      "youtube"
+    ],
+    "draft_hours_ahead": 24
   }
 }

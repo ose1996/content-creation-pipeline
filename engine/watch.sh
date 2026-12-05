@@ -45,7 +45,27 @@ photos_due=0
 if [ -n "$PHOTOS_ALBUM" ] && [ -z "$(find "$P_DATA/.photos-checked" -mmin -"$PHOTOS_EVERY_MIN" 2>/dev/null)" ]; then
   photos_due=1
 fi
-[ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ] && exit 0
+# Drafts waiting to go to the reviewer in Metricool (their Drive copy may still be uploading).
+publish_pending=0
+if [ -n "$DRIVE_OUT" ] && [ -f "$P_DATA/studio.db" ] && python3 -c "import json,sys; sys.exit(0 if (json.load(open('$ROOT/pipelines/$NAME/pipeline.json')).get('metricool') or {}).get('brand_id') else 1)" 2>/dev/null; then
+  publish_pending=$(sqlite3 "$P_DATA/studio.db" "select count(*) from drafts where status='ready' and source_id not in (select source_id from publish)" 2>/dev/null || sqlite3 "$P_DATA/studio.db" "select count(*) from drafts where status='ready'")
+fi
+publish() {
+  [ "${publish_pending:-0}" -gt 0 ] || [ "${1:-}" = force ] || return 0
+  pub_out=$(python3 "$ROOT/engine/publish.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$pub_out" >> "$LOG"
+  p=$(echo "$pub_out" | sed -nE 's/^PUBLISHED=([0-9]+).*/\1/p')
+  [ "${p:-0}" -gt 0 ] && notify "$p draft(s) sent to Metricool as drafts with proposed captions — waiting for Dot's approval." Glass
+  echo "$pub_out" | grep -q "FAILED" && notify "Sending a draft to Metricool failed — see workspace/$NAME/data/watch.log" Basso
+  return 0
+}
+
+if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
+  [ "$publish_pending" -gt 0 ] || exit 0
+  mkdir "$LOCK" 2>/dev/null || exit 0
+  trap 'rm -rf "$LOCK"' EXIT
+  publish
+  exit 0
+fi
 
 if ! mkdir "$LOCK" 2>/dev/null; then
   if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +360)" ]; then rm -rf "$LOCK"; mkdir "$LOCK"; else exit 0; fi
@@ -98,4 +118,5 @@ if [ "${d:-0}" -gt 0 ]; then
 fi
 [ "$failed" -gt 0 ] && notify "$failed video(s) failed to edit — see workspace/$NAME/data/watch.log" Basso
 [ "${d:-0}" -eq 0 ] && [ "$failed" -eq 0 ] && notify "Video received but nothing to edit (no speech?)"
+[ "${d:-0}" -gt 0 ] && publish force
 exit 0
