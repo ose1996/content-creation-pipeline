@@ -52,13 +52,26 @@ cp pipelines/example/local.env.example pipelines/<name>/local.env   # set DRIVE_
 Also needed: Google Drive for desktop signed in, and Claude Code signed in (run `claude` once). The
 auto-editor uses Claude for titles and flags; without it, it falls back to first-sentence titles.
 
+## Edit presets (`presets/`)
+
+A preset is a named editing style a pipeline picks with `"preset": "<name>"`; anything the pipeline sets itself wins.
+
+| Preset | Style |
+|---|---|
+| `tiktok-short-form` | TikTok / Reels / Shorts talking head: 1080×1920, voice-only, dead air cut, title + subtitle on screen, word-by-word captions (two short lines) in bold uppercase white with a black outline, the spoken word boxed in red, captions 0.15 s ahead of Whisper timing, optional data card for numbers. |
+
+To make a new style, copy a preset file, change it, and point a pipeline at it.
+
 ## Pipeline config (`pipelines/<name>/pipeline.json`)
 
 - `creator`: who's talking, to whom, how they sound. Claude reads it before titling every video.
 - `product`, `cta_rules`, `signoff`: what to check for and flag.
 - `drive.inbox` / `drive.ready`: folder names under the machine's `DRIVE_ROOT`.
 - `photos`: optional iCloud Photos album route (`USE_PHOTOS=1` in the pipeline's `local.env`; slow).
-- `theme`: `font` (or `fontFile` in the pipeline folder), `accent`, `text`, `uppercase`, `titleTop`, `captionTop`.
+- `preset`: the editing style (see above).
+- `theme`: overrides on top of the preset: `font` (`Barlow`, `Montserrat`, an installed font, or `fontFile` in the
+  pipeline folder), `italic`, `outline`, `outlineColor`, `accent`, `text`, `uppercase`, `titleTop`, `captionTop`.
+- `caption_lead`: seconds to show each caption word ahead of the transcript timing (preset: 0.15).
 
 `style-notes.md` holds plain-language editing rules ("titles under 30 characters", …). Feedback gets appended
 there and applies to every future draft. Each draft records a `style_version` so results can be compared per version.

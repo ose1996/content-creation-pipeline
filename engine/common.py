@@ -2,7 +2,8 @@
 """Shared config for every pipeline.
 
 A pipeline is a folder pipelines/<name>/ holding:
-  pipeline.json   who the creator is, sign-off, CTA rules, look (theme), inbox/outbox folder names
+  pipeline.json   who the creator is, sign-off, CTA rules, inbox/outbox folder names, and the look:
+                  "preset": "tiktok-short-form" (presets/*.json) plus any "theme" overrides
   style-notes.md  plain-language editing rules the auto-editor follows (feedback gets appended here)
   local.env       this machine's settings for the pipeline (DRIVE_ROOT, NOTIFY_CMD…) — never committed
 Machine-wide settings live in ./local.env (NODE_BIN, RENDER_BROWSER…) — never committed.
@@ -43,6 +44,14 @@ def pipeline(name: str) -> dict:
     if not cfg_path.exists():
         sys.exit(f"no pipeline '{name}' (expected {cfg_path}); copy pipelines/example to start one")
     cfg = json.loads(cfg_path.read_text())
+    if cfg.get("preset"):  # presets/<name>.json supplies defaults; the pipeline's own values win
+        pre_path = ROOT / "presets" / f"{cfg['preset']}.json"
+        if not pre_path.exists():
+            sys.exit(f"pipeline '{name}' uses unknown preset '{cfg['preset']}' (expected {pre_path})")
+        pre = json.loads(pre_path.read_text())
+        pre.pop("description", None)
+        theme = {**pre.get("theme", {}), **(cfg.get("theme") or {})}
+        cfg = {**pre, **cfg, "theme": theme}
     cfg["name"] = name
     cfg["dir"] = pdir
     cfg["env"] = {**load_env(ROOT / "local.env"), **load_env(pdir / "local.env")}

@@ -1,0 +1,16 @@
+{
+  "description": "TikTok / Reels / Shorts talking-head style: vertical 1080x1920, voice-only, dead air cut, title + subtitle kept on screen, word-by-word captions (2 short lines) in bold uppercase white with a black outline and the spoken word boxed in red, optional data card for numbers.",
+  "caption_lead": 0.15,
+  "title_max_chars": 38,
+  "theme": {
+    "font": "Barlow",
+    "italic": false,
+    "outline": 7,
+    "outlineColor": "#000000",
+    "accent": "#D7262E",
+    "text": "#FFFFFF",
+    "uppercase": true,
+    "titleTop": 240,
+    "captionTop": 1180
+  }
+}
