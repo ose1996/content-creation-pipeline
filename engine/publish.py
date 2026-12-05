@@ -92,6 +92,19 @@ def drive_link(path: Path, wait_s: int) -> str | None:
         time.sleep(15)
 
 
+def share_anyone_with_link(cfg: dict, copy: Path) -> None:
+    """Metricool only fetches Drive videos shared as "anyone with the link" (view only). rclone turns that on for
+    just this file. Needs RCLONE_REMOTE (an rclone Google Drive remote for the same account) in local.env."""
+    remote, root = cfg["env"].get("RCLONE_REMOTE"), cfg["env"].get("DRIVE_ROOT")
+    if not remote or not root:
+        raise RuntimeError("RCLONE_REMOTE / DRIVE_ROOT not set in local.env; can't share the video for Metricool")
+    rel = copy.relative_to(root)
+    r = subprocess.run([shutil.which("rclone") or "/usr/local/bin/rclone", "link", f"{remote}:{rel}"],
+                       capture_output=True, text=True, timeout=120)
+    if r.returncode:
+        raise RuntimeError("rclone link failed: " + (r.stderr or r.stdout)[-300:])
+
+
 def build_info(cfg: dict, caps: dict, video_url: str, when: datetime, tz: str) -> dict:
     nets = list(caps)
     tt, yt, ig = caps.get("tiktok", {}), caps.get("youtube", {}), caps.get("instagram", {})
@@ -161,6 +174,7 @@ def main() -> None:
         man = json.loads(Path(mpath).read_text())
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         try:
+            share_anyone_with_link(cfg, copy)
             caps = propose_captions(cfg, man, title or "", networks)
             # Placeholder time; the reviewer picks the real slot when approving.
             when = (datetime.now() + timedelta(hours=mc.get("draft_hours_ahead", 24))).replace(minute=0, second=0, microsecond=0)

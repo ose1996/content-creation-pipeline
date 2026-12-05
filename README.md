@@ -25,7 +25,9 @@ Then `engine/publish.py` puts each draft into **Metricool as an unpublished draf
 (TikTok title/text, YouTube Shorts title/description/tags) for the pipeline's reviewer to edit, approve and schedule.
 Nothing is published automatically. Needs `metricool.brand_id` in `pipeline.json`, the Metricool connector
 authenticated in Claude Code (`claude mcp add --transport http --scope user metricool https://ai.metricool.com/mcp`,
-then `/mcp` → Authenticate), and Google Drive linked inside Metricool so it can read the video.
+then `/mcp` → Authenticate), and rclone connected to the same Google account (`RCLONE_REMOTE` in the
+pipeline's `local.env`): Metricool only fetches Drive videos shared as "anyone with the link", so the pipeline
+turns that on (view only) for each draft video it sends.
 
 Status messages go to a macOS notification and, if `NOTIFY_CMD` is set, anywhere else (e.g. Hermes → Telegram).
 
