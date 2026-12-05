@@ -7,13 +7,21 @@ import {
   staticFile, useCurrentFrame, useVideoConfig,
 } from "remotion";
 import { loadFont } from "@remotion/google-fonts/Montserrat";
+import { loadFont as loadBarlow } from "@remotion/google-fonts/Barlow";
 
 const { fontFamily: montserrat } = loadFont("normal", { weights: ["500", "600", "800"], subsets: ["latin"] });
+const { fontFamily: barlow } = loadBarlow("normal", { weights: ["600", "700", "800"], subsets: ["latin"] });
+loadBarlow("italic", { weights: ["600", "700", "800"], subsets: ["latin"] });
+// Bundled fonts (any other name falls back to a font installed on the rendering machine).
+const BUNDLED: Record<string, string> = { Montserrat: montserrat, Barlow: barlow };
 
 export const FPS = 30;
 
 export type Theme = {
-  font?: string;       // "Montserrat" (bundled) or any font name installed on the rendering machine
+  font?: string;       // "Barlow" or "Montserrat" (bundled) or any font installed on the rendering machine
+  italic?: boolean;
+  outline?: number;    // outline thickness in px (0 = soft drop shadow instead)
+  outlineColor?: string;
   fontFile?: string;   // optional brand font file (.ttf/.otf/.woff2) shipped with the job; overrides `font`
   accent?: string;     // highlight box behind the spoken word
   text?: string;       // caption/title colour
@@ -22,7 +30,7 @@ export type Theme = {
   captionTop?: number;
 };
 const DEFAULTS: Required<Theme> = {
-  font: "Montserrat", fontFile: "", accent: "#D7262E", text: "#FFFFFF", uppercase: true, titleTop: 240, captionTop: 1180,
+  font: "Barlow", italic: true, outline: 7, outlineColor: "#000000", fontFile: "", accent: "#D7262E", text: "#FFFFFF", uppercase: true, titleTop: 240, captionTop: 1180,
 };
 const ThemeCtx = React.createContext<Required<Theme> & { family: string }>({ ...DEFAULTS, family: montserrat });
 const useTheme = () => React.useContext(ThemeCtx);
@@ -59,6 +67,10 @@ export type ShortProps = {
 };
 
 const shadow = "0 2px 6px rgba(0,0,0,0.85), 0 0 2px rgba(0,0,0,0.9)";
+// Outline (stroke drawn behind the fill so letters keep their weight) or a soft shadow.
+const edge = (th: Required<Theme>, scale = 1): React.CSSProperties => th.outline > 0
+  ? { WebkitTextStroke: `${th.outline * 2 * scale}px ${th.outlineColor}`, paintOrder: "stroke fill", textShadow: "none" }
+  : { textShadow: shadow };
 
 type Group = { words: Word[]; start: number; end: number };
 
@@ -107,15 +119,16 @@ const Captions: React.FC<{ words: Word[] }> = ({ words }) => {
     <div style={{
       position: "absolute", top: th.captionTop, left: 130, right: 130, textAlign: "center",
       fontFamily: th.family, fontWeight: 800, fontSize: 62, lineHeight: 1.25, color: th.text,
-      textTransform: th.uppercase ? "uppercase" : "none", textShadow: shadow, letterSpacing: 0.5,
+      textTransform: th.uppercase ? "uppercase" : "none", ...edge(th), letterSpacing: 0.5,
+      fontStyle: th.italic ? "italic" : "normal",
       transform: `scale(${interpolate(pop, [0, 1], [0.88, 1])})`, opacity: interpolate(pop, [0, 1], [0.4, 1]),
     }}>
       {g.words.map((w, i) => (
         <React.Fragment key={i}>
           <span style={i === active ? {
-            background: th.accent, padding: "0 10px", borderRadius: 8, textShadow: "none",
+            background: th.accent, padding: "0 8px", margin: "0 -5px", borderRadius: 8, ...edge(th, 0.5),
             boxDecorationBreak: "clone", WebkitBoxDecorationBreak: "clone",
-          } : { padding: "0 10px" }}>{w.w}</span>{" "}
+          } : { padding: "0 8px", margin: "0 -5px" }}>{w.w}</span>{" "}
         </React.Fragment>
       ))}
     </div>
@@ -138,7 +151,7 @@ export const Short: React.FC<ShortProps> = (p) => {
   const { durationInFrames } = useVideoConfig();
   const t = { ...DEFAULTS, ...(p.theme || {}) };
   const brandLoaded = useFontFile(t.fontFile);
-  const family = brandLoaded ? "BrandFont" : t.font === "Montserrat" ? montserrat : `"${t.font}", ${montserrat}`;
+  const family = brandLoaded ? "BrandFont" : BUNDLED[t.font] ?? `"${t.font}", ${barlow}`;
   const th = { ...t, family };
   const fontFamily = family;
   const hookFrames = Math.round(p.hook.end * FPS);
@@ -163,12 +176,12 @@ export const Short: React.FC<ShortProps> = (p) => {
       })}
 
       <Sequence durationInFrames={titleFrames}>
-        <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text, textShadow: shadow }}>
+        <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text, ...edge(th, 0.8) }}>
           <Reveal><div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15 }}>{p.hook.title}</div></Reveal>
           {p.hook.subtitle && <Reveal delay={5}><div style={{ fontWeight: 600, fontSize: 42, marginTop: 12 }}>{p.hook.subtitle}</div></Reveal>}
         </div>
         {p.hook.stamp && (
-          <div style={{ position: "absolute", top: th.titleTop + 280, right: 140, textAlign: "center", fontFamily, fontWeight: 700, fontSize: 40, lineHeight: 1.2, color: th.text, textShadow: shadow }}>
+          <div style={{ position: "absolute", top: th.titleTop + 280, right: 140, textAlign: "center", fontFamily, fontWeight: 700, fontSize: 40, lineHeight: 1.2, color: th.text, ...edge(th, 0.7) }}>
             <Reveal delay={8}>{p.hook.stamp.map((s) => <div key={s}>{s}</div>)}</Reveal>
           </div>
         )}
@@ -176,7 +189,7 @@ export const Short: React.FC<ShortProps> = (p) => {
 
       {p.dataCard && (
         <Sequence from={Math.round(p.dataCard.from * FPS)}>
-          <div style={{ position: "absolute", top: 820, left: 100, right: 100, textAlign: "center", fontFamily, fontWeight: 700, fontSize: 44, lineHeight: 1.6, color: th.text, textShadow: shadow }}>
+          <div style={{ position: "absolute", top: 820, left: 100, right: 100, textAlign: "center", fontFamily, fontWeight: 700, fontSize: 44, lineHeight: 1.6, color: th.text, ...edge(th, 0.7) }}>
             {p.dataCard.lines.map((l, i) => <Reveal key={l} delay={i * 8}>{l}</Reveal>)}
           </div>
         </Sequence>

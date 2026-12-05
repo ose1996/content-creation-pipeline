@@ -215,6 +215,12 @@ def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | N
             applied.append(f"{words[i]['w']} → {f['w']}")
             words[i] = {**words[i], "w": f["w"]}
 
+    # Whisper's DTW word onsets land ~0.12-0.16 s after the voice (measured against audio onsets on two
+    # videos, 2026-12-05), so captions lagged. Shift them earlier by the pipeline's caption_lead.
+    lead = float(cfg.get("caption_lead", 0.15))
+    words = [{**w, "start": round(max(0.0, w["start"] - lead), 3), "end": round(max(0.05, w["end"] - lead), 3)}
+             for w in words]
+
     # Hook = first sentence over the opening shot; the rest of the footage continues straight on.
     hook_end = next((words[i + 1]["start"] for i, w in enumerate(words[:-1])
                      if re.search(r"[.?!]$", w["w"]) and words[i + 1]["start"] >= 2.0), min(3.5, dur))
@@ -240,7 +246,7 @@ def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | N
                              "from": words[fw]["start"] if isinstance(fw, int) and 0 <= fw < len(words) else hook_end}
     notes = cfg["dir"] / "style-notes.md"
     style_ver = hashlib.sha1((notes.read_bytes() if notes.exists() else b"") +
-                             json.dumps(theme, sort_keys=True).encode() +
+                             json.dumps([theme, cfg.get("caption_lead")], sort_keys=True).encode() +
                              (RENDER / "src/Short.tsx").read_bytes()).hexdigest()[:8]
     props["_meta"] = {"pipeline": cfg["name"], "source_id": sid, "director": director, "style_version": style_ver,
                       "tags": d.get("tags") or {},

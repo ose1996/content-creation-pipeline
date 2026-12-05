@@ -5,15 +5,22 @@
   "cta_rules": "How (or whether) to mention a product or call to action. Leave empty for none.",
   "signoff": "",
   "title_max_chars": 38,
-  "drive": { "inbox": "My Channel Inbox", "ready": "My Channel Ready" },
+  "drive": {
+    "inbox": "My Channel Inbox",
+    "ready": "My Channel Ready"
+  },
   "photos": null,
   "theme": {
-    "font": "Montserrat",
+    "font": "Barlow",
     "fontFile": "",
     "accent": "#2E6BD7",
     "text": "#FFFFFF",
     "uppercase": true,
     "titleTop": 240,
-    "captionTop": 1180
-  }
+    "captionTop": 1180,
+    "italic": true,
+    "outline": 7,
+    "outlineColor": "#000000"
+  },
+  "caption_lead": 0.15
 }
