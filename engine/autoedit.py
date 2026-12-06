@@ -3,7 +3,8 @@
 
 For every source in workspace/<pipeline>/data/studio.db that has no draft yet:
   1. cut dead air (keeps every spoken word verbatim; only silence between words is removed)
-  2. ask Claude (headless `claude -p`) for title, subtitle, data card, caption fixes, review flags and tags,
+  2. look up the planner's brief for this video in the Notion content calendar (engine/brief.py); then
+     ask Claude (headless `claude -p`) for title, subtitle, data card, caption fixes, review flags and tags,
      guided by the pipeline's pipeline.json (creator, CTA rules, sign-off) and style-notes.md
      (falls back to simple rules if Claude is unavailable)
   3. render with the shared template (render/src/Short.tsx) in the pipeline's theme
@@ -29,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import ROOT, pipeline  # noqa: E402
+from brief import as_prompt, get_brief  # noqa: E402
 
 FFMPEG = ROOT / "tools/bin/ffmpeg"
 RENDER = ROOT / "render"
@@ -132,10 +134,11 @@ def prompt_for(cfg: dict) -> str:
         rules=notes.read_text() if notes.exists() else "(none)")
 
 
-def direct(cfg: dict, words: list) -> tuple[dict, str]:
+def direct(cfg: dict, words: list, brief: dict | None = None) -> tuple[dict, str]:
     listing = "\n".join(f"{i}\t{w['w']}" for i, w in enumerate(words))
     try:
-        r = subprocess.run([CLAUDE, "-p", "--output-format", "text"], input=prompt_for(cfg) + listing,
+        r = subprocess.run([CLAUDE, "-p", "--output-format", "text"],
+                           input=prompt_for(cfg) + as_prompt(brief or {}) + "\n" + listing,
                            capture_output=True, text=True, timeout=300)
         m = re.search(r"\{.*\}", r.stdout, re.S)
         if r.returncode == 0 and m:
@@ -196,7 +199,28 @@ def slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:40] or "draft"
 
 
-def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | None) -> dict:
+def brief_sig(b: dict) -> str:
+    """What in a brief changes the rendered video (copy-only changes don't need a re-render)."""
+    keep = {k: b.get(k) for k in ("matched", "page_url", "on_screen", "edit_notes")} if b and b.get("matched") else {}
+    return hashlib.sha1(json.dumps(keep, sort_keys=True).encode()).hexdigest()[:8]
+
+
+def remove_previous(sid: str, keep: str, *dirs: Path | None) -> list[str]:
+    """Delete earlier renders of this source (file names end in the source's short id) and their notes,
+    except the new render `keep` (a file name)."""
+    gone, keep_stem = [], Path(keep).stem
+    for d in dirs:
+        if d and d.is_dir():
+            for f in list(d.glob(f"*_{sid[4:10]}.mp4")) + list(d.glob(f"*_{sid[4:10]} - check before posting.txt")):
+                if f.name.startswith(keep_stem):
+                    continue
+                f.unlink()
+                gone.append(f.name)
+    return gone
+
+
+def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | None,
+               refresh_brief: bool = False) -> dict:
     words = (man.get("transcript") or {}).get("words") or []
     if len(words) < 8:
         return {"status": "skipped", "reason": "no speech to caption"}
@@ -207,7 +231,16 @@ def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | N
     dur = cut(Path(man["path"]), rngs, job)
     words = remap(words, rngs)
 
-    d, director = direct(cfg, words)
+    # The planner's brief in Notion comes first: on-screen text and edit choices follow it when one matches.
+    brief = get_brief(cfg, sid, " ".join(w["w"] for w in words), refresh=refresh_brief)
+    d, director = direct(cfg, words, brief)
+    os_ = (brief.get("on_screen") or {}) if brief.get("matched") else {}
+    if os_.get("title"):
+        d["title"] = os_["title"]
+    if os_.get("subtitle"):
+        d["subtitle"] = os_["subtitle"]
+    if os_.get("data_card") is False:
+        d["data_card"] = None
     applied = []
     for f in d.get("fixes") or []:
         i = f.get("i")
@@ -250,14 +283,20 @@ def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | N
                              (RENDER / "src/Short.tsx").read_bytes()).hexdigest()[:8]
     props["_meta"] = {"pipeline": cfg["name"], "source_id": sid, "director": director, "style_version": style_ver,
                       "tags": d.get("tags") or {},
+                      "brief": {"page_url": brief.get("page_url"), "name": brief.get("name"),
+                                "sig": brief_sig(brief)} if brief.get("matched") else None,
                       "variant": {"music": False, "data_card": bool(props.get("dataCard"))}}
 
     out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(d.get('title') or sid)}_{sid[4:10]}.mp4"  # id keeps same-title drafts apart
     render(cfg, job, props, out)
+    # An update replaces the earlier version (only once the new render has succeeded).
+    replaced = remove_previous(sid, out.name, cfg["out"], ready_dir)
     album = (cfg.get("photos") or {}).get("ready_album")
     imported = to_photos(out, album) if photos and album else False
 
     flags = list(d.get("flags") or [])
+    if not brief.get("matched"):
+        flags.insert(0, f"No content-calendar entry matched in Notion ({brief.get('why') or 'unknown'}).")
     signoff = cfg.get("signoff") or ""
     if signoff and signoff.lower() not in " ".join(w["w"] for w in words).lower():
         flags.append(f'No "{signoff}" sign-off detected.')
@@ -267,13 +306,16 @@ def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | N
         f"# {d.get('title')}", "", f"Draft: {out.name}",
         f"Source: {man['filename']}  ({man['duration_s']}s → {dur}s after cutting dead air)", "",
         "## Check before posting", *([f"- {f}" for f in flags] or ["- nothing flagged"]), "",
+        "## Planner brief", (f"- {brief.get('name')} ({brief.get('status')}) {brief.get('page_url')}"
+                             if brief.get("matched") else "- none matched"), "",
         "## Caption fixes applied", *([f"- {a}" for a in applied] or ["- none"]), "",
         "## Tags", f"```json\n{json.dumps(props['_meta'], indent=1)}\n```"]))
     if ready_dir:
         ready_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(out, ready_dir / out.name)
         shutil.copy2(rev / "review.md", ready_dir / (out.stem + " - check before posting.txt"))
-    return {"status": "ready", "title": d.get("title"), "output": str(out), "imported": imported,
+    (rev / "director.json").write_text(json.dumps(d, indent=1, ensure_ascii=False))
+    return {"status": "ready", "title": d.get("title"), "output": str(out), "imported": imported, "replaced": replaced,
             "flags": len(flags), "meta": props["_meta"]}
 
 

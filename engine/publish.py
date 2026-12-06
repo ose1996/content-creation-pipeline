@@ -3,10 +3,13 @@
 for the pipeline's reviewer (e.g. the Dot agent) to edit, approve and schedule. Nothing is published here.
 
 For every draft with status "ready" and no Metricool record yet:
-  1. propose captions per network (Claude, headless) from the transcript, title, pipeline rules and style notes
+  1. propose captions per network (Claude, headless) from the planner's Notion brief (engine/brief.py; copy the
+     brief marks as approved is used verbatim), the transcript, title, pipeline rules and style notes
   2. wait until the draft's copy in the Drive ready folder has synced (needs its Drive file id)
   3. create a Metricool post with draft=true (video = the Drive file link) via Metricool's MCP connector
   4. record the Metricool result + proposed captions + experiment tags in the drafts table and review notes
+  5. link the Metricool draft on the brief's Notion calendar row (and set it to "In review")
+swap_media() replaces just the video of an existing Metricool draft (used by revise.py after a re-render).
 
 Config (pipelines/<name>/pipeline.json):
   "metricool": {"brand_id": "...", "networks": ["tiktok", "youtube"], "draft_hours_ahead": 24}
@@ -30,12 +33,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import pipeline  # noqa: E402
+from brief import as_prompt  # noqa: E402
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
 DRIVE_ID_ATTR = "com.google.drivefs.item-id#S"
 
 CAPTION_PROMPT = """You write social captions for {display}. About the creator and audience: {creator}
-{cta_rules}Video title on screen: "{title}"
+{cta_rules}{brief}Video title on screen: "{title}"
 Verbatim transcript of the video:
 {transcript}
 
@@ -67,16 +71,25 @@ def json_in(text: str) -> dict:
     return json.loads(m.group(0))
 
 
-def propose_captions(cfg: dict, man: dict, title: str, networks: list[str]) -> dict:
+def load_brief(cfg: dict, sid: str) -> dict:
+    p = cfg["data"] / "drafts" / sid / "brief.json"
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def propose_captions(cfg: dict, man: dict, title: str, networks: list[str], brief: dict | None = None) -> dict:
+    brief = brief or {}
+    approved = (brief.get("approved_copy") or {}) if brief.get("matched") else {}
+    if approved and all(approved.get(n) for n in networks):  # the planner already signed off the copy
+        return {n: approved[n] for n in networks}
     notes = cfg["dir"] / "style-notes.md"
     rules = "\n".join(filter(None, [cfg.get("caption_rules", ""), notes.read_text() if notes.exists() else ""]))
     prompt = CAPTION_PROMPT.format(
         display=cfg.get("display_name", cfg["name"]), creator=cfg.get("creator", ""),
         cta_rules=f"Product / call-to-action rules: {cfg['cta_rules']}\n" if cfg.get("cta_rules") else "",
-        title=title, transcript=(man.get("transcript") or {}).get("text", ""), networks=", ".join(networks),
+        brief=as_prompt(brief), title=title, transcript=(man.get("transcript") or {}).get("text", ""), networks=", ".join(networks),
         rules=rules or "(none)")
     caps = json_in(run_claude(prompt))
-    return {n: caps.get(n, {}) for n in networks}
+    return {n: approved.get(n) or caps.get(n, {}) for n in networks}
 
 
 def drive_link(path: Path, wait_s: int) -> str | None:
@@ -136,7 +149,52 @@ def metricool_draft(brand_id: str, info: dict, when_iso: str) -> dict:
     urls = re.findall(r"https://[^\s\"')]*metricool\.com[^\s\"')]*", out)
     if not urls:  # success always comes back with a plannerUrl; anything else is a refusal or error
         raise RuntimeError("Metricool did not create the draft: " + out.strip()[-500:])
-    return {"reply": out.strip()[-1500:], "plannerUrl": urls[0]}
+    uuid = re.search(r'"uuid"\s*:\s*"?([0-9A-Za-z-]+)', out)
+    pid = re.search(r'"id"\s*:\s*"?(\d+)', out)
+    res = {"reply": out.strip()[-1500:], "uuid": uuid.group(1) if uuid else None, "id": pid.group(1) if pid else None}
+    res["plannerUrl"] = (f"https://app.metricool.com/planner/calendar?blogId={brand_id}&openWithPostUuid={res['uuid']}"
+                         if res["uuid"] else next((u for u in urls if "/planner/" in u and "static." not in u), urls[0]))
+    return res
+
+
+def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, old_media: str | None = None) -> dict:
+    """Replace the video of an unpublished Metricool draft, keeping its captions, networks and date as they are."""
+    if not uuid and not old_media:
+        raise RuntimeError("need the post's uuid or its current media URL")
+    start = datetime.now().strftime("%Y-%m-%dT00:00:00")
+    end = (datetime.now() + timedelta(days=90)).strftime("%Y-%m-%dT23:59:59")
+    which = f'whose uuid is "{uuid}"' if uuid else f'whose media list contains "{old_media}"'
+    prompt = (f"In Metricool brand {brand_id} (timezone {tz}), call getScheduledPosts from {start} to {end}, and find "
+              f"the post {which}. If there is no such post, or it is not a draft (draft is not true), call no other "
+              "tool and reply with exactly NOT_FOUND. Otherwise call updateScheduledPost exactly once for that post "
+              "with its full original info unchanged (text, providers, publicationDate, draft, autoPublish and the "
+              "network data object of each network in providers, exactly as returned), except two things: media "
+              f'must be exactly ["{new_link}"], and leave out the data objects of networks that are not in providers '
+              "(Metricool returns empty placeholders such as twitterData/instagramData that the update rejects). "
+              "Do not ask for confirmation; this update is pre-approved. "
+              'Then reply with only one JSON object: {"uuid": "...", "id": "<new id>", "media": "<media URL in the '
+              'update result>"}.')
+    out = run_claude(prompt, tools="mcp__metricool__getScheduledPosts,mcp__metricool__updateScheduledPost",
+                     timeout=600)
+    if "NOT_FOUND" in out:
+        return {"status": "not_found"}
+    r = json_in(out)
+    if old_media and r.get("media") == old_media:
+        raise RuntimeError("Metricool kept the old video: " + out.strip()[-300:])
+    return {"status": "updated", **r}
+
+
+NOTION_LINK_PROMPT = """Update one Notion page, {page}. Fetch it first. Then, with update-page (update_properties),
+set its property "Metricool draft" to {url}. If its Status is "Idea" or "Ready to film", also set Status to
+"In review"; otherwise leave Status unchanged. Change nothing else. Reply with only DONE or the error."""
+
+
+def link_in_notion(brief: dict, planner_url: str) -> str:
+    if not (brief.get("matched") and brief.get("page_url")):
+        return "no brief"
+    out = run_claude(NOTION_LINK_PROMPT.format(page=brief["page_url"], url=planner_url),
+                     tools="mcp__claude_ai_Notion__notion-fetch,mcp__claude_ai_Notion__notion-update-page")
+    return "linked" if "DONE" in out else "failed: " + out.strip()[-200:]
 
 
 def main() -> None:
@@ -175,12 +233,15 @@ def main() -> None:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         try:
             share_anyone_with_link(cfg, copy)
-            caps = propose_captions(cfg, man, title or "", networks)
+            brief = load_brief(cfg, sid)
+            caps = propose_captions(cfg, man, title or "", networks, brief)
             # Placeholder time; the reviewer picks the real slot when approving.
             when = (datetime.now() + timedelta(hours=mc.get("draft_hours_ahead", 24))).replace(minute=0, second=0, microsecond=0)
             info = build_info(cfg, caps, link, when, tz)
             res = metricool_draft(str(mc["brand_id"]), info, when.astimezone().isoformat(timespec="seconds"))
-            meta = {"captions": caps, "video": link, "metricool": res, "networks": networks}
+            res["notion"] = link_in_notion(brief, res["plannerUrl"])
+            meta = {"captions": caps, "video": link, "metricool": res, "networks": networks,
+                    "brief": brief.get("page_url") if brief.get("matched") else None}
             con.execute("insert or replace into publish values (?, 'draft', ?, ?)", (sid, now, json.dumps(meta)))
             rev = cfg["data"] / "drafts" / sid / "review.md"
             if rev.exists():

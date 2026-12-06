@@ -18,7 +18,8 @@ optionally pulls an iCloud Photos album, then:
 | Step | Script |
 |---|---|
 | Transcribe (Whisper, local), contact sheet, metadata | `engine/ingest.py` |
-| Cut dead air (words kept verbatim) → Claude writes title, subtitle, data card, caption fixes, flags, tags → render → deliver | `engine/autoedit.py` |
+| Find the planner's brief for this video in the Notion content calendar (on-screen title, edit notes, approved copy) | `engine/brief.py` |
+| Cut dead air (words kept verbatim) → Claude writes title (the brief's title wins), subtitle, data card, caption fixes, flags, tags → render → deliver | `engine/autoedit.py` |
 | Template (word-by-word captions, title, data card, fades), themed per pipeline | `render/src/Short.tsx` |
 
 Then `engine/publish.py` puts each draft into **Metricool as an unpublished draft** with proposed captions
@@ -28,6 +29,17 @@ authenticated in Claude Code (`claude mcp add --transport http --scope user metr
 then `/mcp` → Authenticate), and rclone connected to the same Google account (`RCLONE_REMOTE` in the
 pipeline's `local.env`): Metricool only fetches Drive videos shared as "anyone with the link", so the pipeline
 turns that on (view only) for each draft video it sends.
+
+**The planner's brief comes first.** Before any on-screen text or captions are written, `engine/brief.py` matches
+the video's transcript to a row of the pipeline's Notion content calendar (`notion.calendar`). The brief's
+on-screen title, subtitle and data-card choice override Claude's; copy the brief marks as approved is used
+verbatim for captions. After the Metricool draft is created, its link is written to that row and the row moves
+to "In review". No match is fine: the draft is made as usual and flagged "no content-calendar entry matched".
+
+**Brief updates re-render.** Every 30 minutes `engine/revise.py` re-reads the brief of each unpublished draft.
+If something that changes the video changed (title, subtitle, data card, edit notes), it re-renders, deletes the
+previous version (locally and in the Drive ready folder) and swaps the video inside the existing Metricool draft,
+keeping the captions, networks and date the reviewer set. Copy-only changes don't re-render.
 
 Status messages go to a macOS notification and, if `NOTIFY_CMD` is set, anywhere else (e.g. Hermes → Telegram).
 
@@ -79,6 +91,8 @@ To make a new style, copy a preset file, change it, and point a pipeline at it.
 - `preset`: the editing style (see above).
 - `theme`: overrides on top of the preset: `font` (`Barlow`, `Montserrat`, an installed font, or `fontFile` in the
   pipeline folder), `italic`, `outline`, `outlineColor`, `accent`, `text`, `uppercase`, `titleTop`, `captionTop`.
+- `notion.calendar`: the Notion data source (`collection://…`) of the content calendar; `notion.statuses`: which
+  rows can match a new video. Needs the Notion connector available to headless `claude -p`.
 - `caption_lead`: seconds to show each caption word ahead of the transcript timing (preset: 0.15).
 
 `style-notes.md` holds plain-language editing rules ("titles under 30 characters", …). Feedback gets appended
@@ -91,6 +105,8 @@ bash engine/install-watcher.sh <name>            # start (survives restarts)
 bash engine/install-watcher.sh <name> --remove   # stop
 tail -f workspace/<name>/data/watch.log          # what it's doing
 python3 engine/autoedit.py <name> --only src_xxx # redo one draft
+python3 engine/brief.py <name> src_xxx --refresh  # see which Notion brief a video matches
+python3 engine/revise.py <name> --ready-dir "<Drive ready folder>" --only src_xxx --force  # re-render + swap in Metricool
 ```
 
 ## Notes for this Mac (macOS 12, Intel, 2016)

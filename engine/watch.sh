@@ -6,7 +6,8 @@
 #   Google Drive  DRIVE_ROOT/<drive.inbox>  — checked every run; originals move to <inbox>/Processed
 #   iCloud Photos <photos.album>            — only if USE_PHOTOS=1; checked every 30 min (Photos is restarted,
 #                                             since it only shows new iCloud items after a relaunch)
-# Then: transcribe (ingest.py) → auto-edit + render (autoedit.py) → drafts to DRIVE_ROOT/<drive.ready>
+# Then: transcribe (ingest.py) → Notion brief + auto-edit + render (autoedit.py) → drafts to DRIVE_ROOT/<drive.ready>
+# → captions + Metricool draft (publish.py); every 30 min, brief updates re-render drafts (revise.py).
 # (and the Photos ready album when the video came from Photos). Status messages go to a macOS notification
 # and, if set, NOTIFY_CMD (e.g. Hermes → Telegram).
 set -u
@@ -59,11 +60,30 @@ publish() {
   return 0
 }
 
+# Planner updates: every REVISE_EVERY_MIN, re-read the Notion brief of each unpublished draft; if it changed,
+# re-render, delete the previous version and swap the video in the Metricool draft (engine/revise.py).
+REVISE_EVERY_MIN=${REVISE_EVERY_MIN:-30}
+revise_due=0
+if [ -n "$DRIVE_OUT" ] && [ -f "$P_DATA/studio.db" ] && [ -z "$(find "$P_DATA/.revise-checked" -mmin -"$REVISE_EVERY_MIN" 2>/dev/null)" ] \
+   && python3 -c "import json,sys; sys.exit(0 if (json.load(open('$ROOT/pipelines/$NAME/pipeline.json')).get('notion') or {}).get('calendar') else 1)" 2>/dev/null; then
+  revise_due=1
+fi
+revise() {
+  [ "$revise_due" -eq 1 ] || return 0
+  touch "$P_DATA/.revise-checked"
+  rev_out=$(python3 "$ROOT/engine/revise.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$rev_out" >> "$LOG"
+  r=$(echo "$rev_out" | sed -nE 's/^REVISED=([0-9]+).*/\1/p')
+  [ "${r:-0}" -gt 0 ] && notify "$r draft(s) re-rendered after a brief update in Notion; old version deleted." Glass
+  echo "$rev_out" | grep -q "FAILED" && notify "A re-render after a Notion update failed — see workspace/$NAME/data/watch.log" Basso
+  return 0
+}
+
 if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
-  [ "$publish_pending" -gt 0 ] || exit 0
+  [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
   publish
+  revise
   exit 0
 fi
 
