@@ -476,6 +476,12 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             if pub and pub[0] == "draft" and ready_dir:  # already in Metricool: swap the video in place
                 from revise import swap_into_metricool
                 swap_into_metricool(cfg, con, sid, res, ready_dir)
+        elif review == "Changes requested" and same and re.search(
+                r"\b(bank|banked|skip it|do not (render|queue)|don't (render|queue)|drop this cut)\b", r.get("notes") or "", re.I):
+            con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
+                        ("banked by the reviewer: " + (r.get("notes") or "")[:400], now(), sid))
+            held += 1
+            print(f"{sid}: v{version} banked by the reviewer; no new version")
         elif review == "Changes requested" and same:
             reason = (r.get("notes") or "").strip() or "the reviewer asked for changes without notes"
             ch = json_in(run_claude(REVISE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False), reason=reason)))
