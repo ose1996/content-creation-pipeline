@@ -19,7 +19,8 @@ optionally pulls an iCloud Photos album, then:
 |---|---|
 | Transcribe (Whisper, local), contact sheet, metadata | `engine/ingest.py` |
 | Find the planner's brief for this video in the Notion content calendar (on-screen title, edit notes, approved copy) | `engine/brief.py` |
-| Cut dead air (words kept verbatim) → Claude writes title (the brief's title wins), subtitle, data card, caption fixes, flags, tags → render → deliver | `engine/autoedit.py` |
+| Plan the edit (scenes from the take with source timestamps, title (the brief's wins), subtitle, data card, caption fixes, flags) + post copy, and post it as a versioned **pre-edit script** on the Notion card, review Pending | `engine/script.py new` (planning in `engine/autoedit.py`) |
+| Every 10 min: read waiting cards. **Approved** (this exact version) → apply the reviewer's corrections → cut dead air, render exactly that, deliver. **Changes requested** → next script version | `engine/script.py check` |
 | Template (word-by-word captions, title, data card, fades), themed per pipeline | `render/src/Short.tsx` |
 
 Then `engine/publish.py` puts each draft into **Metricool as an unpublished draft** with proposed captions
@@ -30,16 +31,26 @@ then `/mcp` → Authenticate), and rclone connected to the same Google account (
 pipeline's `local.env`): Metricool only fetches Drive videos shared as "anyone with the link", so the pipeline
 turns that on (view only) for each draft video it sends.
 
+**Nothing renders without an approved script.** The reviewer (e.g. the Dot agent) reads the pre-edit script on
+the content-calendar card (overview, every scene with output and source timestamps and the exact spoken words,
+on-screen text, post copy per network), may correct it in place, then sets the card's **Pre-edit review** to
+Approved or Changes requested (reason under "Dot's notes"). **Script version** names the version under review;
+approval of an older version doesn't count. Corrections production can't make from the take (reordering, new
+footage) hold the draft and notify instead of guessing. Approving the edit is not approval to publish. Needs the
+calendar to have a "Pre-edit review" select (Pending / Approved / Changes requested) and a "Script version" text
+property. Videos with no matching card get a new card.
+
 **The planner's brief comes first.** Before any on-screen text or captions are written, `engine/brief.py` matches
 the video's transcript to a row of the pipeline's Notion content calendar (`notion.calendar`). The brief's
 on-screen title, subtitle and data-card choice override Claude's; copy the brief marks as approved is used
 verbatim for captions. After the Metricool draft is created, its link is written to that row and the row moves
 to "In review". No match is fine: the draft is made as usual and flagged "no content-calendar entry matched".
 
-**Brief updates re-render.** Every 30 minutes `engine/revise.py` re-reads the brief of each unpublished draft.
-If something that changes the video changed (title, subtitle, data card, edit notes), it re-renders, deletes the
-previous version (locally and in the Drive ready folder) and swaps the video inside the existing Metricool draft,
-keeping the captions, networks and date the reviewer set. Copy-only changes don't re-render.
+**Brief updates go back through review.** Every 30 minutes `engine/revise.py` re-reads the brief of each
+unpublished draft. If something that changes the video changed (title, subtitle, data card, edit notes), it posts
+the next script version for approval. Once approved, the new render replaces the previous version (locally and in
+the Drive ready folder) and is swapped into the existing Metricool draft, keeping the captions, networks and date
+the reviewer set. Copy-only changes don't need a new version.
 
 Status messages go to a macOS notification and, if `NOTIFY_CMD` is set, anywhere else (e.g. Hermes → Telegram).
 
@@ -104,9 +115,12 @@ there and applies to every future draft. Each draft records a `style_version` so
 bash engine/install-watcher.sh <name>            # start (survives restarts)
 bash engine/install-watcher.sh <name> --remove   # stop
 tail -f workspace/<name>/data/watch.log          # what it's doing
-python3 engine/autoedit.py <name> --only src_xxx # redo one draft
+python3 engine/script.py <name> show src_xxx        # preview a video's pre-edit script (posts nothing)
+python3 engine/script.py <name> version src_xxx --reason "..."  # post a new script version for review
+python3 engine/script.py <name> check --ready-dir "<Drive ready folder>"  # read reviews now
+python3 engine/autoedit.py <name> --only src_xxx # plan + render without review (manual use only)
 python3 engine/brief.py <name> src_xxx --refresh  # see which Notion brief a video matches
-python3 engine/revise.py <name> --ready-dir "<Drive ready folder>" --only src_xxx --force  # re-render + swap in Metricool
+python3 engine/revise.py <name> --ready-dir "<Drive ready folder>" --only src_xxx  # new script version if the brief changed
 ```
 
 ## Notes for this Mac (macOS 12, Intel, 2016)

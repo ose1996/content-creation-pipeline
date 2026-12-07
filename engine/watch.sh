@@ -6,8 +6,10 @@
 #   Google Drive  DRIVE_ROOT/<drive.inbox>  — checked every run; originals move to <inbox>/Processed
 #   iCloud Photos <photos.album>            — only if USE_PHOTOS=1; checked every 30 min (Photos is restarted,
 #                                             since it only shows new iCloud items after a relaunch)
-# Then: transcribe (ingest.py) → Notion brief + auto-edit + render (autoedit.py) → drafts to DRIVE_ROOT/<drive.ready>
-# → captions + Metricool draft (publish.py); every 30 min, brief updates re-render drafts (revise.py).
+# Then: transcribe (ingest.py) → Notion brief + pre-edit script on the content-calendar card, Pending (script.py new).
+# Nothing renders until the reviewer approves that script version: every SCRIPT_CHECK_MIN (10) the card is read
+# (script.py check) → approved: render exactly that → drafts to DRIVE_ROOT/<drive.ready> → Metricool draft
+# (publish.py); changes requested: next script version. Every 30 min, brief updates post a new script version (revise.py).
 # (and the Photos ready album when the video came from Photos). Status messages go to a macOS notification
 # and, if set, NOTIFY_CMD (e.g. Hermes → Telegram).
 set -u
@@ -60,6 +62,30 @@ publish() {
   return 0
 }
 
+# Pre-edit scripts waiting on the reviewer: read their Notion cards every SCRIPT_CHECK_MIN.
+SCRIPT_CHECK_MIN=${SCRIPT_CHECK_MIN:-10}
+check_due=0
+if [ -f "$P_DATA/studio.db" ] && [ -z "$(find "$P_DATA/.scripts-checked" -mmin -"$SCRIPT_CHECK_MIN" 2>/dev/null)" ] \
+   && [ "$(sqlite3 "$P_DATA/studio.db" "select count(*) from scripts where status='pending'" 2>/dev/null || echo 0)" -gt 0 ]; then
+  check_due=1
+fi
+check_scripts() {
+  [ "$check_due" -eq 1 ] || return 0
+  touch "$P_DATA/.scripts-checked"
+  args=(); [ -n "$DRIVE_OUT" ] && [ -d "$DRIVE_ROOT" ] && args+=(--ready-dir "$DRIVE_OUT")
+  chk_out=$(python3 "$ROOT/engine/script.py" "$NAME" check "${args[@]+"${args[@]}"}" 2>&1); echo "$chk_out" >> "$LOG"
+  r=$(echo "$chk_out" | sed -nE 's/^RENDERED=([0-9]+).*/\1/p'); v=$(echo "$chk_out" | sed -nE 's/^REVISED=([0-9]+).*/\1/p')
+  h=$(echo "$chk_out" | sed -nE 's/^HELD=([0-9]+).*/\1/p')
+  if [ "${r:-0}" -gt 0 ]; then
+    notify "Dot approved $r script(s); rendered to Drive → $(basename "${DRIVE_OUT:-ready}")." Glass
+    publish force
+  fi
+  [ "${v:-0}" -gt 0 ] && notify "Dot asked for changes; posted $v new script version(s) in Notion for review."
+  [ "${h:-0}" -gt 0 ] && notify "$h approved script(s) ask for changes production can't make yet. See workspace/$NAME/data/watch.log" Basso
+  echo "$chk_out" | grep -q "FAILED" && notify "Rendering an approved script failed. See workspace/$NAME/data/watch.log" Basso
+  return 0
+}
+
 # Planner updates: every REVISE_EVERY_MIN, re-read the Notion brief of each unpublished draft; if it changed,
 # re-render, delete the previous version and swap the video in the Metricool draft (engine/revise.py).
 REVISE_EVERY_MIN=${REVISE_EVERY_MIN:-30}
@@ -73,16 +99,17 @@ revise() {
   touch "$P_DATA/.revise-checked"
   rev_out=$(python3 "$ROOT/engine/revise.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$rev_out" >> "$LOG"
   r=$(echo "$rev_out" | sed -nE 's/^REVISED=([0-9]+).*/\1/p')
-  [ "${r:-0}" -gt 0 ] && notify "$r draft(s) re-rendered after a brief update in Notion; old version deleted." Glass
-  echo "$rev_out" | grep -q "FAILED" && notify "A re-render after a Notion update failed — see workspace/$NAME/data/watch.log" Basso
+  [ "${r:-0}" -gt 0 ] && notify "Notion brief changed: posted $r new script version(s) for Dot to approve before re-rendering."
+  echo "$rev_out" | grep -q "FAILED" && notify "Writing a new script version after a Notion update failed. See workspace/$NAME/data/watch.log" Basso
   return 0
 }
 
 if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
-  [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || exit 0
+  [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
   publish
+  check_scripts
   revise
   exit 0
 fi
@@ -124,19 +151,12 @@ if [ "$photos_due" -eq 1 ]; then
 fi
 [ "$n" -eq 0 ] && exit 0
 
-notify "Got $n new video(s) — editing now (~10 min each)"
+notify "Got $n new video(s). Writing the edit script for Dot (~3 min each)."
 python3 "$ROOT/engine/ingest.py" "$NAME" >> "$LOG" 2>&1
-args=()
-[ -n "$DRIVE_OUT" ] && [ -d "$DRIVE_ROOT" ] && args+=(--ready-dir "$DRIVE_OUT")
-[ "$photos_new" -gt 0 ] && args+=(--photos)
-edit_out=$(python3 "$ROOT/engine/autoedit.py" "$NAME" "${args[@]+"${args[@]}"}" 2>&1); echo "$edit_out" >> "$LOG"
-d=$(echo "$edit_out" | sed -nE 's/^DRAFTS_READY=([0-9]+)/\1/p')
-failed=$(echo "$edit_out" | grep -c "^   failed")
-if [ "${d:-0}" -gt 0 ]; then
-  where=${DRIVE_OUT:+"Drive → $(basename "$DRIVE_OUT")"}
-  notify "$d draft(s) ready${where:+ in $where}. Watch, then post or skip." Glass
-fi
-[ "$failed" -gt 0 ] && notify "$failed video(s) failed to edit — see workspace/$NAME/data/watch.log" Basso
+edit_out=$(python3 "$ROOT/engine/script.py" "$NAME" new 2>&1); echo "$edit_out" >> "$LOG"
+d=$(echo "$edit_out" | sed -nE 's/^SCRIPTS_POSTED=([0-9]+)/\1/p')
+failed=$(echo "$edit_out" | grep -c "FAILED")
+[ "${d:-0}" -gt 0 ] && notify "$d edit script(s) posted on the Notion content calendar. Waiting for Dot's approval before rendering." Glass
+[ "$failed" -gt 0 ] && notify "$failed video(s) failed at the script step. See workspace/$NAME/data/watch.log" Basso
 [ "${d:-0}" -eq 0 ] && [ "$failed" -eq 0 ] && notify "Video received but nothing to edit (no speech?)"
-[ "${d:-0}" -gt 0 ] && publish force
 exit 0

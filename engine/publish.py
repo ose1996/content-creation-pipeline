@@ -3,8 +3,9 @@
 for the pipeline's reviewer (e.g. the Dot agent) to edit, approve and schedule. Nothing is published here.
 
 For every draft with status "ready" and no Metricool record yet:
-  1. propose captions per network (Claude, headless) from the planner's Notion brief (engine/brief.py; copy the
-     brief marks as approved is used verbatim), the transcript, title, pipeline rules and style notes
+  1. captions per network: the post copy the reviewer approved in the pre-edit script (engine/script.py), else
+     proposed by Claude from the planner's Notion brief (approved copy there is used verbatim), the transcript,
+     title, pipeline rules and style notes
   2. wait until the draft's copy in the Drive ready folder has synced (needs its Drive file id)
   3. create a Metricool post with draft=true (video = the Drive file link) via Metricool's MCP connector
   4. record the Metricool result + proposed captions + experiment tags in the drafts table and review notes
@@ -214,7 +215,7 @@ def main() -> None:
     q = ("select d.source_id, d.title, d.output, s.manifest from drafts d join sources s on s.id = d.source_id "
          "where d.status = 'ready'")
     rows = con.execute(q).fetchall()
-    handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'failed')")}
+    handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'failed', 'gone')")}
     # Failed ones are not retried automatically (avoids repeat attempts every minute); redo with --only.
     rows = [r for r in rows if r[0] == a.only] if a.only else [r for r in rows if r[0] not in handled]
     tz = mc.get("timezone", "America/New_York")
@@ -234,7 +235,12 @@ def main() -> None:
         try:
             share_anyone_with_link(cfg, copy)
             brief = load_brief(cfg, sid)
-            caps = propose_captions(cfg, man, title or "", networks, brief)
+            plan_p = cfg["data"] / "drafts" / sid / "plan.json"
+            plan = json.loads(plan_p.read_text()) if plan_p.exists() else {}
+            if plan.get("approved") and all((plan.get("copy") or {}).get(n) for n in networks):
+                caps = {n: plan["copy"][n] for n in networks}  # copy the reviewer approved in the pre-edit script
+            else:
+                caps = propose_captions(cfg, man, title or "", networks, brief)
             # Placeholder time; the reviewer picks the real slot when approving.
             when = (datetime.now() + timedelta(hours=mc.get("draft_hours_ahead", 24))).replace(minute=0, second=0, microsecond=0)
             info = build_info(cfg, caps, link, when, tz)

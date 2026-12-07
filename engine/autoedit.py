@@ -12,6 +12,8 @@ For every source in workspace/<pipeline>/data/studio.db that has no draft yet:
   5. write workspace/<pipeline>/data/drafts/<source_id>/review.md (what to double-check before posting)
 
 Sources marked "reference" (e.g. past posts used for analysis) are never edited.
+The watcher no longer calls this directly: engine/script.py writes a pre-edit script for the reviewer and
+renders (with render_plan) only after the reviewer approves it. This command skips that approval (manual use).
 Usage: python3 engine/autoedit.py <pipeline> [--only src_xxx] [--ready-dir DIR] [--photos]
 """
 from __future__ import annotations
@@ -110,13 +112,15 @@ Produce the on-screen text for the template:
 - fixes: caption corrections for words the speech-to-text clearly mis-transcribed (e.g. "35 times" said as
   "3 to 5 times"). Only fix transcription errors; never reword what was said. List of {{"i": index, "w": "new text"}}.
 - flags: short notes to check before posting: any health/science/factual claim that needs a source, any spoken
-  number you are unsure of{signoff_check}.
+  number you are unsure of{signoff_check}. Quote the words you mean; never refer to word indexes in flags
+  (a human reviewer reads them).
+- takeaway: one sentence, what a viewer should leave with, in the speaker's own terms.
 - tags: {{"topic": one or two words, "cta": "none" | "woven" | "explicit"{product_tag},
   "script": "scripted" | "natural" (read from a script, or spoken off the cuff)}}.
 {cta_rules}
 CREATOR'S STANDING EDITING RULES (follow them; newest win):
 {rules}
-Return ONLY one JSON object with keys title, subtitle, data_card, fixes, flags, tags. No prose.
+Return ONLY one JSON object with keys title, subtitle, data_card, fixes, flags, tags, takeaway. No prose.
 
 TRANSCRIPT:
 """
@@ -219,19 +223,25 @@ def remove_previous(sid: str, keep: str, *dirs: Path | None) -> list[str]:
     return gone
 
 
-def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | None,
-               refresh_brief: bool = False) -> dict:
+def split_scenes(words: list, min_s: float = 2.5) -> list:
+    """Group the take's words into scenes (one spoken thought each): sentence ends, short ones merged forward."""
+    scenes, cur = [], []
+    for i, w in enumerate(words):
+        cur.append(i)
+        last = i == len(words) - 1
+        if last or (re.search(r"[.?!]$", w["w"]) and words[cur[-1]]["end"] - words[cur[0]]["start"] >= min_s):
+            scenes.append(cur)
+            cur = []
+    if len(scenes) > 1 and words[scenes[-1][-1]]["end"] - words[scenes[-1][0]]["start"] < min_s:
+        scenes[-2] += scenes.pop()
+    return [[sc[0], sc[-1]] for sc in scenes]
+
+
+def plan_draft(cfg: dict, sid: str, man: dict, refresh_brief: bool = False) -> dict | None:
+    """Everything the edit will do, decided up front and written down (the pre-edit script). Renders nothing."""
     words = (man.get("transcript") or {}).get("words") or []
     if len(words) < 8:
-        return {"status": "skipped", "reason": "no speech to caption"}
-    rel = f"jobs/{cfg['name']}/{sid}"
-    job = RENDER / "public" / rel
-    job.mkdir(parents=True, exist_ok=True)
-    rngs = keep_ranges(words, man["duration_s"])
-    dur = cut(Path(man["path"]), rngs, job)
-    words = remap(words, rngs)
-
-    # The planner's brief in Notion comes first: on-screen text and edit choices follow it when one matches.
+        return None
     brief = get_brief(cfg, sid, " ".join(w["w"] for w in words), refresh=refresh_brief)
     d, director = direct(cfg, words, brief)
     os_ = (brief.get("on_screen") or {}) if brief.get("matched") else {}
@@ -241,22 +251,60 @@ def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | N
         d["subtitle"] = os_["subtitle"]
     if os_.get("data_card") is False:
         d["data_card"] = None
-    applied = []
-    for f in d.get("fixes") or []:
-        i = f.get("i")
-        if isinstance(i, int) and 0 <= i < len(words) and f.get("w"):
-            applied.append(f"{words[i]['w']} → {f['w']}")
-            words[i] = {**words[i], "w": f["w"]}
+    fixes = [f for f in d.get("fixes") or [] if isinstance(f.get("i"), int) and 0 <= f["i"] < len(words) and f.get("w")]
+    fixed = [dict(w) for w in words]
+    for f in fixes:
+        fixed[f["i"]]["w"] = f["w"]
+    rngs = keep_ranges(words, man["duration_s"])
+    out_words = remap(words, rngs)
+    scenes = []
+    for n, (a, b) in enumerate(split_scenes(words), 1):
+        scenes.append({"n": n, "words": [a, b],
+                       "src_in": round(words[a]["start"], 2), "src_out": round(words[b]["end"], 2),
+                       "out_start": round(out_words[a]["start"], 2), "out_end": round(out_words[b]["end"], 2),
+                       "spoken": " ".join(w["w"] for w in fixed[a:b + 1])})
+    flags = list(d.get("flags") or [])
+    if not brief.get("matched"):
+        flags.insert(0, f"No content-calendar entry matched in Notion ({brief.get('why') or 'unknown'}).")
+    signoff = cfg.get("signoff") or ""
+    if signoff and signoff.lower() not in " ".join(w["w"] for w in words).lower():
+        flags.append(f'No "{signoff}" sign-off detected.')
+    dc = d.get("data_card")
+    return {"sid": sid, "title": d.get("title") or "", "subtitle": d.get("subtitle"),
+            "data_card": dc if dc and dc.get("lines") else None, "fixes": fixes, "scenes": scenes, "drop": [],
+            "takeaway": d.get("takeaway"), "flags": flags, "tags": d.get("tags") or {}, "director": director,
+            "brief": {"page_url": brief.get("page_url"), "name": brief.get("name"), "status": brief.get("status"),
+                      "sig": brief_sig(brief)} if brief.get("matched") else None,
+            "source": {"filename": man["filename"], "duration_s": man["duration_s"], "created": man.get("created")},
+            "duration_s": round(sum(b - a for a, b in rngs), 2)}
+
+
+def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_dir: Path | None) -> dict:
+    """Render exactly what the (approved) plan says: its scenes, on-screen text and caption fixes. Nothing else."""
+    words = [dict(w, i=i) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])]
+    for f in plan.get("fixes") or []:
+        words[f["i"]]["w"] = f["w"]
+    dropped = set(plan.get("drop") or [])
+    keep_idx = [i for sc in plan["scenes"] if sc["n"] not in dropped for i in range(sc["words"][0], sc["words"][1] + 1)]
+    if not keep_idx:
+        raise RuntimeError("the plan keeps no scenes")
+    kw = [words[i] for i in keep_idx]
+    rel = f"jobs/{cfg['name']}/{sid}"
+    job = RENDER / "public" / rel
+    job.mkdir(parents=True, exist_ok=True)
+    rngs = keep_ranges(kw, man["duration_s"])
+    dur = cut(Path(man["path"]), rngs, job)
+    kw = remap(kw, rngs)
 
     # Whisper's DTW word onsets land ~0.12-0.16 s after the voice (measured against audio onsets on two
     # videos, 2026-12-05), so captions lagged. Shift them earlier by the pipeline's caption_lead.
     lead = float(cfg.get("caption_lead", 0.15))
-    words = [{**w, "start": round(max(0.0, w["start"] - lead), 3), "end": round(max(0.05, w["end"] - lead), 3)}
-             for w in words]
+    kw = [{**w, "start": round(max(0.0, w["start"] - lead), 3), "end": round(max(0.05, w["end"] - lead), 3)}
+          for w in kw]
 
     # Hook = first sentence over the opening shot; the rest of the footage continues straight on.
-    hook_end = next((words[i + 1]["start"] for i, w in enumerate(words[:-1])
-                     if re.search(r"[.?!]$", w["w"]) and words[i + 1]["start"] >= 2.0), min(3.5, dur))
+    hook_end = next((kw[i + 1]["start"] for i, w in enumerate(kw[:-1])
+                     if re.search(r"[.?!]$", w["w"]) and kw[i + 1]["start"] >= 2.0), min(3.5, dur))
     theme = dict(cfg.get("theme") or {})
     if theme.get("fontFile"):  # ship the brand font with the job so the renderer can load it
         src = cfg["dir"] / theme["fontFile"]
@@ -268,55 +316,60 @@ def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | N
     props = {
         "durationInSeconds": dur, "voice": f"{rel}/voice.m4a", "theme": theme,
         "hook": {"src": f"{rel}/clean.mp4", "startFrom": 0, "end": round(hook_end, 2),
-                 "title": d.get("title") or "", "subtitle": d.get("subtitle"), "persistTitle": True},
+                 "title": plan.get("title") or "", "subtitle": plan.get("subtitle"), "persistTitle": True},
         "shots": [{"src": f"{rel}/clean.mp4", "at": round(hook_end, 2), "startFrom": round(hook_end, 2)}],
-        "words": words,
+        "words": [{"w": w["w"], "start": w["start"], "end": w["end"]} for w in kw],
     }
-    dc = d.get("data_card")
+    dc = plan.get("data_card")
     if dc and dc.get("lines"):
         fw = dc.get("from_word")
-        props["dataCard"] = {"lines": dc["lines"][:3],
-                             "from": words[fw]["start"] if isinstance(fw, int) and 0 <= fw < len(words) else hook_end}
+        pos = next((k for k, w in enumerate(kw) if isinstance(fw, int) and w["i"] >= fw), None)
+        props["dataCard"] = {"lines": dc["lines"][:3], "from": kw[pos]["start"] if pos is not None else hook_end}
     notes = cfg["dir"] / "style-notes.md"
     style_ver = hashlib.sha1((notes.read_bytes() if notes.exists() else b"") +
                              json.dumps([theme, cfg.get("caption_lead")], sort_keys=True).encode() +
                              (RENDER / "src/Short.tsx").read_bytes()).hexdigest()[:8]
-    props["_meta"] = {"pipeline": cfg["name"], "source_id": sid, "director": director, "style_version": style_ver,
-                      "tags": d.get("tags") or {},
-                      "brief": {"page_url": brief.get("page_url"), "name": brief.get("name"),
-                                "sig": brief_sig(brief)} if brief.get("matched") else None,
+    props["_meta"] = {"pipeline": cfg["name"], "source_id": sid, "director": plan.get("director"),
+                      "style_version": style_ver, "tags": plan.get("tags") or {}, "brief": plan.get("brief"),
+                      "script_version": plan.get("version"),
                       "variant": {"music": False, "data_card": bool(props.get("dataCard"))}}
 
-    out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(d.get('title') or sid)}_{sid[4:10]}.mp4"  # id keeps same-title drafts apart
+    title = plan.get("title") or sid
+    out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(title)}_{sid[4:10]}.mp4"  # id keeps same-title drafts apart
     render(cfg, job, props, out)
     # An update replaces the earlier version (only once the new render has succeeded).
     replaced = remove_previous(sid, out.name, cfg["out"], ready_dir)
     album = (cfg.get("photos") or {}).get("ready_album")
     imported = to_photos(out, album) if photos and album else False
 
-    flags = list(d.get("flags") or [])
-    if not brief.get("matched"):
-        flags.insert(0, f"No content-calendar entry matched in Notion ({brief.get('why') or 'unknown'}).")
-    signoff = cfg.get("signoff") or ""
-    if signoff and signoff.lower() not in " ".join(w["w"] for w in words).lower():
-        flags.append(f'No "{signoff}" sign-off detected.')
+    flags = list(plan.get("flags") or [])
     rev = cfg["data"] / "drafts" / sid
     rev.mkdir(parents=True, exist_ok=True)
+    b = plan.get("brief") or {}
     (rev / "review.md").write_text("\n".join([
-        f"# {d.get('title')}", "", f"Draft: {out.name}",
-        f"Source: {man['filename']}  ({man['duration_s']}s → {dur}s after cutting dead air)", "",
+        f"# {title}", "", f"Draft: {out.name}",
+        f"Source: {man['filename']}  ({man['duration_s']}s → {dur}s after cutting dead air)",
+        f"Pre-edit script: v{plan.get('version', '?')}" + (" (approved by the reviewer)" if plan.get("approved") else ""), "",
         "## Check before posting", *([f"- {f}" for f in flags] or ["- nothing flagged"]), "",
-        "## Planner brief", (f"- {brief.get('name')} ({brief.get('status')}) {brief.get('page_url')}"
-                             if brief.get("matched") else "- none matched"), "",
-        "## Caption fixes applied", *([f"- {a}" for a in applied] or ["- none"]), "",
+        "## Planner brief", (f"- {b.get('name')} ({b.get('status')}) {b.get('page_url')}" if b else "- none matched"), "",
+        "## Caption fixes applied", *([f"- {f['w']} (word {f['i']})" for f in plan.get("fixes") or []] or ["- none"]), "",
         "## Tags", f"```json\n{json.dumps(props['_meta'], indent=1)}\n```"]))
     if ready_dir:
         ready_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(out, ready_dir / out.name)
         shutil.copy2(rev / "review.md", ready_dir / (out.stem + " - check before posting.txt"))
-    (rev / "director.json").write_text(json.dumps(d, indent=1, ensure_ascii=False))
-    return {"status": "ready", "title": d.get("title"), "output": str(out), "imported": imported, "replaced": replaced,
+    (rev / "plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
+    return {"status": "ready", "title": title, "output": str(out), "imported": imported, "replaced": replaced,
             "flags": len(flags), "meta": props["_meta"]}
+
+
+def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | None,
+               refresh_brief: bool = False) -> dict:
+    """Plan and render in one go, without the reviewer's approval step (manual use only)."""
+    plan = plan_draft(cfg, sid, man, refresh_brief)
+    if plan is None:
+        return {"status": "skipped", "reason": "no speech to caption"}
+    return render_plan(cfg, sid, man, plan, photos, ready_dir)
 
 
 def main() -> None:
