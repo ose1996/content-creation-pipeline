@@ -215,7 +215,7 @@ def main() -> None:
     q = ("select d.source_id, d.title, d.output, s.manifest from drafts d join sources s on s.id = (case when instr(d.source_id,'#') > 0 then substr(d.source_id, 1, instr(d.source_id,'#') - 1) else d.source_id end) "
          "where d.status = 'ready'")
     rows = con.execute(q).fetchall()
-    handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'failed', 'gone', 'published')")}
+    handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'scheduled', 'failed', 'gone', 'published')")}
     # Failed ones are not retried automatically (avoids repeat attempts every minute); redo with --only.
     rows = [r for r in rows if r[0] == a.only] if a.only else [r for r in rows if r[0] not in handled]
     tz = mc.get("timezone", "America/New_York")
@@ -245,7 +245,10 @@ def main() -> None:
             else:
                 caps = propose_captions(cfg, man, title or "", networks, brief)
             # Placeholder time; the reviewer picks the real slot when approving.
-            when = (datetime.now() + timedelta(hours=mc.get("draft_hours_ahead", 24))).replace(minute=0, second=0, microsecond=0)
+            if plan.get("slot"):  # a planned posting day (backlog order), local time
+                when = datetime.fromisoformat(plan["slot"])
+            else:
+                when = (datetime.now() + timedelta(hours=mc.get("draft_hours_ahead", 24))).replace(minute=0, second=0, microsecond=0)
             info = build_info(cfg, caps, link, when, tz)
             res = metricool_draft(str(mc["brand_id"]), info, when.astimezone().isoformat(timespec="seconds"))
             res["notion"] = link_in_notion(brief, res["plannerUrl"])
