@@ -212,10 +212,10 @@ def main() -> None:
         return
     con = sqlite3.connect(cfg["data"] / "studio.db")
     con.execute("create table if not exists publish (source_id text primary key, status text, created_at text, meta text)")
-    q = ("select d.source_id, d.title, d.output, s.manifest from drafts d join sources s on s.id = d.source_id "
+    q = ("select d.source_id, d.title, d.output, s.manifest from drafts d join sources s on s.id = (case when instr(d.source_id,'#') > 0 then substr(d.source_id, 1, instr(d.source_id,'#') - 1) else d.source_id end) "
          "where d.status = 'ready'")
     rows = con.execute(q).fetchall()
-    handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'failed', 'gone')")}
+    handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'failed', 'gone', 'published')")}
     # Failed ones are not retried automatically (avoids repeat attempts every minute); redo with --only.
     rows = [r for r in rows if r[0] == a.only] if a.only else [r for r in rows if r[0] not in handled]
     tz = mc.get("timezone", "America/New_York")
@@ -234,9 +234,12 @@ def main() -> None:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         try:
             share_anyone_with_link(cfg, copy)
-            brief = load_brief(cfg, sid)
-            plan_p = cfg["data"] / "drafts" / sid / "plan.json"
+            base, ctag = sid.split("#")[0], (f"-{sid.split('#')[1]}" if "#" in sid else "")
+            brief = load_brief(cfg, base)
+            plan_p = cfg["data"] / "drafts" / base / f"plan{ctag}.json"
             plan = json.loads(plan_p.read_text()) if plan_p.exists() else {}
+            if (plan.get("brief") or {}).get("page_url"):  # this post's own card (several posts per take)
+                brief = dict(brief, page_url=plan["brief"]["page_url"], matched=True)
             if plan.get("approved") and all((plan.get("copy") or {}).get(n) for n in networks):
                 caps = {n: plan["copy"][n] for n in networks}  # copy the reviewer approved in the pre-edit script
             else:
@@ -249,7 +252,7 @@ def main() -> None:
             meta = {"captions": caps, "video": link, "metricool": res, "networks": networks,
                     "brief": brief.get("page_url") if brief.get("matched") else None}
             con.execute("insert or replace into publish values (?, 'draft', ?, ?)", (sid, now, json.dumps(meta)))
-            rev = cfg["data"] / "drafts" / sid / "review.md"
+            rev = cfg["data"] / "drafts" / base / f"review{ctag}.md"
             if rev.exists():
                 rev.write_text(rev.read_text() + "\n## Metricool draft (awaiting reviewer approval)\n"
                                + (f"Planner: {res['plannerUrl']}\n" if res.get("plannerUrl") else "")

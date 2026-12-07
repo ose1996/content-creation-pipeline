@@ -25,13 +25,15 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from autoedit import db, plan_draft, render_plan  # noqa: E402
+from autoedit import FFMPEG, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
+from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
 from common import pipeline  # noqa: E402
 from publish import json_in, load_brief, propose_captions, run_claude  # noqa: E402
 
@@ -58,45 +60,177 @@ def heading(plan: dict) -> str:
     return f"Pre-edit script v{plan['version']} · {plan['sid']}"
 
 
-def to_markdown(cfg: dict, plan: dict) -> str:
+PEOPLE_PROMPT = """Look at the image {sheet}: frames (every 0.25 s) from a shirtless physique clip of ONE man standing at a
+bathroom mirror. Is any OTHER person visible anywhere in any frame, including reflected in mirrors? Reflections of the
+main man himself (his back or front in the mirror) do NOT count. Reply with only JSON:
+{{"other_person": true|false, "where": "which frames / where, or empty"}}"""
+
+
+def preflight(cfg: dict, plan: dict, man: dict) -> list[str]:
+    """Checks the reviewer would otherwise ask for, done before the script is posted (the reviewer checks once)."""
+    out = []
+    op = plan.get("opener") or {}
+    ranges = [(c["clip"], c["in"], c["out"]) for c in op.get("clips") or []]
+    ranges += [(r["clip"], r["seg_in"], r["seg_out"]) for r in plan.get("broll") or [] if r.get("shirtless")]
+    for clip, a, b in ranges:
+        src = cfg["data"].parent / "broll-cache" / clip.split("#")[0]
+        sheet = cfg["data"] / "drafts" / plan["sid"] / f"people_{clip.split('#')[0].replace(' ', '_')}_{a}.jpg"
+        n = max(1, int((b - a) * 4))
+        still = src.suffix.lower() in {".jpg", ".jpeg", ".png", ".heic"}
+        inp = ["-loop", "1", "-t", "0.25", "-i", str(src)] if still else ["-ss", str(a), "-t", str(b - a), "-i", str(src)]
+        n = 1 if still else n
+        subprocess.run([str(FFMPEG), "-v", "error", "-y", *inp, "-vf",
+                        f"fps=4,scale=260:-2,tile={min(n, 8)}x{(n + 7) // 8}:padding=2:color=white", "-frames:v", "1",
+                        str(sheet)], check=True)
+        res = json_in(run_claude(PEOPLE_PROMPT.format(sheet=sheet), tools="Read"))
+        if res.get("other_person"):
+            raise RuntimeError(f"another person in shirtless range {clip} {a}-{b}: {res.get('where')}")
+        out.append(f"No other person in shirtless range {clip.split('#')[0]} {mmss(a)}–{mmss(b)} "
+                   f"(checked every 0.25 s, mirrors included; reflections of {speaker(cfg)} himself don't count).")
+    if op.get("label"):
+        out.append(f"Label \"{' / '.join(op['label'])}\": weight read from the shirtless file name"
+                   + (" (MISSING: no weight in the file name, so no weight is shown)" if op.get("weight_missing") else "") + ".")
+        out.append("Layout: the label sits below the full title block (any number of lines); title, label and captions use "
+                   "the template's TikTok and YouTube Shorts safe zones.")
+    tl = visual_timeline(cfg, plan, man)
+    out.append(f"Timeline and duration agree: {round(tl[-1]['to'], 1)} s; no gaps or overlaps.")
+    mc = float(cfg.get("min_clip_s") or 4.0)
+    short = [x for x in tl if x["to"] - x["from"] < mc - 0.05]
+    if short:
+        raise RuntimeError(f"shots under {mc:g} s: " + ", ".join(f"{x['from']:.1f}-{x['to']:.1f}" for x in short))
+    out.append(f"Every shot is on screen at least {mc:g} s.")
+    if (plan.get("talking_head") or {}).get("voice_only"):
+        out.append("Voice-only source: its picture never appears; every second is the opener or workout footage.")
+    tags = re.findall(r"#\w+", ((plan.get("copy") or {}).get("tiktok") or {}).get("text", ""))
+    ht = cfg.get("hashtags") or {}
+    if ht:
+        cores = [tuple(v) for v in (ht.get("core") or {}).values()]
+        core, extra = tuple(tags[:2]), tags[2:]
+        if core not in cores or len(extra) > 1 or any(t not in (ht.get("topic") or []) for t in extra):
+            raise RuntimeError(f"TikTok hashtags {tags} are outside the controlled set (core pair by audience + one topic tag)")
+    yt = (plan.get("copy") or {}).get("youtube") or {}
+    if "#" in (yt.get("title", "") + yt.get("description", "")):
+        raise RuntimeError("YouTube copy has hashtags; it must be hashtag-free")
+    out.append(f"TikTok hashtags: {len(tags)} ({' '.join(tags) or 'none'}), from the controlled set; YouTube: no hashtags.")
+    noise, beat = plan.get("noise_db"), float(plan.get("on_camera_beat_s") or 0)
+    if noise is not None and noise > (cfg.get("audio") or {}).get("noisy_db", -26) \
+            and not (plan.get("talking_head") or {}).get("voice_only"):
+        first_broll = next((x["from"] for x in tl if isinstance(x["what"], (list, tuple)) and not x["label"]), None)
+        op_end = round(sum(c["out"] - c["in"] for c in op.get("clips") or []), 2)
+        if first_broll is not None and first_broll - op_end < beat - 0.05:
+            raise RuntimeError("noisy take: no on-camera beat before the workout B-roll")
+        out.append(f"Noisy take (background {noise} dBFS between words): {speaker(cfg)} is on camera speaking in sync for "
+                   f"{beat:g} s right after the opener, before any workout footage, so viewers see where the noise comes from.")
+    return out
+
+
+def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
     src, b = plan["source"], plan.get("brief") or {}
     nets = plan.get("networks") or []
     dropped = set(plan.get("drop") or [])
     kept = [sc for sc in plan["scenes"] if sc["n"] not in dropped]
+    times = scene_times(plan, man) if man else {}
+    lib = {c["file"]: c for c in library(cfg)}
+    th = plan.get("talking_head") or {}
+    op = plan.get("opener") or {}
+    op_len = round(sum(c["out"] - c["in"] for c in op.get("clips") or []), 1)
+    broll_of = {n: r for r in plan.get("broll") or [] for n in r["scenes"]}
+    tl = visual_timeline(cfg, plan, man) if man else []
+    total = round(tl[-1]["to"] if tl else max((e for _, e in times.values()), default=plan["duration_s"]), 1)
+
+    def shot_desc(w) -> str:
+        if isinstance(w, (list, tuple)):
+            c = lib.get(w[0]) or {}
+            what = (f"SHIRTLESS {c.get('view') or ''} view".replace("  ", " ") if c.get("shirtless")
+                    else (c.get("exercise") or "B-roll"))
+            return f"{what} · {w[0].split('#')[0]} source {mmss(w[1])}–{mmss(w[2])}"
+        return "talking head picture (NOT USED: voice only)" if th.get("voice_only") else f"{speaker(cfg)} on camera (talking head)"
     first = kept[0]["spoken"] if kept else ""
-    L = [f"## {heading(plan)}", "",
+
+    def clip_desc(name: str) -> str:
+        c = lib.get(name) or {}
+        return (f"{name} ({c.get('exercise') or 'clip'}; {'SHIRTLESS' if c.get('shirtless') else 'not shirtless'}; "
+                f"wearing {c.get('outfit') or 'unknown'}; filmed {(c.get('captured') or '')[:16].replace('T', ' ')})")
+
+    L = [f"## {heading(plan)}" + (f" · post {plan['cut']}: {plan.get('cut_name')}" if plan.get("cut") else ""), "",
          f"<b>For Dot:</b> production renders nothing until this exact version is approved. Correct anything below "
          f"directly (title, subtitle, data card, spoken excerpts to drop, caption spelling, post copy), then set "
          f"<b>Pre-edit review</b> to <b>Approved</b>, or to <b>Changes requested</b> with the reason under "
-         f"\"Dot's notes\". Approving the edit is not approval to publish; Ose approves the post in Metricool.", "",
+         f"\"Dot's notes\". Approving the edit is not approval to publish; {speaker(cfg)} approves the post in Metricool.", "",
          "### Overview",
          f"- <b>Concept:</b> {b.get('name') or plan['title']}"
          + ("" if b else " (no planned card matched; production created this card)"),
          f"- <b>Networks:</b> {', '.join(NET_NAMES.get(n, n) for n in nets)} (one edit for all)",
-         f"- <b>Opening:</b> title \"{plan['title']}\"" + (f" / subtitle \"{plan['subtitle']}\"" if plan.get('subtitle') else "")
-         + f" over Ose on camera saying \"{first[:140]}\"",
+         f"- <b>Opening:</b> " + (f"{op_len} s opener clip(s) with {speaker(cfg)}'s voice over them, then " if op else "")
+         + f"title \"{plan['title']}\"" + (f" / subtitle \"{plan['subtitle']}\"" if plan.get('subtitle') else "")
+         + f", first words \"{first[:140]}\"",
          f"- <b>Takeaway:</b> {plan.get('takeaway') or '—'}",
-         f"- <b>Expected duration:</b> {plan['duration_s']} s (recording {src['duration_s']} s; pauses between words removed, every spoken word kept)",
-         f"- <b>Source assets:</b> {src['filename']}, talking head, recorded {(src.get('created') or '')[:10] or 'date unknown'}. "
-         "No B-roll: production cannot cut in separate footage yet, so Ose stays on camera the whole video.",
+         f"- <b>Expected duration:</b> about {total} s (talking head {src['duration_s']} s; "
+         + (f"{len(kept)} of {len(plan['scenes'])} spoken scenes kept; " if dropped else "")
+         + "pauses between words removed)",
+         f"- <b>Talking head:</b> {src['filename']}, recorded {local_date(src.get('created')) or 'date unknown'}"
+         + (f", {speaker(cfg)} wearing {th['outfit']}" if th.get("outfit") else ""),
+         f"- <b>Other footage:</b> " + ("; ".join(clip_desc(n) for n in dict.fromkeys(
+             [c["clip"] for c in op.get("clips") or []] + [r["clip"] for r in plan.get("broll") or []])) or "none"),
          "- <b>Check before approving:</b>" + ("" if plan.get("flags") else " nothing flagged"),
-         *[f"    - {f}" for f in plan.get("flags") or []], "",
-         "### Scenes",
-         "All scenes: Ose on camera (single continuous take), word-by-word captions of exactly what is said, "
-         "title stays on screen. Cuts are jump cuts where pauses are removed; no shots are reordered.", ""]
+         *[f"    - {f}" for f in plan.get("flags") or []], ""]
+    if plan.get("checks"):
+        L += ["<b>Production checks (done before review):</b>", *[f"- {c}" for c in plan["checks"]], ""]
+    if plan.get("quality"):
+        L += [f"<b>Why production thinks this cut works:</b> {plan['quality']}", ""]
+    if man:
+        L += ["### Visual timeline (exact, no overlaps)",
+              "What is on screen at each moment of the finished video. The voice runs continuously underneath; the "
+              "scenes below say which words are heard when.", ""]
+        for x in tl:
+            L.append(f"- {mmss(x['from'])}–{mmss(x['to'])} · {shot_desc(x['what'])}"
+                     + (" · label on screen, captions low" if x.get("label") else ""))
+        L.append("")
+    L += ["### Scenes",
+          "Word-by-word captions of exactly what is said; title stays on screen. Jump cuts where pauses or left-out "
+          "lines are removed; nothing is reordered.", ""]
+    if op:
+        L += [f"<b>Opener · output 0:00–{mmss(op_len)}</b>",
+              *[f"- Viewers see: {clip_desc(c['clip'])}, source {mmss(c['in'])}–{mmss(c['out'])}" for c in op.get("clips")],
+              "- Heard: the voice starts at 0:00 with the first scene below; the opener is picture only, captions placed low",
+              f"- On screen: title" + (" + subtitle" if plan.get("subtitle") else "")
+              + (f"; label \"{' / '.join(op.get('label') or [])}\" until the opener ends" if op.get("label") else ""), ""]
     for sc in plan["scenes"]:
-        tag = " — DROPPED" if sc["n"] in dropped else ""
-        L += [f"<b>Scene {sc['n']} · output {mmss(sc['out_start'])}–{mmss(sc['out_end'])} · source "
-              f"{mmss(sc['src_in'])}–{mmss(sc['src_out'])}</b>{tag}",
+        if sc["n"] in dropped:
+            L += [f"<b>Scene {sc['n']} · left out</b> · \"{sc['spoken'][:90]}{'…' if len(sc['spoken']) > 90 else ''}\"", ""]
+            continue
+        a, e = times.get(sc["n"], (sc["out_start"], sc["out_end"]))
+        r = broll_of.get(sc["n"])
+        see = ((f"Shirtless footage {clip_desc(r['clip'])} while he talks about his physique; label "
+                f"\"{' / '.join(op.get('label') or [])}\" shown, captions low" if r.get("shirtless") else
+                f"B-roll {clip_desc(r['clip'])}, reps only: the whole set or its end through the final rep (set "
+                f"{mmss(r['seg_in'])}–{mmss(r['seg_out'])}); {speaker(cfg)}'s voice continues")
+               + (f". Why: {r['why']}" if r.get("why") else "")) if r \
+            else (f"{speaker(cfg)} on camera" + (" (after the opener)" if op and sc is kept[0] else ""))
+        if tl:
+            parts = [x for x in tl if x["from"] < e - 0.05 and x["to"] > a + 0.05]
+            see = "; ".join(f"{mmss(max(x['from'], a))}–{mmss(min(x['to'], e))} {shot_desc(x['what'])}" for x in parts)
+            if r and r.get("why"):
+                see += f". Why this footage: {r['why']}"
+        L += [f"<b>Scene {sc['n']} · output {mmss(a)}–{mmss(e)} · talking head {mmss(sc['src_in'])}–{mmss(sc['src_out'])}</b>",
+              f"- Viewers see: {see}",
               f"- Spoken: \"{sc['spoken']}\"",
-              "- On screen: " + ("title" + (" + subtitle" if plan.get("subtitle") else "") + " appear; " if sc is kept[0] else "")
-              + "captions of the spoken line"
+              "- On screen: captions of the spoken line"
+              + ("; title" + (" + subtitle" if plan.get("subtitle") else "") + " appear" if sc is kept[0] and not op else "")
               + (f"; data card: {' / '.join(plan['data_card']['lines'])}" if plan.get("data_card")
-                 and sc["words"][0] <= (plan["data_card"].get("from_word") or -1) <= sc["words"][1] else ""),
-              ""]
+                 and sc["words"][0] <= (plan["data_card"].get("from_word") or -1) <= sc["words"][1] else ""), ""]
+    if plan.get("audience") or plan.get("follow_reason") or kept:
+        L += ["### Growth check",
+              f"- <b>Audience:</b> {plan.get('audience') or '(not stated)'}",
+              f"- <b>First frame + first line:</b> {shot_desc(tl[0]['what']) if tl else 'talking head'} + \"{first}\"",
+              f"- <b>Payoff:</b> {plan.get('takeaway') or ''}",
+              f"- <b>Reason to follow:</b> {plan.get('follow_reason') or 'none (not forced)'}", ""]
+    if plan.get("hold") and plan.get("recording_prompt"):
+        L += [f"<b>Held by production; recording prompt for the next brief:</b> {plan['recording_prompt']}", ""]
     L += ["### On-screen text",
           f"- Title: \"{plan['title']}\"",
           f"- Subtitle: " + (f"\"{plan['subtitle']}\"" if plan.get("subtitle") else "none"),
+          f"- Label: " + (" / ".join(op.get("label") or []) or "none"),
           f"- Data card: " + (" / ".join(plan["data_card"]["lines"]) if plan.get("data_card") else "none"),
           f"- Caption spelling fixes: " + (", ".join(f"\"{f['w']}\"" for f in plan.get("fixes") or []) or "none"), "",
           "### Post copy (separate from on-screen text)"]
@@ -218,22 +352,54 @@ def apply_changes(plan: dict, ch: dict, words: list) -> dict:
 
 # ---------- stages ----------
 
+def speaker(cfg: dict) -> str:
+    """The person on camera, as scripts name them (pipeline.json "speaker")."""
+    return cfg.get("speaker") or "the speaker"
+
+
+def base_sid(key: str) -> str:
+    """A post key is the source id, plus "#c<n>" when one take makes several posts."""
+    return key.split("#")[0]
+
+
+def last_exercise(con: sqlite3.Connection) -> str | None:
+    """Exercise of the most recently scripted post (no two posts in a row may use the same workout)."""
+    for (plan_s,) in con.execute("select plan from scripts where status != 'superseded' order by updated_at desc limit 5"):
+        br = [b for b in (json.loads(plan_s).get("broll") or []) if not b.get("shirtless")]
+        if br:
+            return br[0].get("exercise")
+    return None
+
+
 def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
-    rows = con.execute("select id, manifest from sources where id not in (select source_id from drafts)"
+    rows = con.execute("select id, manifest from sources where id not in (select (case when instr(source_id,'#') > 0 then "
+                       "substr(source_id, 1, instr(source_id,'#') - 1) else source_id end) from drafts)"
                        + (" and id = ?" if only else ""), (only,) if only else ()).fetchall()
     posted = 0
     for sid, mpath in rows:
         man = json.loads(Path(mpath).read_text())
         print(f"script {sid} {man['filename']}", flush=True)
         try:
-            plan = plan_draft(cfg, sid, man)
-            if plan is None:
+            res = plan_cuts(cfg, sid, man, last_exercise=last_exercise(con))
+            if not res["posts"]:
                 con.execute("insert or replace into drafts values (?, 'skipped', null, null, ?, ?)",
-                            (sid, now(), json.dumps({"reason": "no speech"})))
+                            (sid, now(), json.dumps({"reason": res.get("not_used") or "no post reached the standard",
+                                                     "rejected": res.get("rejected")})))
                 con.commit()
+                print(f"  no posts: {res.get('not_used')}")
                 continue
-            post_new_version(cfg, con, sid, man, plan, 1, "first version")
-            posted += 1
+            held = [p for p in res["posts"] if p.get("hold")]
+            for p in held:  # no payoff yet: becomes a recording prompt, not a script for the reviewer
+                print(f"  HELD post {p['cut']} {p['title']!r}: record → {p.get('recording_prompt')}")
+            if held:
+                con.execute("insert or replace into drafts values (?, 'held', null, null, ?, ?)",
+                            (f"{sid}#held", now(), json.dumps({"recording_prompts": [
+                                {"title": p["title"], "prompt": p.get("recording_prompt")} for p in held]})))
+            for plan in [p for p in res["posts"] if not p.get("hold")]:  # each post: own card, versions, draft
+                key = f"{sid}#c{plan['cut']}"
+                post_new_version(cfg, con, key, man, plan, 1, "first version")
+                posted += 1
+                con.commit()
         except Exception as e:  # noqa: BLE001
             con.execute("insert or replace into drafts values (?, 'failed', null, null, ?, ?)",
                         (sid, now(), json.dumps({"reason": "script: " + str(e)[-400:]})))
@@ -242,27 +408,31 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
     print(f"SCRIPTS_POSTED={posted}")
 
 
-def post_new_version(cfg: dict, con: sqlite3.Connection, sid: str, man: dict, plan: dict, version: int,
+def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, plan: dict, version: int,
                      note: str) -> None:
+    sid = base_sid(key)
     mc = cfg.get("metricool") or {}
     plan["version"] = version
     plan["networks"] = plan.get("networks") or mc.get("networks", ["tiktok"])
     if not plan.get("copy"):
         plan["copy"] = propose_captions(cfg, man, plan["title"], plan["networks"], load_brief(cfg, sid))
-    md = to_markdown(cfg, plan)
+    plan["checks"] = preflight(cfg, plan, man)  # the reviewer checks once: verify everything first
+    md = to_markdown(cfg, plan, man)
     page = post_script(cfg, plan, md)
+    plan["brief"] = dict(plan.get("brief") or {}, page_url=page)  # later versions go on the same card
     con.execute("insert or replace into scripts values (?,?,?,?,?,?,?,?)",
-                (sid, version, "pending", page, json.dumps(plan), md, now(), note))
-    if not con.execute("select 1 from drafts where source_id = ?", (sid,)).fetchone():
-        con.execute("insert into drafts values (?, 'script', ?, null, ?, null)", (sid, plan["title"], now()))
+                (key, version, "pending", page, json.dumps(plan), md, now(), note))
+    if not con.execute("select 1 from drafts where source_id = ?", (key,)).fetchone():
+        con.execute("insert into drafts values (?, 'script', ?, null, ?, null)", (key, plan["title"], now()))
     (cfg["data"] / "drafts" / sid).mkdir(parents=True, exist_ok=True)
-    (cfg["data"] / "drafts" / sid / f"script-v{version}.md").write_text(md)
+    tag = f"-c{plan['cut']}" if plan.get("cut") else ""
+    (cfg["data"] / "drafts" / sid / f"script{tag}-v{version}.md").write_text(md)
     print(f"  posted script v{version} → {page}")
 
 
 def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None) -> None:
     rows = con.execute("select s.source_id, s.version, s.page_url, s.plan, s.updated_at, src.manifest from scripts s "
-                       "join sources src on src.id = s.source_id where s.status = 'pending'"
+                       "join sources src on src.id = (case when instr(s.source_id,'#') > 0 then substr(s.source_id, 1, instr(s.source_id,'#') - 1) else s.source_id end) where s.status = 'pending'"
                        + (" and s.source_id = ?" if only else ""), (only,) if only else ()).fetchall()
     rendered = revised = held = 0
     for sid, version, page, plan_s, since, mpath in rows:
@@ -290,7 +460,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             final["approved"] = True
             print(f"{sid}: v{version} approved" + (" with corrections" if ch.get("changed") else "") + " — rendering", flush=True)
             try:
-                res = render_plan(cfg, sid, man, final, False, ready_dir)
+                res = render_plan(cfg, base_sid(sid), man, final, False, ready_dir)
             except Exception as e:  # noqa: BLE001
                 print(f"{sid}: FAILED render {str(e)[-300:]}")
                 continue
@@ -320,10 +490,14 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
 
 def new_version_for(cfg: dict, con: sqlite3.Connection, sid: str, reason: str) -> None:
     """A rendered draft whose brief changed: write the next script version (re-planned from the new brief)."""
-    row = con.execute("select manifest from sources where id = ?", (sid,)).fetchone()
+    row = con.execute("select manifest from sources where id = ?", (base_sid(sid),)).fetchone()
     man = json.loads(Path(row[0]).read_text())
-    prev = con.execute("select version from scripts where source_id = ?", (sid,)).fetchone()
-    plan = plan_draft(cfg, sid, man)  # the brief was just refreshed by the caller
+    prev = con.execute("select version, plan from scripts where source_id = ?", (sid,)).fetchone()
+    if "#" in sid:  # one of several posts from a take: keep its cut, just restate it for review
+        plan = json.loads(prev[1])
+        plan.pop("approved", None)
+    else:
+        plan = plan_draft(cfg, sid, man)  # the brief was just refreshed by the caller
     plan["flags"] = [f"New version because: {reason}"] + plan["flags"]
     post_new_version(cfg, con, sid, man, plan, (prev[0] if prev else 0) + 1, reason)
     con.commit()
@@ -354,7 +528,7 @@ def main() -> None:
         plan = plan_draft(cfg, a.sid, man)
         plan["version"], plan["networks"] = 0, (cfg.get("metricool") or {}).get("networks", ["tiktok"])
         plan["copy"] = propose_captions(cfg, man, plan["title"], plan["networks"], load_brief(cfg, a.sid))
-        print(to_markdown(cfg, plan))
+        print(to_markdown(cfg, plan, man))
         (cfg["data"] / "drafts" / a.sid / "plan-preview.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
 
 

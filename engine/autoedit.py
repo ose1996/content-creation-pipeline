@@ -56,7 +56,9 @@ def db(cfg: dict) -> sqlite3.Connection:
 
 # ---------- 1. dead-air cut ----------
 
-def keep_ranges(words: list, dur: float, pad=0.12, max_gap=0.35) -> list:
+def keep_ranges(words: list, dur: float, pad=0.25, max_gap=1.2) -> list:
+    """Speech to keep. Natural pauses stay (a gap under max_gap + 2*pad, ~1.7 s, is kept whole, so sentences aren't
+    chopped); only longer pauses are shortened, to about 2*pad."""
     rngs = []
     for w in words:
         a, b = max(0.0, w["start"] - pad), min(dur, w["end"] + pad)
@@ -79,7 +81,7 @@ def remap(words: list, rngs: list) -> list:
         a, b = rngs[j]
         s = bases[j] + min(max(w["start"], a), b) - a
         e = bases[j] + min(max(w["end"], a), b) - a
-        out.append({"w": w["w"], "start": round(s, 3), "end": round(max(e, s + 0.1), 3)})
+        out.append({**w, "start": round(s, 3), "end": round(max(e, s + 0.1), 3)})
     return out
 
 
@@ -87,12 +89,18 @@ def cut(src: Path, rngs: list, job: Path) -> float:
     expr = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in rngs)
     vf = (f"select='{expr}',setpts=N/FRAME_RATE/TB,fps=30,"
           "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1")
-    af = f"aselect='{expr}',asetpts=N/SR/TB,highpass=f=80,loudnorm=I=-14:TP=-1.5:LRA=11"
+    # audio: each kept range gets a 25 ms fade in/out, then they are joined, so cuts don't click or jump
+    F = 0.025
+    parts = "".join(f"[0:a]atrim={a:.3f}:{b:.3f},asetpts=PTS-STARTPTS,afade=t=in:d={F},"
+                    f"afade=t=out:st={max(0.0, b - a - F):.3f}:d={F}[a{k}];" for k, (a, b) in enumerate(rngs))
+    af = (parts + "".join(f"[a{k}]" for k in range(len(rngs))) +
+          f"concat=n={len(rngs)}:v=0:a=1,highpass=f=80,loudnorm=I=-14:TP=-1.5:LRA=11,"
+          f"afade=t=out:st={max(0.0, sum(b - a for a, b in rngs) - 0.4):.3f}:d=0.4[out]")  # gentle end, never a hard stop
     r = run([FFMPEG, "-hide_banner", "-y", "-i", src, "-vf", vf, "-an", "-c:v", "libx264", "-preset", "veryfast",
              "-crf", "18", "-pix_fmt", "yuv420p", job / "clean.mp4"])
     if r.returncode:
         raise RuntimeError("video cut failed: " + r.stderr[-400:])
-    r = run([FFMPEG, "-hide_banner", "-y", "-i", src, "-vn", "-af", af, "-ar", "48000", "-c:a", "aac",
+    r = run([FFMPEG, "-hide_banner", "-y", "-i", src, "-vn", "-filter_complex", af, "-map", "[out]", "-ar", "48000", "-c:a", "aac",
              "-b:a", "192k", job / "voice.m4a"])
     if r.returncode:
         raise RuntimeError("audio cut failed: " + r.stderr[-400:])
@@ -209,13 +217,13 @@ def brief_sig(b: dict) -> str:
     return hashlib.sha1(json.dumps(keep, sort_keys=True).encode()).hexdigest()[:8]
 
 
-def remove_previous(sid: str, keep: str, *dirs: Path | None) -> list[str]:
-    """Delete earlier renders of this source (file names end in the source's short id) and their notes,
-    except the new render `keep` (a file name)."""
+def remove_previous(tag: str, keep: str, *dirs: Path | None) -> list[str]:
+    """Delete earlier renders of this post (file names end in its tag: the source's short id, plus the cut number
+    when one take makes several posts) and their notes, except the new render `keep` (a file name)."""
     gone, keep_stem = [], Path(keep).stem
     for d in dirs:
         if d and d.is_dir():
-            for f in list(d.glob(f"*_{sid[4:10]}.mp4")) + list(d.glob(f"*_{sid[4:10]} - check before posting.txt")):
+            for f in list(d.glob(f"*_{tag}.mp4")) + list(d.glob(f"*_{tag} - check before posting.txt")):
                 if f.name.startswith(keep_stem):
                     continue
                 f.unlink()
@@ -293,8 +301,18 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     job = RENDER / "public" / rel
     job.mkdir(parents=True, exist_ok=True)
     rngs = keep_ranges(kw, man["duration_s"])
+    # if the last set runs past the last word, keep the recording's own sound going (room/road noise) instead of
+    # dropping to silence: extend the last range into the source's following pause, then fade out
+    est = round(sum(b - a for a, b in rngs), 2)
+    _, _, _, _, held = broll_shots(cfg, plan, remap(kw, rngs), est, job, rel, dry=True)
+    if held > est:
+        nxt = next((w["start"] for w in words if w["start"] >= rngs[-1][1]), man["duration_s"])
+        rngs[-1][1] = round(min(rngs[-1][1] + (held - est), max(rngs[-1][1], nxt - 0.08), man["duration_s"]), 3)
     dur = cut(Path(man["path"]), rngs, job)
     kw = remap(kw, rngs)
+    shots_extra, opener_end, low, physique, dur = broll_shots(cfg, plan, kw, dur, job, rel)
+    for x in shots_extra:
+        x.pop("from", None)
 
     # Whisper's DTW word onsets land ~0.12-0.16 s after the voice (measured against audio onsets on two
     # videos, 2026-12-05), so captions lagged. Shift them earlier by the pipeline's caption_lead.
@@ -320,6 +338,18 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         "shots": [{"src": f"{rel}/clean.mp4", "at": round(hook_end, 2), "startFrom": round(hook_end, 2)}],
         "words": [{"w": w["w"], "start": w["start"], "end": w["end"]} for w in kw],
     }
+    if opener_end:  # shirtless opener: physique clips first, the voice runs over them, label leaves with them
+        first = shots_extra.pop(0)
+        props["hook"].update({"src": first["src"], "startFrom": 0, "end": first["dur"],
+                              **({"fadeOut": True} if first.get("fadeOut") else {})})
+    if physique:  # label + low captions whenever shirtless footage is on screen (opener and physique talk)
+        props["hook"]["stamp"] = (plan.get("opener") or {}).get("label") or plan.get("physique_label") or None
+        props["hook"]["stampWindows"] = physique
+        props["captionsLow"] = {"windows": physique, "top": low}
+    if opener_end:
+        props["shots"] = [{"src": f"{rel}/clean.mp4", "at": opener_end, "startFrom": opener_end}]
+    props["shots"] = sorted(props["shots"] + [{k: v for k, v in s.items() if k != "dur"} for s in shots_extra],
+                            key=lambda s: s["at"])
     dc = plan.get("data_card")
     if dc and dc.get("lines"):
         fw = dc.get("from_word")
@@ -335,10 +365,11 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
                       "variant": {"music": False, "data_card": bool(props.get("dataCard"))}}
 
     title = plan.get("title") or sid
-    out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(title)}_{sid[4:10]}.mp4"  # id keeps same-title drafts apart
+    tag = sid[4:10] + (f"c{plan['cut']}" if plan.get("cut") else "")  # one id per post: several posts can come from one take
+    out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(title)}_{tag}.mp4"  # id keeps same-title drafts apart
     render(cfg, job, props, out)
     # An update replaces the earlier version (only once the new render has succeeded).
-    replaced = remove_previous(sid, out.name, cfg["out"], ready_dir)
+    replaced = remove_previous(tag, out.name, cfg["out"], ready_dir)
     album = (cfg.get("photos") or {}).get("ready_album")
     imported = to_photos(out, album) if photos and album else False
 
@@ -346,7 +377,8 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     rev = cfg["data"] / "drafts" / sid
     rev.mkdir(parents=True, exist_ok=True)
     b = plan.get("brief") or {}
-    (rev / "review.md").write_text("\n".join([
+    ctag = f"-c{plan['cut']}" if plan.get("cut") else ""  # several posts from one take keep separate notes
+    (rev / f"review{ctag}.md").write_text("\n".join([
         f"# {title}", "", f"Draft: {out.name}",
         f"Source: {man['filename']}  ({man['duration_s']}s → {dur}s after cutting dead air)",
         f"Pre-edit script: v{plan.get('version', '?')}" + (" (approved by the reviewer)" if plan.get("approved") else ""), "",
@@ -357,10 +389,156 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     if ready_dir:
         ready_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(out, ready_dir / out.name)
-        shutil.copy2(rev / "review.md", ready_dir / (out.stem + " - check before posting.txt"))
-    (rev / "plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
+        shutil.copy2(rev / f"review{ctag}.md", ready_dir / (out.stem + " - check before posting.txt"))
+    (rev / f"plan{ctag}.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
     return {"status": "ready", "title": title, "output": str(out), "imported": imported, "replaced": replaced,
             "flags": len(flags), "meta": props["_meta"]}
+
+
+def scene_times(plan: dict, man: dict) -> dict:
+    """Output start/end of each kept scene, computed exactly as render_plan cuts the take."""
+    words = [dict(w, i=i) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])]
+    dropped = set(plan.get("drop") or [])
+    kept = [sc for sc in plan["scenes"] if sc["n"] not in dropped]
+    kw = [words[i] for sc in kept for i in range(sc["words"][0], sc["words"][1] + 1)]
+    if not kw:
+        return {}
+    kw = remap(kw, keep_ranges(kw, man["duration_s"]))
+    pos = {w["i"]: w for w in kw}
+    return {sc["n"]: (pos[sc["words"][0]]["start"], pos[sc["words"][1]]["end"]) for sc in kept}
+
+
+def visual_timeline(cfg: dict, plan: dict, man: dict) -> list[dict]:
+    """Exactly what is on screen when, computed the way render_plan will cut it (nothing rendered)."""
+    words = [dict(w, i=i) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])]
+    dropped = set(plan.get("drop") or [])
+    kept = [sc for sc in plan["scenes"] if sc["n"] not in dropped]
+    kw = [words[i] for sc in kept for i in range(sc["words"][0], sc["words"][1] + 1)]
+    rngs = keep_ranges(kw, man["duration_s"])
+    kw = remap(kw, rngs)
+    dur = round(sum(b - a for a, b in rngs), 2)
+    shots, _, _, phys, dur = broll_shots(cfg, plan, kw, dur, Path("."), "", dry=True)
+    seq = sorted([s for s in shots if s.get("from")], key=lambda s: s["at"])
+    out, t = [], 0.0
+    for s in seq:
+        if s["at"] > t + 0.05:
+            out.append({"from": t, "to": s["at"], "what": "talking head"})
+        out.append({"from": s["at"], "to": round(s["at"] + s["dur"], 2), "what": s["from"]})
+        t = round(s["at"] + s["dur"], 2)
+    if t < dur - 0.05:
+        out.append({"from": t, "to": dur, "what": "talking head"})
+    return [dict(x, label=any(w["from"] <= x["from"] + 0.01 and x["to"] <= w["to"] + 0.01 for w in phys)) for x in out]
+
+
+def broll_dir(cfg: dict) -> Path:
+    root = cfg["env"].get("DRIVE_ROOT", "")
+    return Path(root) / ((cfg.get("broll") or {}).get("drive_folder") or "B-roll")
+
+
+def broll_clip(cfg: dict, name: str, a: float, b: float, out: Path) -> float:
+    """Cut [a, b] of a B-roll file (fetched from Drive if needed) to a muted 1080×1920 proxy. Returns its length."""
+    name = name.split("#")[0]  # "IMG_1234.MOV#back" = another tagged view of the same file
+    cache = cfg["data"].parent / "broll-cache" / name
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    if not cache.exists():
+        r = run([sys.executable, Path(__file__).parent / "fetch.py", broll_dir(cfg) / name, cache])
+        if r.returncode:
+            raise RuntimeError(f"B-roll {name} not available: {r.stderr[-200:]}")
+    still = cache.suffix.lower() in {".jpg", ".jpeg", ".png", ".heic"}  # weekly shirtless photo opener
+    src = ["-loop", "1", "-t", f"{b - a:.3f}", "-i", cache] if still else ["-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", cache]
+    r = run([FFMPEG, "-hide_banner", "-y", *src, "-vf",
+             "fps=30,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1", "-an",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", out])
+    if r.returncode:
+        raise RuntimeError("B-roll cut failed: " + r.stderr[-300:])
+    return round(b - a, 3)
+
+
+OPENER_FADE = 0.5  # seconds (matches FADE = 15 frames in Short.tsx)
+END_HOLD_MAX = 2.5  # the video may run this long past the last word so the final set ends on its last rep
+
+
+def broll_shots(cfg: dict, plan: dict, kw: list, dur: float, job: Path, rel: str, dry: bool = False) -> tuple:
+    """Shots for the shirtless opener and B-roll runs, on the output timeline of the kept words `kw`
+    (each word carries its original index `i`). A lifting shot is the whole set if the lines it covers are at least
+    that long, otherwise the continuous end of the set including the final rep; then back to the speaker."""
+    shots, t_open, windows = [], 0.0, []
+    op = plan.get("opener") or {}
+    used = {}  # how far into each shirtless clip the opener got (later physique shots continue from there)
+    clips = op.get("clips") or []
+    for k, c in enumerate(clips):
+        last = k == len(clips) - 1
+        extra = OPENER_FADE if last else 0.0  # the fade-out plays over the next shot, so cut a little more footage
+        L = round(c["out"] - c["in"], 3) if dry else \
+            round(broll_clip(cfg, c["clip"], c["in"], c["out"] + extra, job / f"opener{k}.mp4") - extra, 3)
+        shots.append({"src": f"{rel}/opener{k}.mp4", "at": round(t_open, 2), "startFrom": 0, "dur": L,
+                      "from": (c["clip"], c["in"], c["out"]), **({"fadeOut": True} if last else {})})
+        used[c["clip"]] = c["out"]
+        t_open += L
+    if t_open:
+        windows.append({"from": 0.0, "to": round(t_open, 2)})
+    by_scene = {sc["n"]: sc for sc in plan["scenes"]}
+    min_shot = (cfg.get("broll") or {}).get("min_shot_s", 6)
+    # pass 1: when each run is on screen
+    runs = []
+    beat = float(plan.get("on_camera_beat_s") or 0)  # noisy take: show him speaking before any workout B-roll
+    for r in plan.get("broll") or []:
+        lo, hi = by_scene[r["scenes"][0]]["words"][0], by_scene[r["scenes"][-1]]["words"][1]
+        idx = [j for j, w in enumerate(kw) if lo <= w["i"] <= hi]
+        if not idx:
+            continue
+        t0 = max(kw[idx[0]]["start"], t_open + beat)
+        if t_open and not beat and t0 - t_open < 0.6:  # no flash of the speaker between the opener and this shot
+            t0 = t_open
+        t1 = kw[idx[-1] + 1]["start"] if idx[-1] + 1 < len(kw) else dur
+        setlen = r["seg_out"] - r["seg_in"]
+        if r.get("full_set", True) and not r.get("shirtless") and t1 - t0 < setlen:
+            # whole set, no jump cut inside it: start it earlier, under the previous lines, keeping the
+            # opener intact and at least min_shot of the previous shot
+            floor = max(t_open + beat, runs[-1]["t0"] + min_shot if runs else t_open + beat)
+            t0 = max(min(t0, t1 - setlen), floor)
+        runs.append({"r": r, "t0": t0, "t1": t1})
+    for a, b in zip(runs, runs[1:]):
+        a["t1"] = min(a["t1"], b["t0"])  # the next set took over earlier
+    if runs and runs[-1]["t1"] >= dur - 0.01:  # last set runs to the end: let it finish (re-rack) after the voice
+        x = runs[-1]; r = x["r"]
+        short = (r["seg_out"] - r["seg_in"]) - (x["t1"] - x["t0"])
+        if r.get("full_set", True) and not r.get("shirtless") and 0 < short <= END_HOLD_MAX:
+            dur = round(dur + short, 2); x["t1"] = dur
+    # pass 2: cut each run; a lifting set is the whole set or its end through the final rep
+    fade = bool(beat) and not (plan.get("talking_head") or {}).get("voice_only")  # noisy talking head: soft transitions
+    for k, x in enumerate(runs):
+        r, t0, t1 = x["r"], x["t0"], x["t1"]
+        span, setlen = t1 - t0, r["seg_out"] - r["seg_in"]
+        if r.get("shirtless"):  # physique talk: continue the shirtless footage after what the opener used
+            a0 = max(r["seg_in"], used.get(r["clip"], r["seg_in"]))
+            if r["seg_out"] - a0 < 1.0:
+                a0 = r["seg_in"]
+            b0 = min(r["seg_out"], a0 + span)
+            L = round(b0 - a0, 3) if dry else broll_clip(cfg, r["clip"], a0, b0, job / f"broll{k}.mp4")
+            windows.append({"from": round(t0, 2), "to": round(t0 + L, 2)})
+            used[r["clip"]] = b0
+        else:
+            a0, b0 = r["seg_out"] - min(span, setlen), r["seg_out"]
+            if fade:  # cross-fade in and out over the talking head: cut OPENER_FADE extra footage on each side
+                pa, pb = min(OPENER_FADE, a0), OPENER_FADE
+                L = round(b0 - a0, 3) if dry else \
+                    round(broll_clip(cfg, r["clip"], a0 - pa, b0 + pb, job / f"broll{k}.mp4") - pa - pb, 3)
+            else:
+                L = round(b0 - a0, 3) if dry else broll_clip(cfg, r["clip"], a0, b0, job / f"broll{k}.mp4")
+        back = round(t0 + L, 2) if L < span - 0.05 else round(t1, 2)
+        fx = {}
+        if fade and not r.get("shirtless"):
+            fx = {"fadeIn": True, "pad": round(pa, 3)}
+            if back < dur - 0.05:
+                fx["fadeOut"] = True
+        shots.append({"src": f"{rel}/broll{k}.mp4", "at": round(t0, 2), "startFrom": 0, "dur": L,
+                      "from": (r["clip"], round(a0, 2), round(b0, 2)), **fx})
+        nxt = runs[k + 1]["t0"] if k + 1 < len(runs) else None
+        if back < dur - 0.05 and (nxt is None or back < nxt - 0.05):
+            shots.append({"src": f"{rel}/clean.mp4", "at": back, "startFrom": back, "dur": 0})
+    low = int(((cfg.get("safe_zones") or {}).get("bottom_max") or 1560) - 230)
+    return shots, round(t_open, 2), low, windows, dur
 
 
 def make_draft(cfg: dict, sid: str, man: dict, photos: bool, ready_dir: Path | None,

@@ -51,7 +51,8 @@ function useFontFile(file: string): boolean {
 
 export type Word = { w: string; start: number; end: number };
 // A shot starts at `at` seconds (aligned to a sentence start by the director) and runs until the next shot.
-export type Shot = { src: string; at: number; startFrom?: number; why?: string };
+// fadeOut: cross-fades into the next shot; fadeIn: starts `pad` s early and cross-fades in (clips over a noisy talking head)
+export type Shot = { src: string; at: number; startFrom?: number; why?: string; fadeOut?: boolean; fadeIn?: boolean; pad?: number };
 export type ShortProps = {
   durationInSeconds: number;
   theme?: Theme;
@@ -60,7 +61,11 @@ export type ShortProps = {
     src: string; startFrom?: number; end: number;
     title: string; subtitle?: string; stamp?: string[];
     persistTitle?: boolean; // keep title + subtitle on screen for the whole video
+    stampUntil?: number;    // seconds: the stamp (e.g. height/weight on a physique opener) leaves with that shot
+    stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (physique shots)
+    fadeOut?: boolean;      // the opening (shirtless) shot cross-fades into the next shot
   };
+  captionsLow?: { until?: number; windows?: { from: number; to: number }[]; top: number }; // captions sit lower over close physique shots
   shots: Shot[];
   words: Word[]; // verbatim transcript, word timestamps in seconds
   dataCard?: { lines: string[]; from: number };
@@ -104,7 +109,10 @@ export function groupWords(words: Word[]): Group[] {
   return groups;
 }
 
-const Captions: React.FC<{ words: Word[] }> = ({ words }) => {
+const inLow = (t: number, low?: { until?: number; windows?: { from: number; to: number }[]; top: number }) =>
+  !!low && ((low.until !== undefined && t < low.until) || (low.windows || []).some((w) => t >= w.from && t < w.to));
+
+const Captions: React.FC<{ words: Word[]; low?: { until?: number; windows?: { from: number; to: number }[]; top: number } }> = ({ words, low }) => {
   const th = useTheme();
   const frame = useCurrentFrame();
   const t = frame / FPS;
@@ -117,7 +125,7 @@ const Captions: React.FC<{ words: Word[] }> = ({ words }) => {
   const pop = spring({ frame: frame - Math.round(g.start * FPS), fps: FPS, config: { damping: 14, stiffness: 220 }, durationInFrames: 6 });
   return (
     <div style={{
-      position: "absolute", top: th.captionTop, left: 130, right: 130, textAlign: "center",
+      position: "absolute", top: low && inLow(t, low) ? low.top : th.captionTop, left: 130, right: 130, textAlign: "center",
       fontFamily: th.family, fontWeight: 800, fontSize: 62, lineHeight: 1.25, color: th.text,
       textTransform: th.uppercase ? "uppercase" : "none", ...edge(th), letterSpacing: 0.5,
       fontStyle: th.italic ? "italic" : "normal",
@@ -142,6 +150,16 @@ const Reveal: React.FC<{ delay?: number; children: React.ReactNode }> = ({ delay
   return <div style={{ opacity: p, transform: `translateY(${(1 - p) * 18}px)` }}>{children}</div>;
 };
 
+// Shirtless/opener footage fades out (cross-fades into the next shot) over FADE frames.
+const FADE = 15;
+const FadeOut: React.FC<{ len: number; fade: number; fadeIn?: number; children: React.ReactNode }> = ({ len, fade, fadeIn = 0, children }) => {
+  const frame = useCurrentFrame();
+  const out = fade ? interpolate(frame, [len - fade, len], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }) : 1;
+  const inn = fadeIn ? interpolate(frame, [0, fadeIn], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }) : 1;
+  const o = Math.min(out, inn);
+  return <div style={{ opacity: o, width: "100%", height: "100%" }}>{children}</div>;
+};
+
 const Fill: React.FC<{ src: string; startFrom?: number }> = ({ src, startFrom = 0 }) => (
   <OffthreadVideo src={staticFile(src)} muted startFrom={Math.round(startFrom * FPS)}
     style={{ width: "100%", height: "100%", objectFit: "cover" }} />
@@ -161,31 +179,55 @@ export const Short: React.FC<ShortProps> = (p) => {
   return (
     <ThemeCtx.Provider value={th}>
     <AbsoluteFill style={{ backgroundColor: "black" }}>
-      <Sequence durationInFrames={hookFrames}>
-        <Fill src={p.hook.src} startFrom={p.hook.startFrom} />
-      </Sequence>
+      {!p.hook.fadeOut && (
+        <Sequence durationInFrames={hookFrames}>
+          <Fill src={p.hook.src} startFrom={p.hook.startFrom} />
+        </Sequence>
+      )}
 
-      {shots.map((s, i) => {
+      {/* fading (shirtless) shots are drawn after the others so they fade over the next shot; text comes later still */}
+      {shots.map((s, i) => ({ s, i })).sort((a, b) => Number(!!(a.s.fadeOut || a.s.fadeIn)) - Number(!!(b.s.fadeOut || b.s.fadeIn))).map(({ s, i }) => {
         const from = Math.max(hookFrames, Math.round(s.at * FPS));
         const to = i + 1 < shots.length ? Math.round(shots[i + 1].at * FPS) : durationInFrames;
+        const pre = s.fadeIn ? Math.round((s.pad ?? 0) * FPS) : 0; // starts early and fades in over the talking head
+        const post = s.fadeOut ? FADE : 0;
         return to > from ? (
-          <Sequence key={i} from={from} durationInFrames={to - from}>
-            <Fill src={s.src} startFrom={s.startFrom} />
+          <Sequence key={i} from={from - pre} durationInFrames={to - from + pre + post}>
+            {s.fadeOut || s.fadeIn
+              ? <FadeOut len={to - from + pre + post} fade={post} fadeIn={pre}><Fill src={s.src} startFrom={s.startFrom} /></FadeOut>
+              : <Fill src={s.src} startFrom={s.startFrom} />}
           </Sequence>
         ) : null;
       })}
+      {p.hook.fadeOut && (
+        <Sequence durationInFrames={hookFrames + FADE}>
+          <FadeOut len={hookFrames + FADE} fade={FADE}><Fill src={p.hook.src} startFrom={p.hook.startFrom} /></FadeOut>
+        </Sequence>
+      )}
 
       <Sequence durationInFrames={titleFrames}>
         <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text, ...edge(th, 0.8) }}>
-          <Reveal><div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15 }}>{p.hook.title}</div></Reveal>
-          {p.hook.subtitle && <Reveal delay={5}><div style={{ fontWeight: 600, fontSize: 42, marginTop: 12 }}>{p.hook.subtitle}</div></Reveal>}
+          <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
+          {p.hook.subtitle && <div style={{ fontWeight: 600, fontSize: 42, marginTop: 12 }}>{p.hook.subtitle}</div>}
         </div>
-        {p.hook.stamp && (
-          <div style={{ position: "absolute", top: th.titleTop + 280, right: 140, textAlign: "center", fontFamily, fontWeight: 700, fontSize: 40, lineHeight: 1.2, color: th.text, ...edge(th, 0.7) }}>
-            <Reveal delay={8}>{p.hook.stamp.map((s) => <div key={s}>{s}</div>)}</Reveal>
-          </div>
-        )}
       </Sequence>
+      {p.hook.stamp && (p.hook.stampWindows && p.hook.stampWindows.length
+        ? p.hook.stampWindows.map((w) => ({ from: Math.round(w.from * FPS), len: Math.round((w.to - w.from) * FPS) }))
+        : [{ from: 0, len: p.hook.stampUntil ? Math.round(p.hook.stampUntil * FPS) : titleFrames }]
+      ).filter((w) => w.len > 0).map((w, i) => (
+        <Sequence key={`stamp${i}`} from={w.from} durationInFrames={w.len}>
+          {/* laid out under an invisible copy of the title block, so the stamp always sits below however many lines the title wraps to */}
+          <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text }}>
+            <div style={{ visibility: "hidden" }}>
+              <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
+              {p.hook.subtitle && <div style={{ fontWeight: 600, fontSize: 42, marginTop: 12 }}>{p.hook.subtitle}</div>}
+            </div>
+            <div style={{ marginTop: 14, marginLeft: 20, marginRight: 20, fontWeight: 700, fontSize: 40, lineHeight: 1.25, ...edge(th, 0.7) }}>
+              <FadeOut len={w.len} fade={FADE}>{p.hook.stamp!.map((s) => <div key={s}>{s}</div>)}</FadeOut>
+            </div>
+          </div>
+        </Sequence>
+      ))}
 
       {p.dataCard && (
         <Sequence from={Math.round(p.dataCard.from * FPS)}>
@@ -195,7 +237,7 @@ export const Short: React.FC<ShortProps> = (p) => {
         </Sequence>
       )}
 
-      <Captions words={p.words} />
+      <Captions words={p.words} low={p.captionsLow} />
       {p.voice && <Audio src={staticFile(p.voice)} />}
     </AbsoluteFill>
     </ThemeCtx.Provider>

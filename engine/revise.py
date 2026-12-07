@@ -69,7 +69,7 @@ def main() -> None:
     con.execute("create table if not exists publish (source_id text primary key, status text, created_at text, meta text)")
     since = (datetime.now(timezone.utc) - timedelta(days=a.max_age_days)).isoformat(timespec="seconds")
     rows = con.execute(
-        "select d.source_id, d.meta, s.manifest from drafts d join sources s on s.id = d.source_id "
+        "select d.source_id, d.meta, s.manifest from drafts d join sources s on s.id = (case when instr(d.source_id,'#') > 0 then substr(d.source_id, 1, instr(d.source_id,'#') - 1) else d.source_id end) "
         "left join publish p on p.source_id = d.source_id left join scripts sc on sc.source_id = d.source_id "
         "where d.status = 'ready' and (p.status is null or p.status = 'draft') "
         "and (sc.status is null or sc.status = 'rendered') and d.created_at >= ?", (since,)).fetchall()
@@ -79,7 +79,12 @@ def main() -> None:
     for sid, dmeta, mpath in rows:
         man = json.loads(Path(mpath).read_text())
         old_sig = ((json.loads(dmeta or "{}").get("meta") or {}).get("brief") or {}).get("sig") or brief_sig({})
-        b = get_brief(cfg, sid, (man.get("transcript") or {}).get("text", ""), refresh=True)
+        b = get_brief(cfg, sid.split("#")[0], (man.get("transcript") or {}).get("text", ""), refresh=True)
+        if b.get("status") == "Published":  # already out: never re-script a published video
+            con.execute("update publish set status = 'published' where source_id = ?", (sid,))
+            con.commit()
+            print(f"{sid}: card is Published; no new version")
+            continue
         if brief_sig(b) == old_sig:
             continue
         print(f"{sid}: brief changed ({b.get('name') or 'no match'}) — new script version for the reviewer", flush=True)

@@ -129,3 +129,21 @@ python3 engine/revise.py <name> --ready-dir "<Drive ready folder>" --only src_xx
 - `RENDER_BROWSER` = installed Chrome (Remotion's own headless browser crashes on macOS 12).
 - A 45 s draft takes ~10 min to render here; a recent Mac is several times faster.
 - Background jobs can't download online-only Drive files by default; `engine/fetch.py` handles that.
+
+## Multi-post planner and pre-review checks
+
+`engine/cuts.py` turns one talking-head (or voice-only) take into several short posts, each with its own Notion card,
+script versions, render and Metricool draft (tracked as `<source id>#c<n>`). Optional `pipeline.json` keys:
+
+- `speaker`: how scripts name the person on camera.
+- `broll`: B-roll library rules (`current_days`, `min_shot_s`, shirtless opener / physique label, outfit match).
+  The library lives in `workspace/<pipeline>/data/broll-library.json`; clips are fetched from `drive.broll`.
+- `cuts`: length limits, title rule, joins, ending, transitions, growth check, editorial lanes, holds.
+- `hashtags`: a controlled roster (`core` pairs by audience + `topic` tags); scripts outside it are never posted.
+- `audio`: `noisy_db` threshold and `on_camera_beat_s` (noisy takes show the speaker before B-roll; clips over a
+  noisy talking head cross-fade in and out).
+- `min_clip_s`: shortest time any shot may stay on screen.
+
+Before a script reaches the reviewer, `script.py` runs its checks (no other person in shirtless ranges, label from
+the file name, safe zones, timeline = duration, minimum shot length, hashtags, noisy-take beat) and lists them on the
+card. Posts with a good hook but no payoff are held and logged as recording prompts instead of being posted.

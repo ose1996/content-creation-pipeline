@@ -121,7 +121,7 @@ trap 'rm -rf "$LOCK"' EXIT
 
 n=0
 # ---- Google Drive ----
-for f in "${drive_files[@]}"; do
+for f in ${drive_files[@]+"${drive_files[@]}"}; do
   name=$(basename "$f")
   dest="$P_INBOX/drive_$(date +%F_%H%M%S)_$name"
   if python3 "$ROOT/engine/fetch.py" "$f" "$dest" 2>>"$LOG"; then   # downloads online-only Drive files too
@@ -158,5 +158,7 @@ d=$(echo "$edit_out" | sed -nE 's/^SCRIPTS_POSTED=([0-9]+)/\1/p')
 failed=$(echo "$edit_out" | grep -c "FAILED")
 [ "${d:-0}" -gt 0 ] && notify "$d edit script(s) posted on the Notion content calendar. Waiting for Dot's approval before rendering." Glass
 [ "$failed" -gt 0 ] && notify "$failed video(s) failed at the script step. See workspace/$NAME/data/watch.log" Basso
+hd=$(echo "$edit_out" | grep -c "HELD post")
+[ "$hd" -gt 0 ] && notify "$hd post idea(s) held for a missing payoff; what to film next is in workspace/$NAME/data/watch.log"
 [ "${d:-0}" -eq 0 ] && [ "$failed" -eq 0 ] && notify "Video received but nothing to edit (no speech?)"
 exit 0
