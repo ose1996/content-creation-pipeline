@@ -105,10 +105,16 @@ def preflight(cfg: dict, plan: dict, man: dict) -> list[str]:
     tags = re.findall(r"#\w+", ((plan.get("copy") or {}).get("tiktok") or {}).get("text", ""))
     ht = cfg.get("hashtags") or {}
     if ht:
-        cores = [tuple(v) for v in (ht.get("core") or {}).values()]
-        core, extra = tuple(tags[:2]), tags[2:]
-        if core not in cores or len(extra) > 1 or any(t not in (ht.get("topic") or []) for t in extra):
-            raise RuntimeError(f"TikTok hashtags {tags} are outside the controlled set (core pair by audience + one topic tag)")
+        # 1-3 tags, all from the controlled set: core tags (a pair must be one of the audience pairs) + at most one topic tag
+        pairs = {frozenset(v) for v in (ht.get("core") or {}).values()}
+        core_tags = set().union(*pairs) if pairs else set()
+        topic = set(ht.get("topic") or [])
+        core, extra = [t for t in tags if t in core_tags], [t for t in tags if t in topic]
+        bad = [t for t in tags if t not in core_tags | topic]
+        if (bad or not 1 <= len(tags) <= 3 or len(extra) > 1 or len(core) > 2
+                or (len(core) == 2 and frozenset(core) not in pairs)):
+            raise RuntimeError(f"TikTok hashtags {tags} are outside the controlled set "
+                               "(1-3 tags: core tags or an audience pair, plus at most one topic tag)")
     yt = (plan.get("copy") or {}).get("youtube") or {}
     if "#" in (yt.get("title", "") + yt.get("description", "")):
         raise RuntimeError("YouTube copy has hashtags; it must be hashtag-free")

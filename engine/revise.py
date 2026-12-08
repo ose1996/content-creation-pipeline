@@ -102,7 +102,22 @@ def main() -> None:
             new_version_for(cfg, con, sid, f"the Notion brief changed ({b.get('name') or 'no match'})")
             revised += 1
         except Exception as e:  # noqa: BLE001
+            # report a failure once per brief version, not every 30 minutes; retried when the brief changes again
+            seen = cfg["data"] / "drafts" / sid.split("#")[0] / f"revise-failed{('#' + sid.split('#')[1]) if '#' in sid else ''}.txt"
+            key = brief_sig(b) + "|" + str(e)[-300:]
+            if seen.exists() and seen.read_text() == key:
+                print(f"{sid}: new script version still blocked (already reported): {str(e)[-200:]}")
+                continue
+            seen.write_text(key)
             print(f"{sid}: FAILED new script version {str(e)[-300:]}")
+            try:
+                from logbook import card_for, emit
+                emit(cfg, sid, "Held", f"Couldn't write a new script version after the brief changed: {b.get('name') or sid}",
+                     f"The card's brief changed, but the new script failed a check: {str(e)[-600:]}. Nothing was "
+                     "re-rendered or sent. Fix the brief or reply here; production retries when the brief changes again.",
+                     card=card_for(con, sid), status="Open", for_="Dot")
+            except Exception:  # noqa: BLE001
+                pass
     print(f"REVISED={revised}")
 
 

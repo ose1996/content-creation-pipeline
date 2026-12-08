@@ -100,7 +100,7 @@ revise() {
   rev_out=$(python3 "$ROOT/engine/revise.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$rev_out" >> "$LOG"
   r=$(echo "$rev_out" | sed -nE 's/^REVISED=([0-9]+).*/\1/p')
   [ "${r:-0}" -gt 0 ] && notify "Notion brief changed: posted $r new script version(s) for Dot to approve before re-rendering."
-  echo "$rev_out" | grep -q "FAILED" && notify "Writing a new script version after a Notion update failed. See workspace/$NAME/data/watch.log" Basso
+  echo "$rev_out" | grep -q "FAILED" && notify "Dot changed a brief, but the new script version failed a check. Details are in the Production log." Basso
   return 0
 }
 
