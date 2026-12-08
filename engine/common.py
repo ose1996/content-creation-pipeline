@@ -78,7 +78,10 @@ def shell(name: str) -> str:
         "PHOTOS_ALBUM": (c.get("photos") or {}).get("album", "") if e.get("USE_PHOTOS", "0") == "1" else "",
         "NOTIFY_CMD": e.get("NOTIFY_CMD", ""),
     }
-    return "\n".join(f"{k}={shlex.quote(val)}" for k, val in v.items())
+    out = [f"{k}={shlex.quote(val)}" for k, val in v.items()]
+    if e.get("CLAUDE_CODE_OAUTH_TOKEN"):  # long-lived token from `claude setup-token`, for the headless claude calls
+        out.append(f"export CLAUDE_CODE_OAUTH_TOKEN={shlex.quote(e['CLAUDE_CODE_OAUTH_TOKEN'])}")
+    return "\n".join(out)
 
 
 if __name__ == "__main__":
