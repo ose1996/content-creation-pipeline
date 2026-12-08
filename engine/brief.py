@@ -27,7 +27,7 @@ TOOLS = "mcp__claude_ai_Notion__notion-query-data-sources,mcp__claude_ai_Notion_
 
 PROMPT = """You match a newly recorded video to the creator's content calendar in Notion. Read-only: never edit Notion.
 
-1. Query the Notion data source {calendar} in rows mode for rows whose Status is one of: {statuses}.
+1. {list_step} Consider only rows whose Status is one of: {statuses}.
 2. Using the row names, formats, dates and statuses, shortlist up to 3 entries that this video could have been
    recorded for, then fetch those pages and read their recording briefs.
 3. Decide which entry (if any) the transcript below fulfils. A match needs the video to actually cover that
@@ -64,7 +64,11 @@ def lookup(cfg: dict, transcript: str, page_url: str | None = None) -> dict:
     nc = cfg.get("notion") or {}
     if not nc.get("calendar"):
         return {"matched": False, "why": "no notion.calendar in pipeline.json"}
-    prompt = PROMPT.format(calendar=nc["calendar"],
+    # A saved view is read with notion-query-data-sources in VIEW mode, which Notion's shared query quota doesn't count.
+    list_step = (f'List the calendar with ONE notion-query-data-sources call in VIEW mode: {{"data": {{"mode": "view", '
+                 f'"view_url": "{nc["briefs_view"]}", "filter_properties": "all"}}}} (do not use SQL or rows mode: they are '
+                 'rate limited).' if nc.get("briefs_view") else f"Query the Notion data source {nc['calendar']} in rows mode.")
+    prompt = PROMPT.format(calendar=nc["calendar"], list_step=list_step,
                            statuses=", ".join(nc.get("statuses") or ["Ready to film", "In review", "Approved", "Idea"]),
                            transcript=transcript)
     if page_url:  # re-read the already-matched page instead of matching again

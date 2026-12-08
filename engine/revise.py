@@ -86,6 +86,9 @@ def main() -> None:
     for sid, dmeta, mpath in rows:
         man = json.loads(Path(mpath).read_text())
         old_sig = ((json.loads(dmeta or "{}").get("meta") or {}).get("brief") or {}).get("sig") or brief_sig({})
+        cached = cfg["data"] / "drafts" / sid.split("#")[0] / "brief.json"
+        if cached.exists() and not json.loads(cached.read_text()).get("matched"):
+            continue  # no card matched at recording time: re-matching every 30 min only burns Notion's query quota
         b = get_brief(cfg, sid.split("#")[0], (man.get("transcript") or {}).get("text", ""), refresh=True)
         if b.get("status") == "Published":  # already out: never re-script a published video
             con.execute("update publish set status = 'published' where source_id = ?", (sid,))
