@@ -85,9 +85,58 @@ def remap(words: list, rngs: list) -> list:
     return out
 
 
+def stream_seconds(path: Path, kind: str) -> float | None:
+    """Length of the first video ('v') or audio ('a') stream, by decoding timestamps (not trusting the header)."""
+    r = run([FFMPEG, "-v", "error", "-stats", "-i", path, "-map", f"0:{kind}:0?", "-c", "copy", "-f", "null", "-"])
+    m = re.findall(r"time=(\d+):(\d+):([\d.]+)", r.stderr)
+    return round(int(m[-1][0]) * 3600 + int(m[-1][1]) * 60 + float(m[-1][2]), 2) if m else None
+
+
+def qa_video(path: Path, expected_s: float | None = None, still_until: float = 0.0) -> list[str]:
+    """Playback checks every finished video must pass before it goes to Drive or Metricool:
+    picture and sound the same length (no sped-up / slowed / cut-short picture), the expected length, a steady 30 fps,
+    and no frozen picture (a still photo opener before still_until is allowed)."""
+    probs = []
+    v, a = stream_seconds(path, "v"), stream_seconds(path, "a")
+    if v is None or a is None:
+        return [f"missing {'picture' if v is None else 'sound'}"]
+    if abs(v - a) > 0.25:
+        probs.append(f"picture is {v} s but sound is {a} s (speed/sync problem)")
+    if expected_s and abs(v - expected_s) > 0.5:
+        probs.append(f"video is {v} s, expected {expected_s:.1f} s")
+    r = run([FFMPEG, "-v", "info", "-i", path, "-map", "0:v:0", "-vf", "freezedetect=n=-60dB:d=1.5,showinfo",
+             "-f", "null", "-"])
+    frames = r.stderr.count("pts_time:")
+    if v and abs(frames / v - 30) > 1.5:
+        probs.append(f"frame rate {frames / v:.1f} fps instead of 30")
+    for st, du in re.findall(r"freeze_start: ([\d.]+).*?freeze_duration: ([\d.]+)", r.stderr, re.S):
+        if float(st) + float(du) > still_until + 0.2:
+            probs.append(f"picture frozen {float(st):.1f}-{float(st) + float(du):.1f} s")
+    return probs
+
+
+def clips_cover(props: dict) -> list[str]:
+    """Every shot's source clip must be long enough for the stretch of the video it covers."""
+    total = float(props.get("durationInSeconds") or 0)
+    shots = sorted(props.get("shots") or [], key=lambda x: x["at"])
+    probs, seen = [], {}
+    for k, sh in enumerate(shots):
+        until = shots[k + 1]["at"] if k + 1 < len(shots) else total
+        need = float(sh.get("startFrom") or 0) + (until - float(sh["at"]))
+        f = RENDER / "public" / sh["src"]
+        if f.suffix.lower() not in (".mp4", ".mov", ".m4v"):
+            continue
+        have = seen.setdefault(str(f), stream_seconds(f, "v"))
+        if have is not None and have + 0.2 < need:
+            probs.append(f"{Path(sh['src']).name} has {have} s of picture but is needed to {need:.1f} s")
+    return probs
+
+
 def cut(src: Path, rngs: list, job: Path) -> float:
     expr = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in rngs)
-    vf = (f"select='{expr}',setpts=N/FRAME_RATE/TB,fps=30,"
+    # fps=30 FIRST: phones record variable frame rate (e.g. 24 → 30 fps, 120 tbr); converting by timestamps before
+    # selecting keeps real-time speed. Re-timing by frame count (setpts=N/FRAME_RATE) sped the picture up.
+    vf = (f"fps=30,select='{expr}',setpts=N/30/TB,"
           "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1")
     # audio: each kept range gets a 25 ms fade in/out, then they are joined, so cuts don't click or jump
     F = 0.025
@@ -100,6 +149,11 @@ def cut(src: Path, rngs: list, job: Path) -> float:
              "-crf", "18", "-pix_fmt", "yuv420p", job / "clean.mp4"])
     if r.returncode:
         raise RuntimeError("video cut failed: " + r.stderr[-400:])
+    want = sum(b - a for a, b in rngs)
+    got = stream_seconds(job / "clean.mp4", "v")
+    if got is None or abs(got - want) > 0.25:
+        raise RuntimeError(f"QA failed: cut picture is {got} s but the kept speech is {want:.2f} s (speed or frame-rate "
+                           "problem); not rendering")
     r = run([FFMPEG, "-hide_banner", "-y", "-i", src, "-vn", "-filter_complex", af, "-map", "[out]", "-ar", "48000", "-c:a", "aac",
              "-b:a", "192k", job / "voice.m4a"])
     if r.returncode:
@@ -367,7 +421,17 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     title = plan.get("title") or sid
     tag = sid[4:10] + (f"c{plan['cut']}" if plan.get("cut") else "")  # one id per post: several posts can come from one take
     out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(title)}_{tag}.mp4"  # id keeps same-title drafts apart
+    short = clips_cover(props)
+    if short:
+        raise RuntimeError("QA failed: " + "; ".join(short) + " (a clip would run out: sped-up or frozen picture)")
     render(cfg, job, props, out)
+    still = opener_end if any((c.get("clip") or "").split("#")[0].lower().endswith((".jpg", ".jpeg", ".png", ".heic"))
+                              for c in ((plan.get("opener") or {}).get("clips") or [])) else 0.0
+    probs = qa_video(out, props.get("durationInSeconds"), still_until=still or 0.0)
+    if probs:  # never let a broken video reach Drive or Metricool
+        bad = out.with_name(out.stem + " (FAILED QA).mp4")
+        out.rename(bad)
+        raise RuntimeError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})")
     # An update replaces the earlier version (only once the new render has succeeded).
     replaced = remove_previous(tag, out.name, cfg["out"], ready_dir)
     album = (cfg.get("photos") or {}).get("ready_album")

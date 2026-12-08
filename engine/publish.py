@@ -36,6 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import pipeline  # noqa: E402
 from brief import as_prompt  # noqa: E402
+from logbook import emit  # noqa: E402
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
 DRIVE_ID_ATTR = "com.google.drivefs.item-id#S"
@@ -170,8 +171,8 @@ def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, o
     """Replace the video of an unpublished Metricool draft, keeping its captions, networks and date as they are."""
     if not uuid and not old_media:
         raise RuntimeError("need the post's uuid or its current media URL")
-    start = datetime.now().strftime("%Y-%m-%dT00:00:00")
-    end = (datetime.now() + timedelta(days=90)).strftime("%Y-%m-%dT23:59:59")
+    start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).astimezone().isoformat(timespec="seconds")
+    end = (datetime.now() + timedelta(days=90)).replace(hour=23, minute=59, second=59, microsecond=0).astimezone().isoformat(timespec="seconds")
     which = f'whose uuid is "{uuid}"' if uuid else f'whose media list contains "{old_media}"'
     prompt = (f"In Metricool brand {brand_id} (timezone {tz}), call getScheduledPosts from {start} to {end}, and find "
               f"the post {which}. If there is no such post, or it is not a draft (draft is not true), call no other "
@@ -265,6 +266,10 @@ def main() -> None:
                 when = datetime.fromisoformat(plan["slot"])
             else:
                 when = (datetime.now() + timedelta(hours=mc.get("draft_hours_ahead", 24))).replace(minute=0, second=0, microsecond=0)
+            from autoedit import qa_video
+            probs = qa_video(copy)  # last gate: never send a sped-up, out-of-sync or frozen video to Metricool
+            if probs:
+                raise RuntimeError("QA failed before Metricool: " + "; ".join(probs))
             entries = {}  # one unpublished entry per network, each with its own copy
             try:
                 for n in networks:
@@ -289,9 +294,18 @@ def main() -> None:
                                + "```json\n" + json.dumps(caps, indent=1, ensure_ascii=False) + "\n```\n")
             done += 1
             print(f"{sid}: Metricool draft created {res.get('plannerUrl') or ''}")
+            emit(cfg, sid, "Metricool draft", f"In Metricool as unpublished drafts: {title or sid}",
+                 "One entry per platform, placeholder time " + when.strftime("%a %b %d %I:%M %p") + ":\n"
+                 + "\n".join(f"- {NET_LABEL.get(n, n)}: {r['plannerUrl']}" for n, r in entries.items())
+                 + "\nWatch the video, then set the card's Publish decision (Schedule + Publish time, Hold or Bank). "
+                 "Production carries it out.", card=(brief.get("page_url") or "").split("?")[0] or None,
+                 for_="Ose", prod_status="In Metricool")
         except Exception as e:  # noqa: BLE001
             con.execute("insert or replace into publish values (?, 'failed', ?, ?)", (sid, now, json.dumps({"error": str(e)[-800:]})))
             print(f"{sid}: FAILED {str(e)[-300:]}")
+            if "QA failed" in str(e):
+                emit(cfg, sid, "Held", f"Not sent to Metricool, failed playback checks: {sid}", str(e)[-900:],
+                     status="Open", for_="Ose", prod_status="Held")
         con.commit()
     print(f"PUBLISHED={done}")
 

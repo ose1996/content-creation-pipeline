@@ -32,6 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from logbook import emit  # noqa: E402
 from autoedit import FFMPEG, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
 from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
 from common import pipeline  # noqa: E402
@@ -167,7 +168,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          f"- <b>Takeaway:</b> {plan.get('takeaway') or '—'}",
          f"- <b>Expected duration:</b> about {total} s (talking head {src['duration_s']} s; "
          + (f"{len(kept)} of {len(plan['scenes'])} spoken scenes kept; " if dropped else "")
-         + "pauses between words removed)",
+         + "natural pauses kept; only silences over ~1.7 s shortened)",
          f"- <b>Talking head:</b> {src['filename']}, recorded {local_date(src.get('created')) or 'date unknown'}"
          + (f", {speaker(cfg)} wearing {th['outfit']}" if th.get("outfit") else ""),
          f"- <b>Other footage:</b> " + ("; ".join(clip_desc(n) for n in dict.fromkeys(
@@ -289,6 +290,10 @@ REVIEWER NOTES:
 Work out what the reviewer changed. Only these changes can be rendered from this single take: the title,
 subtitle, data card lines (or removing it), dropping whole scenes (by scene number), spelling fixes to caption
 words, and the post copy per network. Ignore pure formatting differences (bold, escaping, spacing).
+Already how production renders, so NOT unsupported: keeping natural pauses (only silences over ~1.7 s are shortened),
+joining only whole thoughts, no added music, no B-roll/opener/inserts on a room take. Also NOT unsupported (nothing to
+render): edits to review-only text such as the growth check, audience or reason to follow, and instructions about
+publishing (e.g. leave the platform drafts unpublished: production never publishes on its own).
 Return ONLY one JSON object:
 {{"changed": true|false,
   "title": "...", "subtitle": "..." or null, "data_card_lines": [..] or null,
@@ -391,6 +396,9 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
             held = [p for p in res["posts"] if p.get("hold")]
             for p in held:  # no payoff yet: becomes a recording prompt, not a script for the reviewer
                 print(f"  HELD post {p['cut']} {p['title']!r}: record → {p.get('recording_prompt')}")
+                emit(cfg, f"{sid}#c{p['cut']}", "Note", f"Post idea held (no payoff yet): {p['title']}",
+                     f"From recording {sid}. To make it postable, record: {p.get('recording_prompt')}",
+                     for_="Everyone")
             if held:
                 con.execute("insert or replace into drafts values (?, 'held', null, null, ?, ?)",
                             (f"{sid}#held", now(), json.dumps({"recording_prompts": [
@@ -428,6 +436,9 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
     tag = f"-c{plan['cut']}" if plan.get("cut") else ""
     (cfg["data"] / "drafts" / sid / f"script{tag}-v{version}.md").write_text(md)
     print(f"  posted script v{version} → {page}")
+    emit(cfg, key, "Note", f"Script v{version} posted for review: {plan['title']}",
+         (f"Why a new version: {note}" if note else "New post from a recording.") + " Review it on the card.",
+         card=page.split("?")[0], for_="Dot", prod_status="Script posted")
 
 
 def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None) -> None:
@@ -443,6 +454,10 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
         except Exception as e:  # noqa: BLE001
             print(f"{sid}: could not read Notion ({str(e)[-200:]}); will retry")
             continue
+        base, ctag = (sid.split("#")[0], f"-{sid.split('#')[1]}") if "#" in sid else (sid, "")
+        reply_f = cfg["data"] / "drafts" / base / f"reply{ctag}.txt"
+        if reply_f.exists():  # answers to production's questions in the Production log
+            r["notes"] = (r.get("notes") or "") + "\nREVIEWER'S ANSWER IN THE PRODUCTION LOG (takes precedence):\n" + reply_f.read_text()
         review, ver = (r.get("review") or "").strip(), (r.get("version") or "")
         same = ver.strip().startswith(f"v{version} ") or ver.strip() == f"v{version}"
         words = (man.get("transcript") or {}).get("words") or []
@@ -455,6 +470,10 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                             ("approved with changes production can't make: " + "; ".join(final["unsupported"]), now(), sid))
                 held += 1
                 print(f"{sid}: HELD approved v{version} asks for {final['unsupported']}")
+                emit(cfg, sid, "Held", f"Held after approval: {final.get('title') or plan.get('title')} v{version}",
+                     "Production can't render this yet because the approval asks for:\n- " + "\n- ".join(final["unsupported"])
+                     + "\nReply here: say which of these can be ignored, or what to do instead. The script is checked "
+                     "again with your answer.", card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
                 con.commit()
                 continue
             final["approved"] = True
@@ -463,6 +482,13 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 res = render_plan(cfg, base_sid(sid), man, final, False, ready_dir)
             except Exception as e:  # noqa: BLE001
                 print(f"{sid}: FAILED render {str(e)[-300:]}")
+                if "QA failed" in str(e):  # a broken video: hold it rather than re-render every check
+                    con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
+                                (str(e)[-500:], now(), sid))
+                    con.commit()
+                    emit(cfg, sid, "Held", f"Render failed playback checks: {plan.get('title')} v{version}",
+                         str(e)[-900:] + "\nNothing was sent to Drive or Metricool. Production needs a fix before "
+                         "re-rendering.", card=page.split("?")[0], status="Open", for_="Ose", prod_status="Held")
                 continue
             con.execute("update drafts set status = 'ready', title = ?, output = ?, meta = ? where source_id = ?",
                         (res["title"], res["output"], json.dumps(res), sid))
@@ -471,6 +497,11 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             con.commit()
             rendered += 1
             print(f"{sid}: rendered {Path(res['output']).name}")
+            emit(cfg, sid, "Rendered", f"Rendered: {res['title']} (v{version})",
+                 f"{Path(res['output']).name} is in the Drive ready folder"
+                 + (" (approved with corrections: " + json.dumps({k: ch.get(k) for k in ("title", "subtitle", "drop") if ch.get(k)},
+                                                                ensure_ascii=False)[:300] + ")" if ch.get("changed") else "")
+                 + ". Metricool drafts follow.", card=page.split("?")[0], prod_status="Rendered")
             pub = con.execute("select status from publish where source_id = ?", (sid,)).fetchone() \
                 if con.execute("select name from sqlite_master where name='publish'").fetchone() else None
             if pub and pub[0] == "draft" and ready_dir:  # already in Metricool: swap the video in place
@@ -482,6 +513,9 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                         ("banked by the reviewer: " + (r.get("notes") or "")[:400], now(), sid))
             held += 1
             print(f"{sid}: v{version} banked by the reviewer; no new version")
+            emit(cfg, sid, "Banked", f"Banked: {plan.get('title')} v{version}", "Reviewer notes asked to bank it; "
+                 "nothing renders. Set Publish decision or reply here to revive it.", card=page.split("?")[0],
+                 prod_status="Banked")
         elif review == "Changes requested" and same:
             reason = (r.get("notes") or "").strip() or "the reviewer asked for changes without notes"
             ch = json_in(run_claude(REVISE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False), reason=reason)))

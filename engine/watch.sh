@@ -104,13 +104,29 @@ revise() {
   return 0
 }
 
+# Shared Production log + Metricool reconcile (engine/sync.py): queued log rows, Dot's replies and Publish decisions,
+# changes made in Metricool by anyone else.
+sync_due=0
+if python3 -c "import json,sys; sys.exit(0 if (json.load(open('$ROOT/pipelines/$NAME/pipeline.json')).get('notion') or {}).get('log') else 1)" 2>/dev/null; then
+  { [ -s "$P_DATA/outbox.jsonl" ] || [ -z "$(find "$P_DATA/.sync-inbox" -mmin -10 2>/dev/null)" ] \
+    || [ -z "$(find "$P_DATA/.sync-metricool" -mmin -15 2>/dev/null)" ]; } && sync_due=1
+fi
+sync_log() {
+  [ "$sync_due" -eq 1 ] || return 0
+  sy_out=$(python3 "$ROOT/engine/sync.py" "$NAME" 2>&1); echo "$sy_out" >> "$LOG"
+  echo "$sy_out" | grep -q "passed to Ose" && notify "Dot left something in the Production log that needs you." Glass
+  echo "$sy_out" | grep -q "FAILED" && notify "Production log sync failed. See workspace/$NAME/data/watch.log" Basso
+  return 0
+}
+
 if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
-  [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || exit 0
+  [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || [ "$sync_due" -eq 1 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
   publish
   check_scripts
   revise
+  sync_log
   exit 0
 fi
 
@@ -161,4 +177,5 @@ failed=$(echo "$edit_out" | grep -c "FAILED")
 hd=$(echo "$edit_out" | grep -c "HELD post")
 [ "$hd" -gt 0 ] && notify "$hd post idea(s) held for a missing payoff; what to film next is in workspace/$NAME/data/watch.log"
 [ "${d:-0}" -eq 0 ] && [ "$failed" -eq 0 ] && notify "Video received but nothing to edit (no speech?)"
+sync_due=1; sync_log
 exit 0
