@@ -57,7 +57,7 @@ publish() {
   [ "${publish_pending:-0}" -gt 0 ] || [ "${1:-}" = force ] || return 0
   pub_out=$(python3 "$ROOT/engine/publish.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$pub_out" >> "$LOG"
   p=$(echo "$pub_out" | sed -nE 's/^PUBLISHED=([0-9]+).*/\1/p')
-  [ "${p:-0}" -gt 0 ] && notify "$p draft(s) sent to Metricool as drafts with proposed captions — waiting for Dot's approval." Glass
+  [ "${p:-0}" -gt 0 ] && notify "$p post(s) sent to Metricool as unpublished drafts, one per platform. Check copy and times, then approve to schedule." Glass
   echo "$pub_out" | grep -q "FAILED" && notify "Sending a draft to Metricool failed — see workspace/$NAME/data/watch.log" Basso
   return 0
 }

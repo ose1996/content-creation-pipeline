@@ -32,24 +32,31 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
     mc = cfg.get("metricool") or {}
     row = con.execute("select meta from publish where source_id = ?", (sid,)).fetchone()
     p = json.loads((row or [None])[0] or "{}")
-    m = p.get("metricool") or {}
-    old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
+    allm = p.get("metricool") or {}
+    entries = allm if p.get("per_network") else {"all": allm}  # one entry per network (new) or one shared (old)
     copy = ready_dir / Path(res["output"]).name
     try:
         link = drive_link(copy, 900)
         if not link:
             raise RuntimeError("new version did not finish uploading to Drive")
         share_anyone_with_link(cfg, copy)
-        sw = swap_media(str(mc["brand_id"]), mc.get("timezone", "America/New_York"), link,
-                        uuid=m.get("uuid"), old_media=old_media)
-        if sw["status"] == "not_found":
+        gone = 0
+        for net, m in entries.items():
+            old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
+            sw = swap_media(str(mc["brand_id"]), mc.get("timezone", "America/New_York"), link,
+                            uuid=m.get("uuid"), old_media=old_media)
+            if sw["status"] == "not_found":
+                gone += 1
+                print(f"{sid}: {net} Metricool draft no longer there (deleted or published); left as is")
+            else:
+                m.update({k: sw.get(k) for k in ("uuid", "id", "media") if sw.get(k)})
+                print(f"{sid}: {net} Metricool draft now uses the new version")
+        if gone == len(entries):
             con.execute("update publish set status = 'gone' where source_id = ?", (sid,))
-            print(f"{sid}: Metricool draft no longer there (deleted or published); left as is")
         else:
-            m.update({k: sw.get(k) for k in ("uuid", "id", "media") if sw.get(k)})
-            p.update({"metricool": m, "video": link, "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+            p.update({"metricool": allm if p.get("per_network") else entries["all"], "video": link,
+                      "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
-            print(f"{sid}: Metricool draft now uses the new version")
     except Exception as e:  # noqa: BLE001
         print(f"{sid}: FAILED Metricool swap {str(e)[-300:]}")
     con.commit()

@@ -73,6 +73,7 @@ Make posts from this take. Rules:
 - Title: {title_rules}
 - {growth}
 - {lanes}
+- Pillar: give each post ONE primary pillar from: {pillars}
 - Holds: {holds}{noisy}
 - Creator's standing rules: {rules}
 
@@ -81,7 +82,7 @@ Return ONLY one JSON object:
              "subtitle": "short or null", "hook": "why the opening grabs", "payoff": "what the viewer leaves with",
              "broll": [{{"scenes": [n, ...consecutive], "clip": "file name", "segment": 1, "why": "what it shows for these lines"}}],
              "audience": "who exactly this is for", "follow_reason": "specific reason to follow the series, or null",
-             "quality": "why this is good enough to post", "hold": false, "recording_prompt": "if held: the missing payoff to film, else null"}}],
+             "quality": "why this is good enough to post", "pillar": "one pillar name", "hold": false, "recording_prompt": "if held: the missing payoff to film, else null"}}],
   "not_used": "what was left out and why"}}"""
 
 
@@ -112,8 +113,9 @@ def talking_head_look(cfg: dict, sid: str, man: dict) -> dict:
                     str(sheet)], check=True)
     out = run_claude(f"Look at the image {sheet} (frames from one video of the same person). Describe ONLY what the "
                      "main speaker wears, as a short phrase (garment types and colours, e.g. 'black sleeveless top, grey "
-                     "sweatpants'), and whether he is shirtless. Reply with only JSON: "
-                     '{"outfit": "...", "shirtless": true|false}', tools="Read")
+                     "sweatpants'), whether he is shirtless, and where he is filming: 'room' (indoors at home, e.g. bedroom or "
+                     "living room), 'gym', 'car' or 'other'. Reply with only JSON: "
+                     '{"outfit": "...", "shirtless": true|false, "setting": "room|gym|car|other"}', tools="Read")
     look = json_in(out)
     cache.write_text(json.dumps(look))
     return look
@@ -167,6 +169,9 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
     th_date = local_date(man.get("created"))
     look = talking_head_look(cfg, sid, man)
     lifts, shirtless = eligible(cfg, th_date)
+    room = look.get("setting") == "room" and not look.get("voice_only")
+    if room:  # room talking head = one on-screen title, Ose on camera; no B-roll, opener or inserts
+        lifts, shirtless = [], []
     cc = cfg.get("cuts") or {}
     noise = noise_db(man)
     noisy = noise is not None and noise > (cfg.get("audio") or {}).get("noisy_db", -26)
@@ -198,9 +203,13 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
         min_shot=(cfg.get("broll") or {}).get("min_shot_s", 6),
         last_exercise=last_exercise or "none",
         growth=cc.get("growth") or "", lanes=cc.get("lanes") or "", holds=cc.get("holds") or "",
+        pillars="; ".join(cfg.get("pillars") or []) or "none defined",
         noisy=("\n- NOISY TAKE: this take has loud background noise. Viewers must see him speaking (in sync) before any workout "
                "B-roll: right after the shirtless opener, or on the first scene, keep him on camera for a beat."
-               if noisy and not look.get("voice_only") else ""))
+               if noisy and not look.get("voice_only") else "")
+              + ("\n- ROOM TAKE: he is talking on camera in his room. Title-only format: keep him on camera the whole "
+                 "time with one on-screen title; no B-roll, no shirtless opener, no data card or other inserts."
+                 if room else ""))
     res = json_in(run_claude(prompt, timeout=600))
     by_file = {c["file"]: c for c in lifts + shirtless}
     valid = {sc["n"] for sc in base["scenes"]}
@@ -238,14 +247,15 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
             continue
         plan = json.loads(json.dumps(base))
         plan.update({"cut": k, "cut_name": p.get("name"), "drop": [n for n in sorted(valid) if n not in sc],
-                     "title": p.get("title") or base["title"], "subtitle": p.get("subtitle"),
+                     "title": p.get("title") or base["title"], "subtitle": None if room else p.get("subtitle"),
                      "takeaway": p.get("payoff") or base.get("takeaway"), "broll": broll,
                      "opener": opener(cfg, shirtless, target=first_sentence_s(base, sc[0], man)), "duration_s": length,
-                     "quality": p.get("quality"), "hook_note": p.get("hook"), "audience": p.get("audience"),
+                     "quality": p.get("quality"), "pillar": p.get("pillar"), "hook_note": p.get("hook"), "audience": p.get("audience"),
                      "follow_reason": p.get("follow_reason"), "hold": bool(p.get("hold")),
                      "recording_prompt": p.get("recording_prompt"), "noise_db": noise,
                      "on_camera_beat_s": ((cfg.get("audio") or {}).get("on_camera_beat_s", 3.0)
-                                          if noisy and not look.get("voice_only") else 0),
+                                          if noisy and not look.get("voice_only") and not room else 0),
+                     "format": "title_only" if room else "default",
                      "talking_head": {"date": th_date, "outfit": look.get("outfit"),
                                       "voice_only": bool(look.get("voice_only"))}})
         if b and (json.loads((cfg["data"] / "drafts" / sid / "brief.json").read_text()).get("on_screen") or {}).get("title") and k == 1:

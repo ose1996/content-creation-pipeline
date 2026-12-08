@@ -7,7 +7,8 @@ For every draft with status "ready" and no Metricool record yet:
      proposed by Claude from the planner's Notion brief (approved copy there is used verbatim), the transcript,
      title, pipeline rules and style notes
   2. wait until the draft's copy in the Drive ready folder has synced (needs its Drive file id)
-  3. create a Metricool post with draft=true (video = the Drive file link) via Metricool's MCP connector
+  3. create one Metricool post PER NETWORK with draft=true (video = the Drive file link) via Metricool's MCP connector:
+     never several networks on one entry, never a shared caption; each entry is checked to carry only its network
   4. record the Metricool result + proposed captions + experiment tags in the drafts table and review notes
   5. link the Metricool draft on the brief's Notion calendar row (and set it to "In review")
 swap_media() replaces just the video of an existing Metricool draft (used by revise.py after a re-render).
@@ -45,10 +46,12 @@ Verbatim transcript of the video:
 {transcript}
 
 Propose captions for these networks: {networks}.
-- tiktok: "title" (max 90 chars, the hook) and "text" (1-2 short sentences in the creator's voice + 3-5 relevant
-  hashtags; NO line breaks — TikTok's API strips them).
-- youtube: "title" (max 70 chars, searchable, the claim), "description" (1-3 sentences + #Shorts), "tags" (3-8 words).
-- instagram: "text" (1-3 short sentences + 3-5 hashtags).
+Each network gets its OWN copy (never one shared caption):
+- tiktok: "title" (max 90 chars, the hook) and "text" (1-2 short sentences in the creator's voice + 1-3 hashtags from the
+  approved set only; NO line breaks — TikTok's API strips them).
+- youtube: "title" (max 70 chars, distinct from the TikTok title, searchable, the claim), "description" (1-3 searchable
+  sentences, NO hashtags at all), "tags" (3-8 words).
+- instagram: "text" (1-3 short sentences + 1-4 hashtags from the approved set).
 Only state what the video actually says; no new claims, numbers or promises. Follow these rules too:
 {rules}
 Return ONLY a JSON object keyed by network name. No prose.
@@ -155,6 +158,11 @@ def metricool_draft(brand_id: str, info: dict, when_iso: str) -> dict:
     res = {"reply": out.strip()[-1500:], "uuid": uuid.group(1) if uuid else None, "id": pid.group(1) if pid else None}
     res["plannerUrl"] = (f"https://app.metricool.com/planner/calendar?blogId={brand_id}&openWithPostUuid={res['uuid']}"
                          if res["uuid"] else next((u for u in urls if "/planner/" in u and "static." not in u), urls[0]))
+    want = {p["network"] for p in info["providers"]}
+    got = set(re.findall(r'"network"\s*:\s*"(\w+)"', out))
+    if got and got != want:
+        raise RuntimeError(f"Metricool entry has networks {sorted(got)}, expected only {sorted(want)}: delete it by hand "
+                           + res["plannerUrl"])
     return res
 
 
@@ -187,13 +195,21 @@ def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, o
 
 NOTION_LINK_PROMPT = """Update one Notion page, {page}. Fetch it first. Then, with update-page (update_properties),
 set its property "Metricool draft" to {url}. If its Status is "Idea" or "Ready to film", also set Status to
-"In review"; otherwise leave Status unchanged. Change nothing else. Reply with only DONE or the error."""
+"In review"; otherwise leave Status unchanged. Then, with update-page (insert_content, at the end), add exactly:
+## Metricool drafts (one per platform, unpublished)
+{lines}
+Change nothing else. Reply with only DONE or the error."""
+
+NET_LABEL = {"tiktok": "TikTok", "youtube": "YouTube Shorts", "instagram": "Instagram Reels"}
 
 
-def link_in_notion(brief: dict, planner_url: str) -> str:
+def link_in_notion(brief: dict, entries: dict) -> str:
+    """entries: network -> Metricool result (plannerUrl). All entries are linked under the same card, by platform."""
     if not (brief.get("matched") and brief.get("page_url")):
         return "no brief"
-    out = run_claude(NOTION_LINK_PROMPT.format(page=brief["page_url"], url=planner_url),
+    first = next(iter(entries.values()))["plannerUrl"]
+    lines = "\n".join(f"- {NET_LABEL.get(n, n)}: {r['plannerUrl']}" for n, r in entries.items())
+    out = run_claude(NOTION_LINK_PROMPT.format(page=brief["page_url"], url=first, lines=lines),
                      tools="mcp__claude_ai_Notion__notion-fetch,mcp__claude_ai_Notion__notion-update-page")
     return "linked" if "DONE" in out else "failed: " + out.strip()[-200:]
 
@@ -249,11 +265,22 @@ def main() -> None:
                 when = datetime.fromisoformat(plan["slot"])
             else:
                 when = (datetime.now() + timedelta(hours=mc.get("draft_hours_ahead", 24))).replace(minute=0, second=0, microsecond=0)
-            info = build_info(cfg, caps, link, when, tz)
-            res = metricool_draft(str(mc["brand_id"]), info, when.astimezone().isoformat(timespec="seconds"))
-            res["notion"] = link_in_notion(brief, res["plannerUrl"])
-            meta = {"captions": caps, "video": link, "metricool": res, "networks": networks,
-                    "brief": brief.get("page_url") if brief.get("matched") else None}
+            entries = {}  # one unpublished entry per network, each with its own copy
+            try:
+                for n in networks:
+                    info = build_info(cfg, {n: caps[n]}, link, when, tz)
+                    entries[n] = metricool_draft(str(mc["brand_id"]), info, when.astimezone().isoformat(timespec="seconds"))
+            except Exception:
+                if entries:  # keep what was created so nothing is duplicated on a retry
+                    con.execute("insert or replace into publish values (?, 'failed', ?, ?)", (sid, now, json.dumps(
+                        {"captions": caps, "video": link, "metricool": entries, "partial": True})))
+                    con.commit()
+                raise
+            notion = link_in_notion(brief, entries)
+            res = {"plannerUrl": " · ".join(f"{NET_LABEL.get(n, n)} {r['plannerUrl']}" for n, r in entries.items()),
+                   "notion": notion}
+            meta = {"captions": caps, "video": link, "metricool": entries, "per_network": True, "networks": networks,
+                    "notion": notion, "brief": brief.get("page_url") if brief.get("matched") else None}
             con.execute("insert or replace into publish values (?, 'draft', ?, ?)", (sid, now, json.dumps(meta)))
             rev = cfg["data"] / "drafts" / base / f"review{ctag}.md"
             if rev.exists():
