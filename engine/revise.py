@@ -28,38 +28,71 @@ from publish import drive_link, share_anyone_with_link, swap_media  # noqa: E402
 
 
 def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict, ready_dir: Path) -> None:
-    """Put a re-rendered draft's video into its existing Metricool draft."""
+    """Put a re-rendered draft's video into its existing Metricool draft, and tell the reviewer what happened.
+
+    "Not found" is only believed when the last Metricool snapshot (engine/sync.py) agrees the draft is gone; if the
+    snapshot still lists it as an unpublished draft, the lookup is wrong, so nothing is marked gone and it's reported."""
+    from logbook import card_for, emit  # noqa: E402
     mc = cfg.get("metricool") or {}
     row = con.execute("select meta from publish where source_id = ?", (sid,)).fetchone()
     p = json.loads((row or [None])[0] or "{}")
     allm = p.get("metricool") or {}
     entries = allm if p.get("per_network") else {"all": allm}  # one entry per network (new) or one shared (old)
     copy = ready_dir / Path(res["output"]).name
+    snap_p = cfg["data"] / "metricool-snapshot.json"
+    snap = json.loads(snap_p.read_text()) if snap_p.exists() else {}
+    swapped, gone, missed, problem = [], [], [], ""
     try:
         link = drive_link(copy, 900)
         if not link:
             raise RuntimeError("new version did not finish uploading to Drive")
         share_anyone_with_link(cfg, copy)
-        gone = 0
         for net, m in entries.items():
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
             sw = swap_media(str(mc["brand_id"]), mc.get("timezone", "America/New_York"), link,
                             uuid=m.get("uuid"), old_media=old_media)
-            if sw["status"] == "not_found":
-                gone += 1
-                print(f"{sid}: {net} Metricool draft no longer there (deleted or published); left as is")
-            else:
+            if sw["status"] != "not_found":
                 m.update({k: sw.get(k) for k in ("uuid", "id", "media") if sw.get(k)})
+                swapped.append(net)
                 print(f"{sid}: {net} Metricool draft now uses the new version")
-        if gone == len(entries):
+            elif (snap.get(str(m.get("uuid"))) or {}).get("draft"):
+                missed.append(net)
+                print(f"{sid}: NOT SWAPPED {net} Metricool draft not found by the swap, but the planner snapshot still lists "
+                      f"it as an unpublished draft (uuid {m.get('uuid')}); left as is, will not mark it gone")
+            else:
+                gone.append(net)
+                print(f"{sid}: {net} Metricool draft no longer there (deleted or published); left as is")
+        if gone and not swapped and not missed:
             con.execute("update publish set status = 'gone' where source_id = ?", (sid,))
-        else:
+        if swapped:
             p.update({"metricool": allm if p.get("per_network") else entries["all"], "video": link,
                       "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
     except Exception as e:  # noqa: BLE001
-        print(f"{sid}: FAILED Metricool swap {str(e)[-300:]}")
+        problem = str(e)[-300:]
+        print(f"{sid}: FAILED Metricool swap {problem}")
     con.commit()
+    # The "Rendered" row promised "Metricool drafts follow": always close that loop on the card.
+    title = res.get("title") or copy.stem
+    label = lambda nets: ", ".join(nets)  # noqa: E731
+    if swapped and not (gone or missed or problem):
+        emit(cfg, sid, "Note", f"Metricool drafts updated: {title}",
+             f"The new render replaced the video in the existing drafts ({label(swapped)}). Captions, networks and "
+             "date are as they were; check the date before approving.", card=card_for(con, sid), prod_status="In Metricool")
+        return
+    lines = []
+    if swapped:
+        lines.append(f"Updated: {label(swapped)}.")
+    if missed:
+        lines.append(f"Not updated, lookup disagreed with the planner: {label(missed)}. The drafts still have the "
+                     "previous video; production will not treat them as gone.")
+    if gone:
+        lines.append(f"Not in Metricool any more (deleted or published): {label(gone)}.")
+    if problem:
+        lines.append(f"Swap failed: {problem}")
+    emit(cfg, sid, "Held", f"New render not in Metricool yet: {title}",
+         " ".join(lines) + f" The new video is {copy.name} in the Drive ready folder. Reply here if the drafts should "
+         "be recreated or updated by hand.", card=card_for(con, sid), status="Open", for_="Dot")
 
 
 def main() -> None:

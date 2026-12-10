@@ -40,6 +40,16 @@ from logbook import emit  # noqa: E402
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
 DRIVE_ID_ATTR = "com.google.drivefs.item-id#S"
+# Every Metricool lookup (swap, schedule, hold, reconcile) searches this window. Drafts never auto-publish, so a draft
+# whose proposed date has passed is still a live, unpublished draft: look back far enough to always find it.
+PLANNER_LOOKBACK_DAYS = 30
+LOOKUP_FAILED = "LOOKUP_FAILED"  # reply when getScheduledPosts can't be called: never read that as "not there"
+
+
+def planner_day(offset: int) -> str:
+    """Start of the day `offset` days from today, with this machine's UTC offset (Metricool requires one)."""
+    d = (datetime.now() + timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return d.astimezone().isoformat(timespec="seconds")
 
 CAPTION_PROMPT = """You write social captions for {display}. About the creator and audience: {creator}
 {cta_rules}{brief}Video title on screen: "{title}"
@@ -171,13 +181,12 @@ def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, o
     """Replace the video of an unpublished Metricool draft, keeping its captions, networks and date as they are."""
     if not uuid and not old_media:
         raise RuntimeError("need the post's uuid or its current media URL")
-    # Look back too: a draft whose proposed date has passed is still an unpublished draft (it never auto-publishes).
-    start = (datetime.now() - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0).astimezone().isoformat(timespec="seconds")
-    end = (datetime.now() + timedelta(days=90)).replace(hour=23, minute=59, second=59, microsecond=0).astimezone().isoformat(timespec="seconds")
+    start, end = planner_day(-PLANNER_LOOKBACK_DAYS), planner_day(91)
     which = f'whose uuid is "{uuid}"' if uuid else f'whose media list contains "{old_media}"'
     prompt = (f"In Metricool brand {brand_id} (timezone {tz}), call getScheduledPosts from {start} to {end}, and find "
-              f"the post {which}. If there is no such post, or it is not a draft (draft is not true), call no other "
-              "tool and reply with exactly NOT_FOUND. Otherwise call updateScheduledPost exactly once for that post "
+              f"the post {which}. If getScheduledPosts is not available or returns an error, call no other tool and "
+              f"reply with exactly {LOOKUP_FAILED}. If the call worked but there is no such post, or it is not a draft "
+              "(draft is not true), call no other tool and reply with exactly NOT_FOUND. Otherwise call updateScheduledPost exactly once for that post "
               "with its full original info unchanged (text, providers, publicationDate, draft, autoPublish and the "
               "network data object of each network in providers, exactly as returned), except two things: media "
               f'must be exactly ["{new_link}"], and leave out the data objects of networks that are not in providers '
@@ -187,6 +196,8 @@ def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, o
               'update result>"}.')
     out = run_claude(prompt, tools="mcp__metricool__getScheduledPosts,mcp__metricool__updateScheduledPost",
                      timeout=600)
+    if LOOKUP_FAILED in out:
+        raise RuntimeError("could not read the Metricool planner: " + out.strip()[-200:])
     if "NOT_FOUND" in out:
         return {"status": "not_found"}
     r = json_in(out)

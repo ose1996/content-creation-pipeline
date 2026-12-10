@@ -27,7 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import pipeline  # noqa: E402
 from logbook import card_for, emit  # noqa: E402
-from publish import json_in, run_claude  # noqa: E402
+from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
 
 NOTION_W = "mcp__claude_ai_Notion__notion-create-pages,mcp__claude_ai_Notion__notion-update-page"
 NOTION_Q = "mcp__claude_ai_Notion__notion-query-data-sources,mcp__claude_ai_Notion__notion-fetch"
@@ -128,7 +128,8 @@ def entries(meta: dict) -> dict:
 
 
 SCHEDULE_PROMPT = """In Metricool brand {brand} (timezone {tz}) call getScheduledPosts from {start} to {end} and find the
-post whose uuid is "{uuid}". If there is none, or it is already published, call no other tool and reply NOT_FOUND.
+post whose uuid is "{uuid}". If getScheduledPosts is not available or returns an error, call no other tool and reply
+LOOKUP_FAILED. If there is none, or it is already published, call no other tool and reply NOT_FOUND.
 Otherwise call updateScheduledPost exactly once for it with its full original info unchanged (text, providers, media,
 and the network data object of each network in providers, exactly as returned; leave out data objects of networks not
 in providers, e.g. empty twitterData/instagramData), except: {change}. This change is pre-approved; don't ask.
@@ -147,9 +148,12 @@ def set_schedule(cfg: dict, uuid: str, when: datetime | None) -> dict:
         change = (f'"draft": true, "autoPublish": false; keep publicationDate unless it is in the past, then use '
                   f'{{"dateTime": "{later}", "timezone": "{tz}"}}')
     out = run_claude(SCHEDULE_PROMPT.format(brand=mc["brand_id"], tz=tz, uuid=uuid, change=change,
-                                            start=iso_day(-3),
+                                            start=iso_day(-PLANNER_LOOKBACK_DAYS),
                                             end=iso_day(90)),
                      tools=MC, timeout=600)
+    if LOOKUP_FAILED in out:
+        print(f"metricool: could not read the planner for {uuid}; will retry")
+        return {"status": "failed"}
     return {"status": "not_found"} if "NOT_FOUND" in out else dict(json_in(out), status="ok")
 
 
@@ -183,13 +187,25 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
             when = datetime.fromisoformat(when_s.replace("Z", "+00:00"))
             if when.tzinfo:
                 when = when.astimezone().replace(tzinfo=None)
-            done = [n for n, e in ents.items() if e.get("uuid") and set_schedule(cfg, e["uuid"], when)["status"] == "ok"]
-            for n, e in ents.items():
-                snap.get(e.get("uuid"), {}).update({"date": f"{when:%Y-%m-%dT%H:%M:%S}", "draft": False})
-            con.execute("update publish set status = 'scheduled' where source_id = ?", (ref,))
-            emit(cfg, ref, "Scheduled", f"Scheduled {when:%a %b %d %I:%M %p}: {d.get('Name')}",
-                 f"Metricool entries scheduled: {', '.join(done) or 'none found'}.", card=card, prod_status="Scheduled")
-            meta["decision_applied"] = key
+            want = [n for n, e in ents.items() if e.get("uuid")]
+            done = [n for n in want if set_schedule(cfg, ents[n]["uuid"], when)["status"] == "ok"]
+            for n in done:
+                snap.get(ents[n]["uuid"], {}).update({"date": f"{when:%Y-%m-%dT%H:%M:%S}", "draft": False})
+            if want and len(done) == len(want):
+                con.execute("update publish set status = 'scheduled' where source_id = ?", (ref,))
+                emit(cfg, ref, "Scheduled", f"Scheduled {when:%a %b %d %I:%M %p}: {d.get('Name')}",
+                     f"Metricool entries scheduled: {', '.join(done)}.", card=card, prod_status="Scheduled")
+                meta["decision_applied"] = key
+            else:  # never report "scheduled" for what isn't: say so once, and retry on the next sync
+                missing = [n for n in want if n not in done]
+                print(f"{ref}: could not schedule {', '.join(missing) or 'any entry (none recorded)'}; will retry")
+                if meta.get("schedule_problem") != key:
+                    emit(cfg, ref, "Held", f"Not scheduled yet: {d.get('Name')}",
+                         f"Publish decision is Schedule for {when:%a %b %d %I:%M %p}, but production couldn't schedule "
+                         f"{', '.join(missing) or 'any Metricool entry (none recorded for this post)'}"
+                         + (f" (scheduled: {', '.join(done)})" if done else "") + ". It retries every sync; reply here "
+                         "if the drafts were changed or recreated.", card=card, status="Open", for_="Dot")
+                    meta["schedule_problem"] = key
         else:  # Hold / Bank
             done = []
             for n, e in ents.items():
@@ -288,7 +304,7 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     mc = cfg["metricool"]
     tz = mc.get("timezone", "America/New_York")
     out = run_claude(LIST_PROMPT.format(brand=mc["brand_id"], tz=tz,
-                                        start=iso_day(-3),
+                                        start=iso_day(-PLANNER_LOOKBACK_DAYS),
                                         end=iso_day(60)),
                      tools="mcp__metricool__getScheduledPosts", timeout=600)
     try:
@@ -310,7 +326,8 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
         card = card_for(con, ref) if ref else None
         old = snap.get(u)
         what = f"{p.get('title') or p.get('text')!s} ({', '.join(p.get('networks') or {})})"
-        if not first and old is None and u not in owner:
+        recent = datetime.fromisoformat(p.get("date") or "2000-01-01T00:00:00") > datetime.now() - timedelta(days=3)
+        if not first and old is None and u not in owner and (p.get("draft") or recent):
             emit(cfg, ref or "unknown", "Changed outside pipeline", f"New Metricool entry made outside production: {what}",
                  f"{'Draft' if p.get('draft') else 'Scheduled'} for {p.get('date')}. uuid {u}.", card=card,
                  prod_status="Changed outside pipeline" if card else None)
@@ -346,7 +363,7 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                      f"Was scheduled for {old.get('date')} on {', '.join(old.get('networks') or {})}; Metricool no longer "
                      f"lists it. Check the platform to confirm. uuid {u}.", card=card_for(con, ref) if ref else None,
                      prod_status="Published" if ref else None)
-            elif when > datetime.now() - timedelta(days=3):
+            elif old.get("draft") or when > datetime.now() - timedelta(days=PLANNER_LOOKBACK_DAYS):
                 emit(cfg, ref or "unknown", "Changed outside pipeline", f"Metricool entry deleted: {old.get('title')}",
                      f"It was {'a draft' if old.get('draft') else 'scheduled'} for {old.get('date')}. uuid {u}.",
                      card=card_for(con, ref) if ref else None)
