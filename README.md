@@ -31,6 +31,17 @@ then `/mcp` → Authenticate), and rclone connected to the same Google account (
 pipeline's `local.env`): Metricool only fetches Drive videos shared as "anyone with the link", so the pipeline
 turns that on (view only) for each draft video it sends.
 
+**Nothing is scheduled without the creator's sign-off on the exact render** (`"approval": {"render_signoff": true}`
+in `pipeline.json`, and `NOTION_TOKEN` in `local.env`: a read-only Notion integration connected to the content
+calendar). When the reviewer sets a card's Publish decision to Schedule, `engine/release.py` reads the card directly
+from Notion's API, not through a language model: its Script version and Pre-edit review (Approved, no newer
+version), and the line under the card's **Founder sign-off** heading,
+`<creator> approved render v<N> · <file name> · Drive file ID <id>`. It then checks that Drive's copy has the
+render's bytes, and that every platform's Metricool entry is an unpublished draft with byte-identical media and the
+approved copy. Only then does it schedule each entry at the card's Publish time, read it back, and report per
+platform. Any failed check leaves everything unpublished and is reported in the Production log. Drafts carry a
+placeholder date 30 days out (never a chosen time). Tests with fixture data: `python3 -m unittest discover tests`.
+
 **Nothing renders without an approved script.** The reviewer (e.g. the Dot agent) reads the pre-edit script on
 the content-calendar card (overview, every scene with output and source timestamps and the exact spoken words,
 on-screen text, post copy per network), may correct it in place, then sets the card's **Pre-edit review** to

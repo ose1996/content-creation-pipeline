@@ -28,11 +28,11 @@ import re
 import subprocess
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from logbook import emit  # noqa: E402
+from logbook import emit, queue_update  # noqa: E402
 from autoedit import FFMPEG, brief_sig, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
 from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
 from common import pipeline  # noqa: E402
@@ -458,8 +458,38 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
          card=page.split("?")[0], for_="Dot", prod_status="Script posted")
 
 
-RENDERED_OPEN_SQL = ("s.status = 'rendered' and s.updated_at >= datetime('now', '-14 days') and not exists "
-                     "(select 1 from publish p where p.source_id = s.source_id and p.status in ('scheduled', 'published', 'gone'))")
+# Rendered posts not scheduled, published or gone: the reviewer may still ask for changes after watching the render.
+RENDERED_ANY_SQL = ("s.status = 'rendered' and not exists (select 1 from publish p where p.source_id = s.source_id "
+                    "and p.status in ('scheduled', 'published', 'gone'))")
+# Within this window, rendered posts are also read by Claude if the direct card read fails; older ones only directly.
+RENDERED_OPEN_SQL = RENDERED_ANY_SQL + " and s.updated_at >= datetime('now', '-14 days')"
+
+
+def change_requested(cfg: dict, page: str, version: int, fallback: bool) -> bool:
+    """For a rendered post: does its card say Changes requested on the current version? Read directly (cheap, no
+    model). If the direct read fails, `fallback` says whether to let Claude read the card instead."""
+    import notion_api
+    try:
+        c = notion_api.card(cfg, page)
+    except notion_api.NotionError:
+        return fallback
+    return c["review"] == "Changes requested" and c["script_version"] == version
+
+
+def supersede(cfg: dict, con: sqlite3.Connection, sid: str, version: int) -> None:
+    """A change request on a rendered version: that render can no longer be released, whatever sign-off it had. Its
+    drafts stay unpublished with the old video until the new version is approved and rendered."""
+    row = con.execute("select meta from publish where source_id = ?", (sid,)).fetchone()
+    if row:
+        meta = json.loads(row[0] or "{}")
+        meta.setdefault("render", {})["superseded"] = now()
+        con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), sid))
+    r = (json.loads(row[0] or "{}").get("render") if row else None) or {}
+    card = con.execute("select page_url from scripts where source_id = ?", (sid,)).fetchone()
+    if card and card[0]:
+        queue_update(cfg, card[0].split("?")[0], {"Footage or edit": f"Render v{version} · {r.get('file') or ''} · "
+                     "SUPERSEDED: changes requested, not for release. The next version is being prepared."})
+    print(f"{sid}: render v{version} superseded by the change request")
 
 
 def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None) -> None:
@@ -467,10 +497,13 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
     # after watching the render (RENDERED_OPEN_SQL, shared with watch.sh's "is a check due" test).
     rows = con.execute("select s.source_id, s.version, s.page_url, s.plan, s.updated_at, src.manifest, s.status from scripts s "
                        "join sources src on src.id = (case when instr(s.source_id,'#') > 0 then substr(s.source_id, 1, instr(s.source_id,'#') - 1) else s.source_id end) "
-                       f"where (s.status = 'pending' or ({RENDERED_OPEN_SQL}))"
+                       f"where (s.status = 'pending' or ({RENDERED_ANY_SQL}))"
                        + (" and s.source_id = ?" if only else ""), (only,) if only else ()).fetchall()
     rendered = revised = held = 0
+    recent = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat(timespec="seconds")
     for sid, version, page, plan_s, since, mpath, status in rows:
+        if status == "rendered" and not change_requested(cfg, page, version, fallback=since >= recent):
+            continue  # a rendered post: only a change request on its current version matters
         plan, man = json.loads(plan_s), json.loads(Path(mpath).read_text())
         try:
             r = json_in(run_claude(READ_PROMPT.format(page=page, heading=heading(plan), since=since),
@@ -545,6 +578,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                  "nothing renders. Set Publish decision or reply here to revive it.", card=page.split("?")[0],
                  prod_status="Banked")
         elif review == "Changes requested" and same:
+            if status == "rendered":
+                supersede(cfg, con, sid, version)
             reason = (r.get("notes") or "").strip() or "the reviewer asked for changes without notes"
             ch = json_in(run_claude(REVISE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False), reason=reason)))
             nxt = apply_changes(plan, ch, words)

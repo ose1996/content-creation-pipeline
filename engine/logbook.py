@@ -6,9 +6,12 @@ emit() only appends to workspace/<name>/data/outbox.jsonl (cheap, no network); s
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
+from pathlib import Path
 
 
 def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card: str | None = None,
@@ -37,13 +40,43 @@ def render_of(con: sqlite3.Connection, ref: str) -> dict:
     return {"version": v[0] if v else None, "file": (o[0] or "").rsplit("/", 1)[-1] if o else None}
 
 
-def link_preview(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None) -> dict:
-    """Put the finished render's version and Drive preview on the post's card, for the creator's sign-off."""
+def drive_id_of(link: str | None) -> str | None:
+    m = re.search(r"/file/d/([A-Za-z0-9_-]{20,})", link or "")
+    return m.group(1) if m else None
+
+
+def fingerprint(path: Path) -> dict:
+    """SHA-256 (compared with Metricool's copy) and MD5 (what Google Drive reports) of a file."""
+    sha, md5 = hashlib.sha256(), hashlib.md5()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            sha.update(chunk)
+            md5.update(chunk)
+    return {"sha256": sha.hexdigest(), "md5": md5.hexdigest(), "bytes": path.stat().st_size}
+
+
+def render_record(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None) -> dict:
+    """The exact render the creator is shown: version, file, Drive file ID and fingerprints of the Drive copy."""
+    from common import ready_dir
     r = render_of(con, ref)
+    r["drive_id"], r["link"] = drive_id_of(link), link
+    o = con.execute("select output from drafts where source_id = ?", (ref,)).fetchone()
+    rdir = ready_dir(cfg)
+    for f in ([rdir / r["file"]] if rdir and r.get("file") else []) + ([Path(o[0])] if o and o[0] else []):
+        if f.is_file():
+            r.update(fingerprint(f))
+            break
+    return r
+
+
+def link_preview(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None) -> dict:
+    """Put the finished render's version, Drive file ID and preview on the post's card, for the creator's sign-off."""
+    r = render_record(cfg, con, ref, link)
     card = card_for(con, ref)
     if card and (cfg.get("notion") or {}).get("log"):
-        queue_update(cfg, card, {"Footage or edit": f"Render v{r['version']} · {r['file']} · {link or 'Drive ready folder'}"
-                                 + " · awaiting the creator's sign-off before any schedule"})
+        queue_update(cfg, card, {"Footage or edit": f"Render v{r['version']} · {r['file']} · Drive file ID "
+                                 f"{r.get('drive_id') or 'unknown'} · {link or 'Drive ready folder'}"
+                                 " · awaiting the creator's sign-off before any schedule"})
     return r
 
 

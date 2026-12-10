@@ -177,8 +177,11 @@ def metricool_draft(brand_id: str, info: dict, when_iso: str) -> dict:
     return res
 
 
-def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, old_media: str | None = None) -> dict:
-    """Replace the video of an unpublished Metricool draft, keeping its captions, networks and date as they are."""
+def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, old_media: str | None = None,
+               copy: dict | None = None) -> dict:
+    """Replace the video of an unpublished Metricool draft, keeping its networks and date as they are. copy: the
+    approved text and title for the new version ({"text", "tiktok_title", "youtube_title"}), written in the same
+    update; without it the captions stay as they are."""
     if not uuid and not old_media:
         raise RuntimeError("need the post's uuid or its current media URL")
     start, end = planner_day(-PLANNER_LOOKBACK_DAYS), planner_day(91)
@@ -191,6 +194,11 @@ def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, o
               "network data object of each network in providers, exactly as returned), except two things: media "
               f'must be exactly ["{new_link}"], and leave out the data objects of networks that are not in providers '
               "(Metricool returns empty placeholders such as twitterData/instagramData that the update rejects). "
+              + (f"Also set text to exactly {json.dumps(copy['text'])}"
+                 + (f", tiktokData.title to exactly {json.dumps(copy['tiktok_title'])}" if copy.get("tiktok_title") else "")
+                 + (f", youtubeData.title to exactly {json.dumps(copy['youtube_title'])}" if copy.get("youtube_title") else "")
+                 + " (the approved copy for this version). " if copy else "")
+              +
               "Do not ask for confirmation; this update is pre-approved. "
               'Then reply with only one JSON object: {"uuid": "...", "id": "<new id>", "media": "<media URL in the '
               'update result>"}.')
@@ -273,11 +281,9 @@ def main() -> None:
                 caps = {n: plan["copy"][n] for n in networks}  # copy the reviewer approved in the pre-edit script
             else:
                 caps = propose_captions(cfg, man, title or "", networks, brief)
-            # Placeholder time; the reviewer picks the real slot when approving.
-            if plan.get("slot"):  # a planned posting day (backlog order), local time
-                when = datetime.fromisoformat(plan["slot"])
-            else:
-                when = (datetime.now() + timedelta(hours=mc.get("draft_hours_ahead", 24))).replace(minute=0, second=0, microsecond=0)
+            # A placeholder date, never a chosen time: only the card's Publish time, after sign-off, schedules it.
+            from release import placeholder
+            when = placeholder(cfg)
             from autoedit import qa_video
             probs = qa_video(copy)  # last gate: never send a sped-up, out-of-sync or frozen video to Metricool
             if probs:
@@ -308,7 +314,8 @@ def main() -> None:
             done += 1
             print(f"{sid}: Metricool draft created {res.get('plannerUrl') or ''}")
             emit(cfg, sid, "Metricool draft", f"In Metricool as unpublished drafts: {title or sid}",
-                 "One entry per platform, placeholder time " + when.strftime("%a %b %d %I:%M %p") + ":\n"
+                 "One entry per platform. Placeholder date " + when.strftime("%a %b %d %I:%M %p")
+                 + " (not a chosen time; nothing publishes from a draft):\n"
                  + "\n".join(f"- {NET_LABEL.get(n, n)}: {r['plannerUrl']}" for n, r in entries.items())
                  + f"\nPreview (render v{meta['render'].get('version')}, {meta['render'].get('file')}): {link}"
                  + "\nWatch the video. Production schedules only after the card records the creator's sign-off on "

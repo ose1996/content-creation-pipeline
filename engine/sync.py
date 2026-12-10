@@ -17,6 +17,7 @@ Usage: python3 engine/sync.py <pipeline> [--force]   (--force: run steps 2 and 3
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sqlite3
@@ -27,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import pipeline  # noqa: E402
 from logbook import card_for, emit  # noqa: E402
+from release import read_planner, release, set_schedule  # noqa: E402
 from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
 
 NOTION_W = "mcp__claude_ai_Notion__notion-create-pages,mcp__claude_ai_Notion__notion-update-page"
@@ -125,54 +127,46 @@ def entries(meta: dict) -> dict:
     return m if meta.get("per_network") else ({"all": m} if m.get("uuid") else {})
 
 
-SCHEDULE_PROMPT = """In Metricool brand {brand} (timezone {tz}) call getScheduledPosts from {start} to {end} and find the
-post whose uuid is "{uuid}". If getScheduledPosts is not available or returns an error, call no other tool and reply
-LOOKUP_FAILED. If there is none, or it is already published, call no other tool and reply NOT_FOUND.
-Otherwise call updateScheduledPost exactly once for it with its full original info unchanged (text, providers, media,
-and the network data object of each network in providers, exactly as returned; leave out data objects of networks not
-in providers, e.g. empty twitterData/instagramData), except: {change}. This change is pre-approved; don't ask.
-Reply with only JSON: {{"uuid": "...", "id": "<new id>", "date": "<publicationDate.dateTime>", "draft": true|false}}"""
-
-
-def set_schedule(cfg: dict, uuid: str, when: datetime | None) -> dict:
-    """when: schedule to publish then; None: back to an unpublished draft (date kept, or tomorrow if it has passed)."""
-    mc = cfg["metricool"]
-    tz = mc.get("timezone", "America/New_York")
-    if when:
-        change = (f'"draft": false, "autoPublish": true, publicationDate {{"dateTime": "{when:%Y-%m-%dT%H:%M:%S}", '
-                  f'"timezone": "{tz}"}}')
-    else:
-        later = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
-        change = (f'"draft": true, "autoPublish": false; keep publicationDate unless it is in the past, then use '
-                  f'{{"dateTime": "{later}", "timezone": "{tz}"}}')
-    out = run_claude(SCHEDULE_PROMPT.format(brand=mc["brand_id"], tz=tz, uuid=uuid, change=change,
-                                            start=iso_day(-PLANNER_LOOKBACK_DAYS),
-                                            end=iso_day(90)),
-                     tools=MC, timeout=600)
-    if LOOKUP_FAILED in out:
-        print(f"metricool: could not read the planner for {uuid}; will retry")
-        return {"status": "failed"}
-    return {"status": "not_found"} if "NOT_FOUND" in out else dict(json_in(out), status="ok")
-
-
-SIGNOFF_PROMPT = """Read the Notion page {card} (fetch it, and read its comments with notion-get-comments). Read-only.
-Find where the reviewer recorded that {who} approved the FINISHED RENDER for release: render v{version}, file
-"{file}" (or a clearly identified batch that includes this render). It must be about the finished video itself. These do
-NOT count: approving a pre-edit script, an editorial review, silence, a placeholder date, or approval of an earlier
-render or version. Never infer it. Reply with only JSON: {{"approved": "<the exact sentence, verbatim>" or null}}"""
-
-
-def creator_signed_off(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: dict) -> str | None:
-    """The card's recorded sign-off on this post's current render, or None. Only when the pipeline asks for it
-    (pipeline.json "approval": {"render_signoff": true}); otherwise any Schedule decision stands."""
+def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, meta: dict, key: str,
+                  snap: dict) -> None:
+    """Carry out Schedule only through the release checks (engine/release.py). Problems are reported once per
+    decision and problem; production retries every sync while the approved time is ahead."""
     if not (cfg.get("approval") or {}).get("render_signoff"):
-        return "not required"
-    from logbook import render_of
-    r = meta.get("render") or render_of(con, ref)
-    out = run_claude(SIGNOFF_PROMPT.format(card=card, who=cfg.get("speaker") or "the creator",
-                                           version=r.get("version"), file=r.get("file")),
-                     tools=NOTION_Q + ",mcp__claude_ai_Notion__notion-get-comments", timeout=300)
-    return (json_in(out).get("approved") or "").strip() or None
+        print(f"{ref}: release checks need \"approval\": {{\"render_signoff\": true}} in pipeline.json; not scheduled")
+        return
+    r = release(cfg, con, ref, card, d, meta)
+    when = r["when"]
+    for n, st in r["nets"].items():
+        u = str(((meta.get("metricool") or {}).get(n) if meta.get("per_network") else meta.get("metricool") or {})
+                .get("uuid"))
+        if st == "queued" and when:
+            snap.get(u, {}).update({"date": f"{when:%Y-%m-%dT%H:%M:%S}", "draft": False})
+    meta.setdefault("release", {})[key] = {"state": r["state"], "nets": r["nets"], "at": now()}
+    if r["state"] == "scheduled":
+        con.execute("update publish set status = 'scheduled' where source_id = ?", (ref,))
+        emit(cfg, ref, "Scheduled", f"Scheduled {when:%a %b %d %I:%M %p}: {d.get('Name')}",
+             f"Every check passed (sign-off on render v{meta['render'].get('version')}, Drive file, video fingerprint, "
+             f"copy, time). Verified queued in Metricool: {', '.join(r['nets'])}.", card=card, prod_status="Scheduled")
+        meta["decision_applied"] = key
+        return
+    print(f"{ref}: not scheduled ({r['state']}): {'; '.join(r['problems'])[:400]}")
+    sig = key + "|" + hashlib.sha1("|".join(r["problems"]).encode()).hexdigest()[:8]
+    if meta.get("release_reported") == sig:
+        return
+    meta["release_reported"] = sig
+    if r["state"] == "expired":
+        emit(cfg, ref, "Question", f"Need a new Publish time: {d.get('Name')}",
+             "Not scheduled: " + "; ".join(r["problems"]) + ". Production never moves a slot on its own. Set a new "
+             "Publish time on the card once Ose has approved it.", card=card, status="Open", for_="Dot")
+    elif r["state"] == "partial":
+        emit(cfg, ref, "Held", f"Partly scheduled: {d.get('Name')}",
+             f"Queued at {when:%a %b %d %I:%M %p}: {', '.join(n for n, s in r['nets'].items() if s == 'queued') or 'none'}. "
+             "Not verified: " + "; ".join(r["problems"]) + ". Production retries only the missing ones while the time "
+             "is ahead, and never duplicates an entry.", card=card, status="Open", for_="Dot")
+    else:
+        emit(cfg, ref, "Held", f"Not scheduled, release checks failed: {d.get('Name')}",
+             "Nothing was written to Metricool. What failed:\n- " + "\n- ".join(r["problems"]) + "\nProduction checks "
+             "again every sync and schedules once all of these pass.", card=card, status="Open", for_="Dot")
 
 
 def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> None:
@@ -203,57 +197,36 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
             emit(cfg, ref, "Question", f"Need a Publish time: {d.get('Name')}", "Publish decision is Schedule but "
                  "Publish time is empty. Set a date and time (ET).", card=card, status="Open", for_="Dot")
             meta["decision_applied"] = key
-        elif decision == "Schedule" and (row[0] or "") != "scheduled" \
-                and not creator_signed_off(cfg, con, ref, card, meta):
-            # Release needs the creator's sign-off on this exact finished render, recorded on the card (already
-            # scheduled posts keep their approval). Ask once per decision; check again every sync.
-            from logbook import render_of
-            r = meta.get("render") or render_of(con, ref)
-            print(f"{ref}: Schedule set, but no sign-off on render v{r.get('version')} recorded on the card; not scheduled")
-            if meta.get("signoff_asked") != key:
-                who = cfg.get("speaker") or "the creator"
-                emit(cfg, ref, "Question", f"Waiting for {who}'s sign-off: {d.get('Name')}",
-                     f"Publish decision is Schedule for {when_s}, but the card doesn't record {who}'s approval of the "
-                     f"finished render v{r.get('version')} ({r.get('file')}). Production schedules nothing until it does. "
-                     f"Record it on the card (for example \"{who} approved render v{r.get('version')}\") and production "
-                     "schedules on the next sync.", card=card, status="Open", for_="Dot")
-                meta["signoff_asked"] = key
+        elif decision == "Schedule" and (row[0] or "") != "scheduled":
+            schedule_post(cfg, con, ref, card, d, meta, key, snap)
         elif decision == "Schedule":
-            when = datetime.fromisoformat(when_s.replace("Z", "+00:00"))
-            if when.tzinfo:
-                when = when.astimezone().replace(tzinfo=None)
-            want = [n for n, e in ents.items() if e.get("uuid")]
-            done = [n for n in want if set_schedule(cfg, ents[n]["uuid"], when)["status"] == "ok"]
-            for n in done:
-                snap.get(ents[n]["uuid"], {}).update({"date": f"{when:%Y-%m-%dT%H:%M:%S}", "draft": False})
-            if want and len(done) == len(want):
-                con.execute("update publish set status = 'scheduled' where source_id = ?", (ref,))
-                emit(cfg, ref, "Scheduled", f"Scheduled {when:%a %b %d %I:%M %p}: {d.get('Name')}",
-                     f"Metricool entries scheduled: {', '.join(done)}.", card=card, prod_status="Scheduled")
-                meta["decision_applied"] = key
-            else:  # never report "scheduled" for what isn't: say so once, and retry on the next sync
-                missing = [n for n in want if n not in done]
-                print(f"{ref}: could not schedule {', '.join(missing) or 'any entry (none recorded)'}; will retry")
-                if meta.get("schedule_problem") != key:
-                    emit(cfg, ref, "Held", f"Not scheduled yet: {d.get('Name')}",
-                         f"Publish decision is Schedule for {when:%a %b %d %I:%M %p}, but production couldn't schedule "
-                         f"{', '.join(missing) or 'any Metricool entry (none recorded for this post)'}"
-                         + (f" (scheduled: {', '.join(done)})" if done else "") + ". It retries every sync; reply here "
-                         "if the drafts were changed or recreated.", card=card, status="Open", for_="Dot")
-                    meta["schedule_problem"] = key
+            meta["decision_applied"] = key  # already scheduled: nothing to do
         else:  # Hold / Bank
-            done = []
-            for n, e in ents.items():
-                if e.get("uuid") and not snap.get(e["uuid"], {}).get("draft", True):
-                    if set_schedule(cfg, e["uuid"], None)["status"] == "ok":
+            queued = [n for n, e in ents.items() if e.get("uuid") and not snap.get(str(e["uuid"]), {}).get("draft", True)]
+            if queued and meta.get("unschedule_ok") != key:
+                # Taking a scheduled post out of the queue needs a decision for that post, not just a changed field.
+                print(f"{ref}: {decision} set on a scheduled post; waiting for a confirmed reply before unscheduling")
+                if meta.get("unschedule_asked") != key:
+                    emit(cfg, ref, "Question", f"Confirm unscheduling: {d.get('Name')}",
+                         f"Publish decision is now {decision}, but this post is scheduled ({', '.join(queued)}). "
+                         "Production takes it out of the queue only after a reply on this row saying \"Unschedule\". "
+                         "Until then it stays scheduled.", card=card, status="Open", for_="Dot")
+                    meta["unschedule_asked"] = key
+            else:
+                done = []
+                for n in queued:
+                    if set_schedule(cfg, str(ents[n]["uuid"]), None)["status"] == "ok":
                         done.append(n)
-                        snap.get(e["uuid"], {}).update({"draft": True})
-            con.execute("update publish set status = 'draft' where source_id = ?", (ref,))
-            emit(cfg, ref, "Unscheduled" if done else ("Banked" if decision == "Bank" else "Held"),
-                 f"{decision}: {d.get('Name')}", (f"Back to unpublished drafts: {', '.join(done)}." if done
-                                                  else "Nothing was scheduled; drafts stay unpublished."),
-                 card=card, prod_status="Banked" if decision == "Bank" else "Held")
-            meta["decision_applied"] = key
+                        snap.get(str(ents[n]["uuid"]), {}).update({"draft": True})
+                if queued and len(done) != len(queued):
+                    print(f"{ref}: could not unschedule {', '.join(n for n in queued if n not in done)}; will retry")
+                else:
+                    con.execute("update publish set status = 'draft' where source_id = ?", (ref,))
+                    emit(cfg, ref, "Unscheduled" if done else ("Banked" if decision == "Bank" else "Held"),
+                         f"{decision}: {d.get('Name')}", (f"Back to unpublished drafts: {', '.join(done)}." if done
+                                                          else "Nothing was scheduled; drafts stay unpublished."),
+                         card=card, prod_status="Banked" if decision == "Bank" else "Held")
+                    meta["decision_applied"] = key
         con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
         con.commit()
 
@@ -293,6 +266,14 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 con.execute("update scripts set status = 'pending' where source_id = ?", (ref,))
                 con.commit()
                 note = "Picked up: the script is checked again with this answer."
+            elif ref and r["Entry"].startswith("Confirm unscheduling") and re.search(r"\bunschedule\b", r["Reply"], re.I) \
+                    and not re.search(r"\b(don'?t|do not|no|not)\b", r["Reply"], re.I):
+                prow = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
+                pm = json.loads((prow or ["{}"])[0] or "{}")
+                pm["unschedule_ok"] = pm.get("unschedule_asked")
+                con.execute("update publish set meta = ? where source_id = ?", (json.dumps(pm), ref))
+                con.commit()
+                note = "Confirmed: production takes it out of the queue on this sync."
             else:
                 note = "Noted."
             queue_update(cfg, r["url"], {"Status": "Done", "Reply": f"{r['Reply']}\n— production: {note}"})
@@ -313,41 +294,13 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
 
 
 # ---------- 3. metricool ----------
-LIST_PROMPT = """Read-only. Call the Metricool tool getScheduledPosts once for brand {brand} from {start} to {end},
-timezone {tz}. Reply with the tool's result copied exactly, character for character, and nothing else."""
-
-
-def condense(raw: list) -> list:
-    """Metricool posts → the fields sync compares (parsed here, never summarized by a model)."""
-    out = []
-    for p in raw:
-        st = {}
-        for pr in p.get("providers") or []:
-            s = str(pr.get("status") or "")
-            if s == "AWAITING_CONFIRMATION" and str(pr.get("detailedStatus") or "").startswith("Published"):
-                s = "PUBLISHED"
-            st[pr.get("network")] = {"status": s, "url": pr.get("publicUrl")}
-        out.append({"uuid": str(p.get("uuid")), "id": p.get("id"), "date": (p.get("publicationDate") or {}).get("dateTime"),
-                    "draft": bool(p.get("draft")), "autoPublish": p.get("autoPublish"), "networks": st,
-                    "media": (p.get("media") or [None])[0],
-                    "title": (p.get("tiktokData") or {}).get("title") or (p.get("youtubeData") or {}).get("title"),
-                    "text": (p.get("text") or "")[:80]})
-    return out
-
-
 def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     mc = cfg["metricool"]
     tz = mc.get("timezone", "America/New_York")
-    out = run_claude(LIST_PROMPT.format(brand=mc["brand_id"], tz=tz,
-                                        start=iso_day(-PLANNER_LOOKBACK_DAYS),
-                                        end=iso_day(60)),
-                     tools="mcp__metricool__getScheduledPosts", timeout=600)
-    try:
-        raw = json.loads(out[out.index("{"):out.rindex("}") + 1])["data"]
-    except (ValueError, KeyError):
+    posts = read_planner(cfg, 60)
+    if posts is None:
         print("metricool: could not read the planner; will retry")
         return snap
-    posts = {p["uuid"]: p for p in condense(raw) if p.get("uuid")}
     owner, media_ref = {}, {}  # uuid -> post ref, media -> post ref
     for ref, meta_s in con.execute("select source_id, meta from publish"):
         for n, e in entries(json.loads(meta_s or "{}")).items():
@@ -402,9 +355,23 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                 emit(cfg, ref or "unknown", "Changed outside pipeline", f"Metricool entry deleted: {old.get('title')}",
                      f"It was {'a draft' if old.get('draft') else 'scheduled'} for {old.get('date')}. uuid {u}.",
                      card=card_for(con, ref) if ref else None)
+    roll_placeholders(cfg, posts, owner)
     clear_posted(cfg, con, posts, snap)
     con.commit()
     return {u: {k: p.get(k) for k in ("date", "draft", "networks", "media", "title", "text")} for u, p in posts.items()}
+
+
+def roll_placeholders(cfg: dict, posts: dict, owner: dict, limit: int = 3) -> None:
+    """Unpublished drafts of production's posts carry a placeholder date (never a chosen time). Move it forward
+    before it comes close, so banked drafts stay inside every planner lookup window (back PLANNER_LOOKBACK_DAYS)."""
+    soon = datetime.now() + timedelta(days=2)
+    for u, p in posts.items():
+        if limit and u in owner and p.get("draft") and datetime.fromisoformat(p.get("date") or "2000-01-01T00:00:00") < soon:
+            r = set_schedule(cfg, u, None, only_if_draft=True)
+            print(f"{owner[u]}: draft {u} placeholder date moved forward ({r.get('status')})")
+            if r.get("status") == "ok":
+                p["date"] = r.get("date") or p.get("date")
+            limit -= 1
 
 
 def went_out(u: str, posts: dict, snap: dict) -> bool:

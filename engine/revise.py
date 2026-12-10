@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from autoedit import brief_sig  # noqa: E402
 from brief import page_key, post_brief  # noqa: E402
 from common import pipeline  # noqa: E402
-from publish import drive_link, share_anyone_with_link, swap_media  # noqa: E402
+from publish import build_info, drive_link, share_anyone_with_link, swap_media  # noqa: E402
 
 
 def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict, ready_dir: Path) -> None:
@@ -47,10 +47,17 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         if not link:
             raise RuntimeError("new version did not finish uploading to Drive")
         share_anyone_with_link(cfg, copy)
+        plan_row = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
+        approved = (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
         for net, m in entries.items():
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
+            copy = None
+            if net != "all" and approved.get(net):  # the new version's approved copy goes in with its video
+                info = build_info(cfg, {net: approved[net]}, link, datetime.now(), mc.get("timezone", "America/New_York"))
+                copy = {"text": info.get("text") or "", "tiktok_title": (info.get("tiktokData") or {}).get("title"),
+                        "youtube_title": (info.get("youtubeData") or {}).get("title")}
             sw = swap_media(str(mc["brand_id"]), mc.get("timezone", "America/New_York"), link,
-                            uuid=m.get("uuid"), old_media=old_media)
+                            uuid=m.get("uuid"), old_media=old_media, copy=copy)
             if sw["status"] != "not_found":
                 m.update({k: sw.get(k) for k in ("uuid", "id", "media") if sw.get(k)})
                 swapped.append(net)
@@ -79,8 +86,8 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
     label = lambda nets: ", ".join(nets)  # noqa: E731
     if swapped and not (gone or missed or problem):
         emit(cfg, sid, "Note", f"Metricool drafts updated: {title}",
-             f"The new render replaced the video in the existing drafts ({label(swapped)}). Captions, networks and "
-             "date are as they were. It's a changed render, so it needs the creator's sign-off before any schedule.", card=card_for(con, sid), prod_status="In Metricool")
+             f"The new render replaced the video in the existing drafts ({label(swapped)}), with this version's "
+             "approved copy. Platforms and the placeholder date are as they were. It's a changed render, so it needs the creator's sign-off before any schedule.", card=card_for(con, sid), prod_status="In Metricool")
         return
     lines = []
     if swapped:

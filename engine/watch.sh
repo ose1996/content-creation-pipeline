@@ -53,6 +53,9 @@ publish_pending=0
 if [ -n "$DRIVE_OUT" ] && [ -f "$P_DATA/studio.db" ] && python3 -c "import json,sys; sys.exit(0 if (json.load(open('$ROOT/pipelines/$NAME/pipeline.json')).get('metricool') or {}).get('brand_id') else 1)" 2>/dev/null; then
   publish_pending=$(sqlite3 "$P_DATA/studio.db" "select count(*) from drafts where status='ready' and source_id not in (select source_id from publish)" 2>/dev/null || sqlite3 "$P_DATA/studio.db" "select count(*) from drafts where status='ready'")
 fi
+# Videos copied to the Mac but not transcribed yet (a failed try is retried with backoff; engine/intake.py).
+transcribe_due=$(python3 "$ROOT/engine/intake.py" "$NAME" pending 2>/dev/null | tail -1)
+[[ "$transcribe_due" =~ ^[0-9]+$ ]] || transcribe_due=0
 publish() {
   [ "${publish_pending:-0}" -gt 0 ] || [ "${1:-}" = force ] || return 0
   pub_out=$(python3 "$ROOT/engine/publish.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$pub_out" >> "$LOG"
@@ -66,7 +69,7 @@ publish() {
 SCRIPT_CHECK_MIN=${SCRIPT_CHECK_MIN:-10}
 check_due=0
 if [ -f "$P_DATA/studio.db" ] && [ -z "$(find "$P_DATA/.scripts-checked" -mmin -"$SCRIPT_CHECK_MIN" 2>/dev/null)" ] \
-   && [ "$(sqlite3 "$P_DATA/studio.db" "select count(*) from scripts s where s.status='pending' or ($(python3 -c 'import sys; sys.path.insert(0, "'"$ROOT"'/engine"); from script import RENDERED_OPEN_SQL; print(RENDERED_OPEN_SQL)'))" 2>/dev/null || echo 0)" -gt 0 ]; then
+   && [ "$(sqlite3 "$P_DATA/studio.db" "select count(*) from scripts s where s.status='pending' or ($(python3 -c 'import sys; sys.path.insert(0, "'"$ROOT"'/engine"); from script import RENDERED_ANY_SQL; print(RENDERED_ANY_SQL)'))" 2>/dev/null || echo 0)" -gt 0 ]; then
   check_due=1
 fi
 check_scripts() {
@@ -119,10 +122,32 @@ sync_log() {
   return 0
 }
 
+# Transcribe what is due (new or retried), then write the pre-edit script for each newly transcribed video.
+transcribe_and_script() {
+  tr_out=$(python3 "$ROOT/engine/intake.py" "$NAME" transcribe 2>&1); echo "$tr_out" >> "$LOG"
+  t=$(echo "$tr_out" | sed -nE 's/^TRANSCRIBED=([0-9]+).*/\1/p'); f=$(echo "$tr_out" | sed -nE 's/^FAILED=([0-9]+).*/\1/p')
+  g=$(echo "$tr_out" | sed -nE 's/^GAVE_UP=([0-9]+).*/\1/p')
+  [ "${f:-0}" -gt 0 ] && notify "Transcribing $f video(s) failed; production retries automatically. See workspace/$NAME/data/watch.log" Basso
+  [ "${g:-0}" -gt 0 ] && notify "Transcription failed 3 times for $g video(s); production stopped retrying and asked you in the Production log." Basso
+  [ "${t:-0}" -gt 0 ] || return 0
+  edit_out=$(python3 "$ROOT/engine/script.py" "$NAME" new 2>&1); echo "$edit_out" >> "$LOG"
+  d=$(echo "$edit_out" | sed -nE 's/^SCRIPTS_POSTED=([0-9]+)/\1/p')
+  failed=$(echo "$edit_out" | grep -c "FAILED")
+  [ "${d:-0}" -gt 0 ] && notify "$d edit script(s) posted on the Notion content calendar. Waiting for Dot's approval before rendering." Glass
+  [ "$failed" -gt 0 ] && notify "$failed video(s) failed at the script step. See workspace/$NAME/data/watch.log" Basso
+  hd=$(echo "$edit_out" | grep -c "HELD post")
+  [ "$hd" -gt 0 ] && notify "$hd post idea(s) held for a missing payoff; what to film next is in workspace/$NAME/data/watch.log"
+  [ "${d:-0}" -eq 0 ] && [ "$failed" -eq 0 ] && notify "Video transcribed but nothing to edit (no speech?)"
+  sync_due=1
+  return 0
+}
+
 if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
-  [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || [ "$sync_due" -eq 1 ] || exit 0
+  [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || [ "$sync_due" -eq 1 ] \
+    || [ "$transcribe_due" -gt 0 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
+  transcribe_and_script
   publish
   check_scripts
   revise
@@ -136,16 +161,11 @@ fi
 trap 'rm -rf "$LOCK"' EXIT
 
 n=0
-# ---- Google Drive ----
-for f in ${drive_files[@]+"${drive_files[@]}"}; do
-  name=$(basename "$f")
-  dest="$P_INBOX/drive_$(date +%F_%H%M%S)_$name"
-  if python3 "$ROOT/engine/fetch.py" "$f" "$dest" 2>>"$LOG"; then   # downloads online-only Drive files too
-    mv "$f" "$DRIVE_IN/Processed/$name"; n=$((n+1)); log "received $name (Drive)"
-  else
-    rm -f "$dest"; log "could not read $name yet; will retry"
-  fi
-done
+# ---- Google Drive ---- (copied and checked before the original moves to Processed; engine/intake.py)
+if [ ${#drive_files[@]} -gt 0 ]; then
+  rc_out=$(python3 "$ROOT/engine/intake.py" "$NAME" receive --drive-in "$DRIVE_IN" 2>&1); echo "$rc_out" >> "$LOG"
+  n=$(echo "$rc_out" | sed -nE 's/^RECEIVED=([0-9]+).*/\1/p'); n=${n:-0}
+fi
 
 # ---- iCloud Photos (slow backup route) ----
 photos_new=0
@@ -165,20 +185,7 @@ if [ "$photos_due" -eq 1 ]; then
   photos_new=$(echo "$summary" | sed -nE 's/.*exported: ([0-9]+).*/\1/p'); photos_new=${photos_new:-0}
   n=$((n + photos_new))
 fi
-[ "$n" -eq 0 ] && exit 0
-
-notify "Got $n new video(s). Writing the edit script for Dot (~3 min each)."
-if ! python3 "$ROOT/engine/ingest.py" "$NAME" >> "$LOG" 2>&1; then
-  notify "Transcribing the new video(s) failed; they stay in the inbox. See workspace/$NAME/data/watch.log" Basso
-  exit 0
-fi
-edit_out=$(python3 "$ROOT/engine/script.py" "$NAME" new 2>&1); echo "$edit_out" >> "$LOG"
-d=$(echo "$edit_out" | sed -nE 's/^SCRIPTS_POSTED=([0-9]+)/\1/p')
-failed=$(echo "$edit_out" | grep -c "FAILED")
-[ "${d:-0}" -gt 0 ] && notify "$d edit script(s) posted on the Notion content calendar. Waiting for Dot's approval before rendering." Glass
-[ "$failed" -gt 0 ] && notify "$failed video(s) failed at the script step. See workspace/$NAME/data/watch.log" Basso
-hd=$(echo "$edit_out" | grep -c "HELD post")
-[ "$hd" -gt 0 ] && notify "$hd post idea(s) held for a missing payoff; what to film next is in workspace/$NAME/data/watch.log"
-[ "${d:-0}" -eq 0 ] && [ "$failed" -eq 0 ] && notify "Video received but nothing to edit (no speech?)"
-sync_due=1; sync_log
+[ "$n" -gt 0 ] && notify "Got $n new video(s). Writing the edit script for Dot (~3 min each)."
+transcribe_and_script
+sync_log
 exit 0
