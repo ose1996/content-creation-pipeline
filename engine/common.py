@@ -62,6 +62,13 @@ def pipeline(name: str) -> dict:
     return cfg
 
 
+def ready_dir(cfg: dict) -> Path | None:
+    """The pipeline's Drive ready folder on this Mac (DRIVE_ROOT/<drive.ready>), if it is there."""
+    root, ready = cfg["env"].get("DRIVE_ROOT", ""), (cfg.get("drive") or {}).get("ready")
+    d = Path(root) / ready if root and ready else None
+    return d if d and d.is_dir() else None
+
+
 def shell(name: str) -> str:
     c = pipeline(name)
     e = c["env"]

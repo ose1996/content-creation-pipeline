@@ -1,0 +1,364 @@
+"""Release: carry out a card's Schedule decision only when every check passes, one platform entry at a time.
+
+Production schedules a post's Metricool entries only if, read by fixed code at that moment:
+  - the card (Notion API, not a language model) says Publish decision = Schedule with the same Publish time production
+    was given, its Script version is the rendered version and its Pre-edit review is Approved (a change request or a
+    newer version blocks release)
+  - the card's "Founder sign-off" section has the creator's line for THIS render, in the reviewer's fixed format
+    `<creator> approved render v<N> · <file name> · Drive file ID <id>`, and no line contradicting it
+  - the Drive file with that ID is the file in the ready folder, and its bytes (MD5 from Drive) are the render's
+  - every selected platform entry in Metricool is there, for that one platform, still an unpublished draft (or, on a
+    retry, already queued at exactly the approved time), with media byte-identical to the render (SHA-256) and the
+    approved copy and title
+  - the approved time is still ahead
+All entries are checked before the first write. Each entry is then scheduled on its own and read back; the post counts
+as scheduled only when every entry is verified queued at the approved time. Nothing here ever publishes immediately,
+unschedules, moves a slot or touches a published post.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import sqlite3
+import subprocess
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import notion_api
+from publish import (DRIVE_ID_ATTR, LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, build_info, json_in, planner_day,
+                     run_claude)
+
+PLACEHOLDER_DAYS = 30           # unpublished drafts get a placeholder date this far ahead, at noon
+MIN_LEAD = timedelta(minutes=10)  # never schedule closer to now than this
+MC_READ = "mcp__metricool__getScheduledPosts"
+MC_WRITE = "mcp__metricool__getScheduledPosts,mcp__metricool__updateScheduledPost"
+
+
+# ---------- Metricool ----------
+LIST_PROMPT = """Read-only. Call the Metricool tool getScheduledPosts once for brand {brand} from {start} to {end},
+timezone {tz}. Reply with the tool's result copied exactly, character for character, and nothing else."""
+
+
+def condense(raw: list) -> list:
+    """Metricool posts → the fields production compares (parsed here, never summarized by a model)."""
+    out = []
+    for p in raw:
+        st = {}
+        for pr in p.get("providers") or []:
+            s = str(pr.get("status") or "")
+            if s == "AWAITING_CONFIRMATION" and str(pr.get("detailedStatus") or "").startswith("Published"):
+                s = "PUBLISHED"
+            st[pr.get("network")] = {"status": s, "url": pr.get("publicUrl")}
+        tt, yt = p.get("tiktokData") or {}, p.get("youtubeData") or {}
+        out.append({"uuid": str(p.get("uuid")), "id": p.get("id"), "date": (p.get("publicationDate") or {}).get("dateTime"),
+                    "draft": bool(p.get("draft")), "autoPublish": p.get("autoPublish"), "networks": st,
+                    "media": (p.get("media") or [None])[0], "media_all": p.get("media") or [],
+                    "title": tt.get("title") or yt.get("title"),
+                    "text": (p.get("text") or "")[:80], "full_text": p.get("text") or "",
+                    "titles": {"tiktok": tt.get("title"), "youtube": yt.get("title")}})
+    return out
+
+
+def read_planner(cfg: dict, days_ahead: int = 91) -> dict | None:
+    """Every Metricool entry from PLANNER_LOOKBACK_DAYS back to days_ahead ahead, by uuid; None if unreadable."""
+    mc = cfg["metricool"]
+    out = run_claude(LIST_PROMPT.format(brand=mc["brand_id"], tz=mc.get("timezone", "America/New_York"),
+                                        start=planner_day(-PLANNER_LOOKBACK_DAYS), end=planner_day(days_ahead)),
+                     tools=MC_READ, timeout=600)
+    try:
+        raw = json.loads(out[out.index("{"):out.rindex("}") + 1])["data"]
+    except (ValueError, KeyError):
+        return None
+    return {p["uuid"]: p for p in condense(raw) if p.get("uuid")}
+
+
+SCHEDULE_PROMPT = """In Metricool brand {brand} (timezone {tz}) call getScheduledPosts from {start} to {end} and find the
+post whose uuid is "{uuid}". If getScheduledPosts is not available or returns an error, call no other tool and reply
+LOOKUP_FAILED. If there is none, or it is already published, call no other tool and reply NOT_FOUND.
+Otherwise call updateScheduledPost exactly once for it with its full original info unchanged (text, providers, media,
+and the network data object of each network in providers, exactly as returned; leave out data objects of networks not
+in providers, e.g. empty twitterData/instagramData), except: {change}. This change is pre-approved; don't ask.
+Reply with only JSON: {{"uuid": "...", "id": "<new id>", "date": "<publicationDate.dateTime>", "draft": true|false}}"""
+
+
+def placeholder(cfg: dict) -> datetime:
+    """The date an unpublished draft carries until a real time is approved: never a chosen time."""
+    return (datetime.now(ZoneInfo(tz_of(cfg))) + timedelta(days=PLACEHOLDER_DAYS)).replace(
+        hour=12, minute=0, second=0, microsecond=0, tzinfo=None)
+
+
+def tz_of(cfg: dict) -> str:
+    return (cfg.get("metricool") or {}).get("timezone", "America/New_York")
+
+
+def set_schedule(cfg: dict, uuid: str, when: datetime | None, only_if_draft: bool = False,
+                 autopublish_off: bool = False) -> dict:
+    """when (brand-local): schedule to publish then. None: an unpublished draft at the placeholder date (with
+    autopublish_off, auto-publish is switched off too, e.g. when a scheduled post goes back to a draft)."""
+    mc, tz = cfg["metricool"], tz_of(cfg)
+    if when:
+        change = (f'"draft": false, "autoPublish": true, publicationDate {{"dateTime": "{when:%Y-%m-%dT%H:%M:%S}", '
+                  f'"timezone": "{tz}"}}')
+    else:
+        change = ('"draft": true, ' + ('"autoPublish": false, ' if autopublish_off else "")
+                  + f'publicationDate {{"dateTime": "{placeholder(cfg):%Y-%m-%dT%H:%M:%S}", "timezone": "{tz}"}}')
+    if only_if_draft:
+        change += ". But if the post is not a draft (draft is not true), call no other tool and reply NOT_FOUND"
+    out = run_claude(SCHEDULE_PROMPT.format(brand=mc["brand_id"], tz=tz, uuid=uuid, change=change,
+                                            start=planner_day(-PLANNER_LOOKBACK_DAYS), end=planner_day(91)),
+                     tools=MC_WRITE, timeout=600)
+    if LOOKUP_FAILED in out:
+        print(f"metricool: could not read the planner for {uuid}; will retry")
+        return {"status": "failed"}
+    return {"status": "not_found"} if "NOT_FOUND" in out else dict(json_in(out), status="ok")
+
+
+def media_sha256(url: str, cache: dict) -> str | None:
+    if url not in cache:
+        try:
+            h = hashlib.sha256()
+            with urllib.request.urlopen(url, timeout=300) as r:
+                for chunk in iter(lambda: r.read(1 << 20), b""):
+                    h.update(chunk)
+            cache[url] = h.hexdigest()
+        except Exception:  # noqa: BLE001
+            cache[url] = None
+    return cache[url]
+
+
+# ---------- Drive ----------
+def drive_check(cfg: dict, render: dict) -> str | None:
+    """None if the Drive file with the render's ID is the ready-folder file and Drive reports the render's bytes."""
+    from common import ready_dir
+    rdir = ready_dir(cfg)
+    f = rdir / render["file"] if rdir and render.get("file") else None
+    if not f or not f.exists():
+        return f"the render {render.get('file')} is not in the Drive ready folder"
+    r = subprocess.run(["xattr", "-p", DRIVE_ID_ATTR, str(f)], capture_output=True, text=True)
+    if r.stdout.strip() != render.get("drive_id"):
+        return f"the ready-folder file's Drive ID is {r.stdout.strip() or 'unknown'}, not {render.get('drive_id')}"
+    remote, root = cfg["env"].get("RCLONE_REMOTE"), cfg["env"].get("DRIVE_ROOT")
+    if not remote or not root:
+        return "RCLONE_REMOTE / DRIVE_ROOT not set: can't ask Drive for the file's checksum"
+    r = subprocess.run([shutil.which("rclone") or "/usr/local/bin/rclone", "md5sum", f"{remote}:{f.relative_to(root)}"],
+                       capture_output=True, text=True, timeout=120)
+    md5 = (r.stdout.split() or [""])[0]
+    if r.returncode or not md5:
+        return "couldn't read the file's checksum from Drive: " + (r.stderr or r.stdout)[-200:]
+    if md5 != render.get("md5"):
+        return f"Drive's copy has different bytes from the approved render (MD5 {md5[:12]}…, expected {render.get('md5', '')[:12]}…)"
+    return None
+
+
+# ---------- sign-off ----------
+LINE = re.compile(r"^\s*(?P<who>.+?)\s+approved render v(?P<v>\d+)\s*·\s*(?P<file>[^·]+?)\s*·\s*Drive file ID\s+"
+                  r"(?P<id>[A-Za-z0-9_-]{20,})\s*(?:·.*)?$")
+
+
+def signoff_problem(cfg: dict, card_url: str, render: dict) -> str | None:
+    """None if the card's Founder sign-off section holds the creator's exact line for this render and nothing that
+    contradicts it. Older renders' lines are history and ignored; anything else about this render fails closed."""
+    who = cfg.get("speaker") or "the creator"
+    lines = notion_api.section_lines(cfg, card_url, "Founder sign-off")
+    if lines is None:
+        return "the card has no \"Founder sign-off\" section"
+    v, f, i = str(render.get("version")), render.get("file"), render.get("drive_id")
+    exact, other = [], []
+    for ln in (x.strip() for x in lines if x.strip()):
+        m = LINE.match(ln)
+        about = (m and (m["v"] == v or m["file"] == f or m["id"] == i)) or (f and f in ln) or (i and i in ln)
+        if not about:
+            continue  # an earlier render, or not a sign-off line
+        if m and m["who"].strip() == who and m["v"] == v and m["file"] == f and m["id"] == i:
+            exact.append(ln)
+        else:
+            other.append(ln)
+    if other:
+        return "the Founder sign-off section has a line about this render that doesn't match it exactly: " + other[0][:200]
+    if not exact:
+        return (f"no line \"{who} approved render v{v} · {f} · Drive file ID {i}\" in the Founder sign-off section")
+    return None
+
+
+# ---------- size label ----------
+WEIGHT = re.compile(r"^\s*(\d{2,3}(?:\.\d)?)\s*(lbs?|kg)\s*·\s*([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})\b", re.I)
+SIZE_CONFLICT = "SIZE CONFLICT"
+
+
+def size_problem(plan: dict, card: dict) -> str | None:
+    """A public post with a physique beat needs a size label with Ose's confirmed height and a shoot-day weight
+    verified for the footage's capture date: from the card ("Shoot-day weight (confirmed)", e.g. "185 lb · Dec 9")
+    or from a weight with its unit typed into the original clip's file name. The label in the render must show it."""
+    op = plan.get("opener") or {}
+    physique = bool(op.get("clips")) or any(b.get("shirtless") for b in plan.get("broll") or [])
+    if not physique:
+        return None
+    if "weight_source" not in op:
+        return "the physique beat was planned before size verification existed: re-render it to release"
+    cap = op.get("captured")
+    try:
+        cap_d = datetime.fromisoformat(cap).date() if cap else None
+    except ValueError:
+        cap_d = None
+    card_w = None
+    if card.get("weight"):
+        m = WEIGHT.match(card["weight"])
+        if not m:
+            return f"the card's Shoot-day weight \"{card['weight']}\" isn't in the form \"185 lb · Dec 9\""
+        if not cap_d or (m.group(3).title(), int(m.group(4))) != (f"{cap_d:%b}", cap_d.day):
+            return (f"the card's Shoot-day weight is for {m.group(3)} {m.group(4)}, but the physique footage was captured "
+                    f"{cap_d:%b} {cap_d.day}" if cap_d else "the physique footage has no capture date")
+        card_w = m.group(1)
+    src = op.get("weight_source") or ""
+    file_w = op.get("weight_lb") if src.startswith("file name") and "(no unit)" not in src and cap_d else None
+    if card_w and file_w and float(card_w) != float(file_w):
+        return (f"{SIZE_CONFLICT}: the card says {card_w} lb but the clip's {src} says {file_w} lb. Ose needs to say "
+                "which is right; the physique beat can't be released until then")
+    verified = card_w or file_w
+    if not verified:
+        return ("no verified shoot-day weight for the physique beat: put Ose's confirmed weight on the card "
+                f"(\"Shoot-day weight (confirmed)\", e.g. \"185 lb · {cap_d:%b} {cap_d.day}\")" if cap_d else
+                "no verified shoot-day weight and no capture date for the physique footage")
+    if not op.get("weight_lb") or float(op["weight_lb"]) != float(verified):
+        return (f"the render's size label shows {op.get('weight_lb') or 'no weight'}, but the verified shoot-day weight is "
+                f"{verified} lb: it needs a re-render with the verified weight")
+    if card.get("height") and norm(card["height"]) != norm(op.get("height")):
+        return (f"the render's size label shows height {op.get('height') or 'none'}, but the card's confirmed height is "
+                f"{card['height']}: it needs a re-render")
+    if not card.get("height") and not op.get("height"):
+        return "no confirmed height for the size label"
+    return None
+
+
+# ---------- the release ----------
+def local_time(cfg: dict, s: str | None) -> datetime | None:
+    """A Notion or Metricool time as naive brand-local time."""
+    if not s:
+        return None
+    t = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return t.astimezone(ZoneInfo(tz_of(cfg))).replace(tzinfo=None) if t.tzinfo else t
+
+
+def expected(cfg: dict, net: str, copy: dict) -> dict:
+    """What the entry for one network must say: its approved text and title."""
+    info = build_info(cfg, {net: copy}, "", datetime.now(), tz_of(cfg))
+    return {"text": info.get("text") or "", "title": ((info.get("tiktokData") or info.get("youtubeData") or {}).get("title"))}
+
+
+def norm(s: str | None) -> str:
+    return re.sub(r"\s+", " ", (s or "")).strip()
+
+
+def entry_problem(cfg: dict, net: str, e: dict, p: dict | None, render: dict, copy: dict, when: datetime,
+                  cache: dict) -> tuple[str, str | None]:
+    """('todo'|'done'|'bad', problem) for one platform entry as Metricool has it now."""
+    if not p:
+        return "bad", "not in the Metricool planner"
+    nets = set(p.get("networks") or {})
+    if net != "all" and nets != {net}:
+        return "bad", f"the entry is for {', '.join(sorted(nets)) or 'no platform'}, expected only {net}"
+    if any(str(s.get("status")).upper() == "PUBLISHED" for s in (p.get("networks") or {}).values()):
+        return "bad", "already published"
+    if len(p.get("media_all") or []) != 1 or media_sha256(p["media"], cache) != render.get("sha256"):
+        return "bad", "its video is not byte-identical to the approved render"
+    if net != "all":
+        want = expected(cfg, net, copy.get(net) or {})
+        if norm(p.get("full_text")) != norm(want["text"]):
+            return "bad", "its text differs from the approved copy"
+        if want["title"] is not None and norm((p.get("titles") or {}).get(net)) != norm(want["title"]):
+            return "bad", "its title differs from the approved copy"
+    if p.get("draft"):
+        return "todo", None
+    if local_time(cfg, p.get("date")) == when and p.get("autoPublish"):
+        return "done", None  # queued at exactly the approved time already (a retry)
+    return "bad", f"it is already scheduled for {p.get('date')}, not the approved time"
+
+
+def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict, meta: dict,
+            planner=read_planner, schedule=set_schedule) -> dict:
+    """Check everything, then schedule each entry and read it back. Returns
+    {"state": "scheduled" | "blocked" | "partial" | "expired", "problems": [...], "nets": {net: status}, "when": dt}."""
+    from logbook import render_record
+    problems: list[str] = []
+    render = dict(meta.get("render") or {})
+    if not render.get("sha256") or not render.get("drive_id"):  # recorded before Dec 10: fill in from the files
+        render = {**render_record(cfg, con, ref, meta.get("video")), **{k: v for k, v in render.items() if v}}
+        meta["render"] = render
+    when = local_time(cfg, d.get("date:Publish time:start"))
+    res = {"state": "blocked", "problems": problems, "nets": {}, "when": when}
+    try:  # the card, read by code
+        c = notion_api.card(cfg, card_url)
+        if c["archived"]:
+            problems.append("the card is archived")
+        if c["decision"] != "Schedule":
+            problems.append(f"the card's Publish decision is {c['decision'] or 'empty'}, not Schedule")
+        if local_time(cfg, c["publish_time"]) != when or not when:
+            problems.append(f"the card's Publish time ({c['publish_time'] or 'empty'}) doesn't match the one production read")
+        if c["script_version"] != render.get("version"):
+            problems.append(f"the card is on script {c['script_version_text'] or 'no version'}, but the render is "
+                            f"v{render.get('version')}")
+        elif c["review"] != "Approved":
+            problems.append(f"Pre-edit review of v{render.get('version')} is {c['review'] or 'empty'}, not Approved")
+        if not problems:
+            sp = signoff_problem(cfg, card_url, render)
+            if sp:
+                problems.append(sp)
+        row0 = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
+        zp = size_problem(json.loads((row0 or ["{}"])[0] or "{}"), c)
+        if zp:
+            problems.append(zp)
+    except notion_api.NotionError as e:
+        problems.append(f"couldn't read the card directly from Notion ({str(e)[:200]})")
+    row = con.execute("select version, status, plan from scripts where source_id = ?", (ref,)).fetchone()
+    if not row or row[0] != render.get("version") or row[1] != "rendered":
+        problems.append(f"production's script record is {('v' + str(row[0]) + ' ' + row[1]) if row else 'missing'}, "
+                        f"not the rendered v{render.get('version')}")
+    if render.get("superseded"):
+        problems.append(f"render v{render.get('version')} was superseded by a change request")
+    copy = (json.loads(row[2] or "{}").get("copy") if row else None) or {}
+    if not render.get("sha256"):
+        problems.append("the render file isn't on this Mac, so its fingerprint can't be checked")
+    if not problems:
+        dp = drive_check(cfg, render)
+        if dp:
+            problems.append(dp)
+    if when and when <= datetime.now(ZoneInfo(tz_of(cfg))).replace(tzinfo=None) + MIN_LEAD:
+        res["state"] = "expired"
+        problems.append(f"the approved time {when:%a %b %d %I:%M %p} has passed or is under {MIN_LEAD.seconds // 60} "
+                        "minutes away")
+    if problems:
+        return res
+    ents = {n: e for n, e in ((meta.get("metricool") or {}).items() if meta.get("per_network")
+                              else [("all", meta.get("metricool") or {})]) if e.get("uuid")}
+    if not ents:
+        problems.append("production has no Metricool entries recorded for this post")
+        return res
+    posts = planner(cfg)
+    if posts is None:
+        problems.append("couldn't read the Metricool planner")
+        return res
+    cache: dict = {}
+    plan = {n: entry_problem(cfg, n, e, posts.get(str(e["uuid"])), render, copy, when, cache) for n, e in ents.items()}
+    bad = {n: why for n, (state, why) in plan.items() if state == "bad"}
+    if bad:  # preflight: nothing is written unless every entry passes
+        problems += [f"{n}: {why}" for n, why in bad.items()]
+        return res
+    media = {n: posts[str(e["uuid"])]["media"] for n, e in ents.items()}
+    for n, (state, _) in plan.items():
+        if state == "todo":
+            schedule(cfg, str(ents[n]["uuid"]), when, only_if_draft=True)
+    after = planner(cfg) or {}
+    for n, e in ents.items():  # read back: queued at the approved time, same video, same copy
+        p = after.get(str(e["uuid"]))
+        ok = (p and not p.get("draft") and p.get("autoPublish") and local_time(cfg, p.get("date")) == when
+              and p.get("media") == media[n]
+              and (n == "all" or norm(p.get("full_text")) == norm(expected(cfg, n, copy.get(n) or {})["text"])))
+        res["nets"][n] = "queued" if ok else ("draft" if p and p.get("draft") else "not verified")
+    res["state"] = "scheduled" if all(s == "queued" for s in res["nets"].values()) else "partial"
+    if res["state"] == "partial":
+        problems += [f"{n}: {s}" for n, s in res["nets"].items() if s != "queued"]
+    return res

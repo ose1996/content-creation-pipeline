@@ -22,9 +22,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from autoedit import brief_sig  # noqa: E402
-from brief import get_brief  # noqa: E402
+from brief import page_key, post_brief  # noqa: E402
 from common import pipeline  # noqa: E402
-from publish import drive_link, share_anyone_with_link, swap_media  # noqa: E402
+from publish import build_info, drive_link, share_anyone_with_link, swap_media  # noqa: E402
 
 
 def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict, ready_dir: Path) -> None:
@@ -47,10 +47,17 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         if not link:
             raise RuntimeError("new version did not finish uploading to Drive")
         share_anyone_with_link(cfg, copy)
+        plan_row = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
+        approved = (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
         for net, m in entries.items():
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
+            net_copy = None
+            if net != "all" and approved.get(net):  # the new version's approved copy goes in with its video
+                info = build_info(cfg, {net: approved[net]}, link, datetime.now(), mc.get("timezone", "America/New_York"))
+                net_copy = {"text": info.get("text") or "", "tiktok_title": (info.get("tiktokData") or {}).get("title"),
+                            "youtube_title": (info.get("youtubeData") or {}).get("title")}
             sw = swap_media(str(mc["brand_id"]), mc.get("timezone", "America/New_York"), link,
-                            uuid=m.get("uuid"), old_media=old_media)
+                            uuid=m.get("uuid"), old_media=old_media, copy=net_copy)
             if sw["status"] != "not_found":
                 m.update({k: sw.get(k) for k in ("uuid", "id", "media") if sw.get(k)})
                 swapped.append(net)
@@ -65,7 +72,9 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         if gone and not swapped and not missed:
             con.execute("update publish set status = 'gone' where source_id = ?", (sid,))
         if swapped:
+            from logbook import link_preview  # noqa: E402
             p.update({"metricool": allm if p.get("per_network") else entries["all"], "video": link,
+                      "render": link_preview(cfg, con, sid, link),  # a changed render needs the creator's sign-off again
                       "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
     except Exception as e:  # noqa: BLE001
@@ -77,8 +86,8 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
     label = lambda nets: ", ".join(nets)  # noqa: E731
     if swapped and not (gone or missed or problem):
         emit(cfg, sid, "Note", f"Metricool drafts updated: {title}",
-             f"The new render replaced the video in the existing drafts ({label(swapped)}). Captions, networks and "
-             "date are as they were; check the date before approving.", card=card_for(con, sid), prod_status="In Metricool")
+             f"The new render replaced the video in the existing drafts ({label(swapped)}), with this version's "
+             "approved copy. Platforms and the placeholder date are as they were. It's a changed render, so it needs the creator's sign-off before any schedule.", card=card_for(con, sid), prod_status="In Metricool")
         return
     lines = []
     if swapped:
@@ -93,6 +102,19 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
     emit(cfg, sid, "Held", f"New render not in Metricool yet: {title}",
          " ".join(lines) + f" The new video is {copy.name} in the Drive ready folder. Reply here if the drafts should "
          "be recreated or updated by hand.", card=card_for(con, sid), status="Open", for_="Dot")
+
+
+def record_brief(con: sqlite3.Connection, sid: str, rec: dict) -> None:
+    """Store the brief signature on the post's render record and its current script."""
+    dm = json.loads((con.execute("select meta from drafts where source_id = ?", (sid,)).fetchone() or ["{}"])[0] or "{}")
+    dm.setdefault("meta", {})["brief"] = {**(dm["meta"].get("brief") or {}), **rec}
+    con.execute("update drafts set meta = ? where source_id = ?", (json.dumps(dm), sid))
+    row = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
+    if row:
+        plan = json.loads(row[0] or "{}")
+        plan["brief"] = {**(plan.get("brief") or {}), **rec}
+        con.execute("update scripts set plan = ? where source_id = ?", (json.dumps(plan), sid))
+    con.commit()
 
 
 def main() -> None:
@@ -118,11 +140,29 @@ def main() -> None:
     revised = 0
     for sid, dmeta, mpath in rows:
         man = json.loads(Path(mpath).read_text())
-        old_sig = ((json.loads(dmeta or "{}").get("meta") or {}).get("brief") or {}).get("sig") or brief_sig({})
+        rec = (json.loads(dmeta or "{}").get("meta") or {}).get("brief") or {}
         cached = cfg["data"] / "drafts" / sid.split("#")[0] / "brief.json"
-        if cached.exists() and not json.loads(cached.read_text()).get("matched"):
+        take = json.loads(cached.read_text()) if cached.exists() else {}
+        if cached.exists() and not take.get("matched"):
             continue  # no card matched at recording time: re-matching every 30 min only burns Notion's query quota
-        b = get_brief(cfg, sid.split("#")[0], (man.get("transcript") or {}).get("text", ""), refresh=True)
+        try:  # a review in progress on the card (changes requested, a version pending) is the script check's job
+            import notion_api
+            pg = (con.execute("select page_url from scripts where source_id = ?", (sid,)).fetchone() or [None])[0]
+            st = notion_api.card(cfg, pg) if pg else {}
+            if st and st.get("review") != "Approved":
+                continue
+        except Exception:  # noqa: BLE001
+            pass
+        # each post follows its OWN card: an edit on the card of one post cut from a take never re-versions another
+        b = post_brief(cfg, con, sid, (man.get("transcript") or {}).get("text", ""), refresh=True)
+        own = page_key(b.get("page_url"))
+        # which card the recorded signature came from (records before Dec 10 were taken from the take's card)
+        recorded_for = page_key(rec.get("sig_page") or (take.get("page_url") if rec.get("sig") else ""))
+        if own and recorded_for != own:  # nothing recorded for this card yet: record it now, not a change
+            record_brief(con, sid, {"sig": brief_sig(b), "sig_page": own})
+            print(f"{sid}: recorded the brief on its own card ({b.get('name') or own}); no new version")
+            continue
+        old_sig = rec.get("sig") or brief_sig({})
         if b.get("status") == "Published":  # already out: never re-script a published video
             con.execute("update publish set status = 'published' where source_id = ?", (sid,))
             con.commit()

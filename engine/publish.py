@@ -36,7 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import pipeline  # noqa: E402
 from brief import as_prompt  # noqa: E402
-from logbook import emit  # noqa: E402
+from logbook import card_for, emit, link_preview  # noqa: E402
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
 DRIVE_ID_ATTR = "com.google.drivefs.item-id#S"
@@ -133,12 +133,36 @@ def share_anyone_with_link(cfg: dict, copy: Path) -> None:
         raise RuntimeError("rclone link failed: " + (r.stderr or r.stdout)[-300:])
 
 
+def copy_problems(cfg: dict, caps: dict) -> list[str]:
+    """Each platform's own copy, checked: TikTok 1-3 hashtags and Instagram 1-4, all from the controlled set
+    (core tags or an audience pair, plus at most one topic tag); YouTube Shorts no hashtags at all."""
+    out = []
+    ht = cfg.get("hashtags") or {}
+    pairs = {frozenset(v) for v in (ht.get("core") or {}).values()}
+    core_tags = set().union(*pairs) if pairs else set()
+    topic = set(ht.get("topic") or [])
+    for net, most in (("tiktok", 3), ("instagram", 4)):
+        if net not in caps or not ht:
+            continue
+        tags = re.findall(r"#\w+", (caps.get(net) or {}).get("text", ""))
+        core, extra = [t for t in tags if t in core_tags], [t for t in tags if t in topic]
+        bad = [t for t in tags if t not in core_tags | topic]
+        if (bad or not 1 <= len(tags) <= most or len(extra) > 1 or len(core) > 2
+                or (len(core) == 2 and frozenset(core) not in pairs)):
+            out.append(f"{NET_LABEL.get(net, net)} hashtags {tags} are outside the controlled set "
+                       f"(1-{most} tags: core tags or an audience pair, plus at most one topic tag)")
+    yt = caps.get("youtube")
+    if yt is not None and "#" in (yt.get("title", "") + yt.get("description", "")):
+        out.append("YouTube copy has hashtags; it must be hashtag-free")
+    return out
+
+
 def build_info(cfg: dict, caps: dict, video_url: str, when: datetime, tz: str) -> dict:
     nets = list(caps)
     tt, yt, ig = caps.get("tiktok", {}), caps.get("youtube", {}), caps.get("instagram", {})
     text = tt.get("text") or ig.get("text") or yt.get("description") or ""
     info = {
-        "autoPublish": True, "draft": True, "descendants": [], "firstCommentText": "", "hasNotReadNotes": False,
+        "autoPublish": False, "draft": True, "descendants": [], "firstCommentText": "", "hasNotReadNotes": False,
         "media": [video_url], "mediaAltText": [], "providers": [{"network": n} for n in nets],
         "publicationDate": {"dateTime": when.strftime("%Y-%m-%dT%H:%M:%S"), "timezone": tz},
         "shortener": False, "smartLinkData": {"ids": []}, "text": text,
@@ -174,11 +198,24 @@ def metricool_draft(brand_id: str, info: dict, when_iso: str) -> dict:
     if got and got != want:
         raise RuntimeError(f"Metricool entry has networks {sorted(got)}, expected only {sorted(want)}: delete it by hand "
                            + res["plannerUrl"])
+    # read it back: an unpublished draft for this one platform, auto-publish off (release turns it on after sign-off)
+    from release import read_planner
+    p = (read_planner({"metricool": {"brand_id": brand_id, "timezone": info["publicationDate"]["timezone"]}}) or {}).get(
+        str(res["uuid"])) if res.get("uuid") else None
+    if not p:
+        raise RuntimeError("couldn't read the new Metricool entry back to check it: " + res["plannerUrl"])
+    if not p.get("draft") or p.get("autoPublish") or set(p.get("networks") or {}) != want:
+        raise RuntimeError(f"the new Metricool entry isn't a single-platform draft with auto-publish off (draft "
+                           f"{p.get('draft')}, auto-publish {p.get('autoPublish')}, platforms "
+                           f"{sorted(p.get('networks') or {})}); production stopped. Check it by hand: {res['plannerUrl']}")
     return res
 
 
-def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, old_media: str | None = None) -> dict:
-    """Replace the video of an unpublished Metricool draft, keeping its captions, networks and date as they are."""
+def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, old_media: str | None = None,
+               copy: dict | None = None) -> dict:
+    """Replace the video of an unpublished Metricool draft, keeping its networks and date as they are. copy: the
+    approved text and title for the new version ({"text", "tiktok_title", "youtube_title"}), written in the same
+    update; without it the captions stay as they are."""
     if not uuid and not old_media:
         raise RuntimeError("need the post's uuid or its current media URL")
     start, end = planner_day(-PLANNER_LOOKBACK_DAYS), planner_day(91)
@@ -191,6 +228,11 @@ def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, o
               "network data object of each network in providers, exactly as returned), except two things: media "
               f'must be exactly ["{new_link}"], and leave out the data objects of networks that are not in providers '
               "(Metricool returns empty placeholders such as twitterData/instagramData that the update rejects). "
+              + (f"Also set text to exactly {json.dumps(copy['text'])}"
+                 + (f", tiktokData.title to exactly {json.dumps(copy['tiktok_title'])}" if copy.get("tiktok_title") else "")
+                 + (f", youtubeData.title to exactly {json.dumps(copy['youtube_title'])}" if copy.get("youtube_title") else "")
+                 + " (the approved copy for this version). " if copy else "")
+              +
               "Do not ask for confirmation; this update is pre-approved. "
               'Then reply with only one JSON object: {"uuid": "...", "id": "<new id>", "media": "<media URL in the '
               'update result>"}.')
@@ -273,13 +315,17 @@ def main() -> None:
                 caps = {n: plan["copy"][n] for n in networks}  # copy the reviewer approved in the pre-edit script
             else:
                 caps = propose_captions(cfg, man, title or "", networks, brief)
-            # Placeholder time; the reviewer picks the real slot when approving.
-            if plan.get("slot"):  # a planned posting day (backlog order), local time
-                when = datetime.fromisoformat(plan["slot"])
-            else:
-                when = (datetime.now() + timedelta(hours=mc.get("draft_hours_ahead", 24))).replace(minute=0, second=0, microsecond=0)
+            # A placeholder date, never a chosen time: only the card's Publish time, after sign-off, schedules it.
+            from release import placeholder
+            when = placeholder(cfg)
+            cp = copy_problems(cfg, caps)
+            if cp:
+                raise RuntimeError("copy check failed before Metricool: " + "; ".join(cp))
             from autoedit import qa_video
-            probs = qa_video(copy)  # last gate: never send a sped-up, out-of-sync or frozen video to Metricool
+            dmeta = json.loads((con.execute("select meta from drafts where source_id = ?", (sid,)).fetchone() or ["{}"])[0]
+                               or "{}")
+            # last gate: never send a sped-up, out-of-sync or frozen video (a planned still opener is not a freeze)
+            probs = qa_video(copy, dmeta.get("expected_s"), still_until=dmeta.get("still_until") or 0.0)
             if probs:
                 raise RuntimeError("QA failed before Metricool: " + "; ".join(probs))
             entries = {}  # one unpublished entry per network, each with its own copy
@@ -298,6 +344,7 @@ def main() -> None:
                    "notion": notion}
             meta = {"captions": caps, "video": link, "metricool": entries, "per_network": True, "networks": networks,
                     "notion": notion, "brief": brief.get("page_url") if brief.get("matched") else None}
+            meta["render"] = link_preview(cfg, con, sid, link)  # the render the creator must sign off on
             con.execute("insert or replace into publish values (?, 'draft', ?, ?)", (sid, now, json.dumps(meta)))
             rev = cfg["data"] / "drafts" / base / f"review{ctag}.md"
             if rev.exists():
@@ -307,10 +354,13 @@ def main() -> None:
             done += 1
             print(f"{sid}: Metricool draft created {res.get('plannerUrl') or ''}")
             emit(cfg, sid, "Metricool draft", f"In Metricool as unpublished drafts: {title or sid}",
-                 "One entry per platform, placeholder time " + when.strftime("%a %b %d %I:%M %p") + ":\n"
+                 "One entry per platform. Placeholder date " + when.strftime("%a %b %d %I:%M %p")
+                 + " (not a chosen time; nothing publishes from a draft):\n"
                  + "\n".join(f"- {NET_LABEL.get(n, n)}: {r['plannerUrl']}" for n, r in entries.items())
-                 + "\nWatch the video, then set the card's Publish decision (Schedule + Publish time, Hold or Bank). "
-                 "Production carries it out.", card=(brief.get("page_url") or "").split("?")[0] or None,
+                 + f"\nPreview (render v{meta['render'].get('version')}, {meta['render'].get('file')}): {link}"
+                 + "\nWatch the video. Production schedules only after the card records the creator's sign-off on "
+                 "this exact render; then set the Publish decision (Schedule + Publish time, Hold or Bank).",
+                 card=card_for(con, sid) or (brief.get("page_url") or "").split("?")[0] or None,
                  for_="Ose", prod_status="In Metricool")
         except Exception as e:  # noqa: BLE001
             con.execute("insert or replace into publish values (?, 'failed', ?, ?)", (sid, now, json.dumps({"error": str(e)[-800:]})))
