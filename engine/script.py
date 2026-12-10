@@ -33,7 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from logbook import emit  # noqa: E402
-from autoedit import FFMPEG, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
+from autoedit import FFMPEG, brief_sig, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
 from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
 from common import pipeline  # noqa: E402
 from publish import json_in, load_brief, propose_captions, run_claude  # noqa: E402
@@ -434,6 +434,8 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
     md = to_markdown(cfg, plan, man)
     page = post_script(cfg, plan, md)
     plan["brief"] = dict(plan.get("brief") or {}, page_url=page)  # later versions go on the same card
+    if not plan["brief"].get("sig"):  # posts cut from one take: record the take's brief, or revise sees it as "changed"
+        plan["brief"]["sig"] = brief_sig(load_brief(cfg, base_sid(key)))
     con.execute("insert or replace into scripts values (?,?,?,?,?,?,?,?)",
                 (key, version, "pending", page, json.dumps(plan), md, now(), note))
     if not con.execute("select 1 from drafts where source_id = ?", (key,)).fetchone():
@@ -470,7 +472,9 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
         if review == "Approved" and same:
             ch = json_in(run_claude(RECONCILE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False),
                                                             section=r.get("section") or "", notes=r.get("notes") or "")))
-            final = apply_changes(plan, ch, words) if ch.get("changed") else dict(plan)
+            # Only what this approval asks for can hold it. What an earlier revision couldn't do was already shown to
+            # the reviewer as "Not possible from this take" on the version they approved.
+            final = apply_changes(plan, ch, words) if ch.get("changed") else {**plan, "unsupported": []}
             if final.get("unsupported"):
                 con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
                             ("approved with changes production can't make: " + "; ".join(final["unsupported"]), now(), sid))
@@ -528,6 +532,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             nxt = apply_changes(plan, ch, words)
             nxt["flags"] = list(plan.get("flags") or []) + [f"v{version + 1} addresses: {reason[:300]}"] + \
                 [f"Not possible from this take: {u}" for u in nxt.get("unsupported") or []]
+            nxt["unsupported"] = []  # now notes on the new version for the reviewer, not open requests
             post_new_version(cfg, con, sid, man, nxt, version + 1, reason[:500])
             revised += 1
         con.commit()
@@ -545,6 +550,8 @@ def new_version_for(cfg: dict, con: sqlite3.Connection, sid: str, reason: str) -
     else:
         plan = plan_draft(cfg, sid, man)  # the brief was just refreshed by the caller
     plan["flags"] = [f"New version because: {reason}"] + plan["flags"]
+    # this version answers the brief as it is now: record that, so the same change isn't answered again after render
+    plan["brief"] = dict(plan.get("brief") or {}, sig=brief_sig(load_brief(cfg, base_sid(sid))))
     post_new_version(cfg, con, sid, man, plan, (prev[0] if prev else 0) + 1, reason)
     con.commit()
 
