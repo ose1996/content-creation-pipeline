@@ -48,6 +48,11 @@ Make posts from this take. Rules:
   it, or say 'self-contained'.
 - PAYOFF: a clear, complete talking-head thought is a payoff; a post doesn't need a formal lesson. Set "hold" only
   for a setup the take never resolves, and say so in "quality".
+- PAYOFF LANDS: for every post, state what its title and hook promise the viewer, and where that is actually
+  delivered: the speaker's exact words in one kept scene, or a clear visual/action in footage the post uses. A line
+  that only restates the plan, gives context or gives advice without the promised reason does NOT deliver a "why"
+  title. {first_title}If nothing in the take delivers it, set kind "none", "hold": true and a recording prompt for the
+  missing line: that take is source material, not a finished clip. Never invent the payoff.
 - ENDING: end on the speaker's own close ("Good luck on your journey" or the take's natural sign-off) ONLY together with
   the statement he said right before it, as one contiguous stretch. If that can't fit, leave the sign-off out and end
   on a complete statement. Never tack the sign-off onto an unrelated line.
@@ -89,7 +94,10 @@ Return ONLY one JSON object:
              "subtitle": "short or null", "hook": "why the opening grabs", "context": "the line or scene that tells a new viewer why this matters, or 'self-contained'", "payoff": "what the viewer leaves with",
              "broll": [{{"scenes": [n, ...consecutive], "clip": "file name", "segment": 1, "why": "what it shows for these lines"}}],
              "audience": "who exactly this is for", "follow_reason": "specific reason to follow the series, or null",
-             "quality": "why this is good enough to post", "pillar": "one pillar name", "hold": false, "recording_prompt": "if held: the missing payoff to film, else null"}}],
+             "quality": "why this is good enough to post", "pillar": "one pillar name", "hold": false, "recording_prompt": "if held: the missing payoff to film, else null",
+             "payoff_lands": {{"promise": "what the title/hook promises", "kind": "spoken|visual|none", "scene": n,
+                               "quote": "the speaker's exact words that deliver it", "clip": "file name if visual",
+                               "visual": "what is seen", "why": "if none: what's missing"}}}}],
   "not_used": "what was left out and why"}}"""
 
 
@@ -174,6 +182,11 @@ def eligible(cfg: dict, th_date: str) -> tuple[list[dict], list[dict]]:
     return lifts, shirtless
 
 
+def brief_title(cfg: dict, sid: str) -> str | None:
+    f = cfg["data"] / "drafts" / sid / "brief.json"
+    return (json.loads(f.read_text()).get("on_screen") or {}).get("title") if f.exists() else None
+
+
 def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, last_exercise: str | None = None) -> dict:
     base = plan_draft(cfg, sid, man)
     if base is None:
@@ -204,6 +217,8 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
         brief=(f"{b.get('name')}: {json.dumps(json.loads((cfg['data'] / 'drafts' / sid / 'brief.json').read_text()).get('edit_notes'))}"
                if b else "none matched"),
         rules=notes.read_text() if notes.exists() else "(none)",
+        first_title=(f"Post 1 goes on the planned card with the exact title \"{base['title']}\": its payoff must "
+                     "answer that title. " if b and brief_title(cfg, sid) else ""),
         avoid=", ".join(avoid or []) or "none",
         title_rules=cc.get("title_rules") or "short, truthful, first person",
         transitions=cc.get("transitions") or "each cut lands on a line that leads into it",
@@ -273,8 +288,15 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
                      "format": "title_only" if room else "default",
                      "talking_head": {"date": th_date, "outfit": look.get("outfit"),
                                       "voice_only": bool(look.get("voice_only"))}})
-        if b and (json.loads((cfg["data"] / "drafts" / sid / "brief.json").read_text()).get("on_screen") or {}).get("title") and k == 1:
+        if b and brief_title(cfg, sid) and k == 1:
             plan["title"] = base["title"]  # the brief's exact title goes on its own card's post
+        plan["payoff_lands"] = p.get("payoff_lands") or {"kind": "none", "why": "the plan didn't say where the payoff lands"}
+        from script import payoff_verified
+        ok, why = payoff_verified(cfg, plan)
+        plan["payoff_ok"] = ok  # posting doesn't ask again for the same plan
+        if not ok:  # checked by code: an unverifiable payoff is not a finished clip
+            plan["hold"], plan["payoff_why"] = True, why
+            plan["recording_prompt"] = p.get("recording_prompt") or f"the line that delivers: {plan['payoff_lands'].get('promise') or plan['title']}"
         if posts:  # only the first post goes on the matched calendar card; the others get their own cards
             plan["brief"] = None
         if length > cc.get("target_max_s", 60):

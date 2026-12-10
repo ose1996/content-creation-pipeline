@@ -39,7 +39,11 @@ version), and the line under the card's **Founder sign-off** heading,
 `<creator> approved render v<N> · <file name> · Drive file ID <id>`. It then checks that Drive's copy has the
 render's bytes, and that every platform's Metricool entry is an unpublished draft with byte-identical media and the
 approved copy. Only then does it schedule each entry at the card's Publish time, read it back, and report per
-platform. Any failed check leaves everything unpublished and is reported in the Production log. Drafts carry a
+platform. Any failed check leaves everything unpublished and is reported in the Production log.
+Last, editorial spacing: on each platform, the scheduled or published post just before and just after the slot is
+compared by topic (same viewer question and payoff = similar). A similar or unclear neighbour under 48 hours away,
+with no other post between them, isn't scheduled: the reviewer gets a "Check spacing" row and either replies
+"Spacing OK" (for exactly that time and those neighbours) or picks another time. Distinct topics never ask. Drafts carry a
 placeholder date 30 days out (never a chosen time). Tests with fixture data: `python3 -m unittest discover tests`.
 
 **Nothing renders without an approved script.** The reviewer (e.g. the Dot agent) reads the pre-edit script on
@@ -157,4 +161,9 @@ script versions, render and Metricool draft (tracked as `<source id>#c<n>`). Opt
 
 Before a script reaches the reviewer, `script.py` runs its checks (no other person in shirtless ranges, label from
 the file name, safe zones, timeline = duration, minimum shot length, hashtags, noisy-take beat) and lists them on the
-card. Posts with a good hook but no payoff are held and logged as recording prompts instead of being posted.
+card. Every script states where its payoff lands ("Payoff lands": the speaker's exact words in a kept scene with
+timestamps, or footage the post actually uses). Code checks the quote and footage are really in the cut, then a
+separate strict read checks the line delivers what the title promises (for a "why" title, the actual reason, not
+context, the routine or reassurance). If it doesn't, no script is posted: the take is logged for the reviewer as
+source material, not a finished clip, with a recording prompt for the missing line. Revisions are checked the same
+way.
