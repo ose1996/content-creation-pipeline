@@ -310,6 +310,9 @@ Give the final values (unchanged ones copied from the plan)."""
 
 REVISE_PROMPT = """You revise a pre-edit script for a short video after the reviewer asked for changes.
 CURRENT PLAN (JSON): {plan}
+EARLIER VERSIONS OF THIS POST (which scenes each one kept; when the reviewer refers to an earlier version, e.g.
+"preserve v6's intro and body", take its scenes from here, not from memory):
+{history}
 WHY A NEW VERSION IS NEEDED: {reason}
 Allowed changes from this single take: title, subtitle, data card lines (or none), which whole scenes to leave
 out (drop is the COMPLETE list: a scene not in it is kept, so leaving a dropped scene out of it restores it), removing
@@ -318,7 +321,11 @@ fixes to caption words, post copy per network. Never invent words the speaker di
 Return ONLY one JSON object with the same keys as RECONCILE: changed, title, subtitle, data_card_lines, drop,
 caption_fixes [{{"scene": n, "from": "...", "to": "..."}}], copy,
 cut_words [{{"scene": n, "text": "the exact words to remove, verbatim from that scene's spoken text"}}],
-unsupported (every requested change you could not make with the above, in plain words; empty if all were made),
+unsupported (only changes to the cut itself, meaning what is heard, seen or written, that the allowed changes above
+can't make, e.g. reordering or words he never said; empty if all were made. Never list what production does
+automatically after approval: rendering, the file name, uploading to the ready folder, playback checks at normal
+speed, checking joins for clipped words or stray audio. Never list things you can't hear at script stage),
+notes_for_reviewer (anything the reviewer should check on this version, e.g. a caption that may be misheard),
 and payoff_lands: where the payoff promised by the (new) title/hook lands in the scenes you keep:
 {{"promise": "what the title/hook promises", "kind": "spoken|visual|none", "scene": n, "quote": "the speaker's exact
 words that deliver it", "clip": "B-roll file name if visual", "visual": "what is seen", "why": "if none: what's missing"}}.
@@ -420,6 +427,21 @@ def overlapping(scenes: list) -> set:
             out.add(sc["n"])
         last = max(last, sc["words"][1])
     return out
+
+
+def version_history(cfg: dict, key: str) -> str:
+    """Scenes kept (and words cut) by each earlier version of a post, read from the scripts production posted."""
+    sid, tag = (key.split("#")[0], f"-{key.split('#')[1]}") if "#" in key else (key, "")
+    d, out = cfg["data"] / "drafts" / sid, []
+    files = sorted(d.glob(f"script{tag}-v*.md"), key=lambda f: int(re.search(r"-v(\d+)\.md$", f.name)[1])) \
+        if d.is_dir() else []
+    for f in files:
+        md = f.read_text()
+        kept = re.findall(r"<b>Scene (\d+) · output", md)
+        cut = re.findall(r'Cut inside this scene: "([^"]*)"', md)
+        v = re.search(r"-v(\d+)\.md$", f.name)[1]
+        out.append(f"v{v}: kept scenes {', '.join(kept) or 'none'}" + (f"; words cut: {', '.join(cut)}" if cut else ""))
+    return "\n".join(out) or "(none saved)"
 
 
 def find_words(words: list, sc: dict, text: str | None) -> tuple[int, int] | None:
@@ -688,7 +710,7 @@ def retry_swaps(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only
         swap_into_metricool(cfg, con, psid, {"output": pend["output"], "title": pend.get("title")}, ready_dir)
 
 
-BANK_MARK = "[bank-check 2]"  # banked by the strict read; held rows banked before it are read again once
+BANK_MARK = "[rules 3]"  # banked or blocked under the current rules; held rows decided before them are read again once
 BANK_PROMPT = """A reviewer set "Changes requested" on version v{version} of a short-video script. Their notes (current
 instructions and history together) are below. Decide what they ask production to do NOW with this cut:
 - "bank": the CURRENT instruction is to stop editing it: bank it as source material, drop or skip this cut, don't
@@ -717,7 +739,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
     rows = con.execute("select s.source_id, s.version, s.page_url, s.plan, s.updated_at, src.manifest, s.status from scripts s "
                        "join sources src on src.id = (case when instr(s.source_id,'#') > 0 then substr(s.source_id, 1, instr(s.source_id,'#') - 1) else s.source_id end) "
                        f"where (s.status = 'pending' or ({RENDERED_ANY_SQL}) or (s.status = 'held' and "
-                       f"s.note like 'banked by the reviewer%' and s.note not like '%{BANK_MARK}%'))"
+                       f"(s.note like 'banked by the reviewer%' or s.note like 'blocked%') and s.note not like '%{BANK_MARK}%'))"
                        + (" and s.source_id = ?" if only else ""), (only,) if only else ()).fetchall()
     rendered = revised = held = 0
     recent = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat(timespec="seconds")
@@ -740,7 +762,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
         same = ver.strip().startswith(f"v{version} ") or ver.strip() == f"v{version}"
         words = (man.get("transcript") or {}).get("words") or []
         if status in ("rendered", "held") and not (review == "Changes requested" and same):
-            continue  # rendered, or banked under the old word search: only a change request on this version matters
+            continue  # rendered, or held under older rules: only a change request on this version matters
         if review == "Approved" and same:
             ch = json_in(run_claude(RECONCILE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False),
                                                             section=r.get("section") or "", notes=r.get("notes") or "")))
@@ -813,11 +835,12 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             if status == "rendered":
                 supersede(cfg, con, sid, version)
             reason = (r.get("notes") or "").strip() or "the reviewer asked for changes without notes"
-            ch = json_in(run_claude(REVISE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False), reason=reason)))
+            ch = json_in(run_claude(REVISE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False), reason=reason,
+                                                         history=version_history(cfg, sid))))
             nxt = apply_changes(plan, ch, words)
             if nxt.get("unsupported"):  # don't post a version that ignores part of the request: say what's blocked
                 con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
-                            ("blocked: " + "; ".join(nxt["unsupported"])[:480], now(), sid))
+                            (f"blocked {BANK_MARK}: " + "; ".join(nxt["unsupported"])[:470], now(), sid))
                 con.commit()
                 held += 1
                 print(f"{sid}: v{version} change request blocked: {nxt['unsupported']}")
@@ -828,7 +851,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                      "to do instead (or that the rest can go ahead without it); the request is read again with your answer.",
                      card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
                 continue
-            nxt["flags"] = base_flags(plan.get("flags")) + [f"v{version + 1} addresses: {reason[:300]}"]
+            nxt["flags"] = base_flags(plan.get("flags")) + [f"v{version + 1} addresses: {reason[:300]}"] + \
+                [f"Check: {x}" for x in ch.get("notes_for_reviewer") or [] if str(x).strip()][:5]
             nxt["unsupported"] = []
             try:
                 if post_new_version(cfg, con, sid, man, nxt, version + 1, reason[:500]):

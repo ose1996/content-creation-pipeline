@@ -62,3 +62,20 @@ class BankReadTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VersionHistoryTest(unittest.TestCase):
+    def test_reads_kept_scenes_and_cuts_per_version(self):
+        import shutil
+        import tempfile
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            d = tmp / "drafts" / "src_a"
+            d.mkdir(parents=True)
+            (d / "script-c2-v10.md").write_text('<b>Scene 1 · output 0:00</b>\n- Cut inside this scene: "right?" (words 4–4)\n')
+            (d / "script-c2-v6.md").write_text("<b>Scene 1 · output 0:00</b>\n<b>Scene 2 · left out</b>\n<b>Scene 12 · output 0:29</b>\n")
+            (d / "script-c1-v6.md").write_text("<b>Scene 5 · output 0:00</b>\n")
+            self.assertEqual(script.version_history({"data": tmp}, "src_a#c2"),
+                             "v6: kept scenes 1, 12\nv10: kept scenes 1; words cut: right?")
+        finally:
+            shutil.rmtree(tmp)
