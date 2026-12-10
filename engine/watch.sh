@@ -66,7 +66,7 @@ publish() {
 SCRIPT_CHECK_MIN=${SCRIPT_CHECK_MIN:-10}
 check_due=0
 if [ -f "$P_DATA/studio.db" ] && [ -z "$(find "$P_DATA/.scripts-checked" -mmin -"$SCRIPT_CHECK_MIN" 2>/dev/null)" ] \
-   && [ "$(sqlite3 "$P_DATA/studio.db" "select count(*) from scripts where status='pending'" 2>/dev/null || echo 0)" -gt 0 ]; then
+   && [ "$(sqlite3 "$P_DATA/studio.db" "select count(*) from scripts s where s.status='pending' or ($(python3 -c 'import sys; sys.path.insert(0, "'"$ROOT"'/engine"); from script import RENDERED_OPEN_SQL; print(RENDERED_OPEN_SQL)'))" 2>/dev/null || echo 0)" -gt 0 ]; then
   check_due=1
 fi
 check_scripts() {

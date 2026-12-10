@@ -171,6 +171,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          f"- <b>Opening:</b> " + (f"{op_len} s opener clip(s) with {speaker(cfg)}'s voice over them, then " if op else "")
          + f"title \"{plan['title']}\"" + (f" / subtitle \"{plan['subtitle']}\"" if plan.get('subtitle') else "")
          + f", first words \"{first[:140]}\"",
+         *([f"- <b>Context for a new viewer:</b> {plan['context_note']}"] if plan.get("context_note") else []),
          f"- <b>Takeaway:</b> {plan.get('takeaway') or '—'}",
          f"- <b>Expected duration:</b> about {total} s (talking head {src['duration_s']} s; "
          + (f"{len(kept)} of {len(plan['scenes'])} spoken scenes kept; " if dropped else "")
@@ -449,12 +450,19 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
          card=page.split("?")[0], for_="Dot", prod_status="Script posted")
 
 
+RENDERED_OPEN_SQL = ("s.status = 'rendered' and s.updated_at >= datetime('now', '-14 days') and not exists "
+                     "(select 1 from publish p where p.source_id = s.source_id and p.status in ('scheduled', 'published', 'gone'))")
+
+
 def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None) -> None:
-    rows = con.execute("select s.source_id, s.version, s.page_url, s.plan, s.updated_at, src.manifest from scripts s "
-                       "join sources src on src.id = (case when instr(s.source_id,'#') > 0 then substr(s.source_id, 1, instr(s.source_id,'#') - 1) else s.source_id end) where s.status = 'pending'"
+    # Waiting scripts, plus rendered posts not yet scheduled or published: the reviewer may still ask for changes
+    # after watching the render (RENDERED_OPEN_SQL, shared with watch.sh's "is a check due" test).
+    rows = con.execute("select s.source_id, s.version, s.page_url, s.plan, s.updated_at, src.manifest, s.status from scripts s "
+                       "join sources src on src.id = (case when instr(s.source_id,'#') > 0 then substr(s.source_id, 1, instr(s.source_id,'#') - 1) else s.source_id end) "
+                       f"where (s.status = 'pending' or ({RENDERED_OPEN_SQL}))"
                        + (" and s.source_id = ?" if only else ""), (only,) if only else ()).fetchall()
     rendered = revised = held = 0
-    for sid, version, page, plan_s, since, mpath in rows:
+    for sid, version, page, plan_s, since, mpath, status in rows:
         plan, man = json.loads(plan_s), json.loads(Path(mpath).read_text())
         try:
             r = json_in(run_claude(READ_PROMPT.format(page=page, heading=heading(plan), since=since),
@@ -469,6 +477,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
         review, ver = (r.get("review") or "").strip(), (r.get("version") or "")
         same = ver.strip().startswith(f"v{version} ") or ver.strip() == f"v{version}"
         words = (man.get("transcript") or {}).get("words") or []
+        if status == "rendered" and not (review == "Changes requested" and same):
+            continue  # already rendered: only a change request on this version means anything here
         if review == "Approved" and same:
             ch = json_in(run_claude(RECONCILE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False),
                                                             section=r.get("section") or "", notes=r.get("notes") or "")))

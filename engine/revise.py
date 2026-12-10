@@ -65,7 +65,9 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         if gone and not swapped and not missed:
             con.execute("update publish set status = 'gone' where source_id = ?", (sid,))
         if swapped:
+            from logbook import link_preview  # noqa: E402
             p.update({"metricool": allm if p.get("per_network") else entries["all"], "video": link,
+                      "render": link_preview(cfg, con, sid, link),  # a changed render needs the creator's sign-off again
                       "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
     except Exception as e:  # noqa: BLE001
@@ -78,7 +80,7 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
     if swapped and not (gone or missed or problem):
         emit(cfg, sid, "Note", f"Metricool drafts updated: {title}",
              f"The new render replaced the video in the existing drafts ({label(swapped)}). Captions, networks and "
-             "date are as they were; check the date before approving.", card=card_for(con, sid), prod_status="In Metricool")
+             "date are as they were. It's a changed render, so it needs the creator's sign-off before any schedule.", card=card_for(con, sid), prod_status="In Metricool")
         return
     lines = []
     if swapped:

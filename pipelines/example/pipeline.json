@@ -5,6 +5,7 @@
  "product": "",
  "cta_rules": "How (or whether) to mention a product or call to action. Leave empty for none.",
  "signoff": "",
+ "approval": {"render_signoff": false},
  "drive": {
   "inbox": "My Channel Inbox",
   "ready": "My Channel Ready"

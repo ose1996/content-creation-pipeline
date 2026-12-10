@@ -41,7 +41,10 @@ Make posts from this take. Rules:
 - Each post: under {target} s (absolute max {hard} s) of spoken scenes. Choose the key moments; keep them in the
   original order; together they must read as one cohesive clip with a hook at the start and a payoff at the end,
   and must not change what the speaker meant. Never start on a scene that depends on an earlier one for context.
-  Open on the strongest line (not a greeting). Every post needs its own payoff, not just a setup; if a cut only sets
+- CONTEXT: keep the shortest real lead-in from the take that tells a new viewer why the clip matters (often one
+  spoken line just before or after the hook), then the strongest line; never a greeting or a long preamble. Check the
+  lines just before your excerpt for it. If the clip is already self-contained, add nothing. Never invent a reason.
+  Name the context beat in "context" for every post. Every post needs its own payoff, not just a setup; if a cut only sets
   up a problem the take never solves, say so in "quality" (the reviewer may hold it).
 - ENDING: end on the speaker's own close ("Good luck on your journey" or the take's natural sign-off) ONLY together with
   the statement he said right before it, as one contiguous stretch. If that can't fit, leave the sign-off out and end
@@ -79,7 +82,7 @@ Make posts from this take. Rules:
 
 Return ONLY one JSON object:
 {{"posts": [{{"name": "short working name", "scenes": [n, ...], "title": "on-screen title (see the title rule)",
-             "subtitle": "short or null", "hook": "why the opening grabs", "payoff": "what the viewer leaves with",
+             "subtitle": "short or null", "hook": "why the opening grabs", "context": "the line or scene that tells a new viewer why this matters, or 'self-contained'", "payoff": "what the viewer leaves with",
              "broll": [{{"scenes": [n, ...consecutive], "clip": "file name", "segment": 1, "why": "what it shows for these lines"}}],
              "audience": "who exactly this is for", "follow_reason": "specific reason to follow the series, or null",
              "quality": "why this is good enough to post", "pillar": "one pillar name", "hold": false, "recording_prompt": "if held: the missing payoff to film, else null"}}],
@@ -250,7 +253,7 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
                      "title": p.get("title") or base["title"], "subtitle": None if room else p.get("subtitle"),
                      "takeaway": p.get("payoff") or base.get("takeaway"), "broll": broll,
                      "opener": opener(cfg, shirtless, target=first_sentence_s(base, sc[0], man)), "duration_s": length,
-                     "quality": p.get("quality"), "pillar": p.get("pillar"), "hook_note": p.get("hook"), "audience": p.get("audience"),
+                     "quality": p.get("quality"), "pillar": p.get("pillar"), "hook_note": p.get("hook"), "context_note": p.get("context"), "audience": p.get("audience"),
                      "follow_reason": p.get("follow_reason"), "hold": bool(p.get("hold")),
                      "recording_prompt": p.get("recording_prompt"), "noise_db": noise,
                      "on_camera_beat_s": ((cfg.get("audio") or {}).get("on_camera_beat_s", 3.0)

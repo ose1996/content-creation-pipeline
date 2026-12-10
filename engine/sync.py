@@ -58,9 +58,7 @@ def page_id(url: str | None) -> str:
     return m.group(1) if m else ""
 
 
-def queue_update(cfg: dict, page: str, props: dict) -> None:
-    with open(cfg["data"] / "outbox.jsonl", "a") as f:
-        f.write(json.dumps({"update": page, "props": props}, ensure_ascii=False) + "\n")
+from logbook import queue_update  # noqa: E402,F401 (shared with publish/revise)
 
 
 # ---------- 1. flush ----------
@@ -157,6 +155,26 @@ def set_schedule(cfg: dict, uuid: str, when: datetime | None) -> dict:
     return {"status": "not_found"} if "NOT_FOUND" in out else dict(json_in(out), status="ok")
 
 
+SIGNOFF_PROMPT = """Read the Notion page {card} (fetch it, and read its comments with notion-get-comments). Read-only.
+Find where the reviewer recorded that {who} approved the FINISHED RENDER for release: render v{version}, file
+"{file}" (or a clearly identified batch that includes this render). It must be about the finished video itself. These do
+NOT count: approving a pre-edit script, an editorial review, silence, a placeholder date, or approval of an earlier
+render or version. Never infer it. Reply with only JSON: {{"approved": "<the exact sentence, verbatim>" or null}}"""
+
+
+def creator_signed_off(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: dict) -> str | None:
+    """The card's recorded sign-off on this post's current render, or None. Only when the pipeline asks for it
+    (pipeline.json "approval": {"render_signoff": true}); otherwise any Schedule decision stands."""
+    if not (cfg.get("approval") or {}).get("render_signoff"):
+        return "not required"
+    from logbook import render_of
+    r = meta.get("render") or render_of(con, ref)
+    out = run_claude(SIGNOFF_PROMPT.format(card=card, who=cfg.get("speaker") or "the creator",
+                                           version=r.get("version"), file=r.get("file")),
+                     tools=NOTION_Q + ",mcp__claude_ai_Notion__notion-get-comments", timeout=300)
+    return (json_in(out).get("approved") or "").strip() or None
+
+
 def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> None:
     decision, when_s = d.get("Publish decision"), d.get("date:Publish time:start")
     key = f"{decision}|{when_s or ''}"
@@ -173,8 +191,10 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
                 emit(cfg, ref, "Banked", f"Banked: {d.get('Name')}", "Publish decision = Bank; nothing renders.",
                      card=card, prod_status="Banked")
             elif decision == "Schedule":
-                emit(cfg, ref, "Note", f"Schedule noted: {d.get('Name')}", "Not rendered yet; it will be scheduled for "
-                     f"{when_s} as soon as it is in Metricool.", card=card)
+                emit(cfg, ref, "Note", f"Schedule noted: {d.get('Name')}", "Not rendered yet. Once it is in Metricool "
+                     f"it is scheduled for {when_s}"
+                     + (", after the creator's sign-off on the finished render is recorded on the card."
+                        if (cfg.get("approval") or {}).get("render_signoff") else "."), card=card)
             con.execute("insert or replace into publish values (?, 'pending', ?, ?)",
                         (ref, now(), json.dumps({"decision_applied": key})))
             continue
@@ -183,6 +203,21 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
             emit(cfg, ref, "Question", f"Need a Publish time: {d.get('Name')}", "Publish decision is Schedule but "
                  "Publish time is empty. Set a date and time (ET).", card=card, status="Open", for_="Dot")
             meta["decision_applied"] = key
+        elif decision == "Schedule" and (row[0] or "") != "scheduled" \
+                and not creator_signed_off(cfg, con, ref, card, meta):
+            # Release needs the creator's sign-off on this exact finished render, recorded on the card (already
+            # scheduled posts keep their approval). Ask once per decision; check again every sync.
+            from logbook import render_of
+            r = meta.get("render") or render_of(con, ref)
+            print(f"{ref}: Schedule set, but no sign-off on render v{r.get('version')} recorded on the card; not scheduled")
+            if meta.get("signoff_asked") != key:
+                who = cfg.get("speaker") or "the creator"
+                emit(cfg, ref, "Question", f"Waiting for {who}'s sign-off: {d.get('Name')}",
+                     f"Publish decision is Schedule for {when_s}, but the card doesn't record {who}'s approval of the "
+                     f"finished render v{r.get('version')} ({r.get('file')}). Production schedules nothing until it does. "
+                     f"Record it on the card (for example \"{who} approved render v{r.get('version')}\") and production "
+                     "schedules on the next sync.", card=card, status="Open", for_="Dot")
+                meta["signoff_asked"] = key
         elif decision == "Schedule":
             when = datetime.fromisoformat(when_s.replace("Z", "+00:00"))
             if when.tzinfo:
@@ -367,8 +402,48 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                 emit(cfg, ref or "unknown", "Changed outside pipeline", f"Metricool entry deleted: {old.get('title')}",
                      f"It was {'a draft' if old.get('draft') else 'scheduled'} for {old.get('date')}. uuid {u}.",
                      card=card_for(con, ref) if ref else None)
+    clear_posted(cfg, con, posts, snap)
     con.commit()
     return {u: {k: p.get(k) for k in ("date", "draft", "networks", "media", "title", "text")} for u, p in posts.items()}
+
+
+def went_out(u: str, posts: dict, snap: dict) -> bool:
+    """Has this Metricool entry gone live on every network it was for?"""
+    p = posts.get(u)
+    if p:
+        nets = (p.get("networks") or {}).values()
+        return bool(nets) and all(str(s.get("status")).upper() == "PUBLISHED" for s in nets)
+    old = snap.get(u)  # left the planner list: out if it had published, or was scheduled and its time passed
+    if not old:
+        return False
+    if any(str(s.get("status")).upper() == "PUBLISHED" for s in (old.get("networks") or {}).values()):
+        return True
+    return not old.get("draft") and datetime.fromisoformat(old.get("date") or "2999-01-01T00:00:00") <= datetime.now()
+
+
+def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) -> None:
+    """Remove a post's files from the Drive ready folder once ALL its Metricool entries have gone live, so the folder
+    only holds work still waiting. Metricool keeps its own copy; Drive keeps deleted files in its trash for 30 days."""
+    from autoedit import remove_previous
+    from common import ready_dir
+    rdir = ready_dir(cfg)
+    if not rdir:
+        return
+    for ref, meta_s in con.execute("select source_id, meta from publish where status = 'published'").fetchall():
+        meta = json.loads(meta_s or "{}")
+        uuids = [str(e["uuid"]) for e in entries(meta).values() if e.get("uuid")]
+        if meta.get("ready_cleared") or not uuids or not all(went_out(u, posts, snap) for u in uuids):
+            continue
+        out = (con.execute("select output from drafts where source_id = ?", (ref,)).fetchone() or [None])[0]
+        tag = Path(out).stem.rsplit("_", 1)[-1] if out else ""
+        gone = remove_previous(tag, "__keep_none__", rdir) if tag else []
+        meta["ready_cleared"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
+        if gone:
+            print(f"{ref}: live everywhere; removed from the ready folder: {', '.join(gone)}")
+            emit(cfg, ref, "Note", f"Removed from the Drive ready folder after it went live: {', '.join(gone)[:120]}",
+                 "Every Metricool entry of this post is published. Metricool keeps its own copy; the Drive files are in "
+                 "Drive's trash for 30 days.", card=card_for(con, ref))
 
 
 def main() -> None:

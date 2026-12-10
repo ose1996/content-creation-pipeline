@@ -36,7 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import pipeline  # noqa: E402
 from brief import as_prompt  # noqa: E402
-from logbook import emit  # noqa: E402
+from logbook import card_for, emit, link_preview  # noqa: E402
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
 DRIVE_ID_ATTR = "com.google.drivefs.item-id#S"
@@ -298,6 +298,7 @@ def main() -> None:
                    "notion": notion}
             meta = {"captions": caps, "video": link, "metricool": entries, "per_network": True, "networks": networks,
                     "notion": notion, "brief": brief.get("page_url") if brief.get("matched") else None}
+            meta["render"] = link_preview(cfg, con, sid, link)  # the render the creator must sign off on
             con.execute("insert or replace into publish values (?, 'draft', ?, ?)", (sid, now, json.dumps(meta)))
             rev = cfg["data"] / "drafts" / base / f"review{ctag}.md"
             if rev.exists():
@@ -309,8 +310,10 @@ def main() -> None:
             emit(cfg, sid, "Metricool draft", f"In Metricool as unpublished drafts: {title or sid}",
                  "One entry per platform, placeholder time " + when.strftime("%a %b %d %I:%M %p") + ":\n"
                  + "\n".join(f"- {NET_LABEL.get(n, n)}: {r['plannerUrl']}" for n, r in entries.items())
-                 + "\nWatch the video, then set the card's Publish decision (Schedule + Publish time, Hold or Bank). "
-                 "Production carries it out.", card=(brief.get("page_url") or "").split("?")[0] or None,
+                 + f"\nPreview (render v{meta['render'].get('version')}, {meta['render'].get('file')}): {link}"
+                 + "\nWatch the video. Production schedules only after the card records the creator's sign-off on "
+                 "this exact render; then set the Publish decision (Schedule + Publish time, Hold or Bank).",
+                 card=card_for(con, sid) or (brief.get("page_url") or "").split("?")[0] or None,
                  for_="Ose", prod_status="In Metricool")
         except Exception as e:  # noqa: BLE001
             con.execute("insert or replace into publish values (?, 'failed', ?, ?)", (sid, now, json.dumps({"error": str(e)[-800:]})))
