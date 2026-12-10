@@ -79,3 +79,33 @@ class VersionHistoryTest(unittest.TestCase):
                              "v6: kept scenes 1, 12\nv10: kept scenes 1; words cut: right?")
         finally:
             shutil.rmtree(tmp)
+
+
+class ExactTimeTest(unittest.TestCase):
+    PLAN = WordCutTest.PLAN
+
+    def test_reviewer_out_point_inside_the_last_word_is_used(self):
+        # "bigger" runs 1.2–1.5 in the transcript; the reviewer measured its real end at 1.32
+        p = script.apply_changes(self.PLAN, {"drop": [2], "cut_words": [{"scene": 1, "text": "right one compound lift"}],
+                                             "scene_times": [{"scene": 1, "end_at": 1.32}]}, WORDS)
+        self.assertEqual(p["scene_times"], [{"scene": 1, "end_at": 1.32}])
+        rngs = autoedit.keep_ranges(autoedit.kept_words(p, WORDS), 10.0, all_words=WORDS)
+        self.assertEqual(rngs[-1][1], 1.32)
+
+    def test_a_point_that_would_drop_the_word_or_reach_past_it_is_refused(self):
+        for e in (1.21, 2.5):
+            p = script.apply_changes(self.PLAN, {"drop": [2], "scene_times": [{"scene": 1, "end_at": e}]}, WORDS)
+            self.assertEqual(p["scene_times"], [])
+            self.assertIn("end scene 1", p["unsupported"][0])
+
+    def test_exact_points_only_tighten(self):
+        p = dict(self.PLAN, drop=[2], cuts=[], scene_times=[{"scene": 1, "end_at": 3.95}])
+        rngs = autoedit.keep_ranges(autoedit.kept_words(p, WORDS), 10.0, all_words=WORDS)
+        self.assertLessEqual(rngs[-1][1], WORDS[8]["start"] - autoedit.EDGE + 1e-9)  # still clear of the dropped "and"
+
+    def test_a_scene_after_an_exact_out_point_starts_its_own_range(self):
+        plan = {"scenes": [{"n": 1, "words": [0, 3]}, {"n": 2, "words": [4, 7]}], "drop": [],
+                "scene_times": [{"scene": 1, "end_at": 1.4}]}
+        rngs = autoedit.keep_ranges(autoedit.kept_words(plan, WORDS), 10.0, all_words=WORDS)
+        self.assertEqual(rngs[0][1], 1.4)
+        self.assertEqual(len(rngs), 2)

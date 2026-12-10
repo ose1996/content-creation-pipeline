@@ -65,10 +65,10 @@ def keep_ranges(words: list, dur: float, pad=0.25, max_gap=1.2, all_words: list 
     With all_words (the whole transcript; kept words carry their index "i"): never merge across a left-out word, and
     never let the padding reach into one, so no stray speech from a dropped scene or cut word is heard at a join."""
     kept = {w["i"] for w in words} if all_words is not None and all(("i" in w) for w in words) else None
-    rngs, prev_i = [], None
+    rngs, prev_i, hard_stop = [], None, False
     for w in words:
         a, b = max(0.0, w["start"] - pad), min(dur, w["end"] + pad)
-        joined = kept is None or prev_i is None or w["i"] == prev_i + 1
+        joined = (kept is None or prev_i is None or w["i"] == prev_i + 1) and not hard_stop and "hard_start" not in w
         if kept is not None:
             i = w["i"]
             if i > 0 and i - 1 not in kept:  # a left-out word just before: start after it ends
@@ -76,10 +76,18 @@ def keep_ranges(words: list, dur: float, pad=0.25, max_gap=1.2, all_words: list 
             if i + 1 < len(all_words) and i + 1 not in kept:  # one just after: stop before it starts
                 b = min(b, max(w["end"], all_words[i + 1]["start"] - EDGE))
             prev_i = i
+        # exact in/out points the reviewer measured only ever tighten a range, never reach into other speech
+        if "hard_start" in w:
+            a = max(a, w["hard_start"])
+        if "hard_end" in w:  # and nothing after an exact out-point joins this range
+            b = min(b, w["hard_end"])
+        hard_stop = "hard_end" in w
         if rngs and joined and a - rngs[-1][1] < max_gap:
             rngs[-1][1] = max(rngs[-1][1], b)
         else:
             rngs.append([a, b])
+        if hard_stop:  # the padding of earlier words in the range mustn't carry past the exact out-point either
+            rngs[-1][1] = min(rngs[-1][1], w["hard_end"])
     return rngs
 
 
@@ -476,11 +484,23 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
 
 
 def kept_words(plan: dict, words: list) -> list:
-    """The words render_plan keeps: kept scenes, minus words cut inside them (plan["cuts"])."""
+    """The words render_plan keeps: kept scenes, minus words cut inside them (plan["cuts"]). A scene with an exact
+    source start or end (plan["scene_times"]) marks its first or last kept word with hard_start / hard_end."""
     dropped = set(plan.get("drop") or [])
     cut_out = {i for c in plan.get("cuts") or [] for i in range(c["words"][0], c["words"][1] + 1)}
-    return [words[i] for sc in plan["scenes"] if sc["n"] not in dropped
-            for i in range(sc["words"][0], sc["words"][1] + 1) if i not in cut_out]
+    exact = {t["scene"]: t for t in plan.get("scene_times") or []}
+    out = []
+    for sc in plan["scenes"]:
+        if sc["n"] in dropped:
+            continue
+        mine = [dict(words[i]) for i in range(sc["words"][0], sc["words"][1] + 1) if i not in cut_out]
+        t = exact.get(sc["n"]) or {}
+        if mine and t.get("start_at") is not None:
+            mine[0]["hard_start"] = float(t["start_at"])
+        if mine and t.get("end_at") is not None:
+            mine[-1]["hard_end"] = float(t["end_at"])
+        out += mine
+    return out
 
 
 def scene_times(plan: dict, man: dict) -> dict:

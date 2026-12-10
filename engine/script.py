@@ -154,7 +154,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          f"\"Dot's notes\". Approving the edit clears rendering only: release needs {speaker(cfg)}'s sign-off on the "
          f"finished render under the card's Founder sign-off heading.", "",
          "<b>Renderer limits</b> (not editorial rules): production can keep, drop or restore whole scenes, remove exact "
-         "words inside a scene, change on-screen text and caption spelling, and pick B-roll; it can't add words, reorder "
+         "words inside a scene, set a scene's exact source start or end time, change on-screen text and caption spelling, and pick B-roll; it can't add words, reorder "
          "sentences, crop, reframe, or change speed. A request beyond that is reported as blocked instead of "
          "being posted as a new version.", "",
          "### Overview",
@@ -221,6 +221,10 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
                 + (f", source {mmss(man['transcript']['words'][c['words'][0]]['start'])}–"
                    f"{mmss(man['transcript']['words'][c['words'][1]]['end'])}" if man else "") + "); not heard or captioned"
                 for c in plan.get("cuts") or [] if c["scene"] == sc["n"]],
+              *[f"- Exact source " + " and ".join(x for x in [
+                  f"start {mmss(t['start_at'])} ({t['start_at']:.2f} s)" if t.get("start_at") is not None else "",
+                  f"end {mmss(t['end_at'])} ({t['end_at']:.2f} s)" if t.get("end_at") is not None else ""] if x)
+                + ", as measured by the reviewer" for t in plan.get("scene_times") or [] if t["scene"] == sc["n"]],
               "- On screen: captions of the spoken line"
               + ("; title" + (" + subtitle" if plan.get("subtitle") else "") + " appear" if sc is kept[0] and not op else "")
               + (f"; data card: {' / '.join(plan['data_card']['lines'])}" if plan.get("data_card")
@@ -321,6 +325,9 @@ fixes to caption words, post copy per network. Never invent words the speaker di
 Return ONLY one JSON object with the same keys as RECONCILE: changed, title, subtitle, data_card_lines, drop,
 caption_fixes [{{"scene": n, "from": "...", "to": "..."}}], copy,
 cut_words [{{"scene": n, "text": "the exact words to remove, verbatim from that scene's spoken text"}}],
+scene_times [{{"scene": n, "start_at": seconds or null, "end_at": seconds or null}}] (an exact source-time in- or out-point
+for a kept scene when the reviewer gives one, e.g. a measured handover between two words; at most half a second from
+where the transcript puts that scene's first or last kept word),
 unsupported (only changes to the cut itself, meaning what is heard, seen or written, that the allowed changes above
 can't make, e.g. reordering or words he never said; empty if all were made. Never list what production does
 automatically after approval: rendering, the file name, uploading to the ready folder, playback checks at normal
@@ -457,6 +464,37 @@ def find_words(words: list, sc: dict, text: str | None) -> tuple[int, int] | Non
     return None
 
 
+EXACT_SLACK = 0.5  # how far an exact in/out point may sit from the transcript's word timing
+
+
+def exact_time_ok(t: dict, by_n: dict, words: list, cut_out: set, dropped: set) -> tuple[dict | None, str]:
+    """An exact source in/out point for a kept scene, checked against that scene's own first/last kept word: inside
+    that word or within EXACT_SLACK of its outer edge, so it can't reach into other speech or remove the word."""
+    sc = by_n.get(t.get("scene"))
+    if not sc or sc["n"] in dropped:
+        return None, f"exact time for scene {t.get('scene')}: that scene isn't in this version"
+    mine = [i for i in range(sc["words"][0], sc["words"][1] + 1) if i not in cut_out]
+    if not mine:
+        return None, f"exact time for scene {sc['n']}: no words left in it"
+    out = {"scene": sc["n"]}
+    try:
+        if t.get("end_at") is not None:
+            e, last = float(t["end_at"]), words[mine[-1]]
+            if not (last["start"] + 0.05 <= e <= last["end"] + EXACT_SLACK):
+                return None, (f"end scene {sc['n']} at {e:.2f} s: its last word \"{last['w']}\" runs "
+                              f"{last['start']:.2f}–{last['end']:.2f} s, so that point would cut it off or reach past it")
+            out["end_at"] = round(e, 3)
+        if t.get("start_at") is not None:
+            a, first = float(t["start_at"]), words[mine[0]]
+            if not (first["start"] - EXACT_SLACK <= a <= first["end"] - 0.05):
+                return None, (f"start scene {sc['n']} at {a:.2f} s: its first word \"{first['w']}\" runs "
+                              f"{first['start']:.2f}–{first['end']:.2f} s, so that point would cut it off or reach before it")
+            out["start_at"] = round(a, 3)
+    except (TypeError, ValueError):
+        return None, f"exact time for scene {sc['n']}: not a number"
+    return (out, "") if len(out) > 1 else (None, f"exact time for scene {sc['n']}: no time given")
+
+
 def cut_indices(plan: dict) -> set[int]:
     """Word indices removed inside kept scenes (plan["cuts"])."""
     return {i for c in plan.get("cuts") or [] for i in range(c["words"][0], c["words"][1] + 1)}
@@ -497,6 +535,15 @@ def apply_changes(plan: dict, ch: dict, words: list) -> dict:
                 p["unsupported"].append(f"remove \"{c.get('text')}\" from scene {c.get('scene')}: those exact words "
                                         "aren't in that scene")
         p["cuts"] = cuts
+    if "scene_times" in ch:  # the revision states the complete set of exact in/out points
+        p["scene_times"] = []
+        cut_out = {i for c in p.get("cuts") or [] for i in range(c["words"][0], c["words"][1] + 1)}
+        for t in ch.get("scene_times") or []:
+            ok, why = exact_time_ok(t, by_n, words, cut_out, set(p["drop"]))
+            if ok:
+                p["scene_times"].append(ok)
+            else:
+                p["unsupported"].append(why)
     if ch.get("payoff_lands"):
         p["payoff_lands"] = ch["payoff_lands"]
     return p
@@ -710,7 +757,7 @@ def retry_swaps(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only
         swap_into_metricool(cfg, con, psid, {"output": pend["output"], "title": pend.get("title")}, ready_dir)
 
 
-BANK_MARK = "[rules 3]"  # banked or blocked under the current rules; held rows decided before them are read again once
+BANK_MARK = "[rules 4]"  # banked or blocked under the current rules; held rows decided before them are read again once
 BANK_PROMPT = """A reviewer set "Changes requested" on version v{version} of a short-video script. Their notes (current
 instructions and history together) are below. Decide what they ask production to do NOW with this cut:
 - "bank": the CURRENT instruction is to stop editing it: bank it as source material, drop or skip this cut, don't
@@ -847,7 +894,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 emit(cfg, sid, "Held", f"Can't make the requested change: {plan.get('title')} v{version}",
                      "Production didn't post a new version, because it can't do all of this request from this take:\n- "
                      + "\n- ".join(nxt["unsupported"]) + "\nProduction can drop or restore whole scenes, remove exact "
-                     "words inside a scene, fix caption spelling and change on-screen text and copy. Reply here with what "
+                     "words inside a scene, set a scene's exact source start or end time, fix caption spelling and change on-screen text and copy. Reply here with what "
                      "to do instead (or that the rest can go ahead without it); the request is read again with your answer.",
                      card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
                 continue

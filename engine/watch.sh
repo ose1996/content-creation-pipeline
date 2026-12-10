@@ -93,7 +93,7 @@ check_scripts() {
     publish force
   fi
   [ "${v:-0}" -gt 0 ] && notify "Dot asked for changes; posted $v new script version(s) in Notion for review."
-  [ "${h:-0}" -gt 0 ] && notify "$h approved script(s) ask for changes production can't make yet. See workspace/$NAME/data/watch.log" Basso
+  [ "${h:-0}" -gt 0 ] && notify "$h script(s) held: Dot asked for something production can't do yet, or approved one it can't render. Details are in the Production log." Basso
   echo "$chk_out" | grep -q "FAILED" && notify "Rendering an approved script failed. See workspace/$NAME/data/watch.log" Basso
   return 0
 }
