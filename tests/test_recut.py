@@ -109,3 +109,11 @@ class ExactTimeTest(unittest.TestCase):
         rngs = autoedit.keep_ranges(autoedit.kept_words(plan, WORDS), 10.0, all_words=WORDS)
         self.assertEqual(rngs[0][1], 1.4)
         self.assertEqual(len(rngs), 2)
+
+
+class EmptyExactTimeTest(unittest.TestCase):
+    def test_entries_without_a_time_are_ignored_not_blocked(self):
+        p = script.apply_changes(WordCutTest.PLAN, {"drop": [2], "scene_times": [
+            {"scene": 1, "start_at": None, "end_at": None}, {"scene": 1, "end_at": 1.32}]}, WORDS)
+        self.assertEqual(p["unsupported"], [])
+        self.assertEqual(p["scene_times"], [{"scene": 1, "end_at": 1.32}])

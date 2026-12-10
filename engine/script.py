@@ -539,6 +539,8 @@ def apply_changes(plan: dict, ch: dict, words: list) -> dict:
         p["scene_times"] = []
         cut_out = {i for c in p.get("cuts") or [] for i in range(c["words"][0], c["words"][1] + 1)}
         for t in ch.get("scene_times") or []:
+            if not isinstance(t, dict) or (t.get("start_at") is None and t.get("end_at") is None):
+                continue  # "leave this scene as it is": nothing to set, nothing blocked
             ok, why = exact_time_ok(t, by_n, words, cut_out, set(p["drop"]))
             if ok:
                 p["scene_times"].append(ok)
@@ -757,7 +759,7 @@ def retry_swaps(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only
         swap_into_metricool(cfg, con, psid, {"output": pend["output"], "title": pend.get("title")}, ready_dir)
 
 
-BANK_MARK = "[rules 4]"  # banked or blocked under the current rules; held rows decided before them are read again once
+BANK_MARK = "[rules 5]"  # banked or blocked under the current rules; held rows decided before them are read again once
 BANK_PROMPT = """A reviewer set "Changes requested" on version v{version} of a short-video script. Their notes (current
 instructions and history together) are below. Decide what they ask production to do NOW with this cut:
 - "bank": the CURRENT instruction is to stop editing it: bank it as source material, drop or skip this cut, don't
