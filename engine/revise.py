@@ -151,25 +151,34 @@ def main() -> None:
             st = notion_api.card(cfg, pg) if pg else {}
             if st and st.get("review") != "Approved":
                 continue
+            if st and st.get("decision") in ("Bank", "Hold"):  # banked or held: nothing to re-version
+                continue
         except Exception:  # noqa: BLE001
-            pass
+            continue  # can't read the card directly: don't guess, try next time
+        # Only the card's "Recording brief" text, read by code, can start a new version. Dot's notes and the review
+        # sections go through the script check, and a model's summary of the brief varies between reads.
+        fp = notion_api.brief_fingerprint(cfg, pg)
+        if not fp:
+            continue
+        if not rec.get("rb_sig"):  # first look under this rule: record it, not a change
+            record_brief(con, sid, {"rb_sig": fp})
+            print(f"{sid}: recorded the card's Recording brief; no new version")
+            continue
+        if fp == rec["rb_sig"]:
+            continue
         # each post follows its OWN card: an edit on the card of one post cut from a take never re-versions another
         b = post_brief(cfg, con, sid, (man.get("transcript") or {}).get("text", ""), refresh=True)
         own = page_key(b.get("page_url"))
         # which card the recorded signature came from (records before Dec 10 were taken from the take's card)
         recorded_for = page_key(rec.get("sig_page") or (take.get("page_url") if rec.get("sig") else ""))
-        if own and recorded_for != own:  # nothing recorded for this card yet: record it now, not a change
+        if own and recorded_for != own:  # the brief read now is from this post's own card
             record_brief(con, sid, {"sig": brief_sig(b), "sig_page": own})
-            print(f"{sid}: recorded the brief on its own card ({b.get('name') or own}); no new version")
-            continue
-        old_sig = rec.get("sig") or brief_sig({})
         if b.get("status") == "Published":  # already out: never re-script a published video
             con.execute("update publish set status = 'published' where source_id = ?", (sid,))
             con.commit()
             print(f"{sid}: card is Published; no new version")
             continue
-        if brief_sig(b) == old_sig:
-            continue
+        record_brief(con, sid, {"rb_sig": fp})  # answered once, even if the new version fails below
         print(f"{sid}: brief changed ({b.get('name') or 'no match'}) — new script version for the reviewer", flush=True)
         try:
             new_version_for(cfg, con, sid, f"the Notion brief changed ({b.get('name') or 'no match'})")
