@@ -168,7 +168,10 @@ fi
 [ "$n" -eq 0 ] && exit 0
 
 notify "Got $n new video(s). Writing the edit script for Dot (~3 min each)."
-python3 "$ROOT/engine/ingest.py" "$NAME" >> "$LOG" 2>&1
+if ! python3 "$ROOT/engine/ingest.py" "$NAME" >> "$LOG" 2>&1; then
+  notify "Transcribing the new video(s) failed; they stay in the inbox. See workspace/$NAME/data/watch.log" Basso
+  exit 0
+fi
 edit_out=$(python3 "$ROOT/engine/script.py" "$NAME" new 2>&1); echo "$edit_out" >> "$LOG"
 d=$(echo "$edit_out" | sed -nE 's/^SCRIPTS_POSTED=([0-9]+)/\1/p')
 failed=$(echo "$edit_out" | grep -c "FAILED")
