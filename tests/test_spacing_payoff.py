@@ -182,3 +182,10 @@ del ReleaseTest  # its tests run from test_release; only the fixture is reused h
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OverlapTest(unittest.TestCase):
+    def test_a_repeated_span_is_never_kept_twice(self):
+        sc = [{"n": 1, "words": [0, 9]}, {"n": 12, "words": [236, 259]}, {"n": 13, "words": [236, 259]},
+              {"n": 14, "words": [250, 270]}]
+        self.assertEqual(script.overlapping(sc), {13, 14})

@@ -117,3 +117,19 @@ def card(cfg: dict, url: str) -> dict:
             "archived": bool(p.get("archived") or p.get("in_trash")),
             "height": (prop(p, "Height (confirmed)") or "").strip() or None,
             "weight": (prop(p, "Shoot-day weight (confirmed)") or "").strip() or None}
+
+
+def brief_fingerprint(cfg: dict, page: str | None) -> str | None:
+    """What production re-versions on: only the text under the card's "Recording brief" heading, read by code.
+    Dot's notes, review sections, scripts and properties don't count. None if unreadable or there's no such section."""
+    import hashlib
+    if not page:
+        return None
+    try:
+        lines = section_lines(cfg, page_id(page), "Recording brief")
+    except NotionError:
+        return None
+    if lines is None:
+        return None
+    text = "\n".join(re.sub(r"\s+", " ", ln).strip() for ln in lines if ln.strip())
+    return hashlib.sha1(text.encode()).hexdigest()[:10]

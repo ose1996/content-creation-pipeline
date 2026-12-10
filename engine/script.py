@@ -403,6 +403,16 @@ def payoff_verified(cfg: dict, plan: dict) -> tuple[bool, str]:
     return False, f"the claimed payoff ({line}) doesn't deliver the title: {v.get('why') or 'no reason given'}"
 
 
+def overlapping(scenes: list) -> set:
+    """Scenes whose words were already spoken by an earlier scene (a planning slip): always dropped, never heard twice."""
+    out, last = set(), -1
+    for sc in sorted(scenes, key=lambda x: (x["words"][0], x["n"])):
+        if sc["words"][0] <= last:
+            out.add(sc["n"])
+        last = max(last, sc["words"][1])
+    return out
+
+
 def apply_changes(plan: dict, ch: dict, words: list) -> dict:
     p = dict(plan)
     p["title"] = ch.get("title") or plan["title"]
@@ -410,7 +420,7 @@ def apply_changes(plan: dict, ch: dict, words: list) -> dict:
     lines = ch.get("data_card_lines")
     p["data_card"] = ({**(plan.get("data_card") or {}), "lines": lines[:3]} if lines else None)
     valid = {sc["n"] for sc in plan["scenes"]}
-    p["drop"] = sorted({int(n) for n in ch.get("drop") or [] if int(n) in valid})
+    p["drop"] = sorted({int(n) for n in ch.get("drop") or [] if int(n) in valid} | overlapping(plan["scenes"]))
     fixes = {f["i"]: f for f in plan.get("fixes") or []}
     by_n = {sc["n"]: sc for sc in plan["scenes"]}
     for f in ch.get("caption_fixes") or []:
@@ -443,7 +453,9 @@ def brief_record(cfg: dict, con: sqlite3.Connection, key: str, page: str | None 
     hasn't been read yet: revise then records it on its first look instead of treating it as a change."""
     from brief import post_brief
     b = post_brief(cfg, con, key, card=page, cached_only=True)
-    return {"sig": brief_sig(b), "sig_page": b.get("page_url")} if b else {}
+    import notion_api
+    fp = notion_api.brief_fingerprint(cfg, page or (b or {}).get("page_url"))
+    return {**({"sig": brief_sig(b), "sig_page": b.get("page_url")} if b else {}), **({"rb_sig": fp} if fp else {})}
 
 
 def base_sid(key: str) -> str:
@@ -658,6 +670,10 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             fresh = post_brief(cfg, con, sid, (man.get("transcript") or {}).get("text", ""), refresh=True)
             if fresh:
                 final["brief"] = {**(final.get("brief") or {}), "sig": brief_sig(fresh), "sig_page": fresh.get("page_url")}
+            import notion_api
+            fp = notion_api.brief_fingerprint(cfg, page)
+            if fp:
+                final["brief"]["rb_sig"] = fp
             print(f"{sid}: v{version} approved" + (" with corrections" if ch.get("changed") else "") + " — rendering", flush=True)
             try:
                 res = render_plan(cfg, base_sid(sid), man, final, False, ready_dir)
