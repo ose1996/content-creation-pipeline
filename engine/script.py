@@ -36,7 +36,7 @@ from logbook import emit, queue_update  # noqa: E402
 from autoedit import FFMPEG, brief_sig, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
 from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
 from common import pipeline  # noqa: E402
-from publish import json_in, load_brief, propose_captions, run_claude  # noqa: E402
+from publish import copy_problems, json_in, load_brief, propose_captions, run_claude  # noqa: E402
 
 NOTION_READ = "mcp__claude_ai_Notion__notion-fetch,mcp__claude_ai_Notion__notion-get-comments"
 NOTION_WRITE = ("mcp__claude_ai_Notion__notion-fetch,mcp__claude_ai_Notion__notion-update-page,"
@@ -102,22 +102,10 @@ def preflight(cfg: dict, plan: dict, man: dict) -> list[str]:
     out.append(f"Every shot is on screen at least {mc:g} s.")
     if (plan.get("talking_head") or {}).get("voice_only"):
         out.append("Voice-only source: its picture never appears; every second is the opener or workout footage.")
+    probs = copy_problems(cfg, plan.get("copy") or {})
+    if probs:
+        raise RuntimeError("; ".join(probs))
     tags = re.findall(r"#\w+", ((plan.get("copy") or {}).get("tiktok") or {}).get("text", ""))
-    ht = cfg.get("hashtags") or {}
-    if ht:
-        # 1-3 tags, all from the controlled set: core tags (a pair must be one of the audience pairs) + at most one topic tag
-        pairs = {frozenset(v) for v in (ht.get("core") or {}).values()}
-        core_tags = set().union(*pairs) if pairs else set()
-        topic = set(ht.get("topic") or [])
-        core, extra = [t for t in tags if t in core_tags], [t for t in tags if t in topic]
-        bad = [t for t in tags if t not in core_tags | topic]
-        if (bad or not 1 <= len(tags) <= 3 or len(extra) > 1 or len(core) > 2
-                or (len(core) == 2 and frozenset(core) not in pairs)):
-            raise RuntimeError(f"TikTok hashtags {tags} are outside the controlled set "
-                               "(1-3 tags: core tags or an audience pair, plus at most one topic tag)")
-    yt = (plan.get("copy") or {}).get("youtube") or {}
-    if "#" in (yt.get("title", "") + yt.get("description", "")):
-        raise RuntimeError("YouTube copy has hashtags; it must be hashtag-free")
     out.append(f"TikTok hashtags: {len(tags)} ({' '.join(tags) or 'none'}), from the controlled set; YouTube: no hashtags.")
     noise, beat = plan.get("noise_db"), float(plan.get("on_camera_beat_s") or 0)
     if noise is not None and noise > (cfg.get("audio") or {}).get("noisy_db", -26) \
@@ -163,7 +151,11 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          f"<b>For Dot:</b> production renders nothing until this exact version is approved. Correct anything below "
          f"directly (title, subtitle, data card, spoken excerpts to drop, caption spelling, post copy), then set "
          f"<b>Pre-edit review</b> to <b>Approved</b>, or to <b>Changes requested</b> with the reason under "
-         f"\"Dot's notes\". Approving the edit is not approval to publish; {speaker(cfg)} approves the post in Metricool.", "",
+         f"\"Dot's notes\". Approving the edit clears rendering only: release needs {speaker(cfg)}'s sign-off on the "
+         f"finished render under the card's Founder sign-off heading.", "",
+         "<b>Renderer limits</b> (not editorial rules): production can keep or drop whole scenes, change on-screen text "
+         "and caption spelling, and pick B-roll; it can't trim single words, split or reorder sentences, crop, reframe, "
+         "or change speed. Requests beyond that show up as \"Not possible from this take\".", "",
          "### Overview",
          f"- <b>Concept:</b> {b.get('name') or plan['title']}"
          + ("" if b else " (no planned card matched; production created this card)"),
@@ -435,6 +427,10 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
                      note: str) -> None:
     sid = base_sid(key)
     mc = cfg.get("metricool") or {}
+    asked = version
+    version = max(version, used_version(cfg, (plan.get("brief") or {}).get("page_url")) + 1)
+    if version != asked:  # a number already used on the card (e.g. a withdrawn version): this note names the real one
+        plan["flags"] = [re.sub(rf"^v{asked} addresses:", f"v{version} addresses:", str(f)) for f in plan.get("flags") or []]
     plan["version"] = version
     plan["networks"] = plan.get("networks") or mc.get("networks", ["tiktok"])
     if not plan.get("copy"):
@@ -463,6 +459,30 @@ RENDERED_ANY_SQL = ("s.status = 'rendered' and not exists (select 1 from publish
                     "and p.status in ('scheduled', 'published', 'gone'))")
 # Within this window, rendered posts are also read by Claude if the direct card read fails; older ones only directly.
 RENDERED_OPEN_SQL = RENDERED_ANY_SQL + " and s.updated_at >= datetime('now', '-14 days')"
+
+
+VERSION_NOTES = ("Not possible from this take:", "New version because:")
+
+
+def used_version(cfg: dict, page: str | None) -> int:
+    """The highest "Pre-edit script vN" already on the card (withdrawn ones included), read directly; 0 if unknown.
+    A new version always takes the next unused number."""
+    import notion_api
+    if not page:
+        return 0
+    try:
+        heads = [notion_api.plain((b.get(b["type"]) or {}).get("rich_text")) for b in notion_api.children(cfg, notion_api.page_id(page))
+                 if b.get("type", "").startswith("heading_")]
+    except notion_api.NotionError:
+        return 0
+    return max([int(m.group(1)) for h in heads if (m := re.match(r"\s*Pre-edit script v(\d+)\b", h))] or [0])
+
+
+def base_flags(flags: list | None) -> list:
+    """A version's own review flags without the notes written for earlier versions ("Not possible from this take",
+    "vN addresses", "New version because"): those stay on the versions they were written for. Items still open
+    come back from this revision's own result."""
+    return [f for f in flags or [] if not (str(f).startswith(VERSION_NOTES) or re.match(r"v\d+ addresses:", str(f)))]
 
 
 def change_requested(cfg: dict, page: str, version: int, fallback: bool) -> bool:
@@ -538,6 +558,11 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 con.commit()
                 continue
             final["approved"] = True
+            # this version answers the card's brief as it is at approval (approval notes often edit the brief itself)
+            from brief import post_brief
+            fresh = post_brief(cfg, con, sid, (man.get("transcript") or {}).get("text", ""), refresh=True)
+            if fresh:
+                final["brief"] = {**(final.get("brief") or {}), "sig": brief_sig(fresh), "sig_page": fresh.get("page_url")}
             print(f"{sid}: v{version} approved" + (" with corrections" if ch.get("changed") else "") + " — rendering", flush=True)
             try:
                 res = render_plan(cfg, base_sid(sid), man, final, False, ready_dir)
@@ -583,11 +608,17 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             reason = (r.get("notes") or "").strip() or "the reviewer asked for changes without notes"
             ch = json_in(run_claude(REVISE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False), reason=reason)))
             nxt = apply_changes(plan, ch, words)
-            nxt["flags"] = list(plan.get("flags") or []) + [f"v{version + 1} addresses: {reason[:300]}"] + \
+            nxt["flags"] = base_flags(plan.get("flags")) + [f"v{version + 1} addresses: {reason[:300]}"] + \
                 [f"Not possible from this take: {u}" for u in nxt.get("unsupported") or []]
             nxt["unsupported"] = []  # now notes on the new version for the reviewer, not open requests
-            post_new_version(cfg, con, sid, man, nxt, version + 1, reason[:500])
-            revised += 1
+            try:
+                post_new_version(cfg, con, sid, man, nxt, version + 1, reason[:500])
+                revised += 1
+            except Exception as e:  # noqa: BLE001
+                print(f"{sid}: FAILED posting the next version: {str(e)[-300:]}")
+                emit(cfg, sid, "Held", f"Couldn't post the next version: {plan.get('title')}",
+                     f"Dot asked for changes on v{version}; production made the revision but couldn't post it: "
+                     f"{str(e)[-500:]}. It tries again on the next check.", card=page.split("?")[0], status="Open", for_="Dot")
         con.commit()
     print(f"RENDERED={rendered}\nREVISED={revised}\nHELD={held}")
 
@@ -602,7 +633,7 @@ def new_version_for(cfg: dict, con: sqlite3.Connection, sid: str, reason: str) -
         plan.pop("approved", None)
     else:
         plan = plan_draft(cfg, sid, man)  # the brief was just refreshed by the caller
-    plan["flags"] = [f"New version because: {reason}"] + plan["flags"]
+    plan["flags"] = [f"New version because: {reason}"] + base_flags(plan.get("flags"))
     # this version answers the brief as it is now: record that, so the same change isn't answered again after render
     plan["brief"] = dict(plan.get("brief") or {}, **brief_record(cfg, con, sid))
     post_new_version(cfg, con, sid, man, plan, (prev[0] if prev else 0) + 1, reason)

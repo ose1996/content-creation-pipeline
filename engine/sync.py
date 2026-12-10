@@ -106,14 +106,23 @@ every row copied exactly as returned (if a call reports has_more, call again wit
 2) {{"data": {{"mode": "view", "view_url": "{cal_view}", "filter_properties": "all"}}}}
 If a call fails, reply {{"error": "<the error>"}}."""
 
-ANSWER_PROMPT = """You are production (the video pipeline on the creator's Mac) answering a message in the shared
-production log. Answer factually from these records only; never invent. If it needs a decision only the creator can
-make, or you can't tell from the records, start the answer with NEEDS_OSE and say what is needed.
+ANSWER_PROMPT = """You are production (the video pipeline on the creator's Mac) replying to a message in the shared
+production log. You report FACTS from these records only (render and draft IDs, versions, file names, timestamps,
+what succeeded or failed); never invent, never decide. Say plainly what the records don't show.
+Classify the message:
+- "facts": it only asks what happened or what the state is, and the records fully answer it.
+- "unknown": it asks for facts the records don't fully show (someone still needs to find out).
+- "request": it asks production to DO something (a new version, a fix, a re-render). Production acts through the
+  card (Changes requested, versions), never from this log row: report what the records show about it so far.
+- "decision": it needs a choice by a person (editorial, approval, release, scheduling, anything for Ose or the
+  reviewer). Give the relevant facts, decide nothing, and say whose decision it is: "Ose" for the creator's own
+  approval, sign-off, health or personal facts; otherwise "Dot".
 Message ({who}, {kind}): {entry}
 {details}
 Production records (posts, scripts, Metricool entries; JSON): {records}
 Recent production log lines: {log_tail}
-Reply with only the answer text (2-6 short sentences)."""
+Reply with only JSON: {{"kind": "facts|unknown|request|decision", "answer": "2-6 short factual sentences",
+"decision_for": "Ose|Dot|null"}}"""
 
 
 def ref_for_card(con: sqlite3.Connection, card: str) -> list[str]:
@@ -164,9 +173,11 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
              "Not verified: " + "; ".join(r["problems"]) + ". Production retries only the missing ones while the time "
              "is ahead, and never duplicates an entry.", card=card, status="Open", for_="Dot")
     else:
+        size_q = any(p.startswith("SIZE CONFLICT") for p in r["problems"])  # only Ose can say which weight is right
         emit(cfg, ref, "Held", f"Not scheduled, release checks failed: {d.get('Name')}",
              "Nothing was written to Metricool. What failed:\n- " + "\n- ".join(r["problems"]) + "\nProduction checks "
-             "again every sync and schedules once all of these pass.", card=card, status="Open", for_="Dot")
+             "again every sync and schedules once all of these pass.", card=card, status="Open",
+             for_="Ose" if size_q else "Dot")
 
 
 def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> None:
@@ -215,7 +226,7 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
             else:
                 done = []
                 for n in queued:
-                    if set_schedule(cfg, str(ents[n]["uuid"]), None)["status"] == "ok":
+                    if set_schedule(cfg, str(ents[n]["uuid"]), None, autopublish_off=True)["status"] == "ok":
                         done.append(n)
                         snap.get(str(ents[n]["uuid"]), {}).update({"draft": True})
                 if queued and len(done) != len(queued):
@@ -280,15 +291,31 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
             print(f"log: reply on {ref or r.get('Entry')} picked up")
         else:  # a question, decision or note for production
             tail = (cfg["data"] / "watch.log").read_text()[-3000:] if (cfg["data"] / "watch.log").exists() else ""
-            ans = run_claude(ANSWER_PROMPT.format(who=r.get("Who"), kind=r.get("Type"), entry=r.get("Entry"),
-                                                  details=r.get("Details") or "", records=records(con), log_tail=tail),
-                             timeout=300).strip()
-            if ans.startswith("NEEDS_OSE"):
-                queue_update(cfg, r["url"], {"For": "Ose", "Reply": "Production: " + ans[9:].strip(" :")})
-                print(f"log: '{r.get('Entry')}' passed to Ose")
-            else:
-                queue_update(cfg, r["url"], {"Status": "Done", "Reply": "Production: " + ans})
+            try:
+                ans = json_in(run_claude(ANSWER_PROMPT.format(who=r.get("Who"), kind=r.get("Type"), entry=r.get("Entry"),
+                                                              details=r.get("Details") or "", records=records(con),
+                                                              log_tail=tail), timeout=300))
+            except Exception as e:  # noqa: BLE001
+                print(f"log: couldn't answer '{r.get('Entry')}' ({str(e)[-150:]}); will retry")
+                continue
+            kind, text = ans.get("kind"), (ans.get("answer") or "").strip()
+            if kind == "facts" and text:  # fully answered from the records: done
+                queue_update(cfg, r["url"], {"Status": "Done", "Reply": "Production: " + text})
                 print(f"log: answered '{r.get('Entry')}'")
+            elif kind == "decision":  # facts only; the decision stays open with whoever makes it
+                who = "Ose" if ans.get("decision_for") == "Ose" else "Dot"
+                queue_update(cfg, r["url"], {"For": who, "Reply": f"Production (facts): {text}\nDecision left to {who}."})
+                print(f"log: '{r.get('Entry')}' passed to {who}")
+            elif kind == "request":  # production acts through the card; the row stays open until it's delivered
+                queue_update(cfg, r["url"], {"For": r.get("Who") if r.get("Who") in ("Dot", "Ose") else "Dot",
+                                             "Reply": f"Production (status): {text}\nNot done yet: production acts on "
+                                                      "this through the card. Close this row once it's delivered."})
+                print(f"log: '{r.get('Entry')}' acknowledged as a request; left open")
+            else:  # the records don't fully answer it: stays open
+                queue_update(cfg, r["url"], {"For": "Dot" if r.get("Who") != "Dot" else "Ose",
+                                             "Reply": f"Production (facts): {text or 'The records do not show this.'}\n"
+                                                      "Not resolved: production's records don't fully answer this."})
+                print(f"log: '{r.get('Entry')}' left open: records don't fully answer it")
     for d in res.get("decisions") or []:
         apply_decision(cfg, con, d, snap)
 
@@ -388,9 +415,13 @@ def went_out(u: str, posts: dict, snap: dict) -> bool:
     return not old.get("draft") and datetime.fromisoformat(old.get("date") or "2999-01-01T00:00:00") <= datetime.now()
 
 
+READY_KEEP_H = 48
+
+
 def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) -> None:
-    """Remove a post's files from the Drive ready folder once ALL its Metricool entries have gone live, so the folder
-    only holds work still waiting. Metricool keeps its own copy; Drive keeps deleted files in its trash for 30 days."""
+    """Remove a post's files from the Drive ready folder READY_KEEP_H hours after ALL its Metricool entries went live,
+    unless a correction is open for it, so the folder only holds work still waiting. Files go to Drive's trash
+    (kept 30 days); the local render, the approval record on the card and the published links stay."""
     from autoedit import remove_previous
     from common import ready_dir
     rdir = ready_dir(cfg)
@@ -401,6 +432,15 @@ def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) ->
         uuids = [str(e["uuid"]) for e in entries(meta).values() if e.get("uuid")]
         if meta.get("ready_cleared") or not uuids or not all(went_out(u, posts, snap) for u in uuids):
             continue
+        if not meta.get("all_live_at"):  # keep the exact approved export 48 h after the last platform went live
+            meta["all_live_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
+            continue
+        if datetime.now(timezone.utc) - datetime.fromisoformat(meta["all_live_at"]) < timedelta(hours=READY_KEEP_H):
+            continue
+        open_fix = con.execute("select status from scripts where source_id = ?", (ref,)).fetchone()
+        if (open_fix and open_fix[0] in ("pending", "held")) or meta.get("correction_open"):
+            continue  # a correction or re-upload is open for this post: keep the export until it's resolved
         out = (con.execute("select output from drafts where source_id = ?", (ref,)).fetchone() or [None])[0]
         tag = Path(out).stem.rsplit("_", 1)[-1] if out else ""
         gone = remove_previous(tag, "__keep_none__", rdir) if tag else []
@@ -409,8 +449,9 @@ def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) ->
         if gone:
             print(f"{ref}: live everywhere; removed from the ready folder: {', '.join(gone)}")
             emit(cfg, ref, "Note", f"Removed from the Drive ready folder after it went live: {', '.join(gone)[:120]}",
-                 "Every Metricool entry of this post is published. Metricool keeps its own copy; the Drive files are in "
-                 "Drive's trash for 30 days.", card=card_for(con, ref))
+                 f"Every Metricool entry of this post has been live for {READY_KEEP_H} hours and no correction is open. "
+                 "Metricool keeps its own copy, the files are in Drive's trash for 30 days, and the local render, approval "
+                 "record and published links stay.", card=card_for(con, ref))
 
 
 def main() -> None:

@@ -114,4 +114,6 @@ def card(cfg: dict, url: str) -> dict:
     return {"id": p.get("id"), "script_version": int(m.group(1)) if m else None, "script_version_text": ver,
             "review": prop(p, "Pre-edit review"), "decision": prop(p, "Publish decision"),
             "publish_time": when.get("start") if isinstance(when, dict) else None,
-            "archived": bool(p.get("archived") or p.get("in_trash"))}
+            "archived": bool(p.get("archived") or p.get("in_trash")),
+            "height": (prop(p, "Height (confirmed)") or "").strip() or None,
+            "weight": (prop(p, "Shoot-day weight (confirmed)") or "").strip() or None}

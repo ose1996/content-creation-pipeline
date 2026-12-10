@@ -133,12 +133,36 @@ def share_anyone_with_link(cfg: dict, copy: Path) -> None:
         raise RuntimeError("rclone link failed: " + (r.stderr or r.stdout)[-300:])
 
 
+def copy_problems(cfg: dict, caps: dict) -> list[str]:
+    """Each platform's own copy, checked: TikTok 1-3 hashtags and Instagram 1-4, all from the controlled set
+    (core tags or an audience pair, plus at most one topic tag); YouTube Shorts no hashtags at all."""
+    out = []
+    ht = cfg.get("hashtags") or {}
+    pairs = {frozenset(v) for v in (ht.get("core") or {}).values()}
+    core_tags = set().union(*pairs) if pairs else set()
+    topic = set(ht.get("topic") or [])
+    for net, most in (("tiktok", 3), ("instagram", 4)):
+        if net not in caps or not ht:
+            continue
+        tags = re.findall(r"#\w+", (caps.get(net) or {}).get("text", ""))
+        core, extra = [t for t in tags if t in core_tags], [t for t in tags if t in topic]
+        bad = [t for t in tags if t not in core_tags | topic]
+        if (bad or not 1 <= len(tags) <= most or len(extra) > 1 or len(core) > 2
+                or (len(core) == 2 and frozenset(core) not in pairs)):
+            out.append(f"{NET_LABEL.get(net, net)} hashtags {tags} are outside the controlled set "
+                       f"(1-{most} tags: core tags or an audience pair, plus at most one topic tag)")
+    yt = caps.get("youtube")
+    if yt is not None and "#" in (yt.get("title", "") + yt.get("description", "")):
+        out.append("YouTube copy has hashtags; it must be hashtag-free")
+    return out
+
+
 def build_info(cfg: dict, caps: dict, video_url: str, when: datetime, tz: str) -> dict:
     nets = list(caps)
     tt, yt, ig = caps.get("tiktok", {}), caps.get("youtube", {}), caps.get("instagram", {})
     text = tt.get("text") or ig.get("text") or yt.get("description") or ""
     info = {
-        "autoPublish": True, "draft": True, "descendants": [], "firstCommentText": "", "hasNotReadNotes": False,
+        "autoPublish": False, "draft": True, "descendants": [], "firstCommentText": "", "hasNotReadNotes": False,
         "media": [video_url], "mediaAltText": [], "providers": [{"network": n} for n in nets],
         "publicationDate": {"dateTime": when.strftime("%Y-%m-%dT%H:%M:%S"), "timezone": tz},
         "shortener": False, "smartLinkData": {"ids": []}, "text": text,
@@ -174,6 +198,16 @@ def metricool_draft(brand_id: str, info: dict, when_iso: str) -> dict:
     if got and got != want:
         raise RuntimeError(f"Metricool entry has networks {sorted(got)}, expected only {sorted(want)}: delete it by hand "
                            + res["plannerUrl"])
+    # read it back: an unpublished draft for this one platform, auto-publish off (release turns it on after sign-off)
+    from release import read_planner
+    p = (read_planner({"metricool": {"brand_id": brand_id, "timezone": info["publicationDate"]["timezone"]}}) or {}).get(
+        str(res["uuid"])) if res.get("uuid") else None
+    if not p:
+        raise RuntimeError("couldn't read the new Metricool entry back to check it: " + res["plannerUrl"])
+    if not p.get("draft") or p.get("autoPublish") or set(p.get("networks") or {}) != want:
+        raise RuntimeError(f"the new Metricool entry isn't a single-platform draft with auto-publish off (draft "
+                           f"{p.get('draft')}, auto-publish {p.get('autoPublish')}, platforms "
+                           f"{sorted(p.get('networks') or {})}); production stopped. Check it by hand: {res['plannerUrl']}")
     return res
 
 
@@ -284,8 +318,14 @@ def main() -> None:
             # A placeholder date, never a chosen time: only the card's Publish time, after sign-off, schedules it.
             from release import placeholder
             when = placeholder(cfg)
+            cp = copy_problems(cfg, caps)
+            if cp:
+                raise RuntimeError("copy check failed before Metricool: " + "; ".join(cp))
             from autoedit import qa_video
-            probs = qa_video(copy)  # last gate: never send a sped-up, out-of-sync or frozen video to Metricool
+            dmeta = json.loads((con.execute("select meta from drafts where source_id = ?", (sid,)).fetchone() or ["{}"])[0]
+                               or "{}")
+            # last gate: never send a sped-up, out-of-sync or frozen video (a planned still opener is not a freeze)
+            probs = qa_video(copy, dmeta.get("expected_s"), still_until=dmeta.get("still_until") or 0.0)
             if probs:
                 raise RuntimeError("QA failed before Metricool: " + "; ".join(probs))
             entries = {}  # one unpublished entry per network, each with its own copy

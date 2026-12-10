@@ -51,13 +51,13 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         approved = (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
         for net, m in entries.items():
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
-            copy = None
+            net_copy = None
             if net != "all" and approved.get(net):  # the new version's approved copy goes in with its video
                 info = build_info(cfg, {net: approved[net]}, link, datetime.now(), mc.get("timezone", "America/New_York"))
-                copy = {"text": info.get("text") or "", "tiktok_title": (info.get("tiktokData") or {}).get("title"),
-                        "youtube_title": (info.get("youtubeData") or {}).get("title")}
+                net_copy = {"text": info.get("text") or "", "tiktok_title": (info.get("tiktokData") or {}).get("title"),
+                            "youtube_title": (info.get("youtubeData") or {}).get("title")}
             sw = swap_media(str(mc["brand_id"]), mc.get("timezone", "America/New_York"), link,
-                            uuid=m.get("uuid"), old_media=old_media, copy=copy)
+                            uuid=m.get("uuid"), old_media=old_media, copy=net_copy)
             if sw["status"] != "not_found":
                 m.update({k: sw.get(k) for k in ("uuid", "id", "media") if sw.get(k)})
                 swapped.append(net)
@@ -145,6 +145,14 @@ def main() -> None:
         take = json.loads(cached.read_text()) if cached.exists() else {}
         if cached.exists() and not take.get("matched"):
             continue  # no card matched at recording time: re-matching every 30 min only burns Notion's query quota
+        try:  # a review in progress on the card (changes requested, a version pending) is the script check's job
+            import notion_api
+            pg = (con.execute("select page_url from scripts where source_id = ?", (sid,)).fetchone() or [None])[0]
+            st = notion_api.card(cfg, pg) if pg else {}
+            if st and st.get("review") != "Approved":
+                continue
+        except Exception:  # noqa: BLE001
+            pass
         # each post follows its OWN card: an edit on the card of one post cut from a take never re-versions another
         b = post_brief(cfg, con, sid, (man.get("transcript") or {}).get("text", ""), refresh=True)
         own = page_key(b.get("page_url"))

@@ -456,7 +456,8 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         shutil.copy2(rev / f"review{ctag}.md", ready_dir / (out.stem + " - check before posting.txt"))
     (rev / f"plan{ctag}.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
     return {"status": "ready", "title": title, "output": str(out), "imported": imported, "replaced": replaced,
-            "flags": len(flags), "meta": props["_meta"]}
+            "flags": len(flags), "meta": props["_meta"], "expected_s": props.get("durationInSeconds"),
+            "still_until": still or 0.0}
 
 
 def scene_times(plan: dict, man: dict) -> dict:

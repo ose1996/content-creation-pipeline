@@ -95,15 +95,17 @@ def tz_of(cfg: dict) -> str:
     return (cfg.get("metricool") or {}).get("timezone", "America/New_York")
 
 
-def set_schedule(cfg: dict, uuid: str, when: datetime | None, only_if_draft: bool = False) -> dict:
-    """when (brand-local): schedule to publish then. None: an unpublished draft at the placeholder date."""
+def set_schedule(cfg: dict, uuid: str, when: datetime | None, only_if_draft: bool = False,
+                 autopublish_off: bool = False) -> dict:
+    """when (brand-local): schedule to publish then. None: an unpublished draft at the placeholder date (with
+    autopublish_off, auto-publish is switched off too, e.g. when a scheduled post goes back to a draft)."""
     mc, tz = cfg["metricool"], tz_of(cfg)
     if when:
         change = (f'"draft": false, "autoPublish": true, publicationDate {{"dateTime": "{when:%Y-%m-%dT%H:%M:%S}", '
                   f'"timezone": "{tz}"}}')
     else:
-        change = (f'"draft": true, publicationDate {{"dateTime": "{placeholder(cfg):%Y-%m-%dT%H:%M:%S}", '
-                  f'"timezone": "{tz}"}}')
+        change = ('"draft": true, ' + ('"autoPublish": false, ' if autopublish_off else "")
+                  + f'publicationDate {{"dateTime": "{placeholder(cfg):%Y-%m-%dT%H:%M:%S}", "timezone": "{tz}"}}')
     if only_if_draft:
         change += ". But if the post is not a draft (draft is not true), call no other tool and reply NOT_FOUND"
     out = run_claude(SCHEDULE_PROMPT.format(brand=mc["brand_id"], tz=tz, uuid=uuid, change=change,
@@ -182,6 +184,56 @@ def signoff_problem(cfg: dict, card_url: str, render: dict) -> str | None:
     return None
 
 
+# ---------- size label ----------
+WEIGHT = re.compile(r"^\s*(\d{2,3}(?:\.\d)?)\s*(lbs?|kg)\s*·\s*([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})\b", re.I)
+SIZE_CONFLICT = "SIZE CONFLICT"
+
+
+def size_problem(plan: dict, card: dict) -> str | None:
+    """A public post with a physique beat needs a size label with Ose's confirmed height and a shoot-day weight
+    verified for the footage's capture date: from the card ("Shoot-day weight (confirmed)", e.g. "185 lb · Dec 9")
+    or from a weight with its unit typed into the original clip's file name. The label in the render must show it."""
+    op = plan.get("opener") or {}
+    physique = bool(op.get("clips")) or any(b.get("shirtless") for b in plan.get("broll") or [])
+    if not physique:
+        return None
+    if "weight_source" not in op:
+        return "the physique beat was planned before size verification existed: re-render it to release"
+    cap = op.get("captured")
+    try:
+        cap_d = datetime.fromisoformat(cap).date() if cap else None
+    except ValueError:
+        cap_d = None
+    card_w = None
+    if card.get("weight"):
+        m = WEIGHT.match(card["weight"])
+        if not m:
+            return f"the card's Shoot-day weight \"{card['weight']}\" isn't in the form \"185 lb · Dec 9\""
+        if not cap_d or (m.group(3).title(), int(m.group(4))) != (f"{cap_d:%b}", cap_d.day):
+            return (f"the card's Shoot-day weight is for {m.group(3)} {m.group(4)}, but the physique footage was captured "
+                    f"{cap_d:%b} {cap_d.day}" if cap_d else "the physique footage has no capture date")
+        card_w = m.group(1)
+    src = op.get("weight_source") or ""
+    file_w = op.get("weight_lb") if src.startswith("file name") and "(no unit)" not in src and cap_d else None
+    if card_w and file_w and float(card_w) != float(file_w):
+        return (f"{SIZE_CONFLICT}: the card says {card_w} lb but the clip's {src} says {file_w} lb. Ose needs to say "
+                "which is right; the physique beat can't be released until then")
+    verified = card_w or file_w
+    if not verified:
+        return ("no verified shoot-day weight for the physique beat: put Ose's confirmed weight on the card "
+                f"(\"Shoot-day weight (confirmed)\", e.g. \"185 lb · {cap_d:%b} {cap_d.day}\")" if cap_d else
+                "no verified shoot-day weight and no capture date for the physique footage")
+    if not op.get("weight_lb") or float(op["weight_lb"]) != float(verified):
+        return (f"the render's size label shows {op.get('weight_lb') or 'no weight'}, but the verified shoot-day weight is "
+                f"{verified} lb: it needs a re-render with the verified weight")
+    if card.get("height") and norm(card["height"]) != norm(op.get("height")):
+        return (f"the render's size label shows height {op.get('height') or 'none'}, but the card's confirmed height is "
+                f"{card['height']}: it needs a re-render")
+    if not card.get("height") and not op.get("height"):
+        return "no confirmed height for the size label"
+    return None
+
+
 # ---------- the release ----------
 def local_time(cfg: dict, s: str | None) -> datetime | None:
     """A Notion or Metricool time as naive brand-local time."""
@@ -255,6 +307,10 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
             sp = signoff_problem(cfg, card_url, render)
             if sp:
                 problems.append(sp)
+        row0 = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
+        zp = size_problem(json.loads((row0 or ["{}"])[0] or "{}"), c)
+        if zp:
+            problems.append(zp)
     except notion_api.NotionError as e:
         problems.append(f"couldn't read the card directly from Notion ({str(e)[:200]})")
     row = con.execute("select version, status, plan from scripts where source_id = ?", (ref,)).fetchone()
