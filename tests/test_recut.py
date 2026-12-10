@@ -113,7 +113,8 @@ class ExactTimeTest(unittest.TestCase):
 
 class EmptyExactTimeTest(unittest.TestCase):
     def test_entries_without_a_time_are_ignored_not_blocked(self):
-        p = script.apply_changes(WordCutTest.PLAN, {"drop": [2], "scene_times": [
-            {"scene": 1, "start_at": None, "end_at": None}, {"scene": 1, "end_at": 1.32}]}, WORDS)
+        p = script.apply_changes(WordCutTest.PLAN, {"drop": [2], "cut_words": [{"scene": 1, "text": "right one compound lift"}],
+                                                    "scene_times": [{"scene": 1, "start_at": None, "end_at": None},
+                                                                    {"scene": 1, "end_at": 1.32}]}, WORDS)
         self.assertEqual(p["unsupported"], [])
         self.assertEqual(p["scene_times"], [{"scene": 1, "end_at": 1.32}])
