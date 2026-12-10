@@ -420,7 +420,10 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
 
     title = plan.get("title") or sid
     tag = sid[4:10] + (f"c{plan['cut']}" if plan.get("cut") else "")  # one id per post: several posts can come from one take
-    out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(title)}_{tag}.mp4"  # id keeps same-title drafts apart
+    # id keeps same-title drafts apart; the version gives every render its own Drive file and link, so nothing that
+    # fetched an earlier render (Metricool, Drive caches) can serve it again under the same name
+    ver = f"-v{plan['version']}" if plan.get("version") else ""
+    out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(title)}{ver}_{tag}.mp4"
     short = clips_cover(props)
     if short:
         raise RuntimeError("QA failed: " + "; ".join(short) + " (a clip would run out: sped-up or frozen picture)")

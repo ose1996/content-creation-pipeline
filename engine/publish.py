@@ -120,17 +120,22 @@ def drive_link(path: Path, wait_s: int) -> str | None:
         time.sleep(15)
 
 
-def share_anyone_with_link(cfg: dict, copy: Path) -> None:
+def share_anyone_with_link(cfg: dict, copy: Path, wait_s: int = 600) -> None:
     """Metricool only fetches Drive videos shared as "anyone with the link" (view only). rclone turns that on for
     just this file. Needs RCLONE_REMOTE (an rclone Google Drive remote for the same account) in local.env."""
     remote, root = cfg["env"].get("RCLONE_REMOTE"), cfg["env"].get("DRIVE_ROOT")
     if not remote or not root:
         raise RuntimeError("RCLONE_REMOTE / DRIVE_ROOT not set in local.env; can't share the video for Metricool")
     rel = copy.relative_to(root)
-    r = subprocess.run([shutil.which("rclone") or "/usr/local/bin/rclone", "link", f"{remote}:{rel}"],
-                       capture_output=True, text=True, timeout=120)
-    if r.returncode:
-        raise RuntimeError("rclone link failed: " + (r.stderr or r.stdout)[-300:])
+    deadline = time.time() + wait_s
+    while True:  # Drive for desktop can still be uploading after the file has its Drive id
+        r = subprocess.run([shutil.which("rclone") or "/usr/local/bin/rclone", "link", f"{remote}:{rel}"],
+                           capture_output=True, text=True, timeout=120)
+        if not r.returncode:
+            return
+        if "not found" not in (r.stderr or r.stdout) or time.time() > deadline:
+            raise RuntimeError("rclone link failed: " + (r.stderr or r.stdout)[-300:])
+        time.sleep(30)
 
 
 def copy_problems(cfg: dict, caps: dict) -> list[str]:

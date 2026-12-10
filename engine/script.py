@@ -619,6 +619,30 @@ def supersede(cfg: dict, con: sqlite3.Connection, sid: str, version: int) -> Non
     print(f"{sid}: render v{version} superseded by the change request")
 
 
+def retry_swaps(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None = None) -> None:
+    """Metricool swaps that failed or didn't verify are retried here, until done or their render is replaced."""
+    if not ready_dir or not con.execute("select name from sqlite_master where name='publish'").fetchone():
+        return
+    from revise import swap_into_metricool
+    for psid, pmeta in con.execute("select source_id, meta from publish where status = 'draft' and "
+                                   "json_extract(meta, '$.swap_pending.output') is not null").fetchall():
+        if only and psid != only:
+            continue
+        pm = json.loads(pmeta)
+        pend = pm["swap_pending"]
+        cur = con.execute("select d.output, s.status from drafts d left join scripts s on s.source_id = d.source_id "
+                          "where d.source_id = ?", (psid,)).fetchone()
+        if not cur or cur[0] != pend.get("output") or cur[1] != "rendered":  # a newer version or a change request
+            pm["swap_pending"] = None  # replaced by a newer version: its own render is swapped in when it's made
+            con.execute("update publish set meta = ? where source_id = ?", (json.dumps(pm), psid))
+            con.commit()
+            print(f"{psid}: dropped the pending Metricool swap of {Path(pend.get('output') or '').name}: "
+                  "that render was replaced")
+            continue
+        print(f"{psid}: retrying the Metricool swap (try {pend.get('tries', 0) + 1})")
+        swap_into_metricool(cfg, con, psid, {"output": pend["output"], "title": pend.get("title")}, ready_dir)
+
+
 def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None) -> None:
     # Waiting scripts, plus rendered posts not yet scheduled or published: the reviewer may still ask for changes
     # after watching the render (RENDERED_OPEN_SQL, shared with watch.sh's "is a check due" test).
@@ -628,6 +652,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                        + (" and s.source_id = ?" if only else ""), (only,) if only else ()).fetchall()
     rendered = revised = held = 0
     recent = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat(timespec="seconds")
+    retry_swaps(cfg, con, ready_dir, only)
     for sid, version, page, plan_s, since, mpath, status in rows:
         if status == "rendered" and not change_requested(cfg, page, version, fallback=since >= recent):
             continue  # a rendered post: only a change request on its current version matters
