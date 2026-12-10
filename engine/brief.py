@@ -102,6 +102,35 @@ def get_brief(cfg: dict, sid: str, transcript: str, refresh: bool = False) -> di
     return b
 
 
+def page_key(url: str | None) -> str:
+    """A Notion page URL without its query string, for comparing cards."""
+    return (url or "").split("?")[0].rstrip("/")
+
+
+def post_brief(cfg: dict, con, key: str, transcript: str = "", refresh: bool = False, card: str | None = None,
+               cached_only: bool = False) -> dict:
+    """The brief of a post's OWN card. A take is matched to one card, which belongs to its first post; when one take
+    makes several posts, the others have their own cards, and a change on one card must not touch the others.
+    refresh=True re-reads Notion; cached_only=True never calls Notion ({} when the post's own brief isn't known yet)."""
+    from logbook import card_for
+    take = key.split("#")[0]
+    tpath = cfg["data"] / "drafts" / take / "brief.json"
+    tb = json.loads(tpath.read_text()) if tpath.exists() else {}
+    own = page_key(card or card_for(con, key))
+    if "#" not in key or not own or own == page_key(tb.get("page_url")):
+        return get_brief(cfg, take, transcript, refresh=True) if refresh and not cached_only else tb
+    path = cfg["data"] / "drafts" / take / f"brief-{key.split('#')[1]}.json"
+    old = json.loads(path.read_text()) if path.exists() else None
+    if cached_only or (old is not None and not refresh):
+        return old or {}
+    b = lookup(cfg, transcript, own)
+    if b.get("error"):  # Notion unreachable: keep the brief we had
+        return old or {}
+    b["page_url"] = own
+    path.write_text(json.dumps(b, indent=1, ensure_ascii=False))
+    return b
+
+
 def as_prompt(b: dict) -> str:
     """The brief as instructions for the editor / caption writer."""
     if not b or not b.get("matched"):

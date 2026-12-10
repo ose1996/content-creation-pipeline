@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from autoedit import brief_sig  # noqa: E402
-from brief import get_brief  # noqa: E402
+from brief import page_key, post_brief  # noqa: E402
 from common import pipeline  # noqa: E402
 from publish import drive_link, share_anyone_with_link, swap_media  # noqa: E402
 
@@ -97,6 +97,19 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
          "be recreated or updated by hand.", card=card_for(con, sid), status="Open", for_="Dot")
 
 
+def record_brief(con: sqlite3.Connection, sid: str, rec: dict) -> None:
+    """Store the brief signature on the post's render record and its current script."""
+    dm = json.loads((con.execute("select meta from drafts where source_id = ?", (sid,)).fetchone() or ["{}"])[0] or "{}")
+    dm.setdefault("meta", {})["brief"] = {**(dm["meta"].get("brief") or {}), **rec}
+    con.execute("update drafts set meta = ? where source_id = ?", (json.dumps(dm), sid))
+    row = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
+    if row:
+        plan = json.loads(row[0] or "{}")
+        plan["brief"] = {**(plan.get("brief") or {}), **rec}
+        con.execute("update scripts set plan = ? where source_id = ?", (json.dumps(plan), sid))
+    con.commit()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pipeline")
@@ -120,11 +133,21 @@ def main() -> None:
     revised = 0
     for sid, dmeta, mpath in rows:
         man = json.loads(Path(mpath).read_text())
-        old_sig = ((json.loads(dmeta or "{}").get("meta") or {}).get("brief") or {}).get("sig") or brief_sig({})
+        rec = (json.loads(dmeta or "{}").get("meta") or {}).get("brief") or {}
         cached = cfg["data"] / "drafts" / sid.split("#")[0] / "brief.json"
-        if cached.exists() and not json.loads(cached.read_text()).get("matched"):
+        take = json.loads(cached.read_text()) if cached.exists() else {}
+        if cached.exists() and not take.get("matched"):
             continue  # no card matched at recording time: re-matching every 30 min only burns Notion's query quota
-        b = get_brief(cfg, sid.split("#")[0], (man.get("transcript") or {}).get("text", ""), refresh=True)
+        # each post follows its OWN card: an edit on the card of one post cut from a take never re-versions another
+        b = post_brief(cfg, con, sid, (man.get("transcript") or {}).get("text", ""), refresh=True)
+        own = page_key(b.get("page_url"))
+        # which card the recorded signature came from (records before Dec 10 were taken from the take's card)
+        recorded_for = page_key(rec.get("sig_page") or (take.get("page_url") if rec.get("sig") else ""))
+        if own and recorded_for != own:  # nothing recorded for this card yet: record it now, not a change
+            record_brief(con, sid, {"sig": brief_sig(b), "sig_page": own})
+            print(f"{sid}: recorded the brief on its own card ({b.get('name') or own}); no new version")
+            continue
+        old_sig = rec.get("sig") or brief_sig({})
         if b.get("status") == "Published":  # already out: never re-script a published video
             con.execute("update publish set status = 'published' where source_id = ?", (sid,))
             con.commit()

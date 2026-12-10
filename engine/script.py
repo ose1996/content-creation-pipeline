@@ -369,6 +369,14 @@ def speaker(cfg: dict) -> str:
     return cfg.get("speaker") or "the speaker"
 
 
+def brief_record(cfg: dict, con: sqlite3.Connection, key: str, page: str | None = None) -> dict:
+    """The signature of the brief on the post's OWN card, and which card it was taken from. Empty when that brief
+    hasn't been read yet: revise then records it on its first look instead of treating it as a change."""
+    from brief import post_brief
+    b = post_brief(cfg, con, key, card=page, cached_only=True)
+    return {"sig": brief_sig(b), "sig_page": b.get("page_url")} if b else {}
+
+
 def base_sid(key: str) -> str:
     """A post key is the source id, plus "#c<n>" when one take makes several posts."""
     return key.split("#")[0]
@@ -435,8 +443,8 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
     md = to_markdown(cfg, plan, man)
     page = post_script(cfg, plan, md)
     plan["brief"] = dict(plan.get("brief") or {}, page_url=page)  # later versions go on the same card
-    if not plan["brief"].get("sig"):  # posts cut from one take: record the take's brief, or revise sees it as "changed"
-        plan["brief"]["sig"] = brief_sig(load_brief(cfg, base_sid(key)))
+    if not plan["brief"].get("sig"):  # record the brief of the post's own card, or revise sees it as "changed"
+        plan["brief"].update(brief_record(cfg, con, key, page))
     con.execute("insert or replace into scripts values (?,?,?,?,?,?,?,?)",
                 (key, version, "pending", page, json.dumps(plan), md, now(), note))
     if not con.execute("select 1 from drafts where source_id = ?", (key,)).fetchone():
@@ -561,7 +569,7 @@ def new_version_for(cfg: dict, con: sqlite3.Connection, sid: str, reason: str) -
         plan = plan_draft(cfg, sid, man)  # the brief was just refreshed by the caller
     plan["flags"] = [f"New version because: {reason}"] + plan["flags"]
     # this version answers the brief as it is now: record that, so the same change isn't answered again after render
-    plan["brief"] = dict(plan.get("brief") or {}, sig=brief_sig(load_brief(cfg, base_sid(sid))))
+    plan["brief"] = dict(plan.get("brief") or {}, **brief_record(cfg, con, sid))
     post_new_version(cfg, con, sid, man, plan, (prev[0] if prev else 0) + 1, reason)
     con.commit()
 
