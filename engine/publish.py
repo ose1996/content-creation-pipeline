@@ -171,7 +171,8 @@ def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, o
     """Replace the video of an unpublished Metricool draft, keeping its captions, networks and date as they are."""
     if not uuid and not old_media:
         raise RuntimeError("need the post's uuid or its current media URL")
-    start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).astimezone().isoformat(timespec="seconds")
+    # Look back too: a draft whose proposed date has passed is still an unpublished draft (it never auto-publishes).
+    start = (datetime.now() - timedelta(days=30)).replace(hour=0, minute=0, second=0, microsecond=0).astimezone().isoformat(timespec="seconds")
     end = (datetime.now() + timedelta(days=90)).replace(hour=23, minute=59, second=59, microsecond=0).astimezone().isoformat(timespec="seconds")
     which = f'whose uuid is "{uuid}"' if uuid else f'whose media list contains "{old_media}"'
     prompt = (f"In Metricool brand {brand_id} (timezone {tz}), call getScheduledPosts from {start} to {end}, and find "
