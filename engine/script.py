@@ -472,10 +472,16 @@ def last_exercise(con: sqlite3.Connection) -> str | None:
     return None
 
 
-def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
-    rows = con.execute("select id, manifest from sources where id not in (select (case when instr(source_id,'#') > 0 then "
+def unscripted(con: sqlite3.Connection, only: str | None = None) -> list:
+    """Transcribed videos with no script yet (no drafts row: not posted, skipped, held or failed). This, not "transcribed
+    in this run", is what the script step works from, so a run cut off between transcribing and scripting catches up."""
+    return con.execute("select id, manifest from sources where id not in (select (case when instr(source_id,'#') > 0 then "
                        "substr(source_id, 1, instr(source_id,'#') - 1) else source_id end) from drafts)"
                        + (" and id = ?" if only else ""), (only,) if only else ()).fetchall()
+
+
+def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
+    rows = unscripted(con, only)
     posted = 0
     for sid, mpath in rows:
         man = json.loads(Path(mpath).read_text())
@@ -781,7 +787,7 @@ def new_version_for(cfg: dict, con: sqlite3.Connection, sid: str, reason: str) -
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pipeline")
-    ap.add_argument("cmd", choices=["new", "check", "version", "show"])
+    ap.add_argument("cmd", choices=["new", "check", "version", "show", "pending"])
     ap.add_argument("sid", nargs="?")
     ap.add_argument("--only")
     ap.add_argument("--ready-dir", type=Path)
@@ -792,7 +798,9 @@ def main() -> None:
         sys.exit("no notion.calendar in pipeline.json: the pre-edit approval step needs it")
     con = db(cfg)
     table(con)
-    if a.cmd == "new":
+    if a.cmd == "pending":  # how many transcribed videos still need a script (watch.sh)
+        print(len(unscripted(con, a.only)))
+    elif a.cmd == "new":
         new_scripts(cfg, con, a.only)
     elif a.cmd == "check":
         check_scripts(cfg, con, a.ready_dir, a.only)

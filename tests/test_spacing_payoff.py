@@ -230,3 +230,18 @@ class RetrySwapTest(unittest.TestCase):
         script.retry_swaps({}, self.con, Path("/ready"))
         self.assertEqual(self.calls, [])
         self.assertIsNone(self.pending())
+
+
+class UnscriptedTest(unittest.TestCase):
+    """The script step works from transcribed videos with no script yet, so a run cut off after transcribing catches up."""
+
+    def test_only_sources_without_any_drafts_row(self):
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        con.execute("create table sources (id text, manifest text)")
+        con.execute("create table drafts (source_id text, status text, title text, output text, created_at text, meta text)")
+        con.executemany("insert into sources values (?, ?)", [(s, f"{s}.json") for s in ("src_a", "src_b", "src_c", "src_d")])
+        con.executemany("insert into drafts (source_id, status) values (?, ?)",
+                        [("src_a#c1", "ready"), ("src_b", "skipped"), ("src_c#held", "held")])
+        self.assertEqual(script.unscripted(con), [("src_d", "src_d.json")])
+        self.assertEqual(script.unscripted(con, "src_a"), [])

@@ -56,6 +56,9 @@ fi
 # Videos copied to the Mac but not transcribed yet (a failed try is retried with backoff; engine/intake.py).
 transcribe_due=$(python3 "$ROOT/engine/intake.py" "$NAME" pending 2>/dev/null | tail -1)
 [[ "$transcribe_due" =~ ^[0-9]+$ ]] || transcribe_due=0
+# Transcribed videos with no script yet (e.g. a run cut off between transcribing and scripting; engine/script.py).
+script_due=$(python3 "$ROOT/engine/script.py" "$NAME" pending 2>/dev/null | tail -1)
+[[ "$script_due" =~ ^[0-9]+$ ]] || script_due=0
 publish() {
   [ "${publish_pending:-0}" -gt 0 ] || [ "${1:-}" = force ] || return 0
   pub_out=$(python3 "$ROOT/engine/publish.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$pub_out" >> "$LOG"
@@ -122,14 +125,14 @@ sync_log() {
   return 0
 }
 
-# Transcribe what is due (new or retried), then write the pre-edit script for each newly transcribed video.
+# Transcribe what is due (new or retried), then write the pre-edit script for every transcribed video without one.
 transcribe_and_script() {
   tr_out=$(python3 "$ROOT/engine/intake.py" "$NAME" transcribe 2>&1); echo "$tr_out" >> "$LOG"
   t=$(echo "$tr_out" | sed -nE 's/^TRANSCRIBED=([0-9]+).*/\1/p'); f=$(echo "$tr_out" | sed -nE 's/^FAILED=([0-9]+).*/\1/p')
   g=$(echo "$tr_out" | sed -nE 's/^GAVE_UP=([0-9]+).*/\1/p')
   [ "${f:-0}" -gt 0 ] && notify "Transcribing $f video(s) failed; production retries automatically. See workspace/$NAME/data/watch.log" Basso
   [ "${g:-0}" -gt 0 ] && notify "Transcription failed 3 times for $g video(s); production stopped retrying and asked you in the Production log." Basso
-  [ "${t:-0}" -gt 0 ] || return 0
+  [ "${t:-0}" -gt 0 ] || [ "${script_due:-0}" -gt 0 ] || return 0
   edit_out=$(python3 "$ROOT/engine/script.py" "$NAME" new 2>&1); echo "$edit_out" >> "$LOG"
   d=$(echo "$edit_out" | sed -nE 's/^SCRIPTS_POSTED=([0-9]+)/\1/p')
   failed=$(echo "$edit_out" | grep -c "FAILED")
@@ -144,7 +147,7 @@ transcribe_and_script() {
 
 if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
   [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || [ "$sync_due" -eq 1 ] \
-    || [ "$transcribe_due" -gt 0 ] || exit 0
+    || [ "$transcribe_due" -gt 0 ] || [ "$script_due" -gt 0 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
   transcribe_and_script
