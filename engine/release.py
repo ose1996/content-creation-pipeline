@@ -278,10 +278,89 @@ def entry_problem(cfg: dict, net: str, e: dict, p: dict | None, render: dict, co
     return "bad", f"it is already scheduled for {p.get('date')}, not the approved time"
 
 
+# ---------- editorial spacing ----------
+SPACING_H = 48  # a starting guideline between closely related posts on one platform, not a universal block
+SPACING_PREFIX = "SPACING"
+TOPIC_PROMPT = """Two short videos from the same creator may go out close together on {net}. Compare their topics.
+POST A (about to be scheduled): {a}
+POST B (already scheduled or published nearby): {b}
+They are "similar" if a viewer would see them as answering the same question with the same payoff. A different
+title, different footage or a different exercise by itself does NOT make the angle distinct. They are "distinct" only
+if each answers a genuinely different viewer question with a different payoff (they may share a broad pillar).
+If you can't tell from what's given, say "ambiguous". Reply with only JSON:
+{{"verdict": "distinct|similar|ambiguous", "why": "one short sentence naming each post's question"}}"""
+
+
+def topic_of(con: sqlite3.Connection, uuid: str, post: dict | None = None, ref: str | None = None) -> str:
+    """What a post is about: its approved plan when production made it, else what Metricool shows."""
+    if not ref:
+        for r, m in con.execute("select source_id, meta from publish").fetchall() \
+                if con.execute("select name from sqlite_master where name='publish'").fetchone() else []:
+            ents = (json.loads(m or "{}").get("metricool") or {})
+            if any(str((e or {}).get("uuid")) == uuid for e in (ents.values() if isinstance(ents, dict) else [])
+                   if isinstance(e, dict)) or str(ents.get("uuid")) == uuid:
+                ref = r
+                break
+    row = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone() if ref else None
+    if row:
+        pl = json.loads(row[0] or "{}")
+        pay = pl.get("payoff_lands") or {}
+        return (f"title \"{pl.get('title')}\"; takeaway: {pl.get('takeaway') or '-'}; promise: {pay.get('promise') or '-'}; "
+                f"payoff: {pay.get('quote') or pay.get('visual') or '-'}")
+    post = post or {}
+    return f"title \"{post.get('title') or ''}\"; caption: {(post.get('full_text') or '')[:400]}"
+
+
+def compare_topics(cfg: dict, net: str, a: str, b: str) -> dict:
+    try:
+        v = json_in(run_claude(TOPIC_PROMPT.format(net=net, a=a, b=b), timeout=300))
+    except Exception as e:  # noqa: BLE001
+        return {"verdict": "ambiguous", "why": f"couldn't compare ({str(e)[-120:]})"}
+    return v if v.get("verdict") in ("distinct", "similar", "ambiguous") else {"verdict": "ambiguous", "why": str(v)[:200]}
+
+
+def neighbours(cfg: dict, posts: dict, net: str, when: datetime, own: set) -> list[tuple[dict, float]]:
+    """The post just before and just after `when` on this platform (scheduled or published, never drafts), each with
+    its gap in hours, when that gap is under SPACING_H. A post in between always counts as separating them."""
+    timeline = []
+    for u, p in posts.items():
+        t = local_time(cfg, p.get("date"))
+        if u in own or p.get("draft") or not t or net not in (p.get("networks") or {}):
+            continue
+        timeline.append((t, p))
+    before = max((x for x in timeline if x[0] < when), key=lambda x: x[0], default=None)
+    after = min((x for x in timeline if x[0] >= when), key=lambda x: x[0], default=None)
+    return [(p, abs((t - when).total_seconds()) / 3600) for t, p in (x for x in (before, after) if x)
+            if abs((t - when).total_seconds()) < SPACING_H * 3600]
+
+
+def spacing_check(cfg: dict, con: sqlite3.Connection, ref: str, ents: dict, posts: dict, when: datetime,
+                  meta: dict, compare=compare_topics) -> dict:
+    """{"sig": what was compared, "matches": [...]}: neighbours within SPACING_H on the same platform whose topic is
+    similar or unclear. Verdicts are cached per pair, so a waiting post doesn't ask the model every sync."""
+    own = {str(e["uuid"]) for e in ents.values()}
+    pairs = [(n, p, gap) for n in ents if n != "all" for p, gap in neighbours(cfg, posts, n, when, own)]
+    sig = f"{when:%Y-%m-%dT%H:%M}|" + ",".join(sorted(f"{n}:{p['uuid']}" for n, p, _ in pairs))
+    cache = meta.setdefault("spacing_verdicts", {})
+    mine = topic_of(con, "", ref=ref)
+    matches = []
+    for n, p, gap in pairs:
+        k = f"{n}:{p['uuid']}"
+        if k not in cache:
+            cache[k] = compare(cfg, n, mine, topic_of(con, str(p["uuid"]), p))
+        v = cache[k]
+        if v.get("verdict") != "distinct":
+            matches.append({"net": n, "uuid": p["uuid"], "title": p.get("title") or (p.get("full_text") or "")[:60],
+                            "date": p.get("date"), "gap_h": round(gap, 1), "verdict": v.get("verdict"),
+                            "why": v.get("why")})
+    return {"sig": sig, "matches": matches}
+
+
 def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict, meta: dict,
-            planner=read_planner, schedule=set_schedule) -> dict:
+            planner=read_planner, schedule=set_schedule, compare=compare_topics) -> dict:
     """Check everything, then schedule each entry and read it back. Returns
-    {"state": "scheduled" | "blocked" | "partial" | "expired", "problems": [...], "nets": {net: status}, "when": dt}."""
+    {"state": "scheduled" | "blocked" | "partial" | "expired" | "spacing", "problems": [...], "nets": {net: status},
+    "when": dt, "spacing": {...} when a closely related post is too near on a platform}."""
     from logbook import render_record
     problems: list[str] = []
     render = dict(meta.get("render") or {})
@@ -346,6 +425,12 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
     bad = {n: why for n, (state, why) in plan.items() if state == "bad"}
     if bad:  # preflight: nothing is written unless every entry passes
         problems += [f"{n}: {why}" for n, why in bad.items()]
+        return res
+    sp = spacing_check(cfg, con, ref, ents, posts, when, meta, compare)
+    if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:  # editorial call: Dot clears it or picks another time
+        res.update(state="spacing", spacing=sp)
+        problems += [f"{SPACING_PREFIX}: {m['net']}: \"{m['title']}\" is {m['gap_h']} h away ({m['date']}), "
+                     f"topic {m['verdict']}: {m['why']}" for m in sp["matches"]]
         return res
     media = {n: posts[str(e["uuid"])]["media"] for n, e in ents.items()}
     for n, (state, _) in plan.items():

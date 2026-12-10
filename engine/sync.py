@@ -28,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import pipeline  # noqa: E402
 from logbook import card_for, emit  # noqa: E402
-from release import read_planner, release, set_schedule  # noqa: E402
+from release import SPACING_H, read_planner, release, set_schedule  # noqa: E402
 from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
 
 NOTION_W = "mcp__claude_ai_Notion__notion-create-pages,mcp__claude_ai_Notion__notion-update-page"
@@ -167,6 +167,15 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
         emit(cfg, ref, "Question", f"Need a new Publish time: {d.get('Name')}",
              "Not scheduled: " + "; ".join(r["problems"]) + ". Production never moves a slot on its own. Set a new "
              "Publish time on the card once Ose has approved it.", card=card, status="Open", for_="Dot")
+    elif r["state"] == "spacing":  # an editorial call for Dot, not a failure: Dot clears it or picks another time
+        meta["spacing_asked"] = r["spacing"]["sig"]
+        emit(cfg, ref, "Question", f"Check spacing: {d.get('Name')}",
+             f"Every release check passed, but on the same platform a closely related post is under {SPACING_H} hours "
+             f"from {when:%a %b %d %I:%M %p}, with no other post between them:\n- "
+             + "\n- ".join(f"{m['net']}: \"{m['title']}\" at {m['date']} ({m['gap_h']} h away). Topic {m['verdict']}: "
+                           f"{m['why']}" for m in r["spacing"]["matches"])
+             + "\nNothing was written to Metricool. Reply \"Spacing OK\" here to release at this time, or set a new "
+               "Publish time on the card.", card=card, status="Open", for_="Dot")
     elif r["state"] == "partial":
         emit(cfg, ref, "Held", f"Partly scheduled: {d.get('Name')}",
              f"Queued at {when:%a %b %d %I:%M %p}: {', '.join(n for n, s in r['nets'].items() if s == 'queued') or 'none'}. "
@@ -243,9 +252,9 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
 
 
 def records(con: sqlite3.Connection) -> str:
-    rec = {"scripts": [dict(zip(("ref", "version", "status", "note", "card"), r)) for r in con.execute(
-               "select source_id, version, status, substr(coalesce(note,''),1,300), page_url from scripts "
-               "order by updated_at desc limit 15")],
+    rec = {"scripts": [dict(zip(("ref", "version", "status", "note", "card", "title"), r)) for r in con.execute(
+               "select source_id, version, status, substr(coalesce(note,''),1,300), page_url, "
+               "json_extract(plan, '$.title') from scripts order by updated_at desc limit 15")],
            "publish": [{"ref": r[0], "status": r[1], "metricool": {n: {k: e.get(k) for k in ("uuid", "plannerUrl")}
                                                                    for n, e in entries(json.loads(r[2] or "{}")).items()}}
                        for r in con.execute("select source_id, status, meta from publish order by rowid desc limit 15")]}
@@ -285,6 +294,14 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 con.execute("update publish set meta = ? where source_id = ?", (json.dumps(pm), ref))
                 con.commit()
                 note = "Confirmed: production takes it out of the queue on this sync."
+            elif ref and r["Entry"].startswith("Check spacing") and re.search(r"\bspacing ok\b", r["Reply"], re.I) \
+                    and not re.search(r"\b(don'?t|do not|not)\b", r["Reply"], re.I):
+                prow = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
+                pm = json.loads((prow or ["{}"])[0] or "{}")
+                pm["spacing_ok"] = pm.get("spacing_asked")  # only for the posts and time Dot was shown
+                con.execute("update publish set meta = ? where source_id = ?", (json.dumps(pm), ref))
+                con.commit()
+                note = "Cleared: production releases at this time on this sync if every other check still passes."
             else:
                 note = "Noted."
             queue_update(cfg, r["url"], {"Status": "Done", "Reply": f"{r['Reply']}\n— production: {note}"})

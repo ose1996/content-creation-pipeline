@@ -164,6 +164,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          + f"title \"{plan['title']}\"" + (f" / subtitle \"{plan['subtitle']}\"" if plan.get('subtitle') else "")
          + f", first words \"{first[:140]}\"",
          *([f"- <b>Context for a new viewer:</b> {plan['context_note']}"] if plan.get("context_note") else []),
+         *([f"- <b>Payoff lands:</b> {payoff_check(plan)[1]}"] if plan.get("payoff_lands") else []),
          f"- <b>Takeaway:</b> {plan.get('takeaway') or '—'}",
          f"- <b>Expected duration:</b> about {total} s (talking head {src['duration_s']} s; "
          + (f"{len(kept)} of {len(plan['scenes'])} spoken scenes kept; " if dropped else "")
@@ -308,7 +309,11 @@ WHY A NEW VERSION IS NEEDED: {reason}
 Allowed changes from this single take: title, subtitle, data card lines (or none), dropping whole scenes (by
 number), spelling fixes to caption words, post copy per network. Never invent words the speaker did not say.
 Return ONLY one JSON object with the same keys as RECONCILE: changed, title, subtitle, data_card_lines, drop,
-caption_fixes [{{"scene": n, "from": "...", "to": "..."}}], copy, unsupported (requests you could not apply)."""
+caption_fixes [{{"scene": n, "from": "...", "to": "..."}}], copy, unsupported (requests you could not apply),
+and payoff_lands: where the payoff promised by the (new) title/hook lands in the scenes you keep:
+{{"promise": "what the title/hook promises", "kind": "spoken|visual|none", "scene": n, "quote": "the speaker's exact
+words that deliver it", "clip": "B-roll file name if visual", "visual": "what is seen", "why": "if none: what's missing"}}.
+Never pick a line that only restates the plan or gives context; if no kept line or footage delivers it, kind = none."""
 
 
 def post_script(cfg: dict, plan: dict, md: str) -> str:
@@ -326,6 +331,76 @@ def post_script(cfg: dict, plan: dict, md: str) -> str:
     if not m:
         raise RuntimeError("Notion card not created: " + out.strip()[-300:])
     return m.group(0)
+
+
+def _w(t: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", str(t or "").lower().replace("’", "'").replace("'", ""))
+
+
+def payoff_check(plan: dict) -> tuple[bool, str]:
+    """Where the payoff promised by the title/hook lands, checked against the plan by code: a spoken line must be the
+    speaker's exact words in a kept scene; a visual must be footage that is actually in the post.
+    (True, the "Payoff lands" text) or (False, why it doesn't land)."""
+    pay = plan.get("payoff_lands") or {}
+    promise = pay.get("promise") or "(not stated)"
+    kept = [sc for sc in plan.get("scenes") or [] if sc["n"] not in (plan.get("drop") or [])]
+    kind = pay.get("kind")
+    if kind == "spoken":
+        sc = next((x for x in kept if x["n"] == pay.get("scene")), None)
+        q, sp = _w(pay.get("quote")), _w(sc["spoken"]) if sc else []
+        if not sc:
+            return False, f"the payoff scene {pay.get('scene')} isn't in this cut (promise: {promise})"
+        if not q or not any(sp[i:i + len(q)] == q for i in range(len(sp) - len(q) + 1)):
+            return False, f"the payoff quote isn't the speaker's exact words in scene {sc['n']} (promise: {promise})"
+        return True, (f"Scene {sc['n']}, source {mmss(sc['src_in'])}–{mmss(sc['src_out'])}: \"{pay['quote']}\" "
+                      f"(delivers: {promise})")
+    if kind == "visual":
+        runs = [b for b in plan.get("broll") or [] if b.get("clip") == pay.get("clip")]
+        op = plan.get("opener") or {}
+        if runs:
+            by_n = {x["n"]: x for x in kept}
+            ns = [n for b in runs for n in b["scenes"] if n in by_n]
+            if ns:
+                return True, (f"Visual: {pay.get('visual') or pay.get('clip')} ({pay.get('clip')}, over scenes "
+                              f"{ns[0]}–{ns[-1]}, source {mmss(by_n[ns[0]]['src_in'])}–{mmss(by_n[ns[-1]]['src_out'])}) "
+                              f"(delivers: {promise})")
+        if op and pay.get("clip") and pay.get("clip") in json.dumps(op):
+            return True, f"Visual: {pay.get('visual') or pay.get('clip')} (the opener, {pay['clip']}) (delivers: {promise})"
+        return False, f"the payoff footage {pay.get('clip') or '(none named)'} isn't in this cut (promise: {promise})"
+    return False, (pay.get("why") or "the take never delivers what the title promises") + f" (promise: {promise})"
+
+
+PAYOFF_VERIFY_PROMPT = """You are a strict editor checking ONE claim before a short video counts as a finished clip.
+On-screen title: "{title}"
+Hook (first words): "{hook}"
+The planner claims this payoff lands: {claim}
+The words the viewer hears, in order:
+{spoken}
+
+Does the claimed line or visual, as the viewer gets it, actually deliver what the title and hook promise?
+- A "why" title needs the speaker's actual reason. For "why X first / before Y" the reason must be for the ORDER.
+- These do NOT deliver a reason: the goal or context ("I'm leaning out"), the plan or routine ("I do cardio, then
+  lift"), reassurance that X won't hurt Y ("it won't leave me exhausted", "it's only 20 minutes"), or advice without
+  the reason ("if you're leaning out, start with cardio").
+- Don't infer a reason the speaker didn't say, however obvious it seems.
+Reply with only JSON: {{"lands": true|false, "why": "one sentence"}}"""
+
+
+def payoff_verified(cfg: dict, plan: dict) -> tuple[bool, str]:
+    """payoff_check by code, then an independent strict read of whether that line answers the title. Fails closed."""
+    ok, line = payoff_check(plan)
+    if not ok:
+        return ok, line
+    kept = [sc for sc in plan.get("scenes") or [] if sc["n"] not in (plan.get("drop") or [])]
+    try:
+        v = json_in(run_claude(PAYOFF_VERIFY_PROMPT.format(
+            title=plan.get("title"), hook=kept[0]["spoken"] if kept else "", claim=line,
+            spoken="\n".join(f"{sc['n']}: {sc['spoken']}" for sc in kept)), timeout=300))
+    except Exception as e:  # noqa: BLE001
+        return False, f"production couldn't verify the payoff ({str(e)[-120:]}); it isn't counted as landing"
+    if v.get("lands") is True:
+        return True, line
+    return False, f"the claimed payoff ({line}) doesn't deliver the title: {v.get('why') or 'no reason given'}"
 
 
 def apply_changes(plan: dict, ch: dict, words: list) -> dict:
@@ -351,6 +426,8 @@ def apply_changes(plan: dict, ch: dict, words: list) -> dict:
     if ch.get("copy"):
         p["copy"] = {n: ch["copy"].get(n) or (plan.get("copy") or {}).get(n) for n in plan.get("networks") or []}
     p["unsupported"] = ch.get("unsupported") or []
+    if ch.get("payoff_lands"):
+        p["payoff_lands"] = ch["payoff_lands"]
     return p
 
 
@@ -401,19 +478,16 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
                 print(f"  no posts: {res.get('not_used')}")
                 continue
             held = [p for p in res["posts"] if p.get("hold")]
-            for p in held:  # no payoff yet: becomes a recording prompt, not a script for the reviewer
-                print(f"  HELD post {p['cut']} {p['title']!r}: record → {p.get('recording_prompt')}")
-                emit(cfg, f"{sid}#c{p['cut']}", "Note", f"Post idea held (no payoff yet): {p['title']}",
-                     f"From recording {sid}. To make it postable, record: {p.get('recording_prompt')}",
-                     for_="Everyone")
+            for p in held:  # no payoff yet: source material with a recording prompt, not a script for the reviewer
+                source_material(cfg, con, f"{sid}#c{p['cut']}", p, p.get("payoff_why") or "the take never delivers "
+                                "what the title promises")
             if held:
                 con.execute("insert or replace into drafts values (?, 'held', null, null, ?, ?)",
                             (f"{sid}#held", now(), json.dumps({"recording_prompts": [
                                 {"title": p["title"], "prompt": p.get("recording_prompt")} for p in held]})))
             for plan in [p for p in res["posts"] if not p.get("hold")]:  # each post: own card, versions, draft
                 key = f"{sid}#c{plan['cut']}"
-                post_new_version(cfg, con, key, man, plan, 1, "first version")
-                posted += 1
+                posted += bool(post_new_version(cfg, con, key, man, plan, 1, "first version"))
                 con.commit()
         except Exception as e:  # noqa: BLE001
             con.execute("insert or replace into drafts values (?, 'failed', null, null, ?, ?)",
@@ -432,9 +506,15 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
     if version != asked:  # a number already used on the card (e.g. a withdrawn version): this note names the real one
         plan["flags"] = [re.sub(rf"^v{asked} addresses:", f"v{version} addresses:", str(f)) for f in plan.get("flags") or []]
     plan["version"] = version
+    if "payoff_lands" in plan:  # standing rule: a script is only a finished clip if its promised payoff lands
+        ok, why = payoff_verified(cfg, plan) if not plan.get("payoff_ok") else (True, "")
+        if not ok:
+            source_material(cfg, con, key, plan, why)
+            return False
     plan["networks"] = plan.get("networks") or mc.get("networks", ["tiktok"])
     if not plan.get("copy"):
         plan["copy"] = propose_captions(cfg, man, plan["title"], plan["networks"], load_brief(cfg, sid))
+    plan.pop("payoff_ok", None)  # verified for this posting only; a later version is checked again
     plan["checks"] = preflight(cfg, plan, man)  # the reviewer checks once: verify everything first
     md = to_markdown(cfg, plan, man)
     page = post_script(cfg, plan, md)
@@ -452,6 +532,21 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
     emit(cfg, key, "Note", f"Script v{version} posted for review: {plan['title']}",
          (f"Why a new version: {note}" if note else "New post from a recording.") + " Review it on the card.",
          card=page.split("?")[0], for_="Dot", prod_status="Script posted")
+    return True
+
+
+def source_material(cfg: dict, con: sqlite3.Connection, key: str, plan: dict, why: str) -> None:
+    """No finished clip: the take is kept as source material, with a recording prompt for the missing payoff."""
+    prompt = plan.get("recording_prompt") or f"Record the line that delivers: {(plan.get('payoff_lands') or {}).get('promise') or plan.get('title')}"
+    page = (plan.get("brief") or {}).get("page_url")
+    if con.execute("select 1 from scripts where source_id = ?", (key,)).fetchone():
+        con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
+                    (f"source material: {why}"[:500], now(), key))
+    print(f"{key}: no script posted, the payoff doesn't land: {why}")
+    emit(cfg, key, "Held", f"Source material, not a finished clip: {plan.get('title')}",
+         f"No script was posted. {why[0].upper() + why[1:]}. Production keeps the take as source material. "
+         f"To finish it, record: {prompt}", card=page.split("?")[0] if page else None, status="Open", for_="Dot",
+         prod_status="Banked")
 
 
 # Rendered posts not scheduled, published or gone: the reviewer may still ask for changes after watching the render.
@@ -612,8 +707,10 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 [f"Not possible from this take: {u}" for u in nxt.get("unsupported") or []]
             nxt["unsupported"] = []  # now notes on the new version for the reviewer, not open requests
             try:
-                post_new_version(cfg, con, sid, man, nxt, version + 1, reason[:500])
-                revised += 1
+                if post_new_version(cfg, con, sid, man, nxt, version + 1, reason[:500]):
+                    revised += 1
+                else:
+                    held += 1
             except Exception as e:  # noqa: BLE001
                 print(f"{sid}: FAILED posting the next version: {str(e)[-300:]}")
                 emit(cfg, sid, "Held", f"Couldn't post the next version: {plan.get('title')}",
