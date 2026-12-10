@@ -50,8 +50,12 @@ placeholder date 30 days out (never a chosen time). Tests with fixture data: `py
 the content-calendar card (overview, every scene with output and source timestamps and the exact spoken words,
 on-screen text, post copy per network), may correct it in place, then sets the card's **Pre-edit review** to
 Approved or Changes requested (reason under "Dot's notes"). **Script version** names the version under review;
-approval of an older version doesn't count. Corrections production can't make from the take (reordering, new
-footage) hold the draft and notify instead of guessing. Approving the edit is not approval to publish. Needs the
+approval of an older version doesn't count. A revision can drop or restore whole scenes, remove exact words inside a
+scene (cut on the word timings; no padding ever reaches into a left-out word, so nothing stray is heard at a join),
+fix caption spelling and change on-screen text and copy. Corrections production can't make from the take
+(reordering, new footage) hold the draft and post a Held row instead of guessing or posting a version that ignores
+them. Changes requested banks a cut only when a strict read of the notes finds an explicit current instruction to bank
+or drop it; Bank as a release hold, history or unclear notes get a new version. Approving the edit is not approval to publish. Needs the
 calendar to have a "Pre-edit review" select (Pending / Approved / Changes requested) and a "Script version" text
 property. Videos with no matching card get a new card.
 
@@ -153,6 +157,10 @@ script versions, render and Metricool draft (tracked as `<source id>#c<n>`). Opt
 - `speaker`: how scripts name the person on camera.
 - `broll`: B-roll library rules (`current_days`, `min_shot_s`, shirtless opener / physique label, outfit match).
   The library lives in `workspace/<pipeline>/data/broll-library.json`; clips are fetched from `drive.broll`.
+  The watcher tags new videos in the Drive B-roll folder into the library (`engine/broll.py`) before it writes
+  scripts: exercise, outfit, shirtless and view, and each usable set (a coarse pass, then a 0.25 s pass at each
+  start and end). Shirtless stretches never include another person. A clip still uploading waits; a failure is
+  retried and after 3 tries goes to the Production log. Photos aren't tagged automatically.
 - `cuts`: length limits, title rule, joins, ending, transitions, growth check, editorial lanes, holds.
 - `hashtags`: a controlled roster (`core` pairs by audience + `topic` tags); scripts outside it are never posted.
 - `audio`: `noisy_db` threshold and `on_camera_beat_s` (noisy takes show the speaker before B-roll; clips over a

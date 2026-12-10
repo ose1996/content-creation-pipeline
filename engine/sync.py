@@ -302,10 +302,26 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 con.execute("update publish set meta = ? where source_id = ?", (json.dumps(pm), ref))
                 con.commit()
                 note = "Cleared: production releases at this time on this sync if every other check still passes."
+            elif r["Entry"].startswith("Check B-roll tags"):
+                from broll import apply_corrections
+                try:
+                    note = apply_corrections(cfg, r["Reply"])
+                except Exception as e:  # noqa: BLE001
+                    print(f"log: couldn't apply the B-roll correction ({str(e)[-150:]}); will retry")
+                    continue
             else:
                 note = "Noted."
             queue_update(cfg, r["url"], {"Status": "Done", "Reply": f"{r['Reply']}\n— production: {note}"})
             print(f"log: reply on {ref or r.get('Entry')} picked up")
+        elif re.match(r"\s*b-?roll\s*:", r["Entry"], re.I):  # "B-roll: IMG_0245 is a rack pull"
+            from broll import apply_corrections
+            try:
+                note = apply_corrections(cfg, f"{r['Entry']}\n{r.get('Details') or ''}")
+            except Exception as e:  # noqa: BLE001
+                print(f"log: couldn't apply the B-roll correction ({str(e)[-150:]}); will retry")
+                continue
+            queue_update(cfg, r["url"], {"Status": "Done", "Reply": f"Production: {note}"})
+            print(f"log: B-roll correction '{r['Entry'][:60]}' applied")
         else:  # a question, decision or note for production
             tail = (cfg["data"] / "watch.log").read_text()[-3000:] if (cfg["data"] / "watch.log").exists() else ""
             try:

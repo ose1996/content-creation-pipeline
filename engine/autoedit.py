@@ -56,13 +56,27 @@ def db(cfg: dict) -> sqlite3.Connection:
 
 # ---------- 1. dead-air cut ----------
 
-def keep_ranges(words: list, dur: float, pad=0.25, max_gap=1.2) -> list:
+EDGE = 0.03  # seconds kept clear of a left-out word on either side of a cut
+
+
+def keep_ranges(words: list, dur: float, pad=0.25, max_gap=1.2, all_words: list | None = None) -> list:
     """Speech to keep. Natural pauses stay (a gap under max_gap + 2*pad, ~1.7 s, is kept whole, so sentences aren't
-    chopped); only longer pauses are shortened, to about 2*pad."""
-    rngs = []
+    chopped); only longer pauses are shortened, to about 2*pad.
+    With all_words (the whole transcript; kept words carry their index "i"): never merge across a left-out word, and
+    never let the padding reach into one, so no stray speech from a dropped scene or cut word is heard at a join."""
+    kept = {w["i"] for w in words} if all_words is not None and all(("i" in w) for w in words) else None
+    rngs, prev_i = [], None
     for w in words:
         a, b = max(0.0, w["start"] - pad), min(dur, w["end"] + pad)
-        if rngs and a - rngs[-1][1] < max_gap:
+        joined = kept is None or prev_i is None or w["i"] == prev_i + 1
+        if kept is not None:
+            i = w["i"]
+            if i > 0 and i - 1 not in kept:  # a left-out word just before: start after it ends
+                a = max(a, min(w["start"], all_words[i - 1]["end"] + EDGE))
+            if i + 1 < len(all_words) and i + 1 not in kept:  # one just after: stop before it starts
+                b = min(b, max(w["end"], all_words[i + 1]["start"] - EDGE))
+            prev_i = i
+        if rngs and joined and a - rngs[-1][1] < max_gap:
             rngs[-1][1] = max(rngs[-1][1], b)
         else:
             rngs.append([a, b])
@@ -346,15 +360,13 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     words = [dict(w, i=i) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])]
     for f in plan.get("fixes") or []:
         words[f["i"]]["w"] = f["w"]
-    dropped = set(plan.get("drop") or [])
-    keep_idx = [i for sc in plan["scenes"] if sc["n"] not in dropped for i in range(sc["words"][0], sc["words"][1] + 1)]
-    if not keep_idx:
+    kw = kept_words(plan, words)
+    if not kw:
         raise RuntimeError("the plan keeps no scenes")
-    kw = [words[i] for i in keep_idx]
     rel = f"jobs/{cfg['name']}/{sid}"
     job = RENDER / "public" / rel
     job.mkdir(parents=True, exist_ok=True)
-    rngs = keep_ranges(kw, man["duration_s"])
+    rngs = keep_ranges(kw, man["duration_s"], all_words=words)
     # if the last set runs past the last word, keep the recording's own sound going (room/road noise) instead of
     # dropping to silence: extend the last range into the source's following pause, then fade out
     est = round(sum(b - a for a, b in rngs), 2)
@@ -463,26 +475,34 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
             "still_until": still or 0.0}
 
 
+def kept_words(plan: dict, words: list) -> list:
+    """The words render_plan keeps: kept scenes, minus words cut inside them (plan["cuts"])."""
+    dropped = set(plan.get("drop") or [])
+    cut_out = {i for c in plan.get("cuts") or [] for i in range(c["words"][0], c["words"][1] + 1)}
+    return [words[i] for sc in plan["scenes"] if sc["n"] not in dropped
+            for i in range(sc["words"][0], sc["words"][1] + 1) if i not in cut_out]
+
+
 def scene_times(plan: dict, man: dict) -> dict:
     """Output start/end of each kept scene, computed exactly as render_plan cuts the take."""
     words = [dict(w, i=i) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])]
-    dropped = set(plan.get("drop") or [])
-    kept = [sc for sc in plan["scenes"] if sc["n"] not in dropped]
-    kw = [words[i] for sc in kept for i in range(sc["words"][0], sc["words"][1] + 1)]
+    kw = kept_words(plan, words)
     if not kw:
         return {}
-    kw = remap(kw, keep_ranges(kw, man["duration_s"]))
-    pos = {w["i"]: w for w in kw}
-    return {sc["n"]: (pos[sc["words"][0]]["start"], pos[sc["words"][1]]["end"]) for sc in kept}
+    kw = remap(kw, keep_ranges(kw, man["duration_s"], all_words=words))
+    out = {}
+    for sc in plan["scenes"]:
+        mine = [w for w in kw if sc["words"][0] <= w["i"] <= sc["words"][1]]
+        if mine:
+            out[sc["n"]] = (mine[0]["start"], mine[-1]["end"])
+    return out
 
 
 def visual_timeline(cfg: dict, plan: dict, man: dict) -> list[dict]:
     """Exactly what is on screen when, computed the way render_plan will cut it (nothing rendered)."""
     words = [dict(w, i=i) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])]
-    dropped = set(plan.get("drop") or [])
-    kept = [sc for sc in plan["scenes"] if sc["n"] not in dropped]
-    kw = [words[i] for sc in kept for i in range(sc["words"][0], sc["words"][1] + 1)]
-    rngs = keep_ranges(kw, man["duration_s"])
+    kw = kept_words(plan, words)
+    rngs = keep_ranges(kw, man["duration_s"], all_words=words)
     kw = remap(kw, rngs)
     dur = round(sum(b - a for a, b in rngs), 2)
     shots, _, _, phys, dur = broll_shots(cfg, plan, kw, dur, Path("."), "", dry=True)
@@ -510,7 +530,11 @@ def broll_clip(cfg: dict, name: str, a: float, b: float, out: Path) -> float:
     cache.parent.mkdir(parents=True, exist_ok=True)
     if not cache.exists():
         r = run([sys.executable, Path(__file__).parent / "fetch.py", broll_dir(cfg) / name, cache])
+        if r.returncode and cfg["env"].get("RCLONE_REMOTE"):  # launchd can't read most Drive folders: go through rclone
+            from broll import remote_path, rclone
+            r = run([rclone(), "copyto", remote_path(cfg, name), cache])
         if r.returncode:
+            cache.unlink(missing_ok=True)
             raise RuntimeError(f"B-roll {name} not available: {r.stderr[-200:]}")
     still = cache.suffix.lower() in {".jpg", ".jpeg", ".png", ".heic"}  # weekly shirtless photo opener
     src = ["-loop", "1", "-t", f"{b - a:.3f}", "-i", cache] if still else ["-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", cache]

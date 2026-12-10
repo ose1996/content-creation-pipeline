@@ -1,0 +1,64 @@
+"""Word-level cuts, clean joins and the bank-or-revise read. Run: python3 -m unittest discover tests"""
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+import autoedit  # noqa: E402
+import script  # noqa: E402
+
+# "trying to get bigger right? one compound lift" at 0.4 s a word; then a dropped scene's "and" 0.1 s later
+WORDS = [{"w": w, "start": round(0.4 * k, 2), "end": round(0.4 * k + 0.3, 2), "i": k}
+         for k, w in enumerate(["trying", "to", "get", "bigger", "right?", "one", "compound", "lift", "and"])]
+
+
+class KeepRangesTest(unittest.TestCase):
+    def test_cut_word_splits_the_range_and_stays_out(self):
+        kw = [w for w in WORDS if w["i"] not in (4, 8)]
+        rngs = autoedit.keep_ranges(kw, 10.0, all_words=WORDS)
+        self.assertEqual(len(rngs), 2)
+        self.assertLessEqual(rngs[0][1], WORDS[4]["start"] - autoedit.EDGE + 1e-9)  # "right?" never heard
+        self.assertGreaterEqual(rngs[1][0], WORDS[4]["end"] + autoedit.EDGE - 1e-9)
+        self.assertLessEqual(rngs[1][1], WORDS[8]["start"] - autoedit.EDGE + 1e-9)  # no spill into the dropped "and"
+
+    def test_without_all_words_behaviour_is_unchanged(self):
+        self.assertEqual(autoedit.keep_ranges([dict(w) for w in WORDS], 10.0), [[0.0, 3.75]])
+
+    def test_kept_words_skip_cuts_and_dropped_scenes(self):
+        plan = {"scenes": [{"n": 1, "words": [0, 7]}, {"n": 2, "words": [8, 8]}], "drop": [2],
+                "cuts": [{"scene": 1, "words": [4, 4], "text": "right?"}]}
+        self.assertEqual([w["i"] for w in autoedit.kept_words(plan, WORDS)], [0, 1, 2, 3, 5, 6, 7])
+
+
+class WordCutTest(unittest.TestCase):
+    PLAN = {"title": "t", "scenes": [{"n": 1, "words": [0, 7], "spoken": "trying to get bigger right? one compound lift"},
+                                     {"n": 2, "words": [8, 8], "spoken": "and"}], "drop": [2]}
+
+    def test_exact_words_become_a_cut(self):
+        p = script.apply_changes(self.PLAN, {"drop": [2], "cut_words": [{"scene": 1, "text": "right"}]}, WORDS)
+        self.assertEqual(p["cuts"], [{"scene": 1, "words": [4, 4], "text": "right?"}])
+        self.assertEqual(p["unsupported"], [])
+
+    def test_words_not_in_the_scene_are_reported_not_guessed(self):
+        p = script.apply_changes(self.PLAN, {"drop": [2], "cut_words": [{"scene": 1, "text": "you know"}]}, WORDS)
+        self.assertEqual(p["cuts"], [])
+        self.assertIn("aren't in that scene", p["unsupported"][0])
+
+    def test_restoring_a_scene_by_leaving_it_out_of_drop(self):
+        self.assertEqual(script.apply_changes(self.PLAN, {"drop": []}, WORDS)["drop"], [])
+
+
+class BankReadTest(unittest.TestCase):
+    def test_only_an_explicit_bank_banks(self):
+        self.assertTrue(script.bank_requested("bank it", 7, ask=lambda p: {"decision": "bank"}))
+        self.assertFalse(script.bank_requested("Bank remains a release hold only", 7, ask=lambda p: {"decision": "revise"}))
+        self.assertFalse(script.bank_requested("?", 7, ask=lambda p: {"decision": "maybe"}))
+
+    def test_a_failed_read_is_retried_not_guessed(self):
+        def boom(p):
+            raise RuntimeError("down")
+        self.assertIsNone(script.bank_requested("bank it", 7, ask=boom))
+
+
+if __name__ == "__main__":
+    unittest.main()

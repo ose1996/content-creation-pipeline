@@ -56,6 +56,12 @@ fi
 # Videos copied to the Mac but not transcribed yet (a failed try is retried with backoff; engine/intake.py).
 transcribe_due=$(python3 "$ROOT/engine/intake.py" "$NAME" pending 2>/dev/null | tail -1)
 [[ "$transcribe_due" =~ ^[0-9]+$ ]] || transcribe_due=0
+# New clips in the Drive B-roll folder not tagged into the library yet (engine/broll.py).
+broll_due=$(python3 "$ROOT/engine/broll.py" "$NAME" pending 2>&1 | tail -1)
+if ! [[ "$broll_due" =~ ^[0-9]+$ ]]; then  # e.g. rclone can't reach Drive: logged at most every 30 min
+  [ -z "$(find "$P_DATA/.broll-check-failed" -mmin -30 2>/dev/null)" ] && { touch "$P_DATA/.broll-check-failed"; log "B-roll check failed: $broll_due"; }
+  broll_due=0
+fi
 # Transcribed videos with no script yet (e.g. a run cut off between transcribing and scripting; engine/script.py).
 script_due=$(python3 "$ROOT/engine/script.py" "$NAME" pending 2>/dev/null | tail -1)
 [[ "$script_due" =~ ^[0-9]+$ ]] || script_due=0
@@ -125,14 +131,29 @@ sync_log() {
   return 0
 }
 
-# Transcribe what is due (new or retried), then write the pre-edit script for every transcribed video without one.
+# Tag new B-roll into the library, so the planner can use it for talking heads from the same session.
+index_broll() {
+  [ "${broll_due:-0}" -gt 0 ] || return 0
+  b_out=$(python3 "$ROOT/engine/broll.py" "$NAME" index 2>&1); echo "$b_out" >> "$LOG"
+  bi=$(echo "$b_out" | sed -nE 's/^BROLL_INDEXED=([0-9]+)/\1/p'); bg=$(echo "$b_out" | sed -nE 's/^BROLL_GAVE_UP=([0-9]+)/\1/p')
+  [ "${bi:-0}" -gt 0 ] && notify "Tagged $bi new B-roll clip(s) for the planner; the tags are in the Production log to check." && sync_due=1
+  [ "${bg:-0}" -gt 0 ] && notify "Tagging $bg B-roll clip(s) failed 3 times; production asked you in the Production log." Basso && sync_due=1
+  broll_due=$(python3 "$ROOT/engine/broll.py" "$NAME" pending 2>/dev/null | tail -1)
+  [[ "$broll_due" =~ ^[0-9]+$ ]] || broll_due=0
+  return 0
+}
+
+# Transcribe what is due (new or retried), tag new B-roll, then write the pre-edit script for every transcribed video
+# without one. Scripts wait while B-roll is still being tagged (a clip uploaded with the talking head is usable in its post).
 transcribe_and_script() {
   tr_out=$(python3 "$ROOT/engine/intake.py" "$NAME" transcribe 2>&1); echo "$tr_out" >> "$LOG"
   t=$(echo "$tr_out" | sed -nE 's/^TRANSCRIBED=([0-9]+).*/\1/p'); f=$(echo "$tr_out" | sed -nE 's/^FAILED=([0-9]+).*/\1/p')
   g=$(echo "$tr_out" | sed -nE 's/^GAVE_UP=([0-9]+).*/\1/p')
   [ "${f:-0}" -gt 0 ] && notify "Transcribing $f video(s) failed; production retries automatically. See workspace/$NAME/data/watch.log" Basso
   [ "${g:-0}" -gt 0 ] && notify "Transcription failed 3 times for $g video(s); production stopped retrying and asked you in the Production log." Basso
+  index_broll  # after transcribing: the tagger reads what he said on camera the same day (his names for the lifts)
   [ "${t:-0}" -gt 0 ] || [ "${script_due:-0}" -gt 0 ] || return 0
+  if [ "${broll_due:-0}" -gt 0 ]; then log "scripts wait: $broll_due B-roll clip(s) still being tagged"; return 0; fi
   edit_out=$(python3 "$ROOT/engine/script.py" "$NAME" new 2>&1); echo "$edit_out" >> "$LOG"
   d=$(echo "$edit_out" | sed -nE 's/^SCRIPTS_POSTED=([0-9]+)/\1/p')
   failed=$(echo "$edit_out" | grep -c "FAILED")
@@ -147,7 +168,7 @@ transcribe_and_script() {
 
 if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
   [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || [ "$sync_due" -eq 1 ] \
-    || [ "$transcribe_due" -gt 0 ] || [ "$script_due" -gt 0 ] || exit 0
+    || [ "$transcribe_due" -gt 0 ] || [ "$script_due" -gt 0 ] || [ "$broll_due" -gt 0 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
   transcribe_and_script
