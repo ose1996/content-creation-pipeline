@@ -18,6 +18,9 @@ import inventory  # noqa: E402
 import logbook  # noqa: E402
 import publish  # noqa: E402
 import release  # noqa: E402
+import broll  # noqa: E402
+import cuts  # noqa: E402
+import script  # noqa: E402
 import voiceover as vo  # noqa: E402
 from profiles import OSEFIT, osefit  # noqa: E402
 
@@ -122,6 +125,66 @@ class ExampleReleaseRules(unittest.TestCase):
         meta = {"error": publish.RETRYABLE[0], "tries": 3, "at": "2000-01-01T00:00:00+00:00"}
         self.assertFalse(publish.retry_due(meta, cfg=self.cfg))  # 3 tries by default
         self.assertTrue(publish.retry_due(meta, cfg=dict(self.cfg, release={"retry_tries": 5})))
+
+
+GENDERED = re.compile(r"\b(he|He|him|his|His|himself|man|he's)\b")
+
+
+class ExamplePhysiqueAndPronoun(unittest.TestCase):
+    """Phase 3: shirtless/physique wording only for profiles with the physique opener; the creator's pronoun."""
+    def setUp(self):
+        self.cfg = json.loads(json.dumps(EXAMPLE))
+
+    def test_pronoun(self):
+        t = "What he said (his names); he is filming, keep him on camera; ONE man."
+        self.assertEqual(common.speak(self.cfg, t), "What they said (their names); they are filming, keep them on camera; ONE person.")
+        self.assertEqual(common.speak(dict(self.cfg, people={"pronoun": "she"}), t),
+                         "What she said (her names); she is filming, keep her on camera; ONE woman.")
+        self.assertEqual(common.speak(OSEFIT, t), t)
+
+    def test_no_physique_in_the_revision_prompt(self):
+        sent = []
+        plan = {"title": "T", "drop": [], "broll": [], "scenes": [{"n": 1, "spoken": "Hi.", "src_in": 0, "src_out": 1}]}
+        with mock.patch("script.run_claude", lambda prompt, **k: sent.append(prompt) or json.dumps(
+                {"changed": False, "payoff_lands": {"kind": "none"}})):
+            script.revise_call(plan, "shorter", "(none)", {}, whole=True, cfg=self.cfg)
+            script.revise_call(plan, "shorter", "(none)", {}, whole=True, cfg=OSEFIT)
+        self.assertNotIn("shirtless", sent[0])
+        self.assertIsNone(GENDERED.search(sent[0]))
+        self.assertIn("same-day shirtless opener", sent[-1])
+
+    def test_no_physique_in_the_voiceover_revision_prompt(self):
+        sent = []
+        plan = {"timeline": [], "captions": []}
+        with mock.patch("publish.run_claude", lambda p, **k: sent.append(p) or "{}"), \
+                mock.patch.object(vo, "caption_lines_for", lambda plan, notes: "(none)"):
+            vo.PHYSIQUE_OPENER = False
+            vo.revision_requests(self.cfg, "fix it", plan)
+            vo.configure(OSEFIT)
+            vo.revision_requests(OSEFIT, "fix it", plan)
+        self.assertNotIn("front-pose", sent[0])
+        self.assertIsNone(GENDERED.search(sent[0]))
+        self.assertIn("front-pose", sent[1])
+
+    def test_shirtless_clips_are_never_used_without_the_opener(self):
+        ent = broll.clean([{"shirtless": True, "view": "front", "people_check": "none",
+                            "segments": [{"in": 0, "out": 5, "kind": "pose"}]}], "front 185.mov", 6, "2026-12-13")
+        self.assertTrue(ent[0]["shirtless"])
+        ent = broll.clean([{"shirtless": True, "segments": [{"in": 0, "out": 5}]}], "a.mov", 6, "2026-12-13", physique=False)
+        self.assertFalse(ent[0]["shirtless"])
+        lib = [{"file": "front.mov", "shirtless": True, "captured": "2026-12-13T10:00:00", "segments": [{"in": 0, "out": 5}]}]
+        with mock.patch.object(cuts, "library", lambda cfg: lib):
+            self.assertEqual(cuts.eligible(self.cfg, "2026-12-13"), ([], []))
+            self.assertEqual(len(cuts.eligible(OSEFIT, "2026-12-13")[1]), 1)
+
+    def test_cut_prompt_pieces_are_gated(self):
+        for piece in (cuts.SHIRTLESS_OPENER, cuts.PHYSIQUE_FIRST, cuts.FACE_FIRST_JSON, broll.SHIRTLESS_RULE):
+            self.assertEqual(common.physique(self.cfg, piece), "")
+            self.assertEqual(common.physique(OSEFIT, piece), piece)
+        bare = lambda t: re.sub(r"\{\w+\}", "", t).lower()  # placeholders don't count
+        self.assertNotIn("shirtless", bare(cuts.CUT_PROMPT))
+        self.assertNotIn("shirtless", bare(broll.TAG_PROMPT))
+        self.assertNotIn("rack pull", broll.TAG_PROMPT, "lift-naming notes are the profile's tag_notes")
 
 
 class OseFitProfile(unittest.TestCase):

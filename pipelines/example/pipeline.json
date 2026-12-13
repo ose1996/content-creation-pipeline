@@ -36,9 +36,10 @@
  },
  "speaker": "the creator",
  "people": {
-  "note": "Names production uses in the Production log, notifications and the card's notes heading. creator: the person on camera; reviewer: who approves edits; notes_heading defaults to \"<reviewer>'s notes\".",
+  "note": "Names production uses in the Production log, notifications and the card's notes heading. creator: the person on camera; reviewer: who approves edits; notes_heading defaults to \"<reviewer>'s notes\". pronoun: he, she or they (default they): how prompts and messages refer to the creator.",
   "creator": "Sam",
-  "reviewer": "Reviewer"
+  "reviewer": "Reviewer",
+  "pronoun": "they"
  },
  "voiceover": {
   "note": "Off: leave drive_folder empty. Set it (and notion.calendar_db) to plan voiceover posts from recordings dropped in that Drive folder. Every setting below is optional; these are the engine's defaults.",
@@ -85,5 +86,10 @@
  },
  "hashtags": {
   "note": "Optional controlled hashtag set. core: name → a pair of tags; topic: extra tags (at most one per post); max_per_platform: e.g. {\"tiktok\": 3, \"youtube\": 0} (0 = no hashtags). Empty: no check."
+ },
+ "broll": {
+  "physique_opener": false,
+  "tag_notes": [],
+  "physique_note": "physique_opener: true opens most posts on same-day shirtless physique footage (people check, clean front pose, size label); off, no prompt mentions shirtless or physique footage. tag_notes: extra lines for the B-roll tagger, e.g. how to name a lift it often gets wrong."
  }
 }

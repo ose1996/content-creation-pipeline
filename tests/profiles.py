@@ -44,7 +44,8 @@ GYM_VOICEOVER = {'matching': {'hook_min': 0.8, 'hook_lead': 0.15, 'preamble_word
            'size_px': 60},
  'drive_folder': 'Voiceover'}
 
-OSEFIT = {"signoff": "Good luck on your journey", "people": {"creator": "Ose", "reviewer": "Dot"},
+OSEFIT = {"signoff": "Good luck on your journey", "people": {"creator": "Ose", "reviewer": "Dot", "pronoun": "he"},
+          "broll": {"physique_opener": True},
           "release": {"spacing_hours": 48},
           "hashtags": {"core": {"muscle": ["#BuildMuscle", "#StayLean"]}, "topic": ["#BackTraining"],
                        "max_per_platform": {"tiktok": 3, "instagram": 4, "youtube": 0}},

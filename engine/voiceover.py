@@ -522,7 +522,7 @@ def match_all(cfg: dict, st: dict, cards: list[dict]) -> None:
         unsure.append((tid, t, m))
         print(f"{t['original']}: {m['status']} ({m['why']})")
     fix = ("Nothing was combined or guessed; the originals are unchanged in Processed. When this voiceover's card is in "
-           "Notion with its script (the first line is the hook he opens with), production matches it on its own: it "
+           + common.speak(cfg, "Notion with its script (the first line is the hook he opens with), ") + "production matches it on its own: it "
            "checks again whenever the cards change. A recording that doesn't end with the sign-off needs a new take.")
     if len(unsure) == 1:
         tid, t, m = unsure[0]
@@ -704,7 +704,8 @@ def front_still(cfg: dict, name: str, t: float) -> tuple[Path | None, str | None
             seen[k] = confirm_still(cfg, {"sid": "voiceover-checks"}, cache, t)
             store.write_text(json.dumps(seen, indent=1))
         if not seen[k]:
-            return None, f"in the still of {name} at {t // 60:.0f}:{t % 60:05.2f} his mouth is open (he'd look like he's speaking)"
+            return None, (f"in the still of {name} at {t // 60:.0f}:{t % 60:05.2f} "
+                          + common.speak(cfg, "his mouth is open (he'd look like he's speaking)"))
     return still, None
 
 
@@ -1180,11 +1181,12 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
             status="Open", for_="creator")
 
 
+REVISE_PHYSIQUE = """the opener is the newest usable moving front-pose footage at normal speed over the whole spoken hook,
+checked clear of other people; the label is the latest confirmed height and weight only, in large text in safe space,
+no date; """
 REVISE_PROMPT = """Production made a cut plan for a voiceover video. The reviewer marked it "Changes requested" and wrote
 the notes below. Production's standing rules ALREADY apply to the new version, so they are done, not requests to
-carry out: the opener is the newest usable moving front-pose footage at normal speed over the whole spoken hook,
-checked clear of other people; the label is the latest confirmed height and weight only, in large text in safe space,
-no date; the voice plays whole at its original speed, untouched; workout footage follows the lifts he names.
+carry out: {physique_rules}the voice plays whole at its original speed, untouched; workout footage follows the lifts he names.
 Besides those, production can only fix caption SPELLING (the audio is never changed).
 Caption lines the notes are about (the rest are unchanged): {captions}
 New plan's opener and footage: {timeline}
@@ -1219,7 +1221,8 @@ def revision_requests(cfg: dict, notes: str, plan: dict) -> dict:
         return {"caption_fixes": [], "done_by_rules": [], "not_done": []}
     from publish import json_in, run_claude
     tl = "; ".join(f"{x['what']} {x['clip']} {x['in']}–{x['out']} s" for x in plan["timeline"])
-    res = json_in(run_claude(REVISE_PROMPT.format(captions=caption_lines_for(plan, notes), timeline=tl,
+    template = common.speak(cfg, REVISE_PROMPT.replace("{physique_rules}", REVISE_PHYSIQUE if PHYSIQUE_OPENER else ""))
+    res = json_in(run_claude(template.format(captions=caption_lines_for(plan, notes), timeline=tl,
                                                   notes=notes[:4000]), timeout=300))
     return {"caption_fixes": [f for f in res.get("caption_fixes") or [] if isinstance(f, dict)],
             "done_by_rules": [str(x)[:200] for x in res.get("done_by_rules") or []],

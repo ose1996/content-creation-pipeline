@@ -113,7 +113,8 @@ def preflight(cfg: dict, plan: dict, man: dict, key: str | None = None) -> list[
                 continue
             raise RuntimeError(f"another person in shirtless range {clip} {a}-{b}: {res.get('where')}")
         out.append(f"No other person in shirtless range {clip.split('#')[0]} {mmss(a)}–{mmss(b)} "
-                   f"(checked every 0.25 s, mirrors included; reflections of {speaker(cfg)} himself don't count).")
+                   f"(checked every 0.25 s, mirrors included; reflections of {speaker(cfg)} "
+                   + common.speak(cfg, "himself") + " don't count).")
     if op.get("label"):
         out.append(f"Label \"{' / '.join(op['label'])}\": weight from {op.get('weight_source') or 'the shirtless file name'}"
                    + (" (MISSING: no weight in the file name, so no weight is shown)" if op.get("weight_missing") else "") + ".")
@@ -150,7 +151,7 @@ def preflight(cfg: dict, plan: dict, man: dict, key: str | None = None) -> list[
     return out
 
 
-def ending_lines(plan: dict, man: dict | None, who: str = "He") -> list[str]:
+def ending_lines(plan: dict, man: dict | None, who: str = "He", cfg: dict | None = None) -> list[str]:
     """The exact source range and the complete last words, so the ending can be checked on the card."""
     words = ((man or {}).get("transcript") or {}).get("words") or []
     dropped, cut_out = set(plan.get("drop") or []), cut_indices(plan)
@@ -182,7 +183,7 @@ def ending_lines(plan: dict, man: dict | None, who: str = "He") -> list[str]:
                      + "".join(f", then {x['clip']} {mmss(x['in'])}–{mmss(x['out'])}" for x in op["clips"][1:])
                      + f"; title on the first frame; label \"{' / '.join(op.get('label') or [])}\" clear of captions "
                      "and platform icons")
-        nxt = "his face, speaking" if not run else f"B-roll {run['clip']} (set {mmss(run['seg_in'])}–{mmss(run['seg_out'])})"
+        nxt = common.speak(cfg, "his face, speaking") if not run else f"B-roll {run['clip']} (set {mmss(run['seg_in'])}–{mmss(run['seg_out'])})"
     else:
         why = (plan.get("opener_why") if plan.get("opener_wanted") is False else None) or next(
             (str(f).split("Why: ", 1)[-1] for f in plan.get("flags") or [] if str(f).startswith("Opener: not used")), None)
@@ -190,25 +191,25 @@ def ending_lines(plan: dict, man: dict | None, who: str = "He") -> list[str]:
             + (f" (no physique opener: {why})" if why and not plan.get("opener_held") else "")
         if plan.get("opener_held"):
             prop = (plan.get("opener_proposed") or {}).get("clips") or []
-            shot = " then ".join((f"front still {c['still_of']} ({c['out'] - c['in']:.1f} s; his mouth moves in the video, "
-                                  f"so a clean frame is held)" if c.get("still_of") else
+            shot = " then ".join((f"front still {c['still_of']} ({c['out'] - c['in']:.1f} s; " + common.speak(cfg, "his mouth moves in the video, ")
+                                  + "so a clean frame is held)" if c.get("still_of") else
                                   f"{c['clip'].split('#')[0]} {'back' if '#back' in c['clip'] else 'front'} pose "
                                   f"{mmss(c['in'])}–{mmss(c['out'])}") for c in prop)
             first_vis = (f"physique opener HELD (not approved for a face-first render). Proposed, front pose first: "
                          f"{shot or 'no usable front shot'}, dated {local_day(str((plan.get('opener_proposed') or {}).get('captured')))}, "
-                         f"title on the first frame and his opening line over it, label at the top clear of captions and "
+                         "title on the first frame and " + common.speak(cfg, "his opening line") + " over it, label at the top clear of captions and "
                          f"icons; back pose not included" + (" (both shots need 4 s each; the first line is shorter)"
                                                                 if len(prop) == 1 else "")
                          + f". Missing: {plan['opener_held']}. On hold until that's fixed: no face-first fallback, no "
                          "back shot")
-        nxt = f"B-roll {run['clip']} (set {mmss(run['seg_in'])}–{mmss(run['seg_out'])})" if run else "he stays on camera"
+        nxt = f"B-roll {run['clip']} (set {mmss(run['seg_in'])}–{mmss(run['seg_out'])})" if run else common.speak(cfg, "he stays on camera")
         if plan.get("opener_held"):
             nxt = (f"after the opener, {who} speaking ({talk} from {mmss(words[idx[0]]['start'])})"
                    + (f", then B-roll {run['clip']}" if run else ", on camera to the end"))
     later = [r for r in plan.get("broll") or [] if r is not run]
     if later:
         nxt += "; later: " + "; ".join(f"B-roll {r['clip']} {mmss(r['seg_in'])}–{mmss(r['seg_out'])} over scenes "
-                                       f"{r['scenes'][0]}–{r['scenes'][-1]}, then back to his face" for r in later)
+                                       f"{r['scenes'][0]}–{r['scenes'][-1]}, then back to " + common.speak(cfg, "his face") for r in later)
     return [f"- <b>First visual:</b> {first_vis}",
             f"- <b>Opening line:</b> \"{' '.join(line)}\" (source {mmss(words[idx[0]]['start'])})",
             f"- <b>Then:</b> {nxt}",
@@ -266,7 +267,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          f"- <b>Opening:</b> " + (f"{op_len} s opener clip(s) with {speaker(cfg)}'s voice over them, then " if op else "")
          + f"title \"{plan['title']}\"" + (f" / subtitle \"{plan['subtitle']}\"" if plan.get('subtitle') else "")
          + f", first words \"{first[:140]}\"",
-         *ending_lines(plan, man, speaker(cfg)),
+         *ending_lines(plan, man, speaker(cfg), cfg),
          *([f"- <b>Context for a new viewer:</b> {plan['context_note']}"] if plan.get("context_note") and current else []),
          *([f"- <b>Payoff lands:</b> {payoff_check(plan)[1]}"] if plan.get("payoff_lands") else []),
          f"- <b>Takeaway:</b> {plan.get('takeaway') or '—'}",
@@ -308,7 +309,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
             continue
         a, e = times.get(sc["n"], (sc["out_start"], sc["out_end"]))
         r = broll_of.get(sc["n"])
-        see = ((f"Shirtless footage {clip_desc(r['clip'])} while he talks about his physique; label "
+        see = ((f"Shirtless footage {clip_desc(r['clip'])} " + common.speak(cfg, "while he talks about his physique") + "; label "
                 f"\"{' / '.join(op.get('label') or [])}\" shown, captions low" if r.get("shirtless") else
                 f"B-roll {clip_desc(r['clip'])}, reps only: the whole set or its end through the final rep (set "
                 f"{mmss(r['seg_in'])}–{mmss(r['seg_out'])}); {speaker(cfg)}'s voice continues")
@@ -421,6 +422,12 @@ Return ONLY one JSON object:
   "unsupported": ["any requested change that needs something else, e.g. reordering, new footage, B-roll"]}}
 Give the final values (unchanged ones copied from the plan)."""
 
+REVISE_OPENER = """opener {{"use": true|false, "reason": "face_hook|unrelated|null", "why": "..."}} (the same-day shirtless opener: use it
+for most posts about training, his body or his progress, with the title on the first frame and his real opening line
+over it. use = false ONLY with reason face_hook (his expression or delivery is the hook) or unrelated (the post has
+nothing to do with training, his body or progress). Don't decide eligibility: production checks the date, the people in
+frame and the size label itself and reports what blocks it),
+"""
 REVISE_PROMPT = """You revise a pre-edit script for a short video after the reviewer asked for changes.
 CURRENT PLAN (JSON): {plan}
 EARLIER VERSIONS OF THIS POST (which scenes each one kept; when the reviewer refers to an earlier version, e.g.
@@ -444,12 +451,7 @@ broll [{{"scenes": [n, ...consecutive kept scenes], "clip": "file name from the 
 "why": "what it shows for these lines"}}] (the COMPLETE list of B-roll inserts for this version, only when the reviewer
 asks to add, change or remove one; omit the key to keep the current ones. A lifting insert is the whole set or its
 continuous end through the final rep: in/out inside one usable set, out at the set's end),
-opener {{"use": true|false, "reason": "face_hook|unrelated|null", "why": "..."}} (the same-day shirtless opener: use it
-for most posts about training, his body or his progress, with the title on the first frame and his real opening line
-over it. use = false ONLY with reason face_hook (his expression or delivery is the hook) or unrelated (the post has
-nothing to do with training, his body or progress). Don't decide eligibility: production checks the date, the people in
-frame and the size label itself and reports what blocks it),
-unsupported (only changes to the cut itself, meaning what is heard, seen or written, that the allowed changes above
+{opener_key}unsupported (only changes to the cut itself, meaning what is heard, seen or written, that the allowed changes above
 can't make, e.g. reordering or words he never said; empty if all were made. Never list what production does
 automatically after approval: rendering, the file name, uploading to the ready folder, playback checks at normal
 speed, checking joins for clipped words or stray audio. Never list things you can't hear at script stage),
@@ -654,13 +656,14 @@ def local_day(iso: str | None) -> str:
         return "?"
 
 
-def broll_insert(r: dict, by_n: dict, dropped: set, lib: dict, room: bool = False) -> tuple[dict | None, str]:
+def broll_insert(r: dict, by_n: dict, dropped: set, lib: dict, room: bool = False,
+                 cfg: dict | None = None) -> tuple[dict | None, str]:
     """A requested B-roll insert, checked against the tagged library: a known clip, inside one usable set, over
     consecutive kept scenes after the opening one (the video opens on his face). Physique clips need their own people
     check, so a revision can't add one."""
     name = str(r.get("clip") or "").strip()
     if room:
-        return None, f"B-roll {name}: a room take stays on his face after any opener (no filler B-roll)"
+        return None, f"B-roll {name}: " + common.speak(cfg, "a room take stays on his face after any opener (no filler B-roll)")
     c = lib.get(name) or next((v for k, v in lib.items() if k.lower().startswith(name.lower().split(".")[0]) and name), None)
     if not c:
         return None, f"B-roll {name or '(no clip named)'}: not in the tagged B-roll library"
@@ -675,7 +678,7 @@ def broll_insert(r: dict, by_n: dict, dropped: set, lib: dict, room: bool = Fals
     if not run or run != list(range(run[0], run[-1] + 1)) or any(n not in kept for n in run):
         return None, f"B-roll {c['file']}: scenes {run} aren't consecutive kept scenes"
     if run[0] == kept[0]:
-        return None, f"B-roll {c['file']}: the video opens on his face, so it can't cover the first kept scene"
+        return None, f"B-roll {c['file']}: " + common.speak(cfg, "the video opens on his face, so it can't cover the first kept scene")
     seg = next((g for g in c.get("segments") or [] if g["in"] - 0.5 <= a < b <= g["out"] + 0.5), None)
     if not seg:
         return None, (f"B-roll {c['file']} {a:.2f}–{b:.2f} s: not inside one tagged usable set ("
@@ -746,13 +749,15 @@ def relevant_library(library: dict, plan: dict, note: str) -> dict:
             or (want & set(families(c.get("exercise") or "", parents=True)))}
 
 
-def revise_call(plan: dict, reason: str, history: str, library: dict, whole: bool = False) -> dict:
+def revise_call(plan: dict, reason: str, history: str, library: dict, whole: bool = False,
+                cfg: dict | None = None) -> dict:
     """The revision, asked again once if its payoff is missing or sits in a scene it leaves out (the old payoff
     would otherwise be checked against a cut that no longer has it). For an edit note (whole=False) Claude sees only
     revision_view and relevant_library; a new post planned from scratch (whole=True) sees the whole plan and library."""
     shown = plan if whole else revision_view(plan, reason)
     lib = library if whole else relevant_library(library, plan, reason)
-    ask = REVISE_PROMPT.format(plan=json.dumps(shown, ensure_ascii=False), reason=reason, history=history,
+    template = common.speak(cfg, REVISE_PROMPT.replace("{opener_key}", common.physique(cfg, REVISE_OPENER)))
+    ask = template.format(plan=json.dumps(shown, ensure_ascii=False), reason=reason, history=history,
                                library=library_text(lib) if lib or whole else "(none needed for this note)")
     if not whole:
         ask += ("\nScenes the note doesn't touch are shown only by their first and last words: keep them as they are "
@@ -763,11 +768,11 @@ def revise_call(plan: dict, reason: str, history: str, library: dict, whole: boo
     if not pay or (pay.get("kind") == "spoken" and pay.get("scene") is not None and int(pay["scene"]) in drop):
         ch = json_in(run_claude(ask + "\nYOUR LAST ANSWER'S payoff_lands was missing or in a scene you leave out. "
                                 "Return the whole JSON again with payoff_lands for the (new) title, in a kept scene, "
-                                "quoting his exact words; kind = none if no kept line delivers it."))
+                                + common.speak(cfg, "quoting his exact words; kind = none if no kept line delivers it.")))
     return ch
 
 
-def apply_changes(plan: dict, ch: dict, words: list, library: dict | None = None) -> dict:
+def apply_changes(plan: dict, ch: dict, words: list, library: dict | None = None, cfg: dict | None = None) -> dict:
     p = dict(plan)
     p["title"] = ch.get("title") or plan["title"]
     p["subtitle"] = ch.get("subtitle") or None
@@ -835,7 +840,7 @@ def apply_changes(plan: dict, ch: dict, words: list, library: dict | None = None
     if "broll" in ch:  # the revision states the complete set of B-roll inserts
         p["broll"] = []
         for r in [x for x in as_list(ch.get("broll")) if isinstance(x, dict)]:
-            run, why = broll_insert(r, by_n, set(p["drop"]), library or {}, room=p.get("format") == "title_only")
+            run, why = broll_insert(r, by_n, set(p["drop"]), library or {}, room=p.get("format") == "title_only", cfg=cfg)
             if run:
                 p["broll"].append(run)
             else:
@@ -1079,7 +1084,7 @@ def confirm_still(cfg: dict, plan: dict, cache: Path, t: float) -> bool:
     img = cfg["data"] / "drafts" / plan["sid"] / f"still_check_{cache.stem.replace(' ', '_')}_{t:.2f}.jpg"
     img.parent.mkdir(parents=True, exist_ok=True)
     grab_frame(cache, t, img, "crop=iw:ih*0.4:0:0,scale=720:-2")
-    return bool(json_in(run_claude(STILL_PROMPT.format(img=img), tools="Read")).get("clean"))
+    return bool(json_in(run_claude(common.speak(cfg, STILL_PROMPT).format(img=img), tools="Read")).get("clean"))
 
 
 def clean_front(cfg: dict, plan: dict, op: dict, used: list | None = None) -> tuple[dict | None, str | None]:
@@ -1107,7 +1112,7 @@ def clean_front(cfg: dict, plan: dict, op: dict, used: list | None = None) -> tu
                         "-i", str(cache), "-vf", "fps=4,crop=iw:ih*0.45:0:0,scale=220:-2,"
                         "drawtext=text='%{pts\\:flt\\:2}':x=4:y=4:fontsize=16:fontcolor=yellow,"
                         f"tile=10x{(n + 9) // 10}:padding=2", "-frames:v", "1", str(sheet)], check=True)
-        res = json_in(run_claude(MOUTH_PROMPT.format(sheet=sheet, a=seg["in"]), tools="Read"))
+        res = json_in(run_claude(common.speak(cfg, MOUTH_PROMPT).format(sheet=sheet, a=seg["in"]), tools="Read"))
         seen[k] = [[float(x), float(y)] for x, y in (res.get("clean") or []) if float(y) > float(x)]
         store.write_text(json.dumps(seen, indent=1))
     clean = sorted(seen[k], key=lambda r: r[0] - r[1])
@@ -1131,7 +1136,7 @@ def clean_front(cfg: dict, plan: dict, op: dict, used: list | None = None) -> tu
         seen[k + "#still"] = picks
         store.write_text(json.dumps(seen, indent=1))
     if not picks:
-        return None, (f"the front pose in {name} ({mmss(seg['in'])}–{mmss(seg['out'])}) shows him talking throughout: no "
+        return None, (f"the front pose in {name} ({mmss(seg['in'])}–{mmss(seg['out'])}) " + common.speak(cfg, "shows him talking throughout") + ": no "
                       "clean stretch for the shot and no clean frame for a dated still")
     t = picks[0]
     still = cache.with_name(f"{cache.stem} still {t:.2f}.jpg")
@@ -1546,7 +1551,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                                                             section=r.get("section") or "", notes=r.get("notes") or "")))
             # Only what this approval asks for can hold it. What an earlier revision couldn't do was already shown to
             # the reviewer as "Not possible from this take" on the version they approved.
-            final = apply_changes(plan, ch, words) if ch.get("changed") else {**plan, "unsupported": []}
+            final = apply_changes(plan, ch, words, cfg=cfg) if ch.get("changed") else {**plan, "unsupported": []}
             if final.get("unsupported"):
                 con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
                             ("approved with changes production can't make: " + "; ".join(final["unsupported"]), now(), sid))
@@ -1664,8 +1669,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             if status == "rendered":
                 supersede(cfg, con, sid, version)
             reason = (r.get("notes") or "").strip() or "the reviewer asked for changes without notes"
-            ch = revise_call(plan, reason, version_history(cfg, sid), library)
-            nxt = apply_changes(plan, ch, words, library)
+            ch = revise_call(plan, reason, version_history(cfg, sid), library, cfg=cfg)
+            nxt = apply_changes(plan, ch, words, library, cfg=cfg)
             nxt.pop("held_sig", None)
             acted = record_acted(cfg, instr, f"revised to v{version + 1}") if instr else None
             nxt["acted_on"] = {k: instr.get(k) for k in ("post", "version", "source", "note", "note_at")} if instr else None
@@ -1822,11 +1827,11 @@ def cuts_from_takes(cfg: dict, con: sqlite3.Connection, only: str | None) -> int
         try:
             ch = revise_call(plan, "NEW POST from this take, planned from scratch (drop every scene it doesn't use). "
                              "The request:\n" + item["request"], "(none: a new post from this take)", library,
-                             whole=True)
+                             whole=True, cfg=cfg)
         except Exception as e:  # noqa: BLE001
             print(f"{key}: couldn't plan the requested cut ({str(e)[-200:]}); will retry")
             continue
-        nxt = apply_changes(plan, ch, words, library)
+        nxt = apply_changes(plan, ch, words, library, cfg=cfg)
         blocked = list(nxt.pop("unsupported", None) or [])
         nxt["flags"] = ["New post planned from the existing take on request"] + \
             [f"Not possible from this take: {x}" for x in blocked][:5] + \

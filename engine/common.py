@@ -205,6 +205,43 @@ def tz_name(cfg: dict | None) -> str:
     return ((cfg or {}).get("metricool") or {}).get("timezone") or "UTC"
 
 
+PRONOUN_FORMS = {  # template words (written for "he") → the profile's pronoun (people.pronoun)
+    "she": {"he": "she", "He": "She", "him": "her", "his": "her", "His": "Her", "himself": "herself", "man": "woman",
+            "he's": "she's", "he'd": "she'd"},
+    "they": {"he": "they", "He": "They", "him": "them", "his": "their", "His": "Their", "himself": "themselves",
+             "man": "person", "he's": "they're", "he'd": "they'd"},
+}
+THEY_VERBS = {"is": "are", "was": "were", "has": "have", "does": "do", "talks": "talk", "stays": "stay", "names": "name",
+              "opens": "open", "speaks": "speak"}
+
+
+def speak(cfg: dict | None, text: str) -> str:
+    """A prompt or message TEMPLATE in the profile's pronoun (pipeline.json people.pronoun: he, she or they; default
+    they; no profile at all: unchanged). Templates are written with he/his/him; apply this before any transcript, card or other quoted text goes in,
+    so quoted words are never changed. With "he" the text is returned unchanged."""
+    import re
+    if cfg is None:  # no profile at hand: the template as written
+        return text
+    pr = (cfg.get("people") or {}).get("pronoun") or "they"
+    forms = PRONOUN_FORMS.get(pr)
+    if not forms:
+        return text
+    if pr == "they":
+        text = re.sub(r"\b([Hh])e (" + "|".join(THEY_VERBS) + r")\b",
+                      lambda m: ("They " if m[1] == "H" else "they ") + THEY_VERBS[m[2]], text)
+    return re.sub(r"\b(he's|he'd|himself|He|he|him|His|his|man)\b", lambda m: forms.get(m[1], m[1]), text)
+
+
+def physique_on(cfg: dict | None) -> bool:
+    """The profile opens posts on shirtless physique footage (pipeline.json broll.physique_opener)."""
+    return bool(((cfg or {}).get("broll") or {}).get("physique_opener"))
+
+
+def physique(cfg: dict | None, text: str) -> str:
+    """A piece of a prompt or message that only applies when the profile uses the physique opener; else empty."""
+    return text if physique_on(cfg) else ""
+
+
 def people(cfg: dict) -> dict:
     """Who the profile's people are (pipeline.json "people"): the creator on camera, the reviewer who approves edits,
     and the heading of the reviewer's notes on a card. Names are also the Production log's For/Who options."""
@@ -302,7 +339,7 @@ def people_clear(cfg: dict, clip: str, a: float, b: float) -> tuple[bool | None,
                            capture_output=True, text=True)
         if r.returncode:
             return None, f"frames of {name} couldn't be read: {(r.stderr or '').strip()[-120:]}"
-        res = json_in(run_claude(PEOPLE_PROMPT.format(sheet=sheet), tools="Read"))
+        res = json_in(run_claude(speak(cfg, PEOPLE_PROMPT).format(sheet=sheet), tools="Read"))
         seen = json.loads(store.read_text()) if store.exists() else {}  # re-read: another step may have written
         seen[k] = {"other_person": bool(res.get("other_person")), "where": res.get("where") or ""}
         store.write_text(json.dumps(seen, indent=1))
