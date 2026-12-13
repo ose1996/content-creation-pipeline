@@ -18,6 +18,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$ROOT/.venv/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 eval "$(python3 "$ROOT/engine/common.py" shell "$NAME")" || exit 2
 LOG="$P_DATA/watch.log"
+# status page data (workspace/<name>/status-data.js): read-only, a fraction of a second, every minute. Not in the
+# background: launchd ends a run's leftover background jobs when the run exits.
+python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1
+# a long run (a render, B-roll tagging) blocks the next minute's run, so keep the data fresh while this one lasts
+( while sleep 30 && kill -0 $$ 2>/dev/null; do python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1; done ) &
 LOCK="$ROOT/workspace/.render.lock"   # one edit at a time across all pipelines (rendering is heavy)
 PHOTOS_EVERY_MIN=${PHOTOS_EVERY_MIN:-30}
 SYNC_WAIT=${SYNC_WAIT:-120}
@@ -51,7 +56,9 @@ fi
 # Drafts waiting to go to the reviewer in Metricool (their Drive copy may still be uploading).
 publish_pending=0
 if [ -n "$DRIVE_OUT" ] && [ -f "$P_DATA/studio.db" ] && python3 -c "import json,sys; sys.exit(0 if (json.load(open('$ROOT/pipelines/$NAME/pipeline.json')).get('metricool') or {}).get('brand_id') else 1)" 2>/dev/null; then
-  publish_pending=$(sqlite3 "$P_DATA/studio.db" "select count(*) from drafts where status='ready' and source_id not in (select source_id from publish)" 2>/dev/null || sqlite3 "$P_DATA/studio.db" "select count(*) from drafts where status='ready'")
+  # never sent, or a failed send that is due one of its few retries (engine/publish.py retry_due)
+  publish_pending=$(python3 "$ROOT/engine/publish.py" "$NAME" --ready-dir "$DRIVE_OUT" --pending 2>/dev/null | tail -1)
+  [[ "$publish_pending" =~ ^[0-9]+$ ]] || publish_pending=$(sqlite3 "$P_DATA/studio.db" "select count(*) from drafts where status='ready' and source_id not in (select source_id from publish)" 2>/dev/null || echo 0)
 fi
 # Videos copied to the Mac but not transcribed yet (a failed try is retried with backoff; engine/intake.py).
 transcribe_due=$(python3 "$ROOT/engine/intake.py" "$NAME" pending 2>/dev/null | tail -1)
@@ -65,7 +72,10 @@ fi
 # Transcribed videos with no script yet (e.g. a run cut off between transcribing and scripting; engine/script.py).
 script_due=$(python3 "$ROOT/engine/script.py" "$NAME" pending 2>/dev/null | tail -1)
 [[ "$script_due" =~ ^[0-9]+$ ]] || script_due=0
+# WATCH_NO_PUBLISH=1 (test runs): no renders, no Metricool, no publishing; cards and the Production log still work.
+NO_PUB=${WATCH_NO_PUBLISH:-0}
 publish() {
+  [ "$NO_PUB" = 1 ] && return 0
   [ "${publish_pending:-0}" -gt 0 ] || [ "${1:-}" = force ] || return 0
   pub_out=$(python3 "$ROOT/engine/publish.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$pub_out" >> "$LOG"
   p=$(echo "$pub_out" | sed -nE 's/^PUBLISHED=([0-9]+).*/\1/p')
@@ -78,23 +88,50 @@ publish() {
 SCRIPT_CHECK_MIN=${SCRIPT_CHECK_MIN:-10}
 check_due=0
 if [ -f "$P_DATA/studio.db" ] && [ -z "$(find "$P_DATA/.scripts-checked" -mmin -"$SCRIPT_CHECK_MIN" 2>/dev/null)" ] \
-   && [ "$(sqlite3 "$P_DATA/studio.db" "select count(*) from scripts s where s.status='pending' or ($(python3 -c 'import sys; sys.path.insert(0, "'"$ROOT"'/engine"); from script import RENDERED_ANY_SQL; print(RENDERED_ANY_SQL)'))" 2>/dev/null || echo 0)" -gt 0 ]; then
+   && [ "$(python3 "$ROOT/engine/script.py" "$NAME" due 2>/dev/null | tail -1 | grep -E '^[0-9]+$' || echo 0)" -gt 0 ]; then
   check_due=1
 fi
 check_scripts() {
   [ "$check_due" -eq 1 ] || return 0
   touch "$P_DATA/.scripts-checked"
-  args=(); [ -n "$DRIVE_OUT" ] && [ -d "$DRIVE_ROOT" ] && args+=(--ready-dir "$DRIVE_OUT")
+  args=(); [ -n "$DRIVE_OUT" ] && [ -d "$DRIVE_ROOT" ] && [ "$NO_PUB" != 1 ] && args+=(--ready-dir "$DRIVE_OUT")
+  [ "$NO_PUB" = 1 ] && args+=(--no-render)
   chk_out=$(python3 "$ROOT/engine/script.py" "$NAME" check "${args[@]+"${args[@]}"}" 2>&1); echo "$chk_out" >> "$LOG"
   r=$(echo "$chk_out" | sed -nE 's/^RENDERED=([0-9]+).*/\1/p'); v=$(echo "$chk_out" | sed -nE 's/^REVISED=([0-9]+).*/\1/p')
   h=$(echo "$chk_out" | sed -nE 's/^HELD=([0-9]+).*/\1/p')
+  bk=$(echo "$chk_out" | sed -nE 's/^BANKED=([0-9]+).*/\1/p')
   if [ "${r:-0}" -gt 0 ]; then
     notify "Dot approved $r script(s); rendered to Drive → $(basename "${DRIVE_OUT:-ready}")." Glass
     publish force
   fi
   [ "${v:-0}" -gt 0 ] && notify "Dot asked for changes; posted $v new script version(s) in Notion for review."
-  [ "${h:-0}" -gt 0 ] && notify "$h script(s) held: Dot asked for something production can't do yet, or approved one it can't render. Details are in the Production log." Basso
-  echo "$chk_out" | grep -q "FAILED" && notify "Rendering an approved script failed. See workspace/$NAME/data/watch.log" Basso
+  [ "${bk:-0}" -gt 0 ] && notify "Dot banked $bk script(s); no new version."
+  [ "${h:-0}" -gt 0 ] && notify "$h script(s) held: production couldn't make a version that does what Dot asked. The reasons are in the Production log." Basso
+  echo "$chk_out" | grep -q "FAILED render" && notify "Rendering an approved script failed. See workspace/$NAME/data/watch.log" Basso
+  return 0
+}
+
+# Voiceover-first posts (engine/voiceover.py): Ose's reads from the Drive voiceover folder, matched to their cards,
+# planned against existing footage and posted Pending; an approved plan renders (not with WATCH_NO_PUBLISH=1). New
+# recordings go now; takes waiting on a card change or a review are looked at every SCRIPT_CHECK_MIN.
+vo_due=0
+read -r vo_new vo_wait <<< "$(python3 "$ROOT/engine/voiceover.py" "$NAME" pending 2>"$P_DATA/.voiceover-pending.err" | tail -1)"
+[[ "${vo_new:-}" =~ ^[0-9]+$ ]] || vo_new=0
+[[ "${vo_wait:-}" =~ ^[0-9]+$ ]] || vo_wait=0
+if [ "$vo_new" -gt 0 ] || { [ "$vo_wait" -gt 0 ] && [ -z "$(find "$P_DATA/.voiceover-checked" -mmin -"$SCRIPT_CHECK_MIN" 2>/dev/null)" ]; }; then
+  vo_due=1
+fi
+voiceovers() {
+  [ "$vo_due" -eq 1 ] || return 0
+  touch "$P_DATA/.voiceover-checked"
+  vo_args=(); [ "$NO_PUB" = 1 ] && vo_args+=(--no-render)
+  [ "$NO_PUB" != 1 ] && [ -n "$DRIVE_OUT" ] && [ -d "$DRIVE_ROOT" ] && vo_args+=(--ready-dir "$DRIVE_OUT")
+  vo_out=$(python3 "$ROOT/engine/voiceover.py" "$NAME" run "${vo_args[@]+"${vo_args[@]}"}" 2>&1); echo "$vo_out" >> "$LOG"
+  echo "$vo_out" | grep -q "^received " && notify "Got new voiceover recording(s); matching them to their cards." && sync_due=1 && inv_due=1
+  echo "$vo_out" | grep -qE ": (unmatched|ambiguous|incomplete) " && notify "A voiceover couldn't be matched to one card; production asked you in the Production log." Basso && sync_due=1
+  echo "$vo_out" | grep -q ": blocked" && sync_due=1
+  echo "$vo_out" | grep -q "plan v[0-9]* posted" && notify "Voiceover plan(s) posted on the content calendar for review." Glass && sync_due=1
+  echo "$vo_out" | grep -q "Traceback" && notify "The voiceover step failed. See workspace/$NAME/data/watch.log" Basso
   return 0
 }
 
@@ -107,7 +144,7 @@ if [ -n "$DRIVE_OUT" ] && [ -f "$P_DATA/studio.db" ] && [ -z "$(find "$P_DATA/.r
   revise_due=1
 fi
 revise() {
-  [ "$revise_due" -eq 1 ] || return 0
+  [ "$revise_due" -eq 1 ] && [ "$NO_PUB" != 1 ] || return 0
   touch "$P_DATA/.revise-checked"
   rev_out=$(python3 "$ROOT/engine/revise.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$rev_out" >> "$LOG"
   r=$(echo "$rev_out" | sed -nE 's/^REVISED=([0-9]+).*/\1/p')
@@ -125,7 +162,8 @@ if python3 -c "import json,sys; sys.exit(0 if (json.load(open('$ROOT/pipelines/$
 fi
 sync_log() {
   [ "$sync_due" -eq 1 ] || return 0
-  sy_out=$(python3 "$ROOT/engine/sync.py" "$NAME" 2>&1); echo "$sy_out" >> "$LOG"
+  sy_args=(); [ "$NO_PUB" = 1 ] && sy_args+=(--no-metricool)
+  sy_out=$(python3 "$ROOT/engine/sync.py" "$NAME" "${sy_args[@]+"${sy_args[@]}"}" 2>&1); echo "$sy_out" >> "$LOG"
   echo "$sy_out" | grep -q "passed to Ose" && notify "Dot left something in the Production log that needs you." Glass
   echo "$sy_out" | grep -q "FAILED" && notify "Production log sync failed. See workspace/$NAME/data/watch.log" Basso
   return 0
@@ -166,15 +204,34 @@ transcribe_and_script() {
   return 0
 }
 
+# Recording Inventory in Notion (engine/inventory.py): one row per Drive recording, keyed by its Drive file ID, with
+# its folder, lane, state and post draft. Every INVENTORY_EVERY_MIN, and right after anything new was received.
+INVENTORY_EVERY_MIN=${INVENTORY_EVERY_MIN:-5}
+inv_due=0
+if python3 -c "import json,sys; sys.exit(0 if (json.load(open('$ROOT/pipelines/$NAME/pipeline.json')).get('notion') or {}).get('inventory_db') else 1)" 2>/dev/null \
+   && [ -z "$(find "$P_DATA/.inventory-synced" -mmin -"$INVENTORY_EVERY_MIN" 2>/dev/null)" ]; then
+  inv_due=1
+fi
+inventory() {
+  [ "$inv_due" -eq 1 ] || [ "${1:-}" = force ] || return 0
+  python3 -c "import json,sys; sys.exit(0 if (json.load(open('$ROOT/pipelines/$NAME/pipeline.json')).get('notion') or {}).get('inventory_db') else 1)" 2>/dev/null || return 0
+  inv_out=$(python3 "$ROOT/engine/inventory.py" "$NAME" sync --force 2>&1 | grep -v "NOTICE:"); echo "$inv_out" >> "$LOG"
+  echo "$inv_out" | grep -q "Traceback\|couldn't" && notify "Updating the Recording Inventory in Notion failed. See workspace/$NAME/data/watch.log" Basso
+  return 0
+}
+
 if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
   [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || [ "$sync_due" -eq 1 ] \
-    || [ "$transcribe_due" -gt 0 ] || [ "$script_due" -gt 0 ] || [ "$broll_due" -gt 0 ] || exit 0
+    || [ "$transcribe_due" -gt 0 ] || [ "$script_due" -gt 0 ] || [ "$broll_due" -gt 0 ] || [ "$vo_due" -eq 1 ] \
+    || [ "$inv_due" -eq 1 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
   transcribe_and_script
   publish
   check_scripts
+  voiceovers
   revise
+  inventory
   sync_log
   exit 0
 fi
@@ -211,5 +268,7 @@ if [ "$photos_due" -eq 1 ]; then
 fi
 [ "$n" -gt 0 ] && notify "Got $n new video(s). Writing the edit script for Dot (~3 min each)."
 transcribe_and_script
+voiceovers
+inventory force
 sync_log
 exit 0

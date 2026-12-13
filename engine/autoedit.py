@@ -22,6 +22,8 @@ import argparse
 import hashlib
 import json
 import os
+import time
+import signal
 import re
 import shutil
 import sqlite3
@@ -59,6 +61,85 @@ def db(cfg: dict) -> sqlite3.Connection:
 EDGE = 0.03  # seconds kept clear of a left-out word on either side of a cut
 
 
+def audio_levels(src: str | Path, a: float, b: float, step: float = 0.05) -> list[float]:
+    """dBFS of the source's audio in `step`-second windows from a to b."""
+    import array
+    import math
+    r = subprocess.run([str(FFMPEG), "-hide_banner", "-v", "error", "-ss", f"{max(0.0, a):.3f}", "-t", f"{b - a:.3f}",
+                        "-i", str(src), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                       capture_output=True)  # first audio track: iPhone clips also carry a spatial one ffmpeg can't decode
+    pcm, n = array.array("h", r.stdout), int(16000 * step)
+    out = []
+    for k in range(len(pcm) // n):
+        seg = pcm[k * n:(k + 1) * n]
+        rms = math.sqrt(sum(x * x for x in seg) / len(seg)) or 1.0
+        out.append(20 * math.log10(rms / 32768))
+    return out
+
+
+def speech_end(levels: list[float], t0: float, after: float, limit: float, step: float = 0.05,
+               tail: float = 0.15) -> float | None:
+    """Where the word the transcript ends at `after` really stops: the first stretch of quiet (two windows) at or
+    after it, then a short natural tail, never past `limit` (the next speech) or into the next sound. `levels` start
+    at t0. None if there's no quiet before `limit` (no clean ending there)."""
+    if len(levels) < 4:
+        return None
+    srt = sorted(levels)
+    floor, loud = srt[len(srt) // 10], srt[(len(srt) * 9) // 10]
+    quiet = floor + 0.35 * (loud - floor)
+    # from just before the transcript's word end: its times can be late as well as early
+    k0, kmax = max(0, int((after - 0.25 - t0) / step)), min(len(levels), int((limit - t0) / step))
+    for k in range(k0, kmax - 1):
+        if levels[k] < quiet and levels[k + 1] < quiet:
+            start = t0 + k * step
+            nxt = next((t0 + j * step for j in range(k, len(levels)) if levels[j] >= quiet), limit)
+            return round(min(start + tail, nxt - EDGE, limit), 3)
+    if t0 + len(levels) * step < limit - step:  # the take ends right after the word: end with it
+        return round(t0 + len(levels) * step, 3)
+    return None
+
+
+def speech_end_candidates(levels: list[float], t0: float, after: float, limit: float, step: float = 0.05,
+                          tail: float = 0.15) -> list[float]:
+    """Every out-point speech_end could pick before `limit`: the first pause after the word, then the pause after each
+    following burst of sound. The transcript's last word can really be one burst later (its times can run early)."""
+    out, k = [], after
+    while k < limit:
+        e = speech_end(levels, t0, k, limit, step, tail)
+        if e is None or (out and e <= out[-1]):
+            break
+        out.append(e)
+        srt = sorted(levels)
+        quiet = srt[len(srt) // 10] + 0.35 * (srt[(len(srt) * 9) // 10] - srt[len(srt) // 10])
+        j = int((e - t0) / step)
+        nxt = next((j2 for j2 in range(j, len(levels)) if levels[j2] >= quiet), None)
+        if nxt is None:
+            break
+        loud_to = next((j2 for j2 in range(nxt, len(levels)) if levels[j2] < quiet), len(levels))
+        k = t0 + loud_to * step + 0.25  # speech_end searches from 0.25 s before `after`
+    return out
+
+
+def last_word_heard(src, a: float, b: float, word: str) -> bool | None:
+    """Played at normal speed, does the clip [a, b] end on `word`? Whisper listens to the last few seconds (padded with
+    silence so it doesn't drop the final word). None if whisper isn't installed."""
+    import tempfile
+    from ingest import WHISPER, WHISPER_DIR
+    model = next(iter(sorted((WHISPER_DIR / "models").glob("ggml-*.en.bin"))), None)
+    if not WHISPER.exists() or model is None:
+        return None
+    norm = lambda x: re.sub(r"[^a-z0-9']", "", x.lower())  # noqa: E731
+    with tempfile.TemporaryDirectory() as d:
+        wav = Path(d) / "end.wav"
+        r = run([FFMPEG, "-v", "error", "-y", "-ss", f"{max(0.0, b - 4.0):.3f}", "-to", f"{b:.3f}", "-i", src,
+                 "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-af", "apad=pad_dur=1.5", wav])
+        if r.returncode:
+            return None
+        r = run([WHISPER, "-m", model, "-f", wav, "-l", "en", "-np", "-nt"])
+        heard = [norm(x) for x in re.findall(r"[\w']+", r.stdout or "")]
+    return bool(heard) and heard[-1] == norm(word.split()[-1])
+
+
 def keep_ranges(words: list, dur: float, pad=0.25, max_gap=1.2, all_words: list | None = None) -> list:
     """Speech to keep. Natural pauses stay (a gap under max_gap + 2*pad, ~1.7 s, is kept whole, so sentences aren't
     chopped); only longer pauses are shortened, to about 2*pad.
@@ -81,6 +162,9 @@ def keep_ranges(words: list, dur: float, pad=0.25, max_gap=1.2, all_words: list 
             a = max(a, w["hard_start"])
         if "hard_end" in w:  # and nothing after an exact out-point joins this range
             b = min(b, w["hard_end"])
+        if "audio_end" in w:  # the out-point measured in the audio sits in the silence after the word: use it as is
+            b = w["audio_end"]
+            w = {**w, "hard_end": b}
         hard_stop = "hard_end" in w
         if rngs and joined and a - rngs[-1][1] < max_gap:
             rngs[-1][1] = max(rngs[-1][1], b)
@@ -137,6 +221,111 @@ def qa_video(path: Path, expected_s: float | None = None, still_until: float = 0
     return probs
 
 
+def _samples(path, a: float | None = None, b: float | None = None):
+    """A file's first audio track decoded at 16 kHz mono (16-bit samples)."""
+    import array
+    r = subprocess.run([str(FFMPEG), "-v", "error", *(["-ss", f"{a:.3f}", "-to", f"{b:.3f}"] if a is not None else []),
+                        "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                       capture_output=True)
+    return array.array("h", r.stdout)
+
+
+def _env(pcm, n: int = 800, start: int = 0) -> list[float]:
+    """Loudness (dB) of windows of n samples (800 = 50 ms at 16 kHz), from sample `start`."""
+    import math
+    return [10 * math.log10(sum(x * x for x in pcm[k:k + n]) / n + 1e-9) for k in range(start, len(pcm) - n + 1, n)]
+
+
+def _pcm(path, a: float | None = None, b: float | None = None) -> list[float]:
+    """Loudness (dB) of 50 ms windows of a file's first audio track, decoded at 16 kHz mono."""
+    return _env(_samples(path, a, b))
+
+
+def _corr(a: list, b: list) -> float:
+    m = min(len(a), len(b))
+    if m < 2:
+        return 0.0
+    a, b = a[:m], b[:m]
+    ma, mb = sum(a) / m, sum(b) / m
+    cov = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+    return cov / ((sum((x - ma) ** 2 for x in a) * sum((y - mb) ** 2 for y in b)) ** 0.5 or 1.0)
+
+
+AUDIO_SHIFT_MAX_MS, AUDIO_SHIFT_STEP_MS = 150, 10
+
+
+def audio_alike(export, source, a: float, b: float) -> tuple[float, int] | None:
+    """(how alike, shift in ms): the export's audio against the source span a–b, in 50 ms loudness windows, at the one
+    constant shift (up to 150 ms either way) that lines them up best. The shift is found to 10 ms first: an encoder's
+    start delay plus where the cut falls in the source's audio frames shifts every file by its own amount (seen: 50 ms,
+    70 ms), and comparing 50 ms windows at a shift 20 ms off scores an untouched voice as altered. A cut, a removed
+    pause or a speed change still breaks the match after that point, whatever the shift."""
+    es, os_ = _samples(export), _samples(source, a, b)
+    if min(len(es), len(os_)) < 21 * 800:  # too short to compare (as before: more than 20 windows)
+        return None
+    step = 16 * AUDIO_SHIFT_STEP_MS  # samples per 10 ms
+    e10, o10 = _env(es, step), _env(os_, step)
+    k = AUDIO_SHIFT_MAX_MS // AUDIO_SHIFT_STEP_MS
+    shift = max(range(-k, k + 1), key=lambda j: _corr(e10[j:], o10) if j >= 0 else _corr(e10, o10[-j:]))
+    e, o = (_env(es, 800, shift * step), _env(os_)) if shift >= 0 else (_env(es), _env(os_, 800, -shift * step))
+    return _corr(e, o), shift * AUDIO_SHIFT_STEP_MS
+
+
+def transcribe_file(path) -> str:
+    """Whisper on a file's audio at normal speed (padded so the last word isn't dropped). '' if whisper is missing."""
+    import tempfile
+    from ingest import WHISPER, WHISPER_DIR
+    model = next(iter(sorted((WHISPER_DIR / "models").glob("ggml-*.en.bin"))), None)
+    if not WHISPER.exists() or model is None:
+        return ""
+    with tempfile.TemporaryDirectory() as d:
+        wav = Path(d) / "a.wav"
+        run([FFMPEG, "-v", "error", "-y", "-i", path, "-map", "0:a:0", "-ac", "1", "-ar", "16000",
+             "-af", "apad=pad_dur=1.5", wav])
+        r = run([WHISPER, "-m", model, "-f", wav, "-l", "en", "-np", "-nt", "-t", "4"])
+    return " ".join((r.stdout or "").split())
+
+
+def verify_export(out: Path, plan: dict, man: dict, caption_words: list) -> dict:
+    """The finished file, checked at normal speed before it can reach Drive: what is heard (Whisper on the export)
+    must match the captions, and the last words must be heard in full. A full take must also be the whole source,
+    same length, with its audio untouched (loudness envelope matching the original window for window)."""
+    norm = lambda x: re.sub(r"[^a-z0-9]", "", x.lower())  # noqa: E731
+    heard = transcribe_file(out)
+    caps = " ".join(w["w"] for w in caption_words)
+    res = {"file": out.name, "heard": heard, "captions": caps, "problems": []}
+    if not heard:
+        res["problems"].append("couldn't listen to the export (whisper missing)")
+        return res
+    import difflib
+    ratio = difflib.SequenceMatcher(None, norm(caps), norm(heard), autojunk=False).ratio()
+    res["captions_match"] = round(ratio, 3)
+    if ratio < 0.85:
+        res["problems"].append(f"the captions don't match what the export says ({ratio:.0%} alike)")
+    tail = [norm(w["w"]) for w in caption_words[-6:] if norm(w["w"])]
+    res["ending_expected"] = " ".join(w["w"] for w in caption_words[-6:])
+    res["ending_heard"] = heard[-120:]
+    t, h = "".join(tail), norm(heard)[-max(60, len("".join(tail)) + 30):]
+    got = sum(b.size for b in difflib.SequenceMatcher(None, t, h, autojunk=False).get_matching_blocks())
+    last = tail[-1] if tail else ""
+    res["ending_match"] = round(got / max(1, len(t)), 3)
+    if got / max(1, len(t)) < 0.85 or last not in h[-(len(last) + 12):]:
+        res["problems"].append(f"the ending \"{res['ending_expected']}\" isn't heard in full at the end of the export")
+    if is_full(plan):
+        got, src_d = stream_seconds(out, "a"), float(man["duration_s"])
+        res["duration"] = {"export": got, "source": src_d}
+        if got is None or abs(got - src_d) > 0.15:
+            res["problems"].append(f"full take is {got} s but the source is {src_d} s")
+        got_alike = audio_alike(out, man["path"], 0.0, src_d)
+        if got_alike is not None:
+            alike, shift = got_alike
+            res["audio_match"], res["audio_offset_ms"] = round(alike, 4), shift
+            if alike < 0.97:
+                res["problems"].append(f"full take audio differs from the original ({alike:.3f} alike, window by "
+                                       f"window, at the best shift {shift} ms): something was cut, sped or filtered")
+    return res
+
+
 def clips_cover(props: dict) -> list[str]:
     """Every shot's source clip must be long enough for the stretch of the video it covers."""
     total = float(props.get("durationInSeconds") or 0)
@@ -154,7 +343,22 @@ def clips_cover(props: dict) -> list[str]:
     return probs
 
 
-def cut(src: Path, rngs: list, job: Path) -> float:
+def static_gain(src: Path, a: float, b: float, target: float = -14.0, peak_max: float = -1.0) -> float:
+    """One fixed gain (dB) toward the target loudness that never pushes the true peak over peak_max. A single number:
+    the recording's own dynamics, pauses and room sound stay exactly as they were."""
+    r = run([FFMPEG, "-hide_banner", "-nostats", "-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", src, "-map", "0:a:0",
+             "-af", "ebur128=peak=true", "-f", "null", "-"])
+    i = re.findall(r"I:\s+(-?[\d.]+) LUFS", r.stderr)
+    pk = re.findall(r"Peak:\s+(-?[\d.]+) dBFS", r.stderr)
+    if not i:
+        return 0.0
+    gain = target - float(i[-1])
+    if pk:
+        gain = min(gain, peak_max - float(pk[-1]))
+    return round(gain, 2)
+
+
+def cut(src: Path, rngs: list, job: Path, full: bool = False) -> float:
     expr = "+".join(f"between(t,{a:.3f},{b:.3f})" for a, b in rngs)
     # fps=30 FIRST: phones record variable frame rate (e.g. 24 → 30 fps, 120 tbr); converting by timestamps before
     # selecting keeps real-time speed. Re-timing by frame count (setpts=N/FRAME_RATE) sped the picture up.
@@ -167,6 +371,9 @@ def cut(src: Path, rngs: list, job: Path) -> float:
     af = (parts + "".join(f"[a{k}]" for k in range(len(rngs))) +
           f"concat=n={len(rngs)}:v=0:a=1,highpass=f=80,loudnorm=I=-14:TP=-1.5:LRA=11,"
           f"afade=t=out:st={max(0.0, sum(b - a for a, b in rngs) - 0.4):.3f}:d=0.4[out]")  # gentle end, never a hard stop
+    if full:  # full take: the original audio through the sign-off: no filter, no normalising, no end fade; one fixed gain
+        (a0, b0), = rngs
+        af = f"[0:a:0]atrim={a0:.3f}:{b0:.3f},asetpts=PTS-STARTPTS,volume={static_gain(src, a0, b0)}dB[out]"
     r = run([FFMPEG, "-hide_banner", "-y", "-i", src, "-vf", vf, "-an", "-c:v", "libx264", "-preset", "veryfast",
              "-crf", "18", "-pix_fmt", "yuv420p", job / "clean.mp4"])
     if r.returncode:
@@ -225,9 +432,9 @@ def prompt_for(cfg: dict) -> str:
 def direct(cfg: dict, words: list, brief: dict | None = None) -> tuple[dict, str]:
     listing = "\n".join(f"{i}\t{w['w']}" for i, w in enumerate(words))
     try:
-        r = subprocess.run([CLAUDE, "-p", "--output-format", "text"],
-                           input=prompt_for(cfg) + as_prompt(brief or {}) + "\n" + listing,
-                           capture_output=True, text=True, timeout=300)
+        from common import claude_cli  # records the call's usage for the status page
+        r = claude_cli([CLAUDE, "-p", "--output-format", "text"],
+                       prompt_for(cfg) + as_prompt(brief or {}) + "\n" + listing, 300)
         m = re.search(r"\{.*\}", r.stdout, re.S)
         if r.returncode == 0 and m:
             return json.loads(m.group(0)), "claude"
@@ -256,6 +463,33 @@ def node_bin(env: dict) -> Path:
     return Path(shutil.which("node") or "/usr/local/bin/node").parent
 
 
+RENDER_BROWSER_MARK = "puppeteer_dev_chrome_profile"  # the temporary profile every renderer browser runs with
+
+
+def reap_render_browsers() -> int:
+    """End renderer browsers left behind by a render that was killed or crashed: headless browsers on a temporary
+    renderer profile whose renderer is gone (parent is launchd). Never touches a normal browser or a live render's."""
+    r = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True)
+    gone = []
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[1] == "1" and RENDER_BROWSER_MARK in parts[2] and "--headless" in parts[2]:
+            gone.append(int(parts[0]))
+    for pid in gone:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    if gone:
+        time.sleep(3)
+        for pid in gone:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    return len(gone)
+
+
 def render(cfg: dict, job_dir: Path, props: dict, out: Path) -> None:
     (job_dir / "job.json").write_text(json.dumps(props, indent=1))
     nb = node_bin(cfg["env"])
@@ -265,7 +499,11 @@ def render(cfg: dict, job_dir: Path, props: dict, out: Path) -> None:
            "--timeout=120000", "--crf=20", "--log=error"]
     if cfg["env"].get("RENDER_BROWSER"):
         cmd.append(f"--browser-executable={cfg['env']['RENDER_BROWSER']}")
-    r = subprocess.run(cmd, cwd=RENDER, env=env, capture_output=True, text=True)
+    reap_render_browsers()
+    try:
+        r = subprocess.run(cmd, cwd=RENDER, env=env, capture_output=True, text=True)
+    finally:  # however the render ends, its browser mustn't outlive it
+        reap_render_browsers()
     if r.returncode or not out.exists():
         raise RuntimeError("render failed: " + (r.stderr or r.stdout)[-600:])
 
@@ -374,15 +612,15 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     rel = f"jobs/{cfg['name']}/{sid}"
     job = RENDER / "public" / rel
     job.mkdir(parents=True, exist_ok=True)
-    rngs = keep_ranges(kw, man["duration_s"], all_words=words)
+    rngs = plan_ranges(plan, kw, man["duration_s"], words)
     # if the last set runs past the last word, keep the recording's own sound going (room/road noise) instead of
     # dropping to silence: extend the last range into the source's following pause, then fade out
     est = round(sum(b - a for a, b in rngs), 2)
     _, _, _, _, held = broll_shots(cfg, plan, remap(kw, rngs), est, job, rel, dry=True)
-    if held > est:
+    if held > est and not is_full(plan):
         nxt = next((w["start"] for w in words if w["start"] >= rngs[-1][1]), man["duration_s"])
         rngs[-1][1] = round(min(rngs[-1][1] + (held - est), max(rngs[-1][1], nxt - 0.08), man["duration_s"]), 3)
-    dur = cut(Path(man["path"]), rngs, job)
+    dur = cut(Path(man["path"]), rngs, job, full=is_full(plan))
     kw = remap(kw, rngs)
     shots_extra, opener_end, low, physique, dur = broll_shots(cfg, plan, kw, dur, job, rel)
     for x in shots_extra:
@@ -451,6 +689,12 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     still = opener_end if any((c.get("clip") or "").split("#")[0].lower().endswith((".jpg", ".jpeg", ".png", ".heic"))
                               for c in ((plan.get("opener") or {}).get("clips") or [])) else 0.0
     probs = qa_video(out, props.get("durationInSeconds"), still_until=still or 0.0)
+    if not probs:  # by ear, on the actual export: the ending, the captions, and for a full take the untouched audio
+        check = verify_export(out, plan, man, props["words"])
+        (cfg["data"] / "drafts" / sid).mkdir(parents=True, exist_ok=True)
+        (cfg["data"] / "drafts" / sid / f"export-check{('-c' + str(plan['cut'])) if plan.get('cut') else ''}"
+                                         f"-v{plan.get('version')}.json").write_text(json.dumps(check, indent=1))
+        probs = check["problems"]
     if probs:  # never let a broken video reach Drive or Metricool
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
         out.rename(bad)
@@ -483,9 +727,50 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
             "still_until": still or 0.0}
 
 
+def is_full(plan: dict) -> bool:
+    return plan.get("mode") == "full_take"
+
+
+def full_take_words(words: list) -> list:
+    """Every word of the take, for the captions of a full take. Whisper sometimes writes a phrase twice where it was
+    said once, marking the copy with a zero-length word ("warming warming up" at 2:03): an immediate repeat with a
+    zero-length word is shown once (the earlier timing, the later punctuation). The audio is never touched by this;
+    verify_export checks the captions against the export by ear."""
+    out = [dict(w) for w in words]
+    norm = lambda x: re.sub(r"[^a-z0-9']", "", x.lower())  # noqa: E731
+    k = 0
+    while k < len(out):
+        hit = False
+        for n in (4, 3, 2):
+            a, b = out[k:k + n], out[k + n:k + 2 * n]
+            if len(b) == n and [norm(w["w"]) for w in a] == [norm(w["w"]) for w in b] and \
+                    any(w["end"] - w["start"] < 0.02 for w in a + b):
+                a[-1]["w"] = b[-1]["w"]
+                for w in b:
+                    w["repeat_of"] = a[0].get("i", k)
+                del out[k + n:k + 2 * n]
+                hit = True
+                break
+        k += 1 if not hit else n
+    for j, w in enumerate(out):  # a zero-length word starts where the previous word ended
+        if w["end"] - w["start"] < 0.02 and j:
+            w["start"] = min(w["start"], out[j - 1]["end"])
+    return out
+
+
+def plan_ranges(plan: dict, kw: list, dur: float, words: list) -> list:
+    """The stretches of the take that play: the whole take for a full take, otherwise kept speech (keep_ranges)."""
+    if is_full(plan):
+        return [[0.0, float(dur)]]
+    return keep_ranges(kw, dur, all_words=words)
+
+
 def kept_words(plan: dict, words: list) -> list:
     """The words render_plan keeps: kept scenes, minus words cut inside them (plan["cuts"]). A scene with an exact
-    source start or end (plan["scene_times"]) marks its first or last kept word with hard_start / hard_end."""
+    source start or end (plan["scene_times"]) marks its first or last kept word with hard_start / hard_end.
+    A full take keeps every word (full_take_words)."""
+    if is_full(plan):
+        return full_take_words(words)
     dropped = set(plan.get("drop") or [])
     cut_out = {i for c in plan.get("cuts") or [] for i in range(c["words"][0], c["words"][1] + 1)}
     exact = {t["scene"]: t for t in plan.get("scene_times") or []}
@@ -497,9 +782,15 @@ def kept_words(plan: dict, words: list) -> list:
         t = exact.get(sc["n"]) or {}
         if mine and t.get("start_at") is not None:
             mine[0]["hard_start"] = float(t["start_at"])
-        if mine and t.get("end_at") is not None:
-            mine[-1]["hard_end"] = float(t["end_at"])
+        if mine and t.get("end_at") is not None:  # measured from the audio: the real end, may pass the transcript's
+            mine[-1]["audio_end" if t.get("measured") == "audio" else "hard_end"] = float(t["end_at"])
         out += mine
+    for a, b in zip(out, out[1:]):  # a cut that took a sentence's end: the word before it ends the sentence on screen
+        if b["i"] - a["i"] > 1 if "i" in a and "i" in b else False:
+            gone = words[b["i"] - 1]["w"]
+            end = re.search(r"[.?!]+$", gone)
+            if end and not re.search(r"[.?!,;:]$", a["w"]) and b["w"][:1].isupper():
+                a["w"] += end.group(0)
     return out
 
 
@@ -509,7 +800,7 @@ def scene_times(plan: dict, man: dict) -> dict:
     kw = kept_words(plan, words)
     if not kw:
         return {}
-    kw = remap(kw, keep_ranges(kw, man["duration_s"], all_words=words))
+    kw = remap(kw, plan_ranges(plan, kw, man["duration_s"], words))
     out = {}
     for sc in plan["scenes"]:
         mine = [w for w in kw if sc["words"][0] <= w["i"] <= sc["words"][1]]
@@ -522,7 +813,7 @@ def visual_timeline(cfg: dict, plan: dict, man: dict) -> list[dict]:
     """Exactly what is on screen when, computed the way render_plan will cut it (nothing rendered)."""
     words = [dict(w, i=i) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])]
     kw = kept_words(plan, words)
-    rngs = keep_ranges(kw, man["duration_s"], all_words=words)
+    rngs = plan_ranges(plan, kw, man["duration_s"], words)
     kw = remap(kw, rngs)
     dur = round(sum(b - a for a, b in rngs), 2)
     shots, _, _, phys, dur = broll_shots(cfg, plan, kw, dur, Path("."), "", dry=True)
@@ -543,8 +834,9 @@ def broll_dir(cfg: dict) -> Path:
     return Path(root) / ((cfg.get("broll") or {}).get("drive_folder") or "B-roll")
 
 
-def broll_clip(cfg: dict, name: str, a: float, b: float, out: Path) -> float:
-    """Cut [a, b] of a B-roll file (fetched from Drive if needed) to a muted 1080×1920 proxy. Returns its length."""
+def broll_clip(cfg: dict, name: str, a: float, b: float, out: Path, speed: float = 1.0) -> float:
+    """Cut [a, b] of a B-roll file (fetched from Drive if needed) to a muted 1080×1920 proxy, played at `speed`
+    (below 1 = slowed down). Returns its length on screen."""
     name = name.split("#")[0]  # "IMG_1234.MOV#back" = another tagged view of the same file
     cache = cfg["data"].parent / "broll-cache" / name
     cache.parent.mkdir(parents=True, exist_ok=True)
@@ -559,11 +851,12 @@ def broll_clip(cfg: dict, name: str, a: float, b: float, out: Path) -> float:
     still = cache.suffix.lower() in {".jpg", ".jpeg", ".png", ".heic"}  # weekly shirtless photo opener
     src = ["-loop", "1", "-t", f"{b - a:.3f}", "-i", cache] if still else ["-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", cache]
     r = run([FFMPEG, "-hide_banner", "-y", *src, "-vf",
-             "fps=30,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1", "-an",
+             ("" if still or speed == 1.0 else f"setpts=PTS/{speed:.4f},")
+             + "fps=30,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1", "-an",
              "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p", out])
     if r.returncode:
         raise RuntimeError("B-roll cut failed: " + r.stderr[-300:])
-    return round(b - a, 3)
+    return round((b - a) / (1.0 if still else speed), 3)
 
 
 OPENER_FADE = 0.5  # seconds (matches FADE = 15 frames in Short.tsx)

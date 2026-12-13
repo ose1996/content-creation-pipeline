@@ -27,8 +27,10 @@ from common import pipeline  # noqa: E402
 from publish import build_info, drive_link, share_anyone_with_link, swap_media  # noqa: E402
 
 
-def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict, ready_dir: Path) -> None:
+def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict, ready_dir: Path,
+                        new_copy: dict | None = None) -> None:
     """Put a re-rendered draft's video into its existing Metricool draft, and tell the reviewer what happened.
+    new_copy: approved per-platform copy to write in the same update (else the script's approved copy, if any).
 
     "Not found" is only believed when the last Metricool snapshot (engine/sync.py) agrees the draft is gone; if the
     snapshot still lists it as an unpublished draft, the lookup is wrong, so nothing is marked gone and it's reported."""
@@ -54,7 +56,7 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         if dp:  # Drive can still serve an earlier upload under this name: Metricool would copy that
             raise RuntimeError("Drive isn't serving the new render yet: " + dp)
         plan_row = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
-        approved = (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
+        approved = new_copy or (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
         for net, m in entries.items():
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
             net_copy = None
@@ -88,6 +90,8 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
             con.execute("update publish set status = 'gone' where source_id = ?", (sid,))
         if swapped:
             from logbook import link_preview  # noqa: E402
+            if new_copy:  # the copy now in those drafts
+                p["captions"] = {**(p.get("captions") or {}), **{n: new_copy[n] for n in swapped if n in new_copy}}
             p.update({"metricool": allm if p.get("per_network") else entries["all"], "video": link,
                       "render": link_preview(cfg, con, sid, link),  # a changed render needs the creator's sign-off again
                       "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})

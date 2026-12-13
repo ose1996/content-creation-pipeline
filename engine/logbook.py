@@ -36,7 +36,9 @@ def queue_update(cfg: dict, page: str, props: dict) -> None:
 def render_of(con: sqlite3.Connection, ref: str) -> dict:
     """The current render of a post: its script version and file name (what the creator signs off on)."""
     v = con.execute("select version from scripts where source_id = ?", (ref,)).fetchone()
-    o = con.execute("select output from drafts where source_id = ?", (ref,)).fetchone()
+    o = con.execute("select output, meta from drafts where source_id = ?", (ref,)).fetchone()
+    if not v and o:  # a voiceover render: its version is in the draft's meta
+        v = [(json.loads(o[1] or "{}") or {}).get("version")]
     return {"version": v[0] if v else None, "file": (o[0] or "").rsplit("/", 1)[-1] if o else None}
 
 
@@ -69,13 +71,38 @@ def render_record(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None
     return r
 
 
+def playback(check: dict | None) -> str:
+    """The playback check's result in one phrase, from the saved export check (autoedit.verify_export)."""
+    if not check:
+        return "playback check: no record"
+    if check.get("problems"):
+        return "playback check at 1×: FAILED (" + "; ".join(check["problems"])[:160] + ")"
+    bits = [f"captions {check['captions_match']:.0%} match the audio" if "captions_match" in check else None,
+            "ending heard in full" if check.get("ending_match") is not None else None,
+            "audio identical to the source" if "audio_match" in check else None]
+    return "playback check at 1×: passed (" + ", ".join(b for b in bits if b) + ")"
+
+
+def export_check(cfg: dict, ref: str, version) -> dict | None:
+    sid, _, cut = ref.partition("#")
+    f = cfg["data"] / "drafts" / sid / f"export-check{('-' + cut) if cut else ''}-v{version}.json"
+    if not f.exists():  # a voiceover take keeps its export check with the take
+        f = cfg["data"].parent / "voiceover" / sid / f"export-check-v{version}.json"
+    try:
+        return json.loads(f.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def link_preview(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None) -> dict:
-    """Put the finished render's version, Drive file ID and preview on the post's card, for the creator's sign-off."""
+    """Put the finished render's version, Drive file ID, preview link and playback-check result on the post's card,
+    for the creator's sign-off."""
     r = render_record(cfg, con, ref, link)
     card = card_for(con, ref)
     if card and (cfg.get("notion") or {}).get("log"):
         queue_update(cfg, card, {"Footage or edit": f"Render v{r['version']} · {r['file']} · Drive file ID "
-                                 f"{r.get('drive_id') or 'unknown'} · {link or 'Drive ready folder'}"
+                                 f"{r.get('drive_id') or 'unknown'} · {link or 'Drive ready folder'} · "
+                                 f"{playback(export_check(cfg, ref, r['version']))}"
                                  " · awaiting the creator's sign-off before any schedule"})
     return r
 
@@ -88,5 +115,11 @@ def card_for(con: sqlite3.Connection, ref: str) -> str | None:
     r = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
     if r:
         b = (json.loads(r[0] or "{}") or {}).get("brief")
-        return b.split("?")[0] if b else None
-    return None
+        if b:
+            return b.split("?")[0]
+    try:  # a voiceover render names its card in the draft's meta
+        r = con.execute("select meta from drafts where source_id = ?", (ref,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    c = (json.loads((r or [None])[0] or "{}") or {}).get("card")
+    return c.split("?")[0] if c else None

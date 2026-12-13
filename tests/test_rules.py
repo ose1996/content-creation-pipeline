@@ -88,6 +88,8 @@ class ReadyFolderTest(unittest.TestCase):
         self.rdir = Path(tempfile.mkdtemp())
         (self.rdir / "2026-12-09_a_abc1c1.mp4").write_text("x")
         import common
+        self.addCleanup(setattr, common, "ready_dir", common.ready_dir)  # never leak the stubs into other tests
+        self.addCleanup(setattr, sync, "emit", sync.emit)
         common.ready_dir = lambda cfg: self.rdir
         sync.emit = lambda *a, **k: None
         self.con = sqlite3.connect(":memory:")

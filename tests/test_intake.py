@@ -29,6 +29,9 @@ class IntakeTest(unittest.TestCase):
         con.commit()
         con.close()
         self.ids = {}
+        old_drive_id, old_emit = intake.drive_id, logbook.emit
+        self.addCleanup(setattr, intake, "drive_id", old_drive_id)  # never leak the stubs into other test modules
+        self.addCleanup(setattr, logbook, "emit", old_emit)
         intake.drive_id = lambda f: self.ids.get(f.name)
         self.fetches = []
         self.rows = []

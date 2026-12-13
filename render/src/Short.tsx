@@ -60,6 +60,7 @@ export type ShortProps = {
   hook: {
     src: string; startFrom?: number; end: number;
     title: string; subtitle?: string; stamp?: string[];
+    stampSize?: number;     // px; default 40. The voiceover physique label is larger, to read on a phone
     persistTitle?: boolean; // keep title + subtitle on screen for the whole video
     stampUntil?: number;    // seconds: the stamp (e.g. height/weight on a physique opener) leaves with that shot
     stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (physique shots)
@@ -222,7 +223,7 @@ export const Short: React.FC<ShortProps> = (p) => {
               <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
               {p.hook.subtitle && <div style={{ fontWeight: 600, fontSize: 42, marginTop: 12 }}>{p.hook.subtitle}</div>}
             </div>
-            <div style={{ marginTop: 14, marginLeft: 20, marginRight: 20, fontWeight: 700, fontSize: 40, lineHeight: 1.25, ...edge(th, 0.7) }}>
+            <div style={{ marginTop: 14, marginLeft: 20, marginRight: 20, fontWeight: p.hook.stampSize ? 800 : 700, fontSize: p.hook.stampSize ?? 40, lineHeight: 1.25, ...edge(th, 0.7) }}>
               <FadeOut len={w.len} fade={FADE}>{p.hook.stamp!.map((s) => <div key={s}>{s}</div>)}</FadeOut>
             </div>
           </div>

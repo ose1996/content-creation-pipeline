@@ -18,7 +18,7 @@ Config (pipelines/<name>/pipeline.json): "notion": {"calendar": "collection://..
 Usage: python3 engine/script.py <pipeline> new|check [--ready-dir DIR] [--only src_xxx]
        python3 engine/script.py <pipeline> version <src_xxx> --reason "..."
        python3 engine/script.py <pipeline> show <src_xxx>        (prints the script markdown, posts nothing)
-Prints SCRIPTS_POSTED=<n>, RENDERED=<n>, REVISED=<n>, HELD=<n> lines for the watcher.
+Prints SCRIPTS_POSTED=<n>, RENDERED=<n>, REVISED=<n>, HELD=<n>, BANKED=<n> lines for the watcher.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from logbook import emit, queue_update  # noqa: E402
 from autoedit import FFMPEG, brief_sig, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
 from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
 from common import pipeline  # noqa: E402
-from publish import copy_problems, json_in, load_brief, propose_captions, run_claude  # noqa: E402
+from publish import copy_problems, json_in, run_claude  # noqa: E402
 
 NOTION_READ = "mcp__claude_ai_Notion__notion-fetch,mcp__claude_ai_Notion__notion-get-comments"
 NOTION_WRITE = ("mcp__claude_ai_Notion__notion-fetch,mcp__claude_ai_Notion__notion-update-page,"
@@ -61,35 +61,61 @@ def heading(plan: dict) -> str:
     return f"Pre-edit script v{plan['version']} · {plan['sid']}"
 
 
-PEOPLE_PROMPT = """Look at the image {sheet}: frames (every 0.25 s) from a shirtless physique clip of ONE man standing at a
-bathroom mirror. Is any OTHER person visible anywhere in any frame, including reflected in mirrors? Reflections of the
-main man himself (his back or front in the mirror) do NOT count. Reply with only JSON:
-{{"other_person": true|false, "where": "which frames / where, or empty"}}"""
+import common  # noqa: E402
+from common import PEOPLE_PROMPT  # noqa: E402,F401  (the one people check lives in common.people_clear)
 
 
-def preflight(cfg: dict, plan: dict, man: dict) -> list[str]:
+def opener_ranges(cfg: dict, clip: str) -> list:
+    """Where a talking-head opener from `clip` may come from: a front pose only from its mouth-closed stretches (as
+    saved by clean_front), a back pose anywhere in the pose. [] for a photo or a still (nothing to move to)."""
+    name = clip.split("#")[0]
+    if Path(name).suffix.lower() in common.STILL_EXT:
+        return []
+    from cuts import library
+    seg = next((g for x in library(cfg) if x["file"] == clip for g in (x.get("segments") or [])[:1]), None)
+    if not seg:
+        return []
+    if "#back" in clip:
+        return [(seg["in"], seg["out"])]
+    store = cfg["data"] / "opener-checks.json"
+    seen = json.loads(store.read_text()) if store.exists() else {}
+    return [tuple(r) for r in sorted(seen.get(f"{clip}@{seg['in']}-{seg['out']}") or [], key=lambda r: r[0] - r[1])]
+
+
+def preflight(cfg: dict, plan: dict, man: dict, key: str | None = None) -> list[str]:
     """Checks the reviewer would otherwise ask for, done before the script is posted (the reviewer checks once)."""
     out = []
     op = plan.get("opener") or {}
     ranges = [(c["clip"], c["in"], c["out"]) for c in op.get("clips") or []]
     ranges += [(r["clip"], r["seg_in"], r["seg_out"]) for r in plan.get("broll") or [] if r.get("shirtless")]
     for clip, a, b in ranges:
-        src = cfg["data"].parent / "broll-cache" / clip.split("#")[0]
-        sheet = cfg["data"] / "drafts" / plan["sid"] / f"people_{clip.split('#')[0].replace(' ', '_')}_{a}.jpg"
-        n = max(1, int((b - a) * 4))
-        still = src.suffix.lower() in {".jpg", ".jpeg", ".png", ".heic"}
-        inp = ["-loop", "1", "-t", "0.25", "-i", str(src)] if still else ["-ss", str(a), "-t", str(b - a), "-i", str(src)]
-        n = 1 if still else n
-        subprocess.run([str(FFMPEG), "-v", "error", "-y", *inp, "-vf",
-                        f"fps=4,scale=260:-2,tile={min(n, 8)}x{(n + 7) // 8}:padding=2:color=white", "-frames:v", "1",
-                        str(sheet)], check=True)
-        res = json_in(run_claude(PEOPLE_PROMPT.format(sheet=sheet), tools="Read"))
+        clear, where = common.people_clear(cfg, clip, a, b)  # cached per range: never asked twice
+        oc = next((c for c in op.get("clips") or [] if c["clip"] == clip and c["in"] == a), None)
+        if clear is False and oc:  # someone else in the opener's stretch: the next best stretch first (Ose, Dec 12)
+            why_not = []
+            x = common.clear_start(cfg, clip, opener_ranges(cfg, clip), round(b - a, 2),
+                                   common.used_openers(cfg, but=key), why_not)
+            if x is not None:
+                oc.update({"in": round(x, 2), "out": round(x + b - a, 2)})
+                out.append(f"Opener moved: another person in {clip.split('#')[0]} {mmss(a)}–{mmss(b)} ({where}); "
+                           f"using {mmss(x)}–{mmss(x + b - a)} instead, clear of other people.")
+                a, b, clear = oc["in"], oc["out"], True
+        if clear is None:
+            raise RuntimeError(f"shirtless range {clip} {a}-{b} couldn't be checked for other people: {where}")
+        res = {"other_person": not clear, "where": where}
         if res.get("other_person"):
+            if any(c["clip"] == clip for c in op.get("clips") or []):
+                plan["opener"], op = None, {}
+                plan["flags"] = [f for f in plan.get("flags") or [] if not str(f).startswith("Opener:")] + [
+                    f"Opener: not used, standalone plan. Why: another person is visible in {clip} "
+                    f"{mmss(a)}–{mmss(b)} ({res.get('where')})"]
+                out.append(f"Opener dropped: another person in {clip.split('#')[0]} {mmss(a)}–{mmss(b)}.")
+                continue
             raise RuntimeError(f"another person in shirtless range {clip} {a}-{b}: {res.get('where')}")
         out.append(f"No other person in shirtless range {clip.split('#')[0]} {mmss(a)}–{mmss(b)} "
                    f"(checked every 0.25 s, mirrors included; reflections of {speaker(cfg)} himself don't count).")
     if op.get("label"):
-        out.append(f"Label \"{' / '.join(op['label'])}\": weight read from the shirtless file name"
+        out.append(f"Label \"{' / '.join(op['label'])}\": weight from {op.get('weight_source') or 'the shirtless file name'}"
                    + (" (MISSING: no weight in the file name, so no weight is shown)" if op.get("weight_missing") else "") + ".")
         out.append("Layout: the label sits below the full title block (any number of lines); title, label and captions use "
                    "the template's TikTok and YouTube Shorts safe zones.")
@@ -105,8 +131,12 @@ def preflight(cfg: dict, plan: dict, man: dict) -> list[str]:
     probs = copy_problems(cfg, plan.get("copy") or {})
     if probs:
         raise RuntimeError("; ".join(probs))
-    tags = re.findall(r"#\w+", ((plan.get("copy") or {}).get("tiktok") or {}).get("text", ""))
-    out.append(f"TikTok hashtags: {len(tags)} ({' '.join(tags) or 'none'}), from the controlled set; YouTube: no hashtags.")
+    if plan.get("copy"):  # copy Dot wrote into the script: checked against the hashtag rules
+        tags = re.findall(r"#\w+", ((plan.get("copy") or {}).get("tiktok") or {}).get("text", ""))
+        out.append(f"TikTok hashtags: {len(tags)} ({' '.join(tags) or 'none'}), from the controlled set; YouTube: no hashtags.")
+    else:
+        out.append("Post copy: Dot writes it (card section \"Approved post copy\"); production doesn't. Checked against "
+                   "the hashtag rules before anything goes to Metricool.")
     noise, beat = plan.get("noise_db"), float(plan.get("on_camera_beat_s") or 0)
     if noise is not None and noise > (cfg.get("audio") or {}).get("noisy_db", -26) \
             and not (plan.get("talking_head") or {}).get("voice_only"):
@@ -117,6 +147,75 @@ def preflight(cfg: dict, plan: dict, man: dict) -> list[str]:
         out.append(f"Noisy take (background {noise} dBFS between words): {speaker(cfg)} is on camera speaking in sync for "
                    f"{beat:g} s right after the opener, before any workout footage, so viewers see where the noise comes from.")
     return out
+
+
+def ending_lines(plan: dict, man: dict | None, who: str = "He") -> list[str]:
+    """The exact source range and the complete last words, so the ending can be checked on the card."""
+    words = ((man or {}).get("transcript") or {}).get("words") or []
+    dropped, cut_out = set(plan.get("drop") or []), cut_indices(plan)
+    idx = [i for sc in plan.get("scenes") or [] if sc["n"] not in dropped
+           for i in range(sc["words"][0], sc["words"][1] + 1) if i not in cut_out and i < len(words)]
+    if not idx:
+        return []
+    exact = {t["scene"]: t for t in plan.get("scene_times") or []}
+    last_sc = [sc for sc in plan["scenes"] if sc["n"] not in dropped][-1]
+    end = (exact.get(last_sc["n"]) or {}).get("end_at") or words[idx[-1]]["end"]
+    tail = " ".join(words[i]["w"] for i in idx[-14:])
+    from autoedit import full_take_words, is_full
+    if is_full(plan):  # the whole source plays: it ends where the recording ends, captions show repeats once
+        end = float((man or {}).get("duration_s") or end)
+        tail = " ".join(w["w"] for w in full_take_words([dict(w, i=i) for i, w in enumerate(words)])[-14:])
+    first_sc = next(sc for sc in plan["scenes"] if sc["n"] not in dropped)
+    line = []
+    for i in idx:  # the exact opening line: the first kept sentence
+        line.append(words[i]["w"])
+        if re.search(r"[.?!]$", words[i]["w"].strip()) or len(line) >= 30:
+            break
+    op = plan.get("opener") or {}
+    run = next((r for r in plan.get("broll") or [] if first_sc["n"] in r["scenes"] or
+                (len(plan["scenes"]) > 1 and r["scenes"][0] == first_sc["n"] + 1)), None)
+    talk = re.sub(r"^drive_[\d-]+_\d+_", "", (man or {}).get("filename") or "the talking head")
+    if op.get("clips"):
+        c = op["clips"][0]
+        first_vis = (f"shirtless {c['clip']} {mmss(c['in'])}–{mmss(c['out'])}"
+                     + "".join(f", then {x['clip']} {mmss(x['in'])}–{mmss(x['out'])}" for x in op["clips"][1:])
+                     + f"; title on the first frame; label \"{' / '.join(op.get('label') or [])}\" clear of captions "
+                     "and platform icons")
+        nxt = "his face, speaking" if not run else f"B-roll {run['clip']} (set {mmss(run['seg_in'])}–{mmss(run['seg_out'])})"
+    else:
+        why = (plan.get("opener_why") if plan.get("opener_wanted") is False else None) or next(
+            (str(f).split("Why: ", 1)[-1] for f in plan.get("flags") or [] if str(f).startswith("Opener: not used")), None)
+        first_vis = f"{who} on camera, {talk} from {mmss(words[idx[0]]['start'])}; title on the first frame" \
+            + (f" (no physique opener: {why})" if why and not plan.get("opener_held") else "")
+        if plan.get("opener_held"):
+            prop = (plan.get("opener_proposed") or {}).get("clips") or []
+            shot = " then ".join((f"front still {c['still_of']} ({c['out'] - c['in']:.1f} s; his mouth moves in the video, "
+                                  f"so a clean frame is held)" if c.get("still_of") else
+                                  f"{c['clip'].split('#')[0]} {'back' if '#back' in c['clip'] else 'front'} pose "
+                                  f"{mmss(c['in'])}–{mmss(c['out'])}") for c in prop)
+            first_vis = (f"physique opener HELD (not approved for a face-first render). Proposed, front pose first: "
+                         f"{shot or 'no usable front shot'}, dated {local_day(str((plan.get('opener_proposed') or {}).get('captured')))}, "
+                         f"title on the first frame and his opening line over it, label at the top clear of captions and "
+                         f"icons; back pose not included" + (" (both shots need 4 s each; the first line is shorter)"
+                                                                if len(prop) == 1 else "")
+                         + f". Missing: {plan['opener_held']}. On hold until that's fixed: no face-first fallback, no "
+                         "back shot")
+        nxt = f"B-roll {run['clip']} (set {mmss(run['seg_in'])}–{mmss(run['seg_out'])})" if run else "he stays on camera"
+        if plan.get("opener_held"):
+            nxt = (f"after the opener, {who} speaking ({talk} from {mmss(words[idx[0]]['start'])})"
+                   + (f", then B-roll {run['clip']}" if run else ", on camera to the end"))
+    later = [r for r in plan.get("broll") or [] if r is not run]
+    if later:
+        nxt += "; later: " + "; ".join(f"B-roll {r['clip']} {mmss(r['seg_in'])}–{mmss(r['seg_out'])} over scenes "
+                                       f"{r['scenes'][0]}–{r['scenes'][-1]}, then back to his face" for r in later)
+    return [f"- <b>First visual:</b> {first_vis}",
+            f"- <b>Opening line:</b> \"{' '.join(line)}\" (source {mmss(words[idx[0]]['start'])})",
+            f"- <b>Then:</b> {nxt}",
+            (f"- <b>Source used:</b> FULL TAKE 0:00.0–{mmss(end)}: the whole recording, no splices, every pause and the "
+             "original audio kept through the sign-off (one fixed volume level, no other processing); not split, no "
+             "length target, no ending trim" if is_full(plan) else
+             f"- <b>Source used:</b> {mmss(words[idx[0]]['start'])}–{mmss(end)} of the take, {len(idx)} words kept"),
+            f"- <b>Ending:</b> \"…{tail}\" (out-point {mmss(end)})"]
 
 
 def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
@@ -147,6 +246,8 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
         return (f"{name} ({c.get('exercise') or 'clip'}; {'SHIRTLESS' if c.get('shirtless') else 'not shirtless'}; "
                 f"wearing {c.get('outfit') or 'unknown'}; filmed {(c.get('captured') or '')[:16].replace('T', ' ')})")
 
+    # the planner's overview notes describe the scenes it planned: shown only while the cut still has those scenes
+    current = sorted(plan.get("notes_for_drop") or []) == sorted(plan.get("drop") or []) and "notes_for_drop" in plan
     L = [f"## {heading(plan)}" + (f" · post {plan['cut']}: {plan.get('cut_name')}" if plan.get("cut") else ""), "",
          f"<b>For Dot:</b> production renders nothing until this exact version is approved. Correct anything below "
          f"directly (title, subtitle, data card, spoken excerpts to drop, caption spelling, post copy), then set "
@@ -155,8 +256,8 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          f"finished render under the card's Founder sign-off heading.", "",
          "<b>Renderer limits</b> (not editorial rules): production can keep, drop or restore whole scenes, remove exact "
          "words inside a scene, set a scene's exact source start or end time, change on-screen text and caption spelling, and pick B-roll; it can't add words, reorder "
-         "sentences, crop, reframe, or change speed. A request beyond that is reported as blocked instead of "
-         "being posted as a new version.", "",
+         "sentences, crop, reframe, or change speed. A request beyond that is named under \"Not possible from this "
+         "take\" and the rest is posted as an option.", "",
          "### Overview",
          f"- <b>Concept:</b> {b.get('name') or plan['title']}"
          + ("" if b else " (no planned card matched; production created this card)"),
@@ -164,7 +265,8 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          f"- <b>Opening:</b> " + (f"{op_len} s opener clip(s) with {speaker(cfg)}'s voice over them, then " if op else "")
          + f"title \"{plan['title']}\"" + (f" / subtitle \"{plan['subtitle']}\"" if plan.get('subtitle') else "")
          + f", first words \"{first[:140]}\"",
-         *([f"- <b>Context for a new viewer:</b> {plan['context_note']}"] if plan.get("context_note") else []),
+         *ending_lines(plan, man, speaker(cfg)),
+         *([f"- <b>Context for a new viewer:</b> {plan['context_note']}"] if plan.get("context_note") and current else []),
          *([f"- <b>Payoff lands:</b> {payoff_check(plan)[1]}"] if plan.get("payoff_lands") else []),
          f"- <b>Takeaway:</b> {plan.get('takeaway') or '—'}",
          f"- <b>Expected duration:</b> about {total} s (talking head {src['duration_s']} s; "
@@ -178,7 +280,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          *[f"    - {f}" for f in plan.get("flags") or []], ""]
     if plan.get("checks"):
         L += ["<b>Production checks (done before review):</b>", *[f"- {c}" for c in plan["checks"]], ""]
-    if plan.get("quality"):
+    if plan.get("quality") and current:
         L += [f"<b>Why production thinks this cut works:</b> {plan['quality']}", ""]
     if man:
         L += ["### Visual timeline (exact, no overlaps)",
@@ -199,7 +301,9 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
               + (f"; label \"{' / '.join(op.get('label') or [])}\" until the opener ends" if op.get("label") else ""), ""]
     for sc in plan["scenes"]:
         if sc["n"] in dropped:
-            L += [f"<b>Scene {sc['n']} · left out</b> · \"{sc['spoken'][:90]}{'…' if len(sc['spoken']) > 90 else ''}\"", ""]
+            why = (plan.get("left_out_why") or {}).get(str(sc["n"]))
+            L += [f"<b>Scene {sc['n']} · left out</b> · \"{sc['spoken'][:90]}{'…' if len(sc['spoken']) > 90 else ''}\""
+                  + (f" · why: {why}" if why else ""), ""]
             continue
         a, e = times.get(sc["n"], (sc["out_start"], sc["out_end"]))
         r = broll_of.get(sc["n"])
@@ -224,7 +328,8 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
               *[f"- Exact source " + " and ".join(x for x in [
                   f"start {mmss(t['start_at'])} ({t['start_at']:.2f} s)" if t.get("start_at") is not None else "",
                   f"end {mmss(t['end_at'])} ({t['end_at']:.2f} s)" if t.get("end_at") is not None else ""] if x)
-                + ", as measured by the reviewer" for t in plan.get("scene_times") or [] if t["scene"] == sc["n"]],
+                + (", measured from the audio: the last word's real end plus a short natural tail" if t.get("measured") == "audio"
+                   else ", as measured by the reviewer") for t in plan.get("scene_times") or [] if t["scene"] == sc["n"]],
               "- On screen: captions of the spoken line"
               + ("; title" + (" + subtitle" if plan.get("subtitle") else "") + " appear" if sc is kept[0] and not op else "")
               + (f"; data card: {' / '.join(plan['data_card']['lines'])}" if plan.get("data_card")
@@ -243,7 +348,9 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
           f"- Label: " + (" / ".join(op.get("label") or []) or "none"),
           f"- Data card: " + (" / ".join(plan["data_card"]["lines"]) if plan.get("data_card") else "none"),
           f"- Caption spelling fixes: " + (", ".join(f"\"{f['w']}\"" for f in plan.get("fixes") or []) or "none"), "",
-          "### Post copy (separate from on-screen text)"]
+          "### Post copy (separate from on-screen text)",
+          "<b>Dot writes the post copy; production doesn't.</b> Put it on this card under a heading \"Approved post "
+          "copy\", one block per platform (as below). Nothing goes to Metricool until it's there."]
     for n in nets:
         c = (plan.get("copy") or {}).get(n) or {}
         L.append(f"<b>{NET_NAMES.get(n, n)}</b>")
@@ -251,9 +358,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
             L += [f"- Title: {c.get('title', '')}", f"- Description: {c.get('description', '')}",
                   f"- Tags: {', '.join(c.get('tags') or [])}"]
         else:
-            if c.get("title"):
-                L.append(f"- Title: {c.get('title')}")
-            L.append(f"- Caption: {c.get('text', '')}")
+            L += ([f"- Title: {c.get('title', '')}"] if n == "tiktok" else []) + [f"- Caption: {c.get('text', '')}"]
     L += ["", "### Dot's notes", "- (write changes requested here)", ""]
     return "\n".join(L)
 
@@ -300,7 +405,8 @@ Work out what the reviewer changed. Only these changes can be rendered from this
 subtitle, data card lines (or removing it), dropping whole scenes (by scene number), spelling fixes to caption
 words, and the post copy per network. Ignore pure formatting differences (bold, escaping, spacing).
 Already how production renders, so NOT unsupported: keeping natural pauses (only silences over ~1.7 s are shortened),
-joining only whole thoughts, no added music, no B-roll/opener/inserts on a room take. Also NOT unsupported (nothing to
+joining only whole thoughts, no added music, no B-roll or inserts on a room take (an eligible shirtless opener is
+optional there; production checks it). Also NOT unsupported (nothing to
 render): edits to review-only text such as the growth check, audience or reason to follow, and instructions about
 publishing (e.g. leave the platform drafts unpublished: production never publishes on its own).
 Return ONLY one JSON object:
@@ -308,7 +414,8 @@ Return ONLY one JSON object:
   "title": "...", "subtitle": "..." or null, "data_card_lines": [..] or null,
   "drop": [scene numbers to leave out],
   "caption_fixes": [{{"scene": n, "from": "word as written in the plan", "to": "corrected word"}}],
-  "copy": {{network: {{...same keys as the plan's copy...}}}},
+  "copy": {{network: {{"title": "...", "text": "..." (TikTok/Instagram) or "description": "..." and "tags": [..] (YouTube)}}}}
+          ONLY copy the reviewer wrote; null if they wrote none (production never writes post copy),
   "unsupported": ["any requested change that needs something else, e.g. reordering, new footage, B-roll"]}}
 Give the final values (unchanged ones copied from the plan)."""
 
@@ -321,22 +428,43 @@ WHY A NEW VERSION IS NEEDED: {reason}
 Allowed changes from this single take: title, subtitle, data card lines (or none), which whole scenes to leave
 out (drop is the COMPLETE list: a scene not in it is kept, so leaving a dropped scene out of it restores it), removing
 exact words or a short stretch inside a kept scene (a filler word, a false start, stray words at a join), spelling
-fixes to caption words, post copy per network. Never invent words the speaker did not say, and never reorder.
+fixes to caption words, post copy per network, and B-roll inserts from the library below over kept scenes.
+Never invent words the speaker did not say, and never reorder.
+B-ROLL LIBRARY (tagged clips; only these can be inserted, only inside a usable set's times):
+{library}
 Return ONLY one JSON object with the same keys as RECONCILE: changed, title, subtitle, data_card_lines, drop,
 caption_fixes [{{"scene": n, "from": "...", "to": "..."}}], copy,
 cut_words [{{"scene": n, "text": "the exact words to remove, verbatim from that scene's spoken text"}}],
 scene_times [{{"scene": n, "start_at": seconds or null, "end_at": seconds or null}}] (an exact source-time in- or out-point
 for a kept scene when the reviewer gives one, e.g. a measured handover between two words; at most half a second from
 where the transcript puts that scene's first or last kept word),
+broll [{{"scenes": [n, ...consecutive kept scenes], "clip": "file name from the library", "in": seconds, "out": seconds,
+"why": "what it shows for these lines"}}] (the COMPLETE list of B-roll inserts for this version, only when the reviewer
+asks to add, change or remove one; omit the key to keep the current ones. A lifting insert is the whole set or its
+continuous end through the final rep: in/out inside one usable set, out at the set's end),
+opener {{"use": true|false, "reason": "face_hook|unrelated|null", "why": "..."}} (the same-day shirtless opener: use it
+for most posts about training, his body or his progress, with the title on the first frame and his real opening line
+over it. use = false ONLY with reason face_hook (his expression or delivery is the hook) or unrelated (the post has
+nothing to do with training, his body or progress). Don't decide eligibility: production checks the date, the people in
+frame and the size label itself and reports what blocks it),
 unsupported (only changes to the cut itself, meaning what is heard, seen or written, that the allowed changes above
 can't make, e.g. reordering or words he never said; empty if all were made. Never list what production does
 automatically after approval: rendering, the file name, uploading to the ready folder, playback checks at normal
 speed, checking joins for clipped words or stray audio. Never list things you can't hear at script stage),
 notes_for_reviewer (anything the reviewer should check on this version, e.g. a caption that may be misheard),
+left_out_why {{"<scene number>": "why this useful line is left out"}} (for left-out scenes with a substantive example
+or point, not for repeats, false starts or filler),
+full_take true|false (true ONLY when the reviewer's current note asks for the whole take uncut: one continuous take,
+no splices, every pause kept, the original audio through the sign-off. Then drop, cut_words and scene_times are
+ignored: the whole source plays. B-roll then is a picture-only overlay over his untouched audio. false when the note
+asks for any trim or cleanup; omit to keep the current mode),
 and payoff_lands: where the payoff promised by the (new) title/hook lands in the scenes you keep:
 {{"promise": "what the title/hook promises", "kind": "spoken|visual|none", "scene": n, "quote": "the speaker's exact
 words that deliver it", "clip": "B-roll file name if visual", "visual": "what is seen", "why": "if none: what's missing"}}.
-Never pick a line that only restates the plan or gives context; if no kept line or footage delivers it, kind = none."""
+Never pick a line that only restates the plan or gives context; if no kept line or footage delivers it, kind = none.
+After you answer, production measures the video's final out-point in the audio (the last kept word's real end plus a
+short natural tail, before any next sound) and checks the opener's date, people and size label: don't flag those as
+unmeasured, and don't set an end_at for the final scene unless the reviewer gives one."""
 
 
 def post_script(cfg: dict, plan: dict, md: str) -> str:
@@ -500,7 +628,143 @@ def cut_indices(plan: dict) -> set[int]:
     return {i for c in plan.get("cuts") or [] for i in range(c["words"][0], c["words"][1] + 1)}
 
 
-def apply_changes(plan: dict, ch: dict, words: list) -> dict:
+def broll_library(cfg: dict) -> dict:
+    """The tagged B-roll clips, by file name (data/broll-library.json; engine/broll.py)."""
+    lp = cfg["data"] / "broll-library.json"
+    clips = json.loads(lp.read_text()).get("clips", []) if lp.exists() else []
+    return {c["file"]: c for c in clips if not c.get("archived")}
+
+
+def library_text(lib: dict) -> str:
+    out = []
+    for c in lib.values():
+        day = local_day(c.get("captured"))
+        segs = "; ".join(f"usable {s['in']:.2f}–{s['out']:.2f} s ({s.get('kind', '')})" for s in c.get("segments") or [])
+        out.append(f"- {c['file']} · {day} · " + ("shirtless physique" if c.get("shirtless") else (c.get("exercise") or "?"))
+                   + f" · outfit: {c.get('outfit') or '?'} · {segs or 'no usable set'}")
+    return "\n".join(out) or "(no tagged clips)"
+
+
+def local_day(iso: str | None) -> str:
+    try:
+        return datetime.fromisoformat((iso or "").replace("Z", "+00:00")).astimezone().strftime("%b %-d")
+    except ValueError:
+        return "?"
+
+
+def broll_insert(r: dict, by_n: dict, dropped: set, lib: dict, room: bool = False) -> tuple[dict | None, str]:
+    """A requested B-roll insert, checked against the tagged library: a known clip, inside one usable set, over
+    consecutive kept scenes after the opening one (the video opens on his face). Physique clips need their own people
+    check, so a revision can't add one."""
+    name = str(r.get("clip") or "").strip()
+    if room:
+        return None, f"B-roll {name}: a room take stays on his face after any opener (no filler B-roll)"
+    c = lib.get(name) or next((v for k, v in lib.items() if k.lower().startswith(name.lower().split(".")[0]) and name), None)
+    if not c:
+        return None, f"B-roll {name or '(no clip named)'}: not in the tagged B-roll library"
+    if c.get("shirtless"):
+        return None, f"B-roll {c['file']}: physique footage needs its own people check, so a revision can't add it"
+    try:
+        run = [int(n) for n in r.get("scenes") or []]
+        a, b = float(r.get("in")), float(r.get("out"))
+    except (TypeError, ValueError):
+        return None, f"B-roll {c['file']}: scenes or times aren't numbers"
+    kept = [n for n in sorted(by_n) if n not in dropped]
+    if not run or run != list(range(run[0], run[-1] + 1)) or any(n not in kept for n in run):
+        return None, f"B-roll {c['file']}: scenes {run} aren't consecutive kept scenes"
+    if run[0] == kept[0]:
+        return None, f"B-roll {c['file']}: the video opens on his face, so it can't cover the first kept scene"
+    seg = next((g for g in c.get("segments") or [] if g["in"] - 0.5 <= a < b <= g["out"] + 0.5), None)
+    if not seg:
+        return None, (f"B-roll {c['file']} {a:.2f}–{b:.2f} s: not inside one tagged usable set ("
+                      + ", ".join(f"{g['in']:.2f}–{g['out']:.2f}" for g in c.get("segments") or []) + ")")
+    return {"scenes": run, "clip": c["file"], "seg_in": max(a, seg["in"]), "seg_out": min(b, seg["out"]),
+            "exercise": c.get("exercise"), "shirtless": False, "why": r.get("why")}, ""
+
+
+NOTE_STOP = set("""a an and are as at be but by do does for from get got has have he his i if in into is it its just
+like me my no not of on or our so than that the their them then there these this those to too up was we were what when
+which who will with you your can should would could make made more less keep use same new version please also only""".split())
+
+
+def note_words(text: str) -> set[str]:
+    out = set()
+    for w in re.findall(r"[a-z0-9']+", (text or "").lower()):
+        w = re.sub(r"'s$", "", w)
+        if len(w) > 2 and w not in NOTE_STOP:
+            out.add(w[:-1] if len(w) > 4 and w.endswith("s") and not w.endswith("ss") else w)
+    return out
+
+
+def affected_scenes(plan: dict, note: str) -> set[int]:
+    """The scenes an edit note is about: named by number ("scene 3"), quoted from, or sharing two or more of its
+    words. Empty when the note names no scene's words (a title or B-roll note, say)."""
+    out = {int(n) for n in re.findall(r"\bscenes?\s*#?(\d+)", note or "", re.I)}
+    quotes = [q.lower() for q in re.findall(r"[\"“']([^\"“”']{4,})[\"”']", note or "")]
+    nw = note_words(note)
+    for sc in plan.get("scenes") or []:
+        sp = (sc.get("spoken") or "").lower()
+        if any(q in sp for q in quotes) or len(nw & note_words(sp)) >= 2:
+            out.add(int(sc["n"]))
+    return out
+
+
+REVISE_KEYS = ("title", "subtitle", "data_card", "drop", "broll", "opener", "scene_times", "payoff_lands", "cut")
+
+
+def revision_view(plan: dict, note: str) -> dict:
+    """What a revision needs to see of the plan: its editable choices, the scenes the note is about in full, and every
+    other scene only by its first and last words (so drop and broll can still name it). The rest of the plan (checks,
+    flags, history, copy) stays where it is: apply_changes merges the answer into the whole plan."""
+    hit = affected_scenes(plan, note)
+    v = {k: plan[k] for k in REVISE_KEYS if k in plan}
+    if isinstance(v.get("opener"), dict):
+        v["opener"] = {k: v["opener"].get(k) for k in ("use", "reason", "why", "clip") if k in v["opener"]}
+    scenes = []
+    for sc in plan.get("scenes") or []:
+        if int(sc["n"]) in hit:
+            scenes.append({k: sc.get(k) for k in ("n", "spoken", "src_in", "src_out")})
+        else:
+            w = (sc.get("spoken") or "").split()
+            scenes.append({"n": sc["n"], "starts": " ".join(w[:6]), "ends": " ".join(w[-4:]) if len(w) > 6 else ""})
+    v["scenes"] = scenes
+    return v
+
+
+def relevant_library(library: dict, plan: dict, note: str) -> dict:
+    """Only the clips an edit note can need: those already in the cut, and those of the lifts the note or the scenes
+    it touches name. Never the whole library for one note."""
+    from voiceover import families
+    hit = affected_scenes(plan, note)
+    text = note + " " + " ".join(sc.get("spoken") or "" for sc in plan.get("scenes") or [] if int(sc["n"]) in hit)
+    want = set(families(text, parents=True))
+    used = {b.get("clip") for b in plan.get("broll") or []} | {(plan.get("opener") or {}).get("clip")}
+    return {k: c for k, c in library.items() if c.get("file") in used or k in used
+            or (want & set(families(c.get("exercise") or "", parents=True)))}
+
+
+def revise_call(plan: dict, reason: str, history: str, library: dict, whole: bool = False) -> dict:
+    """The revision, asked again once if its payoff is missing or sits in a scene it leaves out (the old payoff
+    would otherwise be checked against a cut that no longer has it). For an edit note (whole=False) Claude sees only
+    revision_view and relevant_library; a new post planned from scratch (whole=True) sees the whole plan and library."""
+    shown = plan if whole else revision_view(plan, reason)
+    lib = library if whole else relevant_library(library, plan, reason)
+    ask = REVISE_PROMPT.format(plan=json.dumps(shown, ensure_ascii=False), reason=reason, history=history,
+                               library=library_text(lib) if lib or whole else "(none needed for this note)")
+    if not whole:
+        ask += ("\nScenes the note doesn't touch are shown only by their first and last words: keep them as they are "
+                "(drop is still the complete list of scenes left out).")
+    ch = json_in(run_claude(ask))
+    pay = ch.get("payoff_lands") if isinstance(ch.get("payoff_lands"), dict) else {}
+    drop = {int(n) for n in ch.get("drop") or plan.get("drop") or []}
+    if not pay or (pay.get("kind") == "spoken" and pay.get("scene") is not None and int(pay["scene"]) in drop):
+        ch = json_in(run_claude(ask + "\nYOUR LAST ANSWER'S payoff_lands was missing or in a scene you leave out. "
+                                "Return the whole JSON again with payoff_lands for the (new) title, in a kept scene, "
+                                "quoting his exact words; kind = none if no kept line delivers it."))
+    return ch
+
+
+def apply_changes(plan: dict, ch: dict, words: list, library: dict | None = None) -> dict:
     p = dict(plan)
     p["title"] = ch.get("title") or plan["title"]
     p["subtitle"] = ch.get("subtitle") or None
@@ -510,7 +774,7 @@ def apply_changes(plan: dict, ch: dict, words: list) -> dict:
     p["drop"] = sorted({int(n) for n in ch.get("drop") or [] if int(n) in valid} | overlapping(plan["scenes"]))
     fixes = {f["i"]: f for f in plan.get("fixes") or []}
     by_n = {sc["n"]: sc for sc in plan["scenes"]}
-    for f in ch.get("caption_fixes") or []:
+    for f in [x for x in as_list(ch.get("caption_fixes")) if isinstance(x, dict)]:
         sc = by_n.get(f.get("scene"))
         if not sc or not f.get("to"):
             continue
@@ -520,12 +784,16 @@ def apply_changes(plan: dict, ch: dict, words: list) -> dict:
                 fixes[i] = {"i": i, "w": f["to"]}
                 break
     p["fixes"] = sorted(fixes.values(), key=lambda f: f["i"])
-    if ch.get("copy"):
-        p["copy"] = {n: ch["copy"].get(n) or (plan.get("copy") or {}).get(n) for n in plan.get("networks") or []}
+    if isinstance(ch.get("copy"), dict):  # per network {text} or {title, description}; anything else is ignored
+        new = {n: v if isinstance(v := ch["copy"].get(n), dict) else (plan.get("copy") or {}).get(n)
+               for n in plan.get("networks") or []}
+        p["copy"] = {n: v for n, v in new.items() if isinstance(v, dict)} or None
+        if p["copy"] is None or len(p["copy"]) < len(plan.get("networks") or []):
+            p.pop("copy")  # incomplete: Dot's copy is read from the card's "Approved post copy" instead
     p["unsupported"] = list(ch.get("unsupported") or [])
     if "cut_words" in ch:  # the revision states the complete set of word cuts
         cuts = []
-        for c in ch.get("cut_words") or []:
+        for c in [x for x in as_list(ch.get("cut_words")) if isinstance(x, dict)]:
             sc = by_n.get(c.get("scene"))
             span = find_words(words, sc, c.get("text")) if sc else None
             if span:
@@ -538,7 +806,7 @@ def apply_changes(plan: dict, ch: dict, words: list) -> dict:
     if "scene_times" in ch:  # the revision states the complete set of exact in/out points
         p["scene_times"] = []
         cut_out = {i for c in p.get("cuts") or [] for i in range(c["words"][0], c["words"][1] + 1)}
-        for t in ch.get("scene_times") or []:
+        for t in as_list(ch.get("scene_times")):
             if not isinstance(t, dict) or (t.get("start_at") is None and t.get("end_at") is None):
                 continue  # "leave this scene as it is": nothing to set, nothing blocked
             ok, why = exact_time_ok(t, by_n, words, cut_out, set(p["drop"]))
@@ -546,8 +814,33 @@ def apply_changes(plan: dict, ch: dict, words: list) -> dict:
                 p["scene_times"].append(ok)
             else:
                 p["unsupported"].append(why)
-    if ch.get("payoff_lands"):
+    if isinstance(ch.get("opener"), dict):  # skipping it is an editorial call only: eligibility is checked by code
+        p["opener_wanted"] = bool(ch["opener"].get("use")) or ch["opener"].get("reason") not in ("face_hook", "unrelated")
+        p["opener_why"] = str(ch["opener"].get("why") or "")[:200] or None
+        if not p["opener_wanted"]:
+            p["opener"] = None
+    if sorted(p["drop"]) != sorted(plan.get("drop") or []):
+        for k in ("quality", "hook_note", "context_note", "duration_s"):
+            p.pop(k, None)  # written for the previous scenes
+    if ch.get("full_take") is True:  # the whole source, untouched: no splitting, length target, pause removal or trim
+        p["mode"], p["drop"], p["cuts"], p["scene_times"] = "full_take", [], [], []
+        p["flags"] = [f for f in p.get("flags") or [] if not re.match(r"(Runs \d|The take runs about)", str(f))]
+    elif ch.get("full_take") is False:
+        p.pop("mode", None)
+    if isinstance(ch.get("left_out_why"), dict):
+        p["left_out_why"] = {str(k): str(v)[:200] for k, v in ch["left_out_why"].items() if int(k) in set(p["drop"])}
+    if "broll" in ch:  # the revision states the complete set of B-roll inserts
+        p["broll"] = []
+        for r in [x for x in as_list(ch.get("broll")) if isinstance(x, dict)]:
+            run, why = broll_insert(r, by_n, set(p["drop"]), library or {}, room=p.get("format") == "title_only")
+            if run:
+                p["broll"].append(run)
+            else:
+                p["unsupported"].append(why)
+    if isinstance(ch.get("payoff_lands"), dict):
         p["payoff_lands"] = ch["payoff_lands"]
+    if p.get("lane") == "talking_head":  # a revision can't add B-roll, an opener or a data card to a talking head
+        p.update(broll=[], opener=None, opener_wanted=False, data_card=None)
     return p
 
 
@@ -590,6 +883,25 @@ def unscripted(con: sqlite3.Connection, only: str | None = None) -> list:
                        + (" and id = ?" if only else ""), (only,) if only else ()).fetchall()
 
 
+def talking_head_lane(cfg: dict) -> bool:
+    """OseFit Inbox recordings are talking heads (pipeline.json "inbox_lane": "talking_head"): one post per take, the
+    original picture and sound, unnecessary pauses removed, a title and subtitle, captions. No B-roll, physique opener
+    or data card, and no splitting into several posts."""
+    return cfg.get("inbox_lane") == "talking_head"
+
+
+def clean_take(cfg: dict, sid: str, man: dict) -> dict:
+    from autoedit import plan_draft
+    plan = plan_draft(cfg, sid, man)
+    if not plan:
+        return {"posts": [], "not_used": "too little speech to make a post"}
+    plan.update(cut=1, lane="talking_head", format="title_only", data_card=None, broll=[], opener=None,
+                opener_wanted=False, opener_why="talking head: title and subtitle only")
+    plan["flags"] = [f for f in plan.get("flags") or [] if not str(f).startswith("No content-calendar entry")] + \
+        ([] if plan.get("brief") else ["No calendar brief matched this take, so production started a new draft card."])
+    return {"posts": [plan]}
+
+
 def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
     rows = unscripted(con, only)
     posted = 0
@@ -597,7 +909,10 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
         man = json.loads(Path(mpath).read_text())
         print(f"script {sid} {man['filename']}", flush=True)
         try:
-            res = plan_cuts(cfg, sid, man, last_exercise=last_exercise(con))
+            if talking_head_lane(cfg):
+                res = clean_take(cfg, sid, man)
+            else:
+                res = plan_cuts(cfg, sid, man, last_exercise=last_exercise(con))
             if not res["posts"]:
                 con.execute("insert or replace into drafts values (?, 'skipped', null, null, ?, ?)",
                             (sid, now(), json.dumps({"reason": res.get("not_used") or "no post reached the standard",
@@ -640,10 +955,11 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
             source_material(cfg, con, key, plan, why)
             return False
     plan["networks"] = plan.get("networks") or mc.get("networks", ["tiktok"])
-    if not plan.get("copy"):
-        plan["copy"] = propose_captions(cfg, man, plan["title"], plan["networks"], load_brief(cfg, sid))
+    # Post copy is Dot's to write (card section "Approved post copy"); the script leaves it blank.
     plan.pop("payoff_ok", None)  # verified for this posting only; a later version is checked again
-    plan["checks"] = preflight(cfg, plan, man)  # the reviewer checks once: verify everything first
+    settle_ending(plan, man)
+    settle_opener(cfg, plan, man, key)
+    plan["checks"] = preflight(cfg, plan, man, key)  # the reviewer checks once: verify everything first
     md = to_markdown(cfg, plan, man)
     page = post_script(cfg, plan, md)
     plan["brief"] = dict(plan.get("brief") or {}, page_url=page)  # later versions go on the same card
@@ -661,6 +977,228 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
          (f"Why a new version: {note}" if note else "New post from a recording.") + " Review it on the card.",
          card=page.split("?")[0], for_="Dot", prod_status="Script posted")
     return True
+
+
+def settle_opener(cfg: dict, plan: dict, man: dict, key: str | None = None) -> None:
+    """The shirtless opener, only when it checks out: same local day as the talking head (or the week's dated photo),
+    and a confirmed size label (height from the pipeline, shoot-day weight from the card or the clip's file name).
+    Otherwise the post goes out standalone with the reason on the card. The people check is in preflight."""
+    from cuts import eligible, first_sentence_s, local_date, opener
+    import common
+    # a different stretch than other posts' openers where there's room (Ose, Dec 12); this post's own versions don't count
+    used = common.used_openers(cfg, but=key)
+    if plan.get("lane") == "talking_head":  # talking heads never get a physique opener
+        plan["opener"] = None
+        return
+    want = plan.get("opener_wanted")
+    optional = plan.get("format") == "title_only"  # room take: an eligible opener is optional, never held (2026-12-10)
+    if want is None and plan.get("opener_why"):
+        want = False  # the planner chose face-first, with its reason
+    if want is False:
+        plan["opener"] = None
+        return
+    _, shirtless = eligible(cfg, local_date(man.get("created")))
+    flags = [f for f in plan.get("flags") or [] if not str(f).startswith("Opener:")]
+    weight = height = None
+    page = (plan.get("brief") or {}).get("page_url")
+    if page:
+        try:
+            import notion_api
+            crd = notion_api.card(cfg, page)
+            weight, height = crd.get("weight"), crd.get("height")
+        except Exception:  # noqa: BLE001
+            weight = height = None
+    m = re.match(r"\s*(\d{2,3}(?:\.\d)?)", weight or "")  # the card's form is "185 lb · Dec 9": the number only
+    weight = m.group(1) if m else None
+    dropped = set(plan.get("drop") or [])
+    first = next((sc for sc in plan["scenes"] if sc["n"] not in dropped), None)
+    op = opener(cfg, shirtless, target=first_sentence_s(plan, first["n"], man) if first else None, weight=weight,
+                height=height, used=used) if shirtless and first else None
+    why = None
+    if not shirtless:
+        why = "no shirtless clip from the same local day as this take (or a dated photo from this week)"
+    elif not op:
+        why = "no front pose among the same-day shirtless clips (the back pose never opens alone)"
+    elif op.get("weight_missing"):
+        names = ", ".join(sorted({c["file"].split("#")[0] for c in shirtless}))
+        why = (f"{names} is from the same day, but there's no confirmed shoot-day weight for the size label: set "
+               "\"Shoot-day weight (confirmed)\" on the card, or put the weight in the clip's file name")
+        if op.get("height_missing"):
+            why += "; and no confirmed height: set \"Height (confirmed)\" on the card (production doesn't guess it)"
+        op = None
+    elif op.get("height_missing"):
+        why = "no confirmed height for the size label: set \"Height (confirmed)\" on the card (production doesn't guess it)"
+        op = None
+    if shirtless and not why and op:
+        op, still_why = clean_front(cfg, plan, op, used)
+        why = still_why
+    elif shirtless:  # report every blocker, not just the first one
+        probe = opener(cfg, shirtless, target=first_sentence_s(plan, first["n"], man) if first else None, weight="0",
+                       used=used)
+        if probe:
+            probe, mouth_why = clean_front(cfg, plan, probe, used)
+            if probe:
+                plan["opener_proposed"] = {"clips": probe["clips"], "captured": probe.get("captured")}
+            if mouth_why:
+                why += "; also: " + mouth_why
+        else:
+            why += "; also: no front pose (the back pose never opens alone)"
+    if not why:
+        plan.pop("opener_proposed", None)
+    plan["opener"] = None if why else op
+    plan["opener_held"] = why if (why and shirtless and not optional) else None  # wanted but blocked: no face-first
+    if optional and why:
+        why = f"optional on a room take, so the post stays face-first with its title. Not eligible: {why}"
+    plan["flags"] = flags + [
+        (f"Opener: HELD, not face-first. Missing: {why}" if plan["opener_held"] else
+         f"Opener: not used, standalone plan. Why: {why}") if why else
+        f"Opener: {' then '.join(c['clip'] + ' ' + mmss(c['in']) + '–' + mmss(c['out']) for c in op['clips'])}, label "
+        f"\"{' / '.join(op['label'])}\""]
+
+
+MOUTH_PROMPT = """Look at the image {sheet}: frames of ONE shirtless man facing the camera, every 0.25 s from {a:.2f} s; each
+frame's time from that start is printed in its corner. Find where his mouth is closed and still (not talking, not
+mid-word). Reply with only JSON: {{"clean": [[start_s, end_s], ...]}} in seconds of the SOURCE clip (add {a:.2f} to the
+printed times), longest stretches first; empty list if he's talking throughout."""
+
+
+STILL_PROMPT = """Look at the image {img}: one frame of a shirtless man facing the camera (the top of the frame). Is his
+mouth fully closed (lips together, not mid-word), his eyes open and his head level, facing the camera? Reply with only
+JSON: {{"clean": true|false, "why": "short"}}"""
+
+
+def grab_frame(src: Path, t: float, out: Path, vf: str | None = None) -> None:
+    subprocess.run([str(FFMPEG), "-v", "error", "-y", "-ss", str(t), "-i", str(src), "-map", "0:v:0", "-frames:v", "1",
+                    *(["-vf", vf] if vf else []), "-q:v", "2", str(out)], check=True)
+
+
+def confirm_still(cfg: dict, plan: dict, cache: Path, t: float) -> bool:
+    img = cfg["data"] / "drafts" / plan["sid"] / f"still_check_{cache.stem.replace(' ', '_')}_{t:.2f}.jpg"
+    img.parent.mkdir(parents=True, exist_ok=True)
+    grab_frame(cache, t, img, "crop=iw:ih*0.4:0:0,scale=720:-2")
+    return bool(json_in(run_claude(STILL_PROMPT.format(img=img), tools="Read")).get("clean"))
+
+
+def clean_front(cfg: dict, plan: dict, op: dict, used: list | None = None) -> tuple[dict | None, str | None]:
+    """The front pose must be clean: his mouth closed (it plays under his opening line). A clean stretch as long as the
+    shot, else one clean frame held as a dated still. (opener, None) or (None, what's missing). Results are kept per
+    clip range in data/opener-checks.json, so the same shot isn't read again."""
+    c = op["clips"][0]
+    name, a, b = c["clip"].split("#")[0], c["in"], c["out"]
+    cache = cfg["data"].parent / "broll-cache" / name
+    if cache.suffix.lower() in {".jpg", ".jpeg", ".png", ".heic"}:
+        return op, None  # a photo: no moving mouth
+    from cuts import library
+    seg = next((g for x in library(cfg) if x["file"] == c["clip"] for g in x.get("segments") or []), {"in": a, "out": b})
+    need = b - a
+    store = cfg["data"] / "opener-checks.json"
+    seen = json.loads(store.read_text()) if store.exists() else {}
+    k = f"{c['clip']}@{seg['in']}-{seg['out']}"
+    if k not in seen:
+        if not cache.exists():
+            return None, f"{name} isn't downloaded yet, so its front pose couldn't be checked"
+        sheet = cfg["data"] / "drafts" / plan["sid"] / f"mouth_{name.replace(' ', '_')}_{seg['in']}.jpg"
+        sheet.parent.mkdir(parents=True, exist_ok=True)
+        n = max(1, int((seg["out"] - seg["in"]) * 4))
+        subprocess.run([str(FFMPEG), "-v", "error", "-y", "-ss", str(seg["in"]), "-t", str(seg["out"] - seg["in"]),
+                        "-i", str(cache), "-vf", "fps=4,crop=iw:ih*0.45:0:0,scale=220:-2,"
+                        "drawtext=text='%{pts\\:flt\\:2}':x=4:y=4:fontsize=16:fontcolor=yellow,"
+                        f"tile=10x{(n + 9) // 10}:padding=2", "-frames:v", "1", str(sheet)], check=True)
+        res = json_in(run_claude(MOUTH_PROMPT.format(sheet=sheet, a=seg["in"]), tools="Read"))
+        seen[k] = [[float(x), float(y)] for x, y in (res.get("clean") or []) if float(y) > float(x)]
+        store.write_text(json.dumps(seen, indent=1))
+    clean = sorted(seen[k], key=lambda r: r[0] - r[1])
+    # the shared picker, over the mouth-closed stretches only (longest first, as before when nothing is used yet)
+    import common
+    starts = common.opener_starts(c["clip"], [tuple(r) for r in clean], need, used or [])
+    if starts:
+        c.update({"in": round(starts[0], 2), "out": round(starts[0] + need, 2)})
+        return op, None
+    # a dated still: each candidate frame is confirmed on its own, close up (the sheet's ranges are coarse)
+    picks = seen.get(k + "#still")
+    if picks is None:
+        picks = []
+        for r in clean:
+            for t in (r[0] + (r[1] - r[0]) * f for f in (0.5, 0.25, 0.75)):
+                if confirm_still(cfg, plan, cache, round(t, 2)):
+                    picks = [round(t, 2)]
+                    break
+            if picks:
+                break
+        seen[k + "#still"] = picks
+        store.write_text(json.dumps(seen, indent=1))
+    if not picks:
+        return None, (f"the front pose in {name} ({mmss(seg['in'])}–{mmss(seg['out'])}) shows him talking throughout: no "
+                      "clean stretch for the shot and no clean frame for a dated still")
+    t = picks[0]
+    still = cache.with_name(f"{cache.stem} still {t:.2f}.jpg")
+    if not still.exists():
+        grab_frame(cache, t, still)
+    c.update({"clip": still.name, "in": 0.0, "out": round(need, 2), "still_of": f"{name} at {mmss(t)}"})
+    op["label"] = [f"{local_day(op.get('captured'))} still"] + list(op.get("label") or [])
+    return op, None
+
+
+def settle_ending(plan: dict, man: dict) -> None:
+    """The video's out-point, measured in the audio: the transcript's word times can end a word early (and clip it),
+    so the last kept word ends where its sound really stops, plus a short natural tail, before any next sound.
+    This replaces any earlier out-point for that scene (a time read off the transcript can clip the last word).
+    If there's no clean silence, say so instead of guessing."""
+    from autoedit import audio_levels, is_full, last_word_heard, speech_end, speech_end_candidates
+    if is_full(plan):  # a full take plays to the source end: no measured out-point, no trim
+        plan["scene_times"] = []
+        plan["flags"] = [f for f in plan.get("flags") or [] if not str(f).startswith("Ending:")] + [
+            f"Ending: full take, plays to the source end ({mmss(float(man.get('duration_s') or 0))}) with the original "
+            "audio and sign-off; no out-point is set"]
+        return
+    words = (man.get("transcript") or {}).get("words") or []
+    dropped, cut_out = set(plan.get("drop") or []), cut_indices(plan)
+    kept = [sc for sc in plan.get("scenes") or [] if sc["n"] not in dropped]
+    if not kept or not words or not man.get("path"):
+        return
+    last = kept[-1]
+    idx = [i for i in range(last["words"][0], last["words"][1] + 1) if i not in cut_out]
+    times = [dict(t) for t in plan.get("scene_times") or []]
+    if not idx:
+        return
+    w = words[idx[-1]]
+    t0 = max(0.0, w["end"] - 1.0)
+    heard = None
+    try:
+        lv = audio_levels(man["path"], t0, w["end"] + 1.7)
+        end = speech_end(lv, t0, w["end"], w["end"] + 1.0)
+        # checked by ear: the clip must end on the word itself (a transcript running early cuts it, e.g. "warming |up")
+        for cand in speech_end_candidates(lv, t0, w["end"], w["end"] + 1.5):
+            heard = last_word_heard(man["path"], max(0.0, cand - 4.0), cand, w["w"])
+            if heard is None:  # no whisper here: the first pause, as before
+                break
+            if heard:
+                end = cand
+                break
+    except Exception:  # noqa: BLE001  (no audio tools: the renderer's own padding applies)
+        return
+    if heard is False:
+        plan["scene_times"] = times
+        plan["flags"] = [f for f in plan.get("flags") or [] if not str(f).startswith("Ending:")] + [
+            f"Ending: \"{w['w']}\" isn't heard as the last word at any pause within 1.5 s ({mmss(w['end'])}); choose the "
+            "out-point on the card"]
+        return
+    old = next((t for t in times if t["scene"] == last["n"]), None)
+    was = old.get("end_at") if old and old.get("measured") != "audio" else None
+    if end is None:
+        plan["scene_times"] = times
+        plan["flags"] = [f for f in plan.get("flags") or [] if not str(f).startswith("Ending:")] + [
+            f"Ending: no clean silence within 1 s after \"{w['w']}\" ({mmss(w['end'])}); choose the out-point on the card"]
+        return
+    if old:
+        old.update(end_at=end, measured="audio")
+    else:
+        times.append({"scene": last["n"], "end_at": end, "measured": "audio"})
+    plan["scene_times"] = times
+    plan["flags"] = [f for f in plan.get("flags") or [] if not str(f).startswith("Ending:")] + [
+        f"Ending: \"{w['w']}\" measured in the audio; out-point {mmss(end)} ({end:.2f} s; the transcript's word end is "
+        f"{w['end']:.2f} s" + (f", the earlier out-point was {was:.2f} s" if was is not None else "") + "), before any next sound"
+        + ("; checked by ear: the clip ends on the full word" if heard else "")]
 
 
 def source_material(cfg: dict, con: sqlite3.Connection, key: str, plan: dict, why: str) -> None:
@@ -701,11 +1239,49 @@ def used_version(cfg: dict, page: str | None) -> int:
     return max([int(m.group(1)) for h in heads if (m := re.match(r"\s*Pre-edit script v(\d+)\b", h))] or [0])
 
 
+def as_list(v) -> list:
+    """A model's list field, even when it came back as one string."""
+    return [v] if isinstance(v, str) else list(v or [])
+
+
 def base_flags(flags: list | None) -> list:
     """A version's own review flags without the notes written for earlier versions ("Not possible from this take",
     "vN addresses", "New version because"): those stay on the versions they were written for. Items still open
     come back from this revision's own result."""
-    return [f for f in flags or [] if not (str(f).startswith(VERSION_NOTES) or re.match(r"v\d+ addresses:", str(f)))]
+    return [f for f in flags or [] if not (str(f).startswith(VERSION_NOTES + ("Check:", "Ending:", "Opener:", "Acted on:",
+                                                                              "Changed at approval of v"))
+                                            or re.match(r"v\d+ addresses:", str(f)) or len(str(f).strip()) < 3)]
+
+
+def material_changes(before: dict, after: dict) -> list[str]:
+    """What would make the video differ from the version that was approved: on-screen text, scenes, cuts, times,
+    B-roll, opener, mode. Caption spelling fixes and post copy aren't material (same picture and sound)."""
+    def ends(p):
+        return {t["scene"]: (round(float(t.get("start_at") or 0), 2), round(float(t.get("end_at") or 0), 2))
+                for t in p.get("scene_times") or []}
+    out = []
+    for k, name in (("title", "title"), ("subtitle", "subtitle")):
+        if (before.get(k) or "") != (after.get(k) or ""):
+            out.append(f"{name}: \"{before.get(k) or ''}\" → \"{after.get(k) or ''}\"")
+    if ((before.get("data_card") or {}).get("lines") or []) != ((after.get("data_card") or {}).get("lines") or []):
+        out.append("data card lines")
+    if sorted(before.get("drop") or []) != sorted(after.get("drop") or []):
+        out.append(f"scenes left out: {sorted(before.get('drop') or [])} → {sorted(after.get('drop') or [])}")
+    if [c.get("words") for c in before.get("cuts") or []] != [c.get("words") for c in after.get("cuts") or []]:
+        out.append("words cut inside scenes")
+    a, b = ends(before), ends(after)
+    for n in sorted(set(a) | set(b)):
+        if a.get(n) != b.get(n) and not (a.get(n) and b.get(n) and all(abs(x - y) <= 0.02 for x, y in zip(a[n], b[n]))):
+            out.append(f"scene {n} in/out point: {a.get(n)} → {b.get(n)} s")
+    if [(r.get("clip"), r.get("scenes")) for r in before.get("broll") or []] != \
+            [(r.get("clip"), r.get("scenes")) for r in after.get("broll") or []]:
+        out.append("B-roll")
+    if [c.get("clip") for c in (before.get("opener") or {}).get("clips") or []] != \
+            [c.get("clip") for c in (after.get("opener") or {}).get("clips") or []]:
+        out.append("opener")
+    if before.get("mode") != after.get("mode"):
+        out.append(f"mode: {before.get('mode') or 'cut'} → {after.get('mode') or 'cut'}")
+    return out
 
 
 def change_requested(cfg: dict, page: str, version: int, fallback: bool) -> bool:
@@ -745,6 +1321,9 @@ def retry_swaps(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only
         if only and psid != only:
             continue
         pm = json.loads(pmeta)
+        if (json.loads((con.execute("select meta from drafts where source_id = ?", (psid,)).fetchone() or ["{}"])[0]
+                       or "{}") or {}).get("mode") == "voiceover":
+            continue  # voiceover posts retry their own swaps (voiceover.queue_for_metricool)
         pend = pm["swap_pending"]
         cur = con.execute("select d.output, s.status from drafts d left join scripts s on s.source_id = d.source_id "
                           "where d.source_id = ?", (psid,)).fetchone()
@@ -759,7 +1338,7 @@ def retry_swaps(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only
         swap_into_metricool(cfg, con, psid, {"output": pend["output"], "title": pend.get("title")}, ready_dir)
 
 
-BANK_MARK = "[rules 5]"  # banked or blocked under the current rules; held rows decided before them are read again once
+BANK_MARK = "[rules 6]"  # banked or blocked under the current rules; held rows decided before them are read again once
 BANK_PROMPT = """A reviewer set "Changes requested" on version v{version} of a short-video script. Their notes (current
 instructions and history together) are below. Decide what they ask production to do NOW with this cut:
 - "bank": the CURRENT instruction is to stop editing it: bank it as source material, drop or skip this cut, don't
@@ -782,36 +1361,182 @@ def bank_requested(notes: str, version: int, ask=None) -> bool | None:
     return str(d.get("decision", "")).strip().lower() == "bank"
 
 
-def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None) -> None:
+CONFLICT_PROMPT = """Two instructions for the same short-video cut. Do they CONFLICT, i.e. following one means not
+following the other (e.g. one says keep the whole take uncut, the other says trim it; one keeps a line, the other
+removes it)? Additions or clarifications that can both be done are not a conflict.
+A (the note on the post's card, {a_when}):
+{a}
+B (an answer in the Production log, {b_when}):
+{b}
+Reply with only JSON: {{"conflict": true|false, "why": "one sentence naming the exact point they disagree on, or empty"}}"""
+
+
+def _ts(x: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(x).replace("Z", "+00:00")) if x else None
+    except ValueError:
+        return None
+
+
+def read_replies(path: Path) -> list[dict]:
+    """Production log answers kept for a post (sync.save_reply): one JSON object a line; older plain-text lines count
+    as written when the file was last changed, about no particular version."""
+    if not path.exists():
+        return []
+    mt = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
+    out = []
+    for line in path.read_text().splitlines():
+        if not line.strip():
+            continue
+        try:
+            d = json.loads(line)
+            if isinstance(d, dict) and "text" in d:
+                out.append(d)
+                continue
+        except ValueError:
+            pass
+        out.append({"at": mt, "version": None, "row": None, "text": line.strip()})
+    return out
+
+
+def card_instruction(cfg: dict, sid: str, page: str, version: int, model_notes: str, reply_f: Path,
+                     ask=None) -> dict:
+    """What a revision acts on: the note under "Dot's notes" in THIS version's section of the card, read by fixed code
+    (with its edit time). A Production log answer is used only if it is about this version and newer than that note;
+    an older one is stale and ignored (and recorded as ignored). A newer answer that contradicts the card note isn't
+    resolved by production: the result carries "conflict" and the caller holds only this cut."""
+    vn = None
+    try:
+        import notion_api
+        vn = notion_api.version_notes(cfg, page, version)
+    except Exception:  # noqa: BLE001  (fall back to the model's read of the card)
+        vn = None
+    note = (vn or {}).get("text") or ""
+    note_at = (vn or {}).get("edited")
+    source = f"Dot's notes on v{version}" + (f" (edited {note_at})" if note_at else "")
+    if not note:
+        note, source = (model_notes or "").strip(), f"the card's notes and comments for v{version} (read by the model)"
+    used, ignored = [], []
+    for x in read_replies(reply_f):
+        at = _ts(x.get("at"))
+        if x.get("version") is not None and int(x["version"]) < version:
+            ignored.append({**x, "why": f"about v{x['version']}, older than v{version}"})
+        elif note and note_at and at and at <= _ts(note_at):
+            ignored.append({**x, "why": "written before the current card note"})
+        else:
+            used.append(x)
+    out = {"post": sid, "version": version, "note": note, "note_at": note_at, "source": source,
+           "used": used, "ignored": ignored, "conflict": None}
+    if note and used:
+        ask = ask or (lambda q: json_in(run_claude(q)))
+        b = "\n".join(x["text"] for x in used)
+        try:
+            v = ask(CONFLICT_PROMPT.format(a=note[-4000:], a_when=note_at or "current", b=b[-4000:],
+                                           b_when=", ".join(str(x.get("at")) for x in used)))
+        except Exception:  # noqa: BLE001  can't tell: don't guess which wins
+            v = {"conflict": True, "why": "production couldn't compare them"}
+        if v.get("conflict"):
+            out["conflict"] = str(v.get("why") or "they disagree")
+    out["text"] = note + "".join(f"\nPRODUCTION LOG ANSWER (newer than the card note, {x.get('at')}):\n{x['text']}"
+                                 for x in used)
+    return out
+
+
+def record_acted(cfg: dict, instr: dict, outcome: str) -> str:
+    """The post, version and exact note acted on, kept in data/revisions.jsonl. Returns the line for the card."""
+    with open(cfg["data"] / "revisions.jsonl", "a") as f:
+        f.write(json.dumps({"at": now(), "outcome": outcome, **{k: instr.get(k) for k in (
+            "post", "version", "source", "note", "note_at", "used", "ignored")}}, ensure_ascii=False) + "\n")
+    line = f"Acted on: {instr['post']} v{instr['version']}, {instr['source']}: \"{instr['note'][:700]}\""
+    if instr.get("used"):
+        line += " + Production log answer(s) newer than it: " + " | ".join(
+            f"\"{x['text'][:300]}\" ({x.get('at')})" for x in instr["used"])
+    if instr.get("ignored"):
+        line += f". Ignored as stale: {len(instr['ignored'])} older log answer(s)"
+    return line
+
+
+def hold_conflict(cfg: dict, con: sqlite3.Connection, sid: str, plan: dict, version: int, page: str, instr: dict) -> None:
+    """Conflicting current instructions: hold only this cut and put both in front of Ose. Nothing else waits."""
+    record_acted(cfg, instr, "held: conflicting instructions")
+    plan["held_sig"] = card_sig(cfg, page)
+    con.execute("update scripts set status = 'held', note = ?, plan = ?, updated_at = ? where source_id = ?",
+                ("blocked: conflicting instructions: " + (instr["conflict"] or "")[:300], json.dumps(plan), now(), sid))
+    con.commit()
+    print(f"{sid}: v{version} held: the card note and a newer Production log answer conflict ({instr['conflict']})")
+    emit(cfg, sid, "Held", f"Two instructions conflict: {plan.get('title')} v{version}",
+         f"Production holds only this cut until one instruction is chosen. They disagree on: {instr['conflict']}\n\n"
+         f"1) Card, {instr['source']}:\n{instr['note'][:1500]}\n\n2) Production log answer(s):\n"
+         + "\n".join(f"({x.get('at')}) {x['text'][:1500]}" for x in instr["used"])
+         + "\n\nTo decide: edit the card's note (it then counts as newest) and set Changes requested, or answer here.",
+         card=page.split("?")[0], status="Open", for_="Ose", prod_status="Held")
+
+
+def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None,
+                  no_render: bool = False) -> None:
     # Waiting scripts, plus rendered posts not yet scheduled or published: the reviewer may still ask for changes
     # after watching the render (RENDERED_OPEN_SQL, shared with watch.sh's "is a check due" test).
     rows = con.execute("select s.source_id, s.version, s.page_url, s.plan, s.updated_at, src.manifest, s.status from scripts s "
                        "join sources src on src.id = (case when instr(s.source_id,'#') > 0 then substr(s.source_id, 1, instr(s.source_id,'#') - 1) else s.source_id end) "
-                       f"where (s.status = 'pending' or ({RENDERED_ANY_SQL}) or (s.status = 'held' and "
-                       f"(s.note like 'banked by the reviewer%' or s.note like 'blocked%') and s.note not like '%{BANK_MARK}%'))"
+                       f"where (s.status = 'pending' or ({RENDERED_ANY_SQL}) or ({HELD_WATCH_SQL}))"
                        + (" and s.source_id = ?" if only else ""), (only,) if only else ()).fetchall()
-    rendered = revised = held = 0
+    rendered = revised = held = banked = 0
     recent = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat(timespec="seconds")
     retry_swaps(cfg, con, ready_dir, only)
+    revised += cuts_from_takes(cfg, con, only)
+    library = broll_library(cfg)
     for sid, version, page, plan_s, since, mpath, status in rows:
         if status == "rendered" and not change_requested(cfg, page, version, fallback=since >= recent):
             continue  # a rendered post: only a change request on its current version matters
         plan, man = json.loads(plan_s), json.loads(Path(mpath).read_text())
+        base, ctag = (sid.split("#")[0], f"-{sid.split('#')[1]}") if "#" in sid else (sid, "")
+        reply_f = cfg["data"] / "drafts" / base / f"reply{ctag}.txt"
+        if status == "held":  # read again only when its card has something new (or a Production log answer)
+            sig = card_sig(cfg, page)
+            if sig and reply_f.exists():  # a Production log answer counts as something new, once
+                import hashlib
+                sig += hashlib.sha1(reply_f.read_bytes()).hexdigest()[:6]
+            if sig is None or sig == plan.get("held_sig"):
+                continue
+            card_same = str(plan.get("held_sig") or "").split(":", 1)[-1] == sig.split(":", 1)[-1]
+            if (not plan.get("held_sig") or card_same) and not reply_f.exists() and not str(note_of(con, sid)).startswith(
+                    ("blocked", "source material")):  # a bank, or only the rules changed: just keep watching it
+                remember_held(con, sid, plan, sig)
+                continue
+            plan["held_sig"] = sig
+        psig = pending_sig(cfg, page) if status == "pending" else None
+        if psig and psig == plan.get("pending_sig"):
+            continue  # waiting for review and nothing on the card changed since it was last read in full
         try:
             r = json_in(run_claude(READ_PROMPT.format(page=page, heading=heading(plan), since=since),
                                    tools=NOTION_READ, timeout=600))
         except Exception as e:  # noqa: BLE001
             print(f"{sid}: could not read Notion ({str(e)[-200:]}); will retry")
             continue
-        base, ctag = (sid.split("#")[0], f"-{sid.split('#')[1]}") if "#" in sid else (sid, "")
-        reply_f = cfg["data"] / "drafts" / base / f"reply{ctag}.txt"
-        if reply_f.exists():  # answers to production's questions in the Production log
-            r["notes"] = (r.get("notes") or "") + "\nREVIEWER'S ANSWER IN THE PRODUCTION LOG (takes precedence):\n" + reply_f.read_text()
         review, ver = (r.get("review") or "").strip(), (r.get("version") or "")
         same = ver.strip().startswith(f"v{version} ") or ver.strip() == f"v{version}"
+        if psig and not (same and review in ("Approved", "Changes requested")):
+            # read in full and nothing to act on: don't read it again until the card changes
+            plan["pending_sig"] = psig
+            con.execute("update scripts set plan = ? where source_id = ? and status = 'pending'", (json.dumps(plan), sid))
+            con.commit()
+        instr = None
+        if same and review in ("Approved", "Changes requested"):
+            # the current card's note for THIS version drives it; a Production log answer counts only if it is newer
+            instr = card_instruction(cfg, sid, page, version, r.get("notes") or "", reply_f)
+            r["notes"] = instr["text"]
+            if instr.get("conflict"):
+                hold_conflict(cfg, con, sid, plan, version, page, instr)
+                held += 1
+                continue
         words = (man.get("transcript") or {}).get("words") or []
         if status in ("rendered", "held") and not (review == "Changes requested" and same):
-            continue  # rendered, or held under older rules: only a change request on this version matters
+            if status == "held":
+                remember_held(con, sid, plan, plan.get("held_sig"))
+            continue  # rendered or held: only a change request on this version matters
+        if review == "Approved" and same and no_render:
+            print(f"{sid}: v{version} approved; not rendered in this test run")
+            continue
         if review == "Approved" and same:
             ch = json_in(run_claude(RECONCILE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False),
                                                             section=r.get("section") or "", notes=r.get("notes") or "")))
@@ -829,7 +1554,42 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                      "again with your answer.", card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
                 con.commit()
                 continue
+            if final.get("opener_held") and not re.search(r"face[- ]first", (r.get("notes") or ""), re.I):
+                con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
+                            ("approved, but the physique opener is held: " + final["opener_held"], now(), sid))
+                con.commit()
+                held += 1
+                print(f"{sid}: v{version} approved; not rendered: the physique opener is held ({final['opener_held']})")
+                emit(cfg, sid, "Held", f"Approved but not rendered: {plan.get('title')} v{version}",
+                     f"The physique opener is held, and the rule is no face-first render instead. Missing: "
+                     f"{final['opener_held']}. Fix that (e.g. set the card's Shoot-day weight (confirmed)) and set "
+                     "Changes requested, or approve again with \"face-first\" in Dot's notes to render without it.",
+                     card=page.split("?")[0], status="Open", for_="Ose", prod_status="Held")
+                continue
+            if not final.get("mode") == "full_take":
+                settle_ending(final, man)  # the out-point comes from the audio, also for versions posted before this rule
+            changed = material_changes(plan, final)
+            if changed:  # never render something other than what was approved: post it as a new Pending version
+                acted = record_acted(cfg, instr, f"approval of v{version} changed the video: new v{version + 1}") \
+                    if instr else None
+                nxt = {k: v for k, v in final.items() if k not in ("approved", "unsupported", "held_sig")}
+                why = "; ".join(changed)
+                nxt["flags"] = base_flags(final.get("flags")) + [
+                    f"Changed at approval of v{version}, so not rendered under that approval: {why}. "
+                    f"Approve this version to render it."] + ([acted] if acted else [])
+                if post_new_version(cfg, con, sid, man, nxt, version + 1,
+                                    f"approval of v{version} would change the video ({why})"[:500]):
+                    revised += 1
+                    reply_f.unlink(missing_ok=True)
+                    emit(cfg, sid, "Note", f"Not rendered: approval would change the video: {plan.get('title')}",
+                         f"v{version} was approved, but rendering it would change: {why}. Production posted v{version + 1} "
+                         "with those changes as Pending instead. Approve that version to render.",
+                         card=page.split("?")[0], for_="Dot")
+                con.commit()
+                continue
             final["approved"] = True
+            if instr:
+                record_acted(cfg, instr, f"approved v{version}: rendering")
             # this version answers the card's brief as it is at approval (approval notes often edit the brief itself)
             from brief import post_brief
             fresh = post_brief(cfg, con, sid, (man.get("transcript") or {}).get("text", ""), refresh=True)
@@ -848,9 +1608,15 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                     con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
                                 (str(e)[-500:], now(), sid))
                     con.commit()
-                    emit(cfg, sid, "Held", f"Render failed playback checks: {plan.get('title')} v{version}",
-                         str(e)[-900:] + "\nNothing was sent to Drive or Metricool. Production needs a fix before "
-                         "re-rendering.", card=page.split("?")[0], status="Open", for_="Ose", prod_status="Held")
+                    emit(cfg, sid, "Held", f"Render stuck: {plan.get('title')} v{version} failed playback checks",
+                         str(e)[-900:] + "\nNothing was sent to Drive or Metricool. It stays stuck until production's "
+                         "render or its checks are fixed. Please look into it and tell Ose.",
+                         card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
+                elif render_failed_again(cfg, sid, version, str(e)) == RENDER_STUCK_AFTER:  # told once, not every try
+                    emit(cfg, sid, "Held", f"Render stuck: {plan.get('title')} v{version} failed {RENDER_STUCK_AFTER} times",
+                         str(e)[-900:] + "\nProduction keeps retrying on every card check, but the same render keeps "
+                         "failing. Nothing was sent to Drive or Metricool. Please look into it and tell Ose.",
+                         card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
                 continue
             con.execute("update drafts set status = 'ready', title = ?, output = ?, meta = ? where source_id = ?",
                         (res["title"], res["output"], json.dumps(res), sid))
@@ -859,8 +1625,18 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             con.commit()
             rendered += 1
             print(f"{sid}: rendered {Path(res['output']).name}")
+            link = None
+            if ready_dir:  # the exact preview that passed the export checks, on the card for the creator's sign-off
+                try:
+                    from logbook import link_preview
+                    from publish import drive_link
+                    link = drive_link(ready_dir / Path(res["output"]).name, 180)
+                    link_preview(cfg, con, sid, link)
+                except Exception as e:  # noqa: BLE001  publish.py links it again once Drive has synced
+                    print(f"{sid}: couldn't link the preview on the card yet ({str(e)[-200:]})")
             emit(cfg, sid, "Rendered", f"Rendered: {res['title']} (v{version})",
-                 f"{Path(res['output']).name} is in the Drive ready folder"
+                 f"{Path(res['output']).name} (v{version}) passed the playback and by-ear export checks and is in the "
+                 f"Drive ready folder" + (f": {link}" if link else "")
                  + (" (approved with corrections: " + json.dumps({k: ch.get(k) for k in ("title", "subtitle", "drop") if ch.get(k)},
                                                                 ensure_ascii=False)[:300] + ")" if ch.get("changed") else "")
                  + ". Metricool drafts follow.", card=page.split("?")[0], prod_status="Rendered")
@@ -873,9 +1649,9 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             print(f"{sid}: couldn't tell whether the reviewer asked to bank v{version}; will retry")
             continue
         elif review == "Changes requested" and same and bank:
-            con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
-                        (f"banked by the reviewer {BANK_MARK}: " + (r.get("notes") or "")[:400], now(), sid))
-            held += 1
+            con.execute("update scripts set status = 'held', note = ?, plan = ?, updated_at = ? where source_id = ?",
+                        (f"banked by the reviewer {BANK_MARK}: " + (r.get("notes") or "")[:400], json.dumps(plan), now(), sid))
+            banked += 1
             print(f"{sid}: v{version} banked by the reviewer; no new version")
             emit(cfg, sid, "Banked", f"Banked: {plan.get('title')} v{version}", "Reviewer notes asked to bank it; "
                  "nothing renders. Set Publish decision or reply here to revive it.", card=page.split("?")[0],
@@ -884,37 +1660,206 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             if status == "rendered":
                 supersede(cfg, con, sid, version)
             reason = (r.get("notes") or "").strip() or "the reviewer asked for changes without notes"
-            ch = json_in(run_claude(REVISE_PROMPT.format(plan=json.dumps(plan, ensure_ascii=False), reason=reason,
-                                                         history=version_history(cfg, sid))))
-            nxt = apply_changes(plan, ch, words)
-            if nxt.get("unsupported"):  # don't post a version that ignores part of the request: say what's blocked
-                con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
-                            (f"blocked {BANK_MARK}: " + "; ".join(nxt["unsupported"])[:470], now(), sid))
-                con.commit()
-                held += 1
-                print(f"{sid}: v{version} change request blocked: {nxt['unsupported']}")
-                emit(cfg, sid, "Held", f"Can't make the requested change: {plan.get('title')} v{version}",
-                     "Production didn't post a new version, because it can't do all of this request from this take:\n- "
-                     + "\n- ".join(nxt["unsupported"]) + "\nProduction can drop or restore whole scenes, remove exact "
-                     "words inside a scene, set a scene's exact source start or end time, fix caption spelling and change on-screen text and copy. Reply here with what "
-                     "to do instead (or that the rest can go ahead without it); the request is read again with your answer.",
-                     card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
-                continue
+            ch = revise_call(plan, reason, version_history(cfg, sid), library)
+            nxt = apply_changes(plan, ch, words, library)
+            nxt.pop("held_sig", None)
+            acted = record_acted(cfg, instr, f"revised to v{version + 1}") if instr else None
+            nxt["acted_on"] = {k: instr.get(k) for k in ("post", "version", "source", "note", "note_at")} if instr else None
+            # what can't be done doesn't stop the rest: the version is posted with it named on the card
+            blocked = list(nxt.get("unsupported") or [])
             nxt["flags"] = base_flags(plan.get("flags")) + [f"v{version + 1} addresses: {reason[:300]}"] + \
-                [f"Check: {x}" for x in ch.get("notes_for_reviewer") or [] if str(x).strip()][:5]
+                ([acted] if acted else []) + \
+                [f"Not possible from this take: {x}" for x in blocked][:5] + \
+                [f"Check: {x}" for x in as_list(ch.get("notes_for_reviewer")) if str(x).strip()][:5]
             nxt["unsupported"] = []
+            if blocked:
+                print(f"{sid}: v{version + 1} posts without: {blocked}")
             try:
                 if post_new_version(cfg, con, sid, man, nxt, version + 1, reason[:500]):
                     revised += 1
+                    reply_f.unlink(missing_ok=True)  # answered by this version
+                    if blocked:
+                        emit(cfg, sid, "Note", f"v{version + 1} posted without part of the request: {nxt.get('title')}",
+                             "Posted for review as an option. Not in this version, and why:\n- " + "\n- ".join(blocked),
+                             card=page.split("?")[0], for_="Ose")
                 else:
                     held += 1
+                    remember_held(con, sid, json.loads(con.execute("select plan from scripts where source_id = ?",
+                                                                   (sid,)).fetchone()[0]), plan.get("held_sig"))
             except Exception as e:  # noqa: BLE001
                 print(f"{sid}: FAILED posting the next version: {str(e)[-300:]}")
                 emit(cfg, sid, "Held", f"Couldn't post the next version: {plan.get('title')}",
                      f"Dot asked for changes on v{version}; production made the revision but couldn't post it: "
                      f"{str(e)[-500:]}. It tries again on the next check.", card=page.split("?")[0], status="Open", for_="Dot")
         con.commit()
-    print(f"RENDERED={rendered}\nREVISED={revised}\nHELD={held}")
+    print(f"RENDERED={rendered}\nREVISED={revised}\nHELD={held}\nBANKED={banked}")
+
+
+HELD_WATCH_SQL = ("s.status = 'held' and s.page_url is not null and coalesce(s.note, '') not like '%QA failed%' "
+                  "and s.updated_at >= datetime('now', '-21 days')")
+
+
+def note_of(con: sqlite3.Connection, sid: str) -> str:
+    return (con.execute("select note from scripts where source_id = ?", (sid,)).fetchone() or [""])[0] or ""
+
+
+def card_sig(cfg: dict, page: str | None) -> str | None:
+    """What a held post is re-read on, read by code (no model): the card's review state, version and Dot's notes."""
+    import hashlib
+    import notion_api
+    try:
+        c = notion_api.card(cfg, page)
+        notes = notion_api.section_lines(cfg, page, "Dot's notes") or []
+    except Exception:  # noqa: BLE001  (unreadable now: try on the next check)
+        return None
+    text = "\n".join([str(c.get("review")), str(c.get("script_version_text"))] + [n.strip() for n in notes if n.strip()])
+    return BANK_MARK + ":" + hashlib.sha1(text.encode()).hexdigest()[:12]  # new rules: blocked posts are read once more
+
+
+RENDER_STUCK_AFTER = 3
+
+
+def render_failed_again(cfg: dict, sid: str, version: int, why: str) -> int:
+    """Count this render's failures (per post and version, in data/render-failures.json); returns the count."""
+    p = cfg["data"] / "render-failures.json"
+    try:
+        seen = json.loads(p.read_text()) if p.exists() else {}
+    except ValueError:
+        seen = {}
+    k = f"{sid}|v{version}"
+    seen[k] = {"tries": (seen.get(k) or {}).get("tries", 0) + 1, "last": why[-300:], "at": now()}
+    p.write_text(json.dumps(seen, indent=1, ensure_ascii=False))
+    return seen[k]["tries"]
+
+
+def pending_sig(cfg: dict, page: str | None) -> str | None:
+    """What a pending card is re-read on, read by code (no model): card_sig (review, version, Dot's notes) plus the
+    page's comments. None when any of it can't be read, and then the card is read in full as before."""
+    import hashlib
+    import notion_api
+    base = card_sig(cfg, page)
+    if not base:
+        return None
+    try:
+        cs, cursor = [], None
+        while True:
+            r = notion_api.get(cfg, f"comments?block_id={notion_api.page_id(page)}&page_size=100"
+                               + (f"&start_cursor={cursor}" if cursor else ""))
+            cs += [(c.get("id"), c.get("last_edited_time"), notion_api.plain(c.get("rich_text") or []))
+                   for c in r.get("results") or []]
+            if not r.get("has_more"):
+                break
+            cursor = r.get("next_cursor")
+    except Exception:  # noqa: BLE001
+        return None
+    return base + ":" + hashlib.sha1(json.dumps(cs).encode()).hexdigest()[:12]
+
+
+def remember_held(con: sqlite3.Connection, sid: str, plan: dict, sig: str | None) -> None:
+    """A held post read with nothing to do: don't read it again until its card changes."""
+    if sig:
+        plan["held_sig"] = sig
+        con.execute("update scripts set plan = ? where source_id = ?", (json.dumps(plan), sid))
+        con.commit()
+
+
+CUT_QUEUE = "cut-requests.json"
+
+
+def queue_cut(cfg: dict, key: str, request: str, row: str | None = None) -> bool:
+    """A cut asked for from a take already in production (e.g. an idea held as source material that never got a
+    card). Queued once per post: the same request again doesn't make a second card."""
+    qf = cfg["data"] / CUT_QUEUE
+    q = json.loads(qf.read_text()) if qf.exists() else {}
+    import hashlib
+    h = hashlib.sha1(request.strip().encode()).hexdigest()[:10]
+    item = q.get(key)
+    if item and h in item.get("seen", []):
+        return False  # this exact request was queued before (an open row read again): nothing new
+    if item and item.get("status") == "queued":
+        item["request"] += "\n" + request
+        item["seen"].append(h)
+    else:
+        q[key] = {"status": "queued", "request": request, "at": now(), "seen": (item or {}).get("seen", []) + [h]}
+    if row:
+        q[key]["row"] = row
+    qf.write_text(json.dumps(q, indent=1, ensure_ascii=False))
+    return True
+
+
+def cuts_from_takes(cfg: dict, con: sqlite3.Connection, only: str | None) -> int:
+    """Queued cuts from takes already transcribed: plan each from the take's scenes with the request, and post it
+    Pending on its own new card. Nothing renders until it's approved."""
+    qf = cfg["data"] / CUT_QUEUE
+    q = json.loads(qf.read_text()) if qf.exists() else {}
+    posted = 0
+    for key, item in q.items():
+        if item.get("status") != "queued" or (only and key != only):
+            continue
+        if con.execute("select 1 from scripts where source_id = ?", (key,)).fetchone():
+            item.update(status="done", result="already has a card: requests go on that card")
+            continue
+        sib = con.execute("select plan from scripts where source_id like ? order by updated_at desc limit 1",
+                          (base_sid(key) + "#%",)).fetchone()
+        row = con.execute("select manifest from sources where id = ?", (base_sid(key),)).fetchone()
+        if not sib or not row:
+            item.update(status="failed", result="no planned scenes for this take yet")
+            continue
+        man = json.loads(Path(row[0]).read_text())
+        words = (man.get("transcript") or {}).get("words") or []
+        base = json.loads(sib[0])
+        keep = ("scenes", "sid", "source", "format", "talking_head", "noise_db", "on_camera_beat_s", "duration_s",
+                "networks", "director", "quality", "audience", "pillar")
+        plan = {k: base[k] for k in keep if k in base}
+        m = re.search(r"#c(\d+)$", key)
+        plan.update(cut=int(m.group(1)) if m else 1, title=item.get("title") or "New cut", subtitle=None, drop=[],
+                    broll=[], opener=None, fixes=[], flags=[], brief={})
+        library = broll_library(cfg)
+        try:
+            ch = revise_call(plan, "NEW POST from this take, planned from scratch (drop every scene it doesn't use). "
+                             "The request:\n" + item["request"], "(none: a new post from this take)", library,
+                             whole=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"{key}: couldn't plan the requested cut ({str(e)[-200:]}); will retry")
+            continue
+        nxt = apply_changes(plan, ch, words, library)
+        blocked = list(nxt.pop("unsupported", None) or [])
+        nxt["flags"] = ["New post planned from the existing take on request"] + \
+            [f"Not possible from this take: {x}" for x in blocked][:5] + \
+            [f"Check: {x}" for x in as_list(ch.get("notes_for_reviewer")) if str(x).strip()][:5]
+        try:
+            ok = post_new_version(cfg, con, key, man, nxt, 1, "requested cut from the existing take")
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            where = traceback.extract_tb(e.__traceback__)[-1]
+            print(f"{key}: couldn't post the requested cut ({type(e).__name__}: {str(e)[-300:]} at "
+                  f"{Path(where.filename).name}:{where.lineno}); will retry")
+            continue
+        con.commit()
+        row = con.execute("select page_url from scripts where source_id = ?", (key,)).fetchone()
+        item.update(status="done", result=(f"posted v1 Pending: {row[0]}" if ok and row else
+                                           "not posted: the planned cut's payoff doesn't land (see the Production log)"))
+        if not ok and not row:  # keep the plan as source material, so the same request isn't planned again
+            emit(cfg, key, "Held", f"Requested cut not posted: {nxt.get('title')}",
+                 "The cut was planned from the existing take, but its title's payoff doesn't land in the kept lines. "
+                 "Reply with a different angle or title to plan it again.", status="Open", for_="Dot", prod_status="Banked")
+        posted += bool(ok)
+        print(f"{key}: requested cut → {item['result']}")
+        if item.get("row"):  # close the request with what was delivered
+            from logbook import queue_update
+            queue_update(cfg, item["row"], {"Status": "Done", "Reply": f"Production: {item['result']}"})
+    if q:
+        qf.write_text(json.dumps(q, indent=1, ensure_ascii=False))
+    return posted
+
+
+def checks_due(con: sqlite3.Connection, cfg: dict) -> int:
+    """Rows and queued cuts the card check would look at (watch.sh runs the check only when this is above 0)."""
+    n = con.execute(f"select count(*) from scripts s where s.status = 'pending' or ({RENDERED_ANY_SQL}) "
+                    f"or ({HELD_WATCH_SQL})").fetchone()[0]
+    qf = cfg["data"] / CUT_QUEUE
+    q = json.loads(qf.read_text()) if qf.exists() else {}
+    return n + sum(1 for v in q.values() if v.get("status") == "queued")
 
 
 def new_version_for(cfg: dict, con: sqlite3.Connection, sid: str, reason: str) -> None:
@@ -927,7 +1872,11 @@ def new_version_for(cfg: dict, con: sqlite3.Connection, sid: str, reason: str) -
         plan.pop("approved", None)
     else:
         plan = plan_draft(cfg, sid, man)  # the brief was just refreshed by the caller
-    plan["flags"] = [f"New version because: {reason}"] + base_flags(plan.get("flags"))
+    own = plan.get("flags") or []
+    last = max((k for k, f in enumerate(own) if re.match(r"v\d+ addresses:", str(f))), default=None)
+    mine = [f for f in own[last + 1:] if str(f).startswith(("Check:", "Not possible from this take:"))
+            and len(str(f)) > 10] if last is not None else []
+    plan["flags"] = [f"New version because: {reason}"] + base_flags(own) + mine
     # this version answers the brief as it is now: record that, so the same change isn't answered again after render
     plan["brief"] = dict(plan.get("brief") or {}, **brief_record(cfg, con, sid))
     post_new_version(cfg, con, sid, man, plan, (prev[0] if prev else 0) + 1, reason)
@@ -937,11 +1886,12 @@ def new_version_for(cfg: dict, con: sqlite3.Connection, sid: str, reason: str) -
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pipeline")
-    ap.add_argument("cmd", choices=["new", "check", "version", "show", "pending"])
+    ap.add_argument("cmd", choices=["new", "check", "version", "show", "pending", "due"])
     ap.add_argument("sid", nargs="?")
     ap.add_argument("--only")
     ap.add_argument("--ready-dir", type=Path)
     ap.add_argument("--reason", default="manual request")
+    ap.add_argument("--no-render", action="store_true", help="test runs: approved scripts wait instead of rendering")
     a = ap.parse_args()
     cfg = pipeline(a.pipeline)
     if not (cfg.get("notion") or {}).get("calendar"):
@@ -950,17 +1900,18 @@ def main() -> None:
     table(con)
     if a.cmd == "pending":  # how many transcribed videos still need a script (watch.sh)
         print(len(unscripted(con, a.only)))
+    elif a.cmd == "due":  # how many cards and queued cuts the check looks at (watch.sh)
+        print(checks_due(con, cfg))
     elif a.cmd == "new":
         new_scripts(cfg, con, a.only)
     elif a.cmd == "check":
-        check_scripts(cfg, con, a.ready_dir, a.only)
+        check_scripts(cfg, con, a.ready_dir, a.only, no_render=a.no_render)
     elif a.cmd == "version":
         new_version_for(cfg, con, a.sid, a.reason)
     elif a.cmd == "show":
         man = json.loads(Path(con.execute("select manifest from sources where id = ?", (a.sid,)).fetchone()[0]).read_text())
         plan = plan_draft(cfg, a.sid, man)
         plan["version"], plan["networks"] = 0, (cfg.get("metricool") or {}).get("networks", ["tiktok"])
-        plan["copy"] = propose_captions(cfg, man, plan["title"], plan["networks"], load_brief(cfg, a.sid))
         print(to_markdown(cfg, plan, man))
         (cfg["data"] / "drafts" / a.sid / "plan-preview.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
 
