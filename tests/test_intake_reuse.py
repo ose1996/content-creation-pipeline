@@ -431,9 +431,10 @@ class StuckRendersGoToDot(unittest.TestCase):
                 mock.patch("voiceover.render", side_effect=RuntimeError("QA failed: audio differs")):
             vo.check_posted(cfg, st, True, None)
         row = json.loads((d / "outbox.jsonl").read_text().splitlines()[0])
-        self.assertEqual((row["for"], row["status"], row["prod_status"]), ("Dot", "Open", "Held"))
-        self.assertTrue(row["entry"].startswith("Render stuck: Rack Pulls v2"))
+        self.assertEqual((row["type"], row["for"], row["status"], row["prod_status"]), ("Blocked", "Dot", "Open", "Blocked"))
+        self.assertTrue(row["entry"].startswith("Render failed its checks: Rack Pulls v2"))
         self.assertIn("tell Ose", row["details"])
+        self.assertIn("audio differs", row["blocked_reason"], "the reason goes on the card too")
         self.assertEqual(st["takes"]["t"]["qa_version"], vo.QA_VERSION)
 
     def test_a_repeating_crash_is_counted_per_post_and_version(self):

@@ -60,7 +60,7 @@ NOT_SCRIPT = re.compile(r"\b(source|match(?:ing)?|recordings?|notes?|plans?|revi
 SHOT_HEAD = re.compile(r"\bshot|footage", re.I)
 WAITING = ("unmatched", "ambiguous")  # no clear card yet: matched again whenever the cards change, for as long as it takes
 MOVABLE = ("matched", "blocked", "posted", "planned")  # not rendered yet: may move to the card whose hook fits
-PLAN_RULES = "7"     # bump when the planning rules change: blocked takes are planned again
+PLAN_RULES = "8"     # bump when the planning rules change: blocked takes are planned again
 END_BEAT = 1.0        # natural beat kept after the sign-off (never into further speech)
 LEAD_IN = 0.25        # breath before the first word
 UNUSABLE_DEFAULT = (r"talk|selfie|camera|phone|blocked|empty|rest\b|resting|walking (?:off|away|back|to the)|"
@@ -191,6 +191,12 @@ def save(cfg: dict, st: dict) -> None:
 def log(cfg: dict, ref: str, kind: str, entry: str, details: str, **kw) -> None:
     from logbook import emit
     emit(cfg, ref, kind, entry, details, **kw)
+
+
+def block(cfg: dict, ref: str, entry: str, reason: str, **kw) -> None:
+    """Production can't do something on this take's card: Blocked, with the reason on the card and in the log."""
+    from logbook import blocked
+    blocked(cfg, ref, entry, reason, **kw)
 
 
 # ---------- cards ----------
@@ -340,7 +346,12 @@ def receive(cfg: dict) -> list[str]:
         tmp = inc / f["name"]
         if not fetch_one(cfg, f["name"], f["size"], tmp):
             print(f"{f['name']}: could not copy it completely yet; will retry")
+            from logbook import trouble
+            trouble(cfg, f"file:{f['name']}", f"copying the voiceover {f['name']} from Drive", "the copy stays incomplete",
+                    after_min=60, unblock="check the upload finished in Drive. Production picks it up by itself.")
             continue
+        from logbook import trouble_cleared
+        trouble_cleared(cfg, f"file:{f['name']}", f"copying the voiceover {f['name']} from Drive")
         tid = "vo_" + source_id(tmp)[4:]
         if tid in st["takes"]:  # the same recording uploaded again
             tmp.unlink()
@@ -672,13 +683,31 @@ def latest_label(cfg: dict) -> tuple[list[str], list[str], dict | None]:
     return [f"{h} · {w} lb"], [], r
 
 
+CLIP = r"IMG[\s_\\]*_?(\d{3,5})"
+# a clip the card says NOT to use ("supersedes IMG_0251", "Leave IMG_0251 out", "instead of IMG_0251") isn't named
+NOT_THIS_CLIP = re.compile(r"\b(?:supersed(?:es|ing)|instead of|replac(?:es|ing)|leave|leaving|drop|dropping|skip|"
+                           r"skipping|without|not|no|don['’]t use|do not use|never use|avoid|exclud(?:e|es|ing))\s+"
+                           r"(?:the\s+)?(?:old\s+|earlier\s+|previous\s+)?" + CLIP, re.I)
+CLIP_OUT = re.compile(CLIP + r"(?:\.\w+)?\s+out\b", re.I)
+
+
 def named_clips(text: str) -> list[str]:
+    """The clips the card asks for, in order. A clip it only mentions to rule out is left out."""
+    out = {f"IMG_{m.group(1)}" for rx in (NOT_THIS_CLIP, CLIP_OUT) for m in rx.finditer(text or "")}
     seen = []
-    for m in re.finditer(r"IMG[\s_\\]*_?(\d{3,5})", text or ""):
+    for m in re.finditer(CLIP, text or ""):
         n = f"IMG_{m.group(1)}"
-        if n not in seen:
+        if n not in seen and n not in out:
             seen.append(n)
     return seen
+
+
+def one_set(cands: list, need: float) -> list:
+    """One continuous set beats joining sets: when a single (clip, set) of the candidates, in order (the card's named
+    clips first), covers `need` seconds at normal speed, only that set is used, whole or its uninterrupted ending
+    through the final rep. Otherwise all candidates, to be joined, extended or slowed as before."""
+    alone = [(c, g) for c, g in cands if g["out"] - g["in"] >= need - 0.05]
+    return alone[:1] or cands
 
 
 def still_time(text: str) -> float | None:
@@ -946,6 +975,7 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
                          f"{'is' if len(more) == 1 else 'are'} also used (not named on the card).")
         t0 = sp["from"]
         cands = [(c, g) for c in pool for g in c.get("segments") or [] if (c["file"], g["in"], g["out"]) not in used]
+        cands = one_set(cands, sp["to"] - sp["from"])
         # not enough working sets for these lines: show a few seconds of setup before a set (and its set-down after),
         # never footage of him talking to camera, walking off or resting, and never another set's reps
         short = (sp["to"] - sp["from"]) - sum(g["out"] - g["in"] for _, g in cands)
@@ -1049,8 +1079,11 @@ def to_markdown(plan: dict, version: int, cfg: dict | None = None) -> str:
          f"{v['seconds']:.1f} s. No cuts, no pause removal, no speed change, no time cap.",
          f"- Ends on \"{v['last_word']}\" (heard in full: {'yes' if v['end_heard'] else 'NO'}) with a {v['beat_s']:.1f} s "
          "beat after it.", "",
-         "### Opener and cut", f"- Hook heard: \"{h['text']}\" (heard in full: {'yes' if h['heard'] else 'NO'}).",
-         f"- Cut to the workout at {mmss(h['cut_at'])}, when the hook has been heard.",
+         "### Opener and cut", f"- Hook: \"{h['text']}\"" + (
+             " (heard in full by ear)." if h["heard"] else
+             f" (by ear its last word runs straight into the next one, so it never ends in silence; the voice isn't cut)."),
+         f"- Cut to the workout at {mmss(h['cut_at'])} output (source {mmss(v['from'] + h['cut_at'])}), "
+         + ("right after the hook's last word." if h["heard"] else "at the first pause after the hook's last word."),
          f"- On-screen title: \"{o['title']}\". Label: " + (f"\"{' / '.join(o['label'])}\" until {mmss(o['label_until'])}"
                                                            + (f", large ({o['stamp_px']} px; title 56 px)"
                                                               if o.get("stamp_px") else "")
@@ -1162,9 +1195,10 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
         if plan["blockers"]:
             t.update(status="blocked", plan=plan)
             blocker_on_card(cfg, t, card, plan["blockers"])
-            log(cfg, tid, "Held", f"Voiceover plan blocked: {card['title']}",
-                "Not posted, because these can't be done as asked:\n- " + "\n- ".join(plan["blockers"]),
-                card=card["url"], status="Open", for_="creator", prod_status="Held")
+            block(cfg, tid, f"Voiceover plan not posted: {card['title']}",
+                  "These can't be done as asked:\n- " + "\n- ".join(plan["blockers"]), card=card["url"], for_="creator",
+                  unblock="fix what's listed (on the card or in the footage). Production plans this again by itself "
+                          "whenever the card or the B-roll library changes.")
             print(f"{t['original']}: blocked ({len(plan['blockers'])})")
         elif posting:
             post(cfg, t, plan, (card.get("version") or 0) + 1)
@@ -1266,15 +1300,20 @@ def revise_requested(cfg: dict, st: dict, cards: list[dict]) -> None:
             req, new = None, {"blockers": [f"re-planning failed: {str(e)[-300:]}"]}
         blockers = list(new.get("blockers") or [])
         if not blockers and new["hash"] == plan["hash"]:
-            blockers.append("the revised plan would be identical to v{ver}: nothing in the notes is something production "
-                            "can change".replace("{ver}", str(ver)))
+            asked = [x for x in (req or {}).get("not_done") or []]
+            blockers.append(f"the revised plan would be identical to v{ver}. "
+                            + (f"Production couldn't act on: {'; '.join(asked)[:900]}. " if asked else "")
+                            + "A voiceover revision can only fix caption spelling; the footage, its timing and the "
+                            "opener follow production's own planning rules, so changing those needs a fix to the rules")
         t["revision"] = {"key": key, "from_version": ver, "at": now()}
         if blockers:
             t["revision"]["result"] = "blocked"
             blocker_on_card(cfg, t, card, [f"Revision of v{ver} not made: {b}" for b in blockers])
-            log(cfg, tid, "Held", f"Voiceover revision blocked: {card['title']} v{ver}",
-                "Changes requested on v" + str(ver) + ", but no new version could be made:\n- " + "\n- ".join(blockers),
-                card=url, status="Open", for_="reviewer", prod_status="Held")
+            block(cfg, tid, f"Revision of v{ver} not made: {card['title']}",
+                  "Changes requested on v" + str(ver) + ", but no new version could be made:\n- " + "\n- ".join(blockers),
+                  card=url, for_="reviewer",
+                  unblock="change the notes to something listed as possible, or tell the creator the planning rules "
+                          "need a fix. Production tries this request again by itself after any such fix.")
             print(f"{t['original']}: revision of v{ver} blocked ({len(blockers)})")
             continue
         new["revision"] = {"from_version": ver, "notes": notes, "not_done": req["not_done"],
@@ -1325,10 +1364,10 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
         page_text = "\n".join(s["heading"] for s in notion_api.sections(cfg, plan["card"]["url"]))
         if f"plan {plan['hash']}" not in page_text:
             t["status"] = "held"
-            log(cfg, tid, "Held", f"Render stuck: {plan['title']} v{ver}: the card doesn't show plan {plan['hash']}",
-                "Approved, but the card's review copy isn't the plan production would render, so nothing rendered. "
-                f"It stays stuck until the card shows the current plan. Please look into it and tell {common.creator(cfg)}.",
-                card=plan["card"]["url"], status="Open", for_="reviewer", prod_status="Held")
+            block(cfg, tid, f"Not rendered: {plan['title']} v{ver}",
+                  f"Approved, but the card doesn't show plan {plan['hash']}: its review copy isn't the plan production "
+                  "would render, so nothing rendered.", card=plan["card"]["url"], for_="reviewer",
+                  unblock=f"put the current plan back on the card, or tell {common.creator(cfg)}.")
             continue
         if not rendering:
             print(f"{t['original']}: v{ver} approved; not rendered (--no-render)")
@@ -1337,10 +1376,10 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
             out = render(cfg, t, plan)
         except Exception as e:  # noqa: BLE001
             t.update(status="held", why=str(e)[-300:], qa_version=QA_VERSION)
-            log(cfg, tid, "Held", f"Render stuck: {plan['title']} v{ver} failed its checks", str(e)[-600:]
-                + "\nNothing went to Drive or Metricool. Production renders it again by itself only after a fix to "
-                f"the checks; until then it stays stuck. Please look into it and tell {common.creator(cfg)}.",
-                card=plan["card"]["url"], status="Open", for_="reviewer", prod_status="Held")
+            block(cfg, tid, f"Render failed its checks: {plan['title']} v{ver}", str(e)[-600:]
+                  + "\nNothing went to Drive or Metricool.", card=plan["card"]["url"], for_="reviewer",
+                  unblock=f"tell {common.creator(cfg)}: it needs a fix to production's render or its checks. Production "
+                          "renders it again by itself after that fix.")
             continue
         link = None
         if ready_dir:

@@ -38,7 +38,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import creator, pipeline, release_rules, tz_name  # noqa: E402
 from brief import as_prompt  # noqa: E402
-from logbook import card_for, emit, link_preview  # noqa: E402
+from logbook import blocked, card_for, emit, link_preview  # noqa: E402
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
 DRIVE_ID_ATTR = "com.google.drivefs.item-id#S"
@@ -513,7 +513,11 @@ def main() -> None:
             print(f"{sid}: FAILED {str(e)[-300:]}")
             if any(k in str(e) for k in RETRYABLE) and not fm.get("metricool"):
                 last = fm["tries"] >= release_rules(cfg)["retry_tries"]
-                if fm["tries"] == 1 or last:  # logged once when it starts, once if production gives up
+                if last:  # production gave up: blocked, with the reason on the card
+                    blocked(cfg, sid, f"Not sent to Metricool after {fm['tries']} tries: " + (title or sid),
+                            str(e)[-900:], card=card_for(con, sid), for_="reviewer",
+                            unblock=f"tell {creator(cfg)}: production stopped retrying and the cause needs a look.")
+                elif fm["tries"] == 1:  # logged once when it starts
                     emit(cfg, sid, "Held", (f"Not sent to Metricool after {fm['tries']} tries: " if last else
                                             "Not in Metricool yet, retrying: ") + (title or sid), str(e)[-900:]
                          + (f"\nProduction stopped retrying, so it's stuck. Please look into it and tell {creator(cfg)}." if last
@@ -522,9 +526,9 @@ def main() -> None:
                          card=card_for(con, sid), status="Open" if last else "Done", for_="reviewer" if last else "creator",
                          prod_status="Held" if last else None)
             elif "QA failed" in str(e):
-                emit(cfg, sid, "Held", f"Render stuck: not sent to Metricool, failed playback checks: {sid}",
-                     str(e)[-900:] + f"\nPlease look into it and tell {creator(cfg)}.", card=card_for(con, sid),
-                     status="Open", for_="reviewer", prod_status="Held")
+                blocked(cfg, sid, f"Not sent to Metricool: the render failed its playback checks: {title or sid}",
+                        str(e)[-900:], card=card_for(con, sid), for_="reviewer",
+                        unblock=f"tell {creator(cfg)}: the render or its checks need a fix.")
         con.commit()
     print(f"PUBLISHED={done}")
 

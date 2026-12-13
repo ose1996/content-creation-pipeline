@@ -109,8 +109,8 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         p["swap_pending"] = {"output": res["output"], "title": res.get("title"), "tries": tries, "error": problem}
         con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
         con.commit()
-        if tries > 1:
-            return  # reported on the first failure; it says production keeps retrying
+        if tries > 1 and tries != SWAP_STUCK_AFTER:
+            return  # reported on the first failure (it says production keeps retrying) and once more if it sticks
     else:
         if p.pop("swap_pending", None) is not None:
             con.execute("update publish set meta = ? where source_id = ?",
@@ -133,12 +133,24 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
     if problem:
         lines.append(f"Swap failed: {problem}")
     retrying = problem and not gone
+    tries = (p.get("swap_pending") or {}).get("tries", 0)
+    if not retrying or tries >= SWAP_STUCK_AFTER:  # production can't finish this by itself: blocked
+        from logbook import blocked
+        blocked(cfg, sid, f"New render not in Metricool: {title}",
+                " ".join(lines) + f" The new video is {copy.name} in the Drive ready folder."
+                + (f" The swap has failed {tries} times." if retrying else ""), card=card_for(con, sid), for_="reviewer",
+                unblock=("tell the creator: the swap keeps failing; production keeps retrying on every script check."
+                         if retrying else "reply in the log if the drafts should be recreated or updated by hand."))
+        return
     emit(cfg, sid, "Held", f"New render not in Metricool yet: {title}",
          " ".join(lines) + f" The new video is {copy.name} in the Drive ready folder. "
          + ("Nothing in Metricool changed; production retries the swap on every script check (about every 10 "
             "minutes) and logs when it's done. The drafts stay unpublished." if retrying else
             "Reply here if the drafts should be recreated or updated by hand."),
          card=card_for(con, sid), status="Open", for_="reviewer")
+
+
+SWAP_STUCK_AFTER = 3  # a Metricool swap still failing after this many tries is reported as blocked
 
 
 def record_brief(con: sqlite3.Connection, sid: str, rec: dict) -> None:
@@ -230,11 +242,11 @@ def main() -> None:
             seen.write_text(key)
             print(f"{sid}: FAILED new script version {str(e)[-300:]}")
             try:
-                from logbook import card_for, emit
-                emit(cfg, sid, "Held", f"Couldn't write a new script version after the brief changed: {b.get('name') or sid}",
-                     f"The card's brief changed, but the new script failed a check: {str(e)[-600:]}. Nothing was "
-                     "re-rendered or sent. Fix the brief or reply here; production retries when the brief changes again.",
-                     card=card_for(con, sid), status="Open", for_="reviewer")
+                from logbook import blocked, card_for
+                blocked(cfg, sid, f"No new script version after the brief changed: {b.get('name') or sid}",
+                        f"The new script failed a check: {str(e)[-600:]}. Nothing was re-rendered or sent.",
+                        card=card_for(con, sid), for_="reviewer",
+                        unblock="fix the brief or reply in the log; production tries again when the brief changes.")
             except Exception:  # noqa: BLE001
                 pass
     print(f"REVISED={revised}")

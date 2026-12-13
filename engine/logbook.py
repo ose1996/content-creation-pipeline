@@ -16,20 +16,134 @@ from pathlib import Path
 
 
 def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card: str | None = None,
-         status: str = "Done", for_: str = "Everyone", prod_status: str | None = None) -> None:
+         status: str = "Done", for_: str = "Everyone", prod_status: str | None = None,
+         blocked_reason: str | None = None) -> None:
     """Queue one log row. kind: a Type option of the log (Held, Rendered, Question, ...). status Open = needs an answer.
     for_: "creator" or "reviewer" (the profile's people, by name in the log) or a For option as is.
-    prod_status: also set the card's "Production status" to this value."""
+    prod_status: also set the card's "Production status" to this value. Any status but the blocked one clears the
+    card's blocked reason (blocked() sets it), so a card that moves on never keeps an old reason."""
     if not (cfg.get("notion") or {}).get("log"):
         return
     if for_ in ("creator", "reviewer"):
         from common import people
         for_ = people(cfg)[for_]
-    row = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "ref": ref, "type": kind,
+    row = {"at": now_iso(), "ref": ref, "type": kind,
            "entry": entry[:180], "details": details[:1900], "card": card, "status": status, "for": for_,
            "prod_status": prod_status}
+    if prod_status and card:
+        row["blocked_reason"] = (blocked_reason or "")[:1900] if prod_status == blocking(cfg)["status"] else ""
+        if prod_status != blocking(cfg)["status"]:
+            st = _state(cfg, "blocked.json")
+            if st.pop(ref, None) is not None:
+                _save(cfg, "blocked.json", st)
     with open(cfg["data"] / "outbox.jsonl", "a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _state(cfg: dict, name: str) -> dict:
+    try:
+        return json.loads((cfg["data"] / name).read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save(cfg: dict, name: str, st: dict) -> None:
+    (cfg["data"] / name).write_text(json.dumps(st, indent=1, ensure_ascii=False))
+
+
+def blocking(cfg: dict) -> dict:
+    """pipeline.json notion.blocked: the card's Production status for "production can't do this" (default Blocked)
+    and the card property its reason goes in (none by default: then the reason is only in the log row)."""
+    b = (cfg.get("notion") or {}).get("blocked") or {}
+    return {"status": b.get("status") or "Blocked", "reason_property": b.get("reason_property")}
+
+
+def status_props(cfg: dict, row: dict) -> dict:
+    """The card properties a log row sets: its Production status, and the blocked reason (empty unless blocked)."""
+    props = {"Production status": row["prod_status"]}
+    rp = blocking(cfg)["reason_property"]
+    if rp and "blocked_reason" in row:
+        props[rp] = row["blocked_reason"]
+    return props
+
+
+def blocked(cfg: dict, ref: str, entry: str, reason: str, *, card: str | None = None, for_: str = "reviewer",
+            unblock: str = "", key: str | None = None) -> bool:
+    """Production can't do something. One Blocked log row (Open) and, on the card, Production status Blocked with the
+    reason, so nobody has to dig for it. The same block is reported once; a different reason reports again.
+    entry: what production couldn't do. reason: why. unblock: what would let it go on. Returns whether it reported."""
+    k = hashlib.sha1(f"{ref}\n{key or entry + chr(10) + reason}".encode()).hexdigest()[:10]
+    st = _state(cfg, "blocked.json")
+    if (st.get(ref) or {}).get("key") == k:
+        return False
+    prev = None
+    if card:  # the status before the block, so a cleared problem can put it back
+        try:
+            import notion_api
+            prev = notion_api.prop(notion_api.get(cfg, f"pages/{notion_api.page_id(card)}"), "Production status")
+        except Exception:  # noqa: BLE001
+            prev = None
+    details = reason.strip() + (f"\nTo unblock: {unblock.strip()}" if unblock else "")
+    short = f"{entry.rstrip('.')}. {reason.strip()}"[:1400] + (f" To unblock: {unblock.strip()}" if unblock else "")
+    emit(cfg, ref, "Blocked", entry, details, card=card, status="Open", for_=for_,
+         prod_status=blocking(cfg)["status"] if card else None, blocked_reason=short)
+    old = st.get(ref) or {}
+    st[ref] = {"key": k, "at": now_iso(), "entry": entry[:180], "card": card,
+               "prev": old.get("prev") if old.get("prev") else (prev if prev != blocking(cfg)["status"] else None)}
+    _save(cfg, "blocked.json", st)
+    return True
+
+
+def is_blocked(cfg: dict, ref: str) -> bool:
+    return ref in _state(cfg, "blocked.json")
+
+
+def trouble(cfg: dict, ref: str, what: str, error: str, *, card: str | None = None, for_: str = "creator",
+            unblock: str = "", after_min: float = 30, after_tries: int = 3) -> bool:
+    """A step that failed for what may be a passing reason (Notion or Drive not ready, a time-out): kept quiet while
+    it retries, then reported as blocked once it has failed after_tries times over at least after_min minutes.
+    trouble_cleared() when the step works again. Returns whether it reported."""
+    st = _state(cfg, "trouble.json")
+    k = f"{ref}|{what}"
+    rec = st.get(k) or {"first": now_iso(), "tries": 0}
+    rec["tries"] += 1
+    rec["last_error"] = str(error)[-500:]
+    st[k] = rec
+    since = (datetime.now(timezone.utc) - datetime.fromisoformat(rec["first"])).total_seconds() / 60
+    report = not rec.get("reported") and rec["tries"] >= after_tries and since >= after_min
+    if report:
+        rec["reported"] = now_iso()
+    _save(cfg, "trouble.json", st)
+    if report:
+        blocked(cfg, ref, f"Stuck: {what}", f"It has failed {rec['tries']} times since {rec['first'][:16].replace('T', ' ')} "
+                f"UTC. Last error: {rec['last_error']}", card=card, for_=for_, key=what,
+                unblock=unblock or "fix the cause. Production keeps retrying by itself and clears this once it works.")
+    return report
+
+
+def trouble_cleared(cfg: dict, ref: str, what: str) -> None:
+    """The step works again: forget its failures, and if it had been reported, say so and put the card back."""
+    st = _state(cfg, "trouble.json")
+    rec = st.pop(f"{ref}|{what}", None)
+    if rec is None:
+        return
+    _save(cfg, "trouble.json", st)
+    if rec.get("reported"):
+        b = _state(cfg, "blocked.json").get(ref) or {}
+        card = b.get("card")
+        emit(cfg, ref, "Note", f"Unblocked: {what}", "It works again; nothing else changed.", card=card,
+             prod_status=b.get("prev") if card and b.get("prev") else None)
+        if card and not b.get("prev"):  # no earlier status known: at least clear the reason
+            rp = blocking(cfg)["reason_property"]
+            if rp:
+                queue_update(cfg, card, {rp: ""})
+        st2 = _state(cfg, "blocked.json")
+        if st2.pop(ref, None) is not None:
+            _save(cfg, "blocked.json", st2)
 
 
 def queue_update(cfg: dict, page: str, props: dict) -> None:

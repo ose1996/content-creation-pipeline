@@ -117,6 +117,8 @@ def set_schedule(cfg: dict, uuid: str, when: datetime | None, only_if_draft: boo
                      tools=MC_WRITE, timeout=600)
     if LOOKUP_FAILED in out:
         print(f"metricool: could not read the planner for {uuid}; will retry")
+        from logbook import trouble
+        trouble(cfg, "metricool", "reading the Metricool planner", f"lookup of {uuid} failed")
         return {"status": "failed"}
     return {"status": "not_found"} if "NOT_FOUND" in out else dict(json_in(out), status="ok")
 
