@@ -23,6 +23,122 @@ ROOT = Path(__file__).resolve().parent.parent
 PIPELINES = ROOT / "pipelines"
 
 
+def allow_cloud_downloads() -> bool:
+    """Let this process (and what it starts) read "online-only" Google Drive / iCloud files. Background jobs
+    (launchd) are refused by default: reads fail with EDEADLK ("Resource deadlock avoided") instead of downloading.
+    Drive for desktop makes files in the ready folder online-only on its own, so every engine step turns this on."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        import ctypes
+        libc = ctypes.CDLL("/usr/lib/libSystem.dylib", use_errno=True)
+        # IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, IOPOL_MATERIALIZE_DATALESS_FILES_ON
+        return libc.setiopolicy_np(3, 0, 2) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+allow_cloud_downloads()
+
+USAGE_LOG = ROOT / "workspace" / "claude-usage.jsonl"
+
+
+def user_mcp_servers() -> dict:
+    """MCP servers configured for this user in Claude Code (~/.claude.json), by name."""
+    try:
+        return json.loads((Path.home() / ".claude.json").read_text()).get("mcpServers") or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def trim_flags(cmd: list) -> list:
+    """Flags that give a headless call only what its --allowedTools use. Measured Dec 11 2026: a call with no tools
+    went from ~31k to ~4k tokens, a Metricool call from ~127k to ~21k, a Notion call from ~100k to ~44k.
+      - built-in tools: only those allowed (none for a plain question). MCP calls keep ToolSearch, which loads MCP
+        tools on demand (without it every server's tools are loaded up front and a server can be used before it
+        has connected), and Read: Claude Code saves a large tool result (e.g. a long Notion page) to a file and
+        reads it back with Read.
+      - MCP servers: only locally configured ones the call names (e.g. metricool). claude.ai connectors (Notion,
+        Drive...) can't be picked one by one, so a call that needs one keeps all of them (loaded on demand).
+      - no skills or slash commands, no saved session.
+    WATCH_CLAUDE_FULL=1 turns all of this off (every call as before)."""
+    import os
+    if os.environ.get("WATCH_CLAUDE_FULL") == "1":
+        return []
+    allowed = next((cmd[i + 1] for i, c in enumerate(cmd[:-1]) if c in ("--allowedTools", "--allowed-tools")), "")
+    names = [t.strip() for t in allowed.split(",") if t.strip()]
+    builtins = [t for t in names if not t.startswith("mcp__")]
+    servers = {t.split("__")[1] for t in names if t.startswith("mcp__") and t.count("__") >= 2}
+    flags = ["--disable-slash-commands", "--no-session-persistence",
+             "--tools", ",".join(dict.fromkeys(builtins + (["ToolSearch", "Read"] if servers else [])))]
+    local = user_mcp_servers()
+    if not any(s.startswith("claude_ai_") for s in servers) and all(s in local for s in servers):
+        flags += ["--strict-mcp-config", "--mcp-config", json.dumps({"mcpServers": {s: local[s] for s in sorted(servers)}})]
+    return flags
+
+
+def claude_cli(cmd: list, prompt: str, timeout: int):
+    """Run headless Claude (`claude -p ...`) with only what the call uses (trim_flags) and record what it used (tokens and Claude Code's estimated cost)
+    in USAGE_LOG, for the status page. Returns a CompletedProcess whose stdout is the reply text, as with
+    --output-format text."""
+    import subprocess
+    import time
+    cmd = [("json" if i and cmd[i - 1] == "--output-format" else c) for i, c in enumerate(cmd)]
+    if "--output-format" not in cmd:
+        cmd[2:2] = ["--output-format", "json"]
+    cmd += trim_flags(cmd)
+    t0 = time.time()
+    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+    text = r.stdout
+    try:
+        d = json.loads(r.stdout)
+        text = d.get("result") or ""
+        u = d.get("usage") or {}
+        rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "step": Path(sys.argv[0]).stem or "?",
+               "cost_usd": d.get("total_cost_usd") or 0.0, "input": u.get("input_tokens") or 0,
+               "cache_write": u.get("cache_creation_input_tokens") or 0,
+               "cache_read": u.get("cache_read_input_tokens") or 0, "output": u.get("output_tokens") or 0,
+               "seconds": round(time.time() - t0, 1), "error": bool(d.get("is_error"))}
+        USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(USAGE_LOG, "a") as f:
+            f.write(json.dumps(rec) + "\n")
+    except (ValueError, AttributeError, OSError):
+        pass  # not JSON (an older CLI or a crash): the raw output is the reply
+    return subprocess.CompletedProcess(r.args, r.returncode, stdout=text, stderr=r.stderr)
+
+
+def usage_summary(now: float | None = None) -> dict:
+    """Claude use recorded by the watcher: today (local), the last 7 days, and today's split by step."""
+    import time
+    from datetime import datetime, timedelta
+    now_dt = datetime.fromtimestamp(now) if now else datetime.now()
+    today, week = now_dt.strftime("%Y-%m-%d"), (now_dt - timedelta(days=6)).strftime("%Y-%m-%d")
+    blank = lambda: {"calls": 0, "cost_usd": 0.0, "tokens": 0}  # noqa: E731
+    out = {"today": blank(), "week": blank(), "steps": {}}
+    if not USAGE_LOG.exists():
+        return out
+    for ln in USAGE_LOG.read_text().splitlines():
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        day = (r.get("at") or "")[:10]
+        tok = sum(r.get(k) or 0 for k in ("input", "cache_write", "cache_read", "output"))
+        for key, ok in (("week", day >= week), ("today", day == today)):
+            if ok:
+                out[key]["calls"] += 1
+                out[key]["cost_usd"] += r.get("cost_usd") or 0.0
+                out[key]["tokens"] += tok
+        if day == today:
+            s = out["steps"].setdefault(r.get("step") or "?", blank())
+            s["calls"] += 1
+            s["cost_usd"] += r.get("cost_usd") or 0.0
+            s["tokens"] += tok
+    for v in [out["today"], out["week"], *out["steps"].values()]:
+        v["cost_usd"] = round(v["cost_usd"], 2)
+    return out
+
+
 def load_env(path: Path) -> dict:
     env = {}
     if path.exists():
@@ -86,6 +202,8 @@ def shell(name: str) -> str:
         "NOTIFY_CMD": e.get("NOTIFY_CMD", ""),
     }
     out = [f"{k}={shlex.quote(val)}" for k, val in v.items()]
+    if e.get("WATCH_NO_PUBLISH") == "1":  # test runs: set in the pipeline's local.env, read by watch.sh
+        out.append("WATCH_NO_PUBLISH=1")
     if e.get("CLAUDE_CODE_OAUTH_TOKEN"):  # long-lived token from `claude setup-token`, for the headless claude calls
         out.append(f"export CLAUDE_CODE_OAUTH_TOKEN={shlex.quote(e['CLAUDE_CODE_OAUTH_TOKEN'])}")
     return "\n".join(out)
@@ -98,3 +216,124 @@ if __name__ == "__main__":
         print("\n".join(names()))
     else:
         sys.exit(__doc__)
+
+
+# ---------- shirtless openers: one people check and one start picker for voiceovers and talking heads ----------
+
+PEOPLE_PROMPT = """Look at the image {sheet}: frames (every 0.25 s) from a shirtless physique clip of ONE man standing at a
+bathroom mirror. Is any OTHER person visible anywhere in any frame, including reflected in mirrors? Reflections of the
+main man himself (his back or front in the mirror) do NOT count. Reply with only JSON:
+{{"other_person": true|false, "where": "which frames / where, or empty"}}"""
+STILL_EXT = {".jpg", ".jpeg", ".png", ".heic"}
+
+
+def people_clear(cfg: dict, clip: str, a: float, b: float) -> tuple[bool | None, str]:
+    """Is the shirtless range a–b of `clip` (a B-roll file, "#view" allowed, or a photo) clear of other people,
+    mirrors included? (True/False, where), or (None, why) when it couldn't be checked. Frames every 0.25 s, read by
+    Claude once per file and range: the answer is kept in data/opener-checks.json for every later plan."""
+    import subprocess
+    store = cfg["data"] / "opener-checks.json"
+    seen = json.loads(store.read_text()) if store.exists() else {}
+    name = clip.split("#")[0]
+    k = f"people:{name}@{a}-{b}"
+    if k not in seen:
+        src = cfg["data"].parent / "broll-cache" / name
+        still = src.suffix.lower() in STILL_EXT
+        work = cfg["data"] / "people-checks"
+        work.mkdir(parents=True, exist_ok=True)
+        if not src.exists() and not still:
+            try:  # broll_clip fetches the file into the cache
+                import autoedit as ae
+                ae.broll_clip(cfg, name, a, min(b, a + 0.5), work / "fetch.mp4")
+            except Exception as e:  # noqa: BLE001
+                return None, f"{name} couldn't be downloaded: {str(e)[-120:]}"
+        if not src.exists():
+            return None, f"{name} isn't in the B-roll cache"
+        from ingest import FFMPEG
+        from publish import json_in, run_claude
+        sheet = work / f"people_{src.stem.replace(' ', '_')}_{a}.jpg"
+        n = 1 if still else max(1, int((b - a) * 4))
+        inp = ["-loop", "1", "-t", "0.25", "-i", str(src)] if still else ["-ss", str(a), "-t", str(b - a), "-i", str(src)]
+        r = subprocess.run([str(FFMPEG), "-v", "error", "-y", *inp, "-vf", f"fps=4,scale=260:-2,tile={min(n, 8)}x"
+                            f"{(n + 7) // 8}:padding=2:color=white", "-frames:v", "1", str(sheet)],
+                           capture_output=True, text=True)
+        if r.returncode:
+            return None, f"frames of {name} couldn't be read: {(r.stderr or '').strip()[-120:]}"
+        res = json_in(run_claude(PEOPLE_PROMPT.format(sheet=sheet), tools="Read"))
+        seen = json.loads(store.read_text()) if store.exists() else {}  # re-read: another step may have written
+        seen[k] = {"other_person": bool(res.get("other_person")), "where": res.get("where") or ""}
+        store.write_text(json.dumps(seen, indent=1))
+    r = seen[k]
+    return (not r["other_person"]), r["where"]
+
+
+OPENER_STEP = 0.5    # where an opener may start inside a pose, in steps of this many seconds
+OPENER_TRIES = 4     # most opener ranges a voiceover checks for other people per plan (each new range is one check)
+
+
+def used_openers(cfg: dict, takes: dict | None = None, but: str | None = None) -> list[tuple[str, float, float]]:
+    """(clip, in, out) of every shirtless opener range other posts' current plans use: voiceovers (data/voiceover.json,
+    or `takes` when the voiceover step has them in hand) and talking heads (the scripts table). `but` is the post
+    being planned (a voiceover take id or a script's source id), left out."""
+    import sqlite3
+    out = []
+    if takes is None:
+        p = cfg["data"] / "voiceover.json"
+        takes = (json.loads(p.read_text()).get("takes") or {}) if p.exists() else {}
+    for tid, t in takes.items():
+        tl = (t.get("plan") or {}).get("timeline") or []
+        if tid != but and tl and str(tl[0].get("what", "")).startswith("physique front") and tl[0].get("clip"):
+            out.append((tl[0]["clip"], float(tl[0]["in"]), float(tl[0]["out"])))
+    db = cfg["data"] / "studio.db"
+    if db.exists():
+        con = sqlite3.connect(db)
+        try:
+            rows = con.execute("select source_id, plan from scripts where plan is not null").fetchall()
+        except sqlite3.OperationalError:
+            rows = []
+        finally:
+            con.close()
+        for sid, plan in rows:
+            if sid == but:
+                continue
+            try:
+                op = (json.loads(plan) or {}).get("opener") or {}
+            except ValueError:
+                continue
+            out += [(c["clip"], float(c["in"]), float(c["out"])) for c in op.get("clips") or []
+                    if c.get("clip") and c.get("in") is not None and c.get("out") is not None]
+    return out
+
+
+def opener_starts(clip: str, ranges: list, length: float, used: list) -> list[float]:
+    """Where an opener of `length` s may start inside the usable ranges [(a0, a1), …] of `clip` (a pose, or its
+    mouth-closed stretches), best first: the least overlap with the openers other posts already use from this clip,
+    then the farthest from them, then the earlier range in the list, then the earliest. With nothing used yet, the
+    start of the first range comes first (as before)."""
+    mine = [(u0, u1) for c, u0, u1 in used if c == clip]
+    cand = []
+    for i, (a0, a1) in enumerate(ranges):
+        if a1 - a0 < length - 1e-6:
+            continue
+        n = int((a1 - length - a0) / OPENER_STEP + 1e-9)
+        cand += [(i, round(a0 + j * OPENER_STEP, 2)) for j in range(n + 1)]
+
+    def overlap(x):
+        return sum(max(0.0, min(x + length, u1) - max(x, u0)) for u0, u1 in mine)
+
+    def gap(x):
+        return min((abs(x - u0) for u0, _ in mine), default=0.0)
+    return [x for i, x in sorted(cand, key=lambda ix: (round(overlap(ix[1]), 2), -round(gap(ix[1]), 2), ix[0], ix[1]))]
+
+
+def clear_start(cfg: dict, clip: str, ranges: list, length: float, used: list, why_not: list) -> float | None:
+    """Where an opener of `length` s starts in `clip`: the best stretch of `ranges` (opener_starts order) that is
+    clear of other people, trying up to OPENER_TRIES stretches. None if none is; each refused stretch is added to
+    why_not. Voiceovers and talking heads both use this."""
+    for x in opener_starts(clip, ranges, length, used)[:OPENER_TRIES]:
+        clear, where = people_clear(cfg, clip, x, round(x + length, 2))
+        if clear is True:
+            return x
+        why_not.append(f"{clip} {x:.2f}–{x + length:.2f} s: " + (f"another person is visible ({where})"
+                       if clear is False else f"couldn't be checked for other people ({where})"))
+    return None

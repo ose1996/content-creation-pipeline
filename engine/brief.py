@@ -74,8 +74,8 @@ def lookup(cfg: dict, transcript: str, page_url: str | None = None) -> dict:
     if page_url:  # re-read the already-matched page instead of matching again
         prompt = RECHECK.format(page=page_url) + prompt[prompt.index("Return ONLY"):]
     try:
-        r = subprocess.run([CLAUDE, "-p", "--output-format", "text", "--allowedTools", TOOLS],
-                           input=prompt, capture_output=True, text=True, timeout=600)
+        from common import claude_cli  # records the call's usage for the status page
+        r = claude_cli([CLAUDE, "-p", "--output-format", "text", "--allowedTools", TOOLS], prompt, 600)
         m = re.search(r"\{.*\}", r.stdout, re.S)
         if r.returncode == 0 and m:
             b = json.loads(m.group(0))

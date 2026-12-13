@@ -27,8 +27,10 @@ from common import pipeline  # noqa: E402
 from publish import build_info, drive_link, share_anyone_with_link, swap_media  # noqa: E402
 
 
-def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict, ready_dir: Path) -> None:
+def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict, ready_dir: Path,
+                        new_copy: dict | None = None) -> None:
     """Put a re-rendered draft's video into its existing Metricool draft, and tell the reviewer what happened.
+    new_copy: approved per-platform copy to write in the same update (else the script's approved copy, if any).
 
     "Not found" is only believed when the last Metricool snapshot (engine/sync.py) agrees the draft is gone; if the
     snapshot still lists it as an unpublished draft, the lookup is wrong, so nothing is marked gone and it's reported."""
@@ -47,8 +49,14 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         if not link:
             raise RuntimeError("new version did not finish uploading to Drive")
         share_anyone_with_link(cfg, copy)
+        import release
+        from logbook import render_record
+        want = render_record(cfg, con, sid, link)  # the exact bytes Metricool must end up with
+        dp = release.drive_check(cfg, want)
+        if dp:  # Drive can still serve an earlier upload under this name: Metricool would copy that
+            raise RuntimeError("Drive isn't serving the new render yet: " + dp)
         plan_row = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
-        approved = (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
+        approved = new_copy or (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
         for net, m in entries.items():
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
             net_copy = None
@@ -69,10 +77,21 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
             else:
                 gone.append(net)
                 print(f"{sid}: {net} Metricool draft no longer there (deleted or published); left as is")
+        if swapped:  # read back: Metricool keeps its own copy, so check it's the render, byte for byte
+            after, cache = release.read_planner(cfg) or {}, {}
+            bad = [n for n in swapped if not (after.get(str(entries[n].get("uuid"))) or {}).get("media")
+                   or release.media_sha256(after[str(entries[n]["uuid"])]["media"], cache) != want.get("sha256")]
+            if bad:
+                problem = (f"Metricool's video for {', '.join(bad)} isn't byte-identical to the render "
+                           f"(SHA-256 {want.get('sha256', '')[:12]}…)")
+                print(f"{sid}: {problem}")
+                swapped = [n for n in swapped if n not in bad]
         if gone and not swapped and not missed:
             con.execute("update publish set status = 'gone' where source_id = ?", (sid,))
         if swapped:
             from logbook import link_preview  # noqa: E402
+            if new_copy:  # the copy now in those drafts
+                p["captions"] = {**(p.get("captions") or {}), **{n: new_copy[n] for n in swapped if n in new_copy}}
             p.update({"metricool": allm if p.get("per_network") else entries["all"], "video": link,
                       "render": link_preview(cfg, con, sid, link),  # a changed render needs the creator's sign-off again
                       "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
@@ -84,10 +103,23 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
     # The "Rendered" row promised "Metricool drafts follow": always close that loop on the card.
     title = res.get("title") or copy.stem
     label = lambda nets: ", ".join(nets)  # noqa: E731
+    if problem and not gone:  # not done (or not verified): the next script check retries
+        tries = (p.get("swap_pending") or {}).get("tries", 0) + 1
+        p["swap_pending"] = {"output": res["output"], "title": res.get("title"), "tries": tries, "error": problem}
+        con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
+        con.commit()
+        if tries > 1:
+            return  # reported on the first failure; it says production keeps retrying
+    else:
+        if p.pop("swap_pending", None) is not None:
+            con.execute("update publish set meta = ? where source_id = ?",
+                        (json.dumps({**json.loads(con.execute("select meta from publish where source_id = ?",
+                                                              (sid,)).fetchone()[0] or "{}"), "swap_pending": None}), sid))
+            con.commit()
     if swapped and not (gone or missed or problem):
         emit(cfg, sid, "Note", f"Metricool drafts updated: {title}",
              f"The new render replaced the video in the existing drafts ({label(swapped)}), with this version's "
-             "approved copy. Platforms and the placeholder date are as they were. It's a changed render, so it needs the creator's sign-off before any schedule.", card=card_for(con, sid), prod_status="In Metricool")
+             "approved copy. Verified in Metricool: each draft's video is byte-identical to the render. Platforms and the placeholder date are as they were. It's a changed render, so it needs the creator's sign-off before any schedule.", card=card_for(con, sid), prod_status="In Metricool")
         return
     lines = []
     if swapped:
@@ -99,9 +131,13 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         lines.append(f"Not in Metricool any more (deleted or published): {label(gone)}.")
     if problem:
         lines.append(f"Swap failed: {problem}")
+    retrying = problem and not gone
     emit(cfg, sid, "Held", f"New render not in Metricool yet: {title}",
-         " ".join(lines) + f" The new video is {copy.name} in the Drive ready folder. Reply here if the drafts should "
-         "be recreated or updated by hand.", card=card_for(con, sid), status="Open", for_="Dot")
+         " ".join(lines) + f" The new video is {copy.name} in the Drive ready folder. "
+         + ("Nothing in Metricool changed; production retries the swap on every script check (about every 10 "
+            "minutes) and logs when it's done. The drafts stay unpublished." if retrying else
+            "Reply here if the drafts should be recreated or updated by hand."),
+         card=card_for(con, sid), status="Open", for_="Dot")
 
 
 def record_brief(con: sqlite3.Connection, sid: str, rec: dict) -> None:

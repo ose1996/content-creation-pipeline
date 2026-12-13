@@ -1,8 +1,10 @@
-"""Read-only access to Notion's API with the pipeline's own integration token (NOTION_TOKEN in local.env).
+"""Access to Notion's API with the pipeline's own integration token (NOTION_TOKEN in local.env).
 
 Production otherwise reaches Notion through headless Claude. Facts that release depends on (the creator's sign-off,
 a card's script version and review, its Publish decision and time) are read here instead, by fixed code, so no
-language model decides them. Everything here only reads; a failed read raises NotionError and callers fail closed.
+language model decides them. A failed read raises NotionError and callers fail closed. Writes (write, create_page,
+append_text) are for records production owns outright: the Recording Inventory, cards production creates, and
+production's own notes on a card.
 """
 from __future__ import annotations
 
@@ -22,17 +24,24 @@ class NotionError(RuntimeError):
 
 
 def page_id(url: str | None) -> str:
-    m = re.search(r"([0-9a-f]{32})", (url or "").replace("-", ""))
+    # the id is the 32 hex digits that end the path; a title slug ending in a hex letter ("…-Simple-4339…") must
+    # not shift it
+    m = re.search(r"([0-9a-f]{32})(?![0-9a-f])", (url or "").split("?")[0].replace("-", ""))
     if not m:
         raise NotionError(f"not a Notion page link: {url!r}")
     return m.group(1)
 
 
-def get(cfg: dict, path: str) -> dict:
+def get(cfg: dict, path: str, body: dict | None = None) -> dict:
+    """GET a path, or POST `body` to it (only for queries, which read)."""
     tok = cfg["env"].get("NOTION_TOKEN")
     if not tok:
         raise NotionError("NOTION_TOKEN is not set in local.env")
-    req = urllib.request.Request(API + path, headers={"Authorization": f"Bearer {tok}", "Notion-Version": VERSION})
+    hdr = {"Authorization": f"Bearer {tok}", "Notion-Version": VERSION}
+    if body is not None:
+        hdr["Content-Type"] = "application/json"
+    req = urllib.request.Request(API + path, headers=hdr, data=json.dumps(body).encode() if body is not None else None,
+                                 method="POST" if body is not None else "GET")
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.load(r)
@@ -41,6 +50,41 @@ def get(cfg: dict, path: str) -> dict:
         raise NotionError(f"Notion API {e.code} on {path.split('?')[0]}: {body}") from e
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
         raise NotionError(f"Notion API unreachable: {e}") from e
+
+
+def write(cfg: dict, path: str, body: dict, method: str = "PATCH") -> dict:
+    tok = cfg["env"].get("NOTION_TOKEN")
+    if not tok:
+        raise NotionError("NOTION_TOKEN is not set in local.env")
+    req = urllib.request.Request(API + path, data=json.dumps(body).encode(), method=method,
+                                 headers={"Authorization": f"Bearer {tok}", "Notion-Version": VERSION,
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise NotionError(f"Notion API {e.code} on {path.split('?')[0]}: {e.read().decode(errors='replace')[:300]}") from e
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+        raise NotionError(f"Notion API unreachable: {e}") from e
+
+
+def rt(text: str) -> list:
+    """Rich text for a property or block (Notion caps one text object at 2000 characters)."""
+    text = str(text or "")
+    return [{"type": "text", "text": {"content": text[i:i + 2000]}} for i in range(0, len(text), 2000)] or []
+
+
+def create_page(cfg: dict, database: str, props: dict, paragraphs: list[str] | None = None) -> dict:
+    return write(cfg, "pages", {"parent": {"database_id": page_id(database)}, "properties": props,
+                                "children": [{"object": "block", "type": "paragraph",
+                                              "paragraph": {"rich_text": rt(x)}} for x in paragraphs or []]}, "POST")
+
+
+def append_text(cfg: dict, page: str, heading: str, paragraphs: list[str]) -> None:
+    """Add a heading and its paragraphs at the end of a page."""
+    kids = [{"object": "block", "type": "heading_3", "heading_3": {"rich_text": rt(heading)}}] + \
+           [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": rt(x)}} for x in paragraphs]
+    write(cfg, f"blocks/{page_id(page)}/children", {"children": kids})
 
 
 def plain(rich: list) -> str:
@@ -105,6 +149,49 @@ def section_lines(cfg: dict, page: str, title: str) -> list[str] | None:
     return lines if found else None
 
 
+PLACEHOLDER = re.compile(r"^\(?\s*write changes requested here\s*\)?$", re.I)
+
+
+def version_notes(cfg: dict, page: str, version: int) -> dict | None:
+    """The reviewer's notes for ONE script version, read straight from the card: the lines under "Dot's notes" inside
+    the "Pre-edit script v<version> …" section (placeholders left out), with the latest edit time among them.
+    {"text": "...", "edited": ISO time or None, "blocks": n}; None if the card has no section for that version."""
+    want = re.compile(rf"^(pre-edit script|voiceover plan) v{version}\b", re.I)
+    lines, edited = [], None
+    top = children(cfg, page_id(page))
+    inside, in_notes, sec_level = False, False, None
+
+    def take(b: dict) -> None:
+        nonlocal edited
+        t = plain((b.get(b["type"]) or {}).get("rich_text")).strip()
+        if t and not PLACEHOLDER.match(t):
+            lines.append(t)
+            e = b.get("last_edited_time")
+            edited = max(edited or e, e) if e else edited
+        if b.get("has_children") and b["type"] in TEXT_BLOCKS:
+            for c in children(cfg, b["id"]):
+                if c.get("type") in TEXT_BLOCKS:
+                    take(c)
+
+    for b in top:
+        t = b.get("type")
+        if t in HEADINGS:
+            name = plain((b.get(t) or {}).get("rich_text")).strip()
+            if want.match(name):
+                inside, in_notes, sec_level = True, False, HEADINGS[t]
+                continue
+            if inside and HEADINGS[t] <= sec_level:
+                break  # the next version's section
+            if inside:
+                in_notes = name.lower().rstrip(":") == "dot's notes" or name.lower().rstrip(":") == "dot’s notes"
+            continue
+        if inside and in_notes and t in TEXT_BLOCKS:
+            take(b)
+    if not inside:
+        return None
+    return {"text": "\n".join(lines), "edited": edited, "blocks": len(lines)}
+
+
 def card(cfg: dict, url: str) -> dict:
     """What release depends on, read straight from the card."""
     p = get(cfg, f"pages/{page_id(url)}")
@@ -133,3 +220,34 @@ def brief_fingerprint(cfg: dict, page: str | None) -> str | None:
         return None
     text = "\n".join(re.sub(r"\s+", " ", ln).strip() for ln in lines if ln.strip())
     return hashlib.sha1(text.encode()).hexdigest()[:10]
+
+
+def query(cfg: dict, database: str, body: dict | None = None) -> list:
+    """Every page of a database (a query only reads), following pagination."""
+    out, cursor = [], None
+    while True:
+        b = dict(body or {}, page_size=100, **({"start_cursor": cursor} if cursor else {}))
+        r = get(cfg, f"databases/{page_id(database)}/query", b)
+        out += r.get("results") or []
+        if not r.get("has_more"):
+            return out
+        cursor = r.get("next_cursor")
+
+
+def sections(cfg: dict, page: str) -> list[dict]:
+    """The page's top-level headings in order, each with its text blocks: [{"heading", "level", "edited",
+    "paras": [{"text", "bold": whole block bold?, "edited"}]}]. Text before the first heading has heading "".
+    Quotes, callouts and code blocks are left out, as in section_lines."""
+    out = [{"heading": "", "level": 0, "edited": None, "paras": []}]
+    for b in children(cfg, page_id(page)):
+        t = b.get("type")
+        rich = (b.get(t) or {}).get("rich_text") or []
+        if t in HEADINGS:
+            out.append({"heading": plain(rich).strip(), "level": HEADINGS[t], "edited": b.get("last_edited_time"),
+                        "paras": []})
+        elif t in TEXT_BLOCKS:
+            txt = plain(rich).strip()
+            if txt:
+                bold = all((r.get("annotations") or {}).get("bold") for r in rich if r.get("plain_text", "").strip())
+                out[-1]["paras"].append({"text": txt, "bold": bold, "edited": b.get("last_edited_time")})
+    return out

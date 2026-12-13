@@ -11,6 +11,10 @@ Production schedules a post's Metricool entries only if, read by fixed code at t
     retry, already queued at exactly the approved time), with media byte-identical to the render (SHA-256) and the
     approved copy and title
   - the approved time is still ahead
+Voiceover posts (engine/voiceover.py) have no script record: the voiceover's own render record stands in for it.
+The take must still be on exactly the render in Metricool (version, file, SHA-256 of the local file), its by-ear
+playback check must have passed, and the copy is the card's "Approved post copy" section, one block per platform:
+  TikTok / Title: … / Caption: …      YouTube Shorts / Title: … / Description: … / Tags: a, b
 All entries are checked before the first write. Each entry is then scheduled on its own and read back; the post counts
 as scheduled only when every entry is verified queued at the approved time. Nothing here ever publishes immediately,
 unschedules, moves a slot or touches a published post.
@@ -184,6 +188,85 @@ def signoff_problem(cfg: dict, card_url: str, render: dict) -> str | None:
     return None
 
 
+# ---------- voiceover posts ----------
+COPY_HEAD = "Approved post copy"
+NET_BY_NAME = {"tiktok": "tiktok", "youtube": "youtube", "youtube shorts": "youtube", "instagram": "instagram",
+               "instagram reels": "instagram"}
+FIELD = re.compile(r"^\s*[-•]?\s*(title|caption|text|description|tags)\s*:\s*(.*)$", re.I)
+
+
+def card_copy(lines: list[str]) -> dict:
+    """The card's "Approved post copy" lines → {net: {"title", "text" | "description", "tags"}}. A platform name on
+    its own line starts its block; a line that isn't a field continues the caption or description above it."""
+    out: dict = {}
+    net, last = None, None
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        k = re.sub(r"[\s:]+$", "", s).lower()
+        if k in NET_BY_NAME:
+            net, last = NET_BY_NAME[k], None
+            out.setdefault(net, {})
+            continue
+        m = FIELD.match(s)
+        if net and m:
+            f, v = m[1].lower(), m[2].strip()
+            f = "text" if f == "caption" else f
+            out[net][f] = [t.strip() for t in v.split(",") if t.strip()] if f == "tags" else v
+            last = f if f in ("text", "description") else None
+        elif net and last:
+            out[net][last] += "\n" + s
+    return out
+
+
+def copy_missing(copy: dict, nets: list[str]) -> list[str]:
+    miss = []
+    for n in nets:
+        c = copy.get(n) or {}
+        need = ("title", "description") if n == "youtube" else (("title", "text") if n == "tiktok" else ("text",))
+        gaps = [f for f in need if not c.get(f)]
+        if gaps:
+            miss.append(f"the card's \"{COPY_HEAD}\" has no {n} {' or '.join(gaps)}")
+    return miss
+
+
+def voiceover_draft(con: sqlite3.Connection, ref: str) -> dict | None:
+    """The draft record of a voiceover post (its meta, output and title), or None for any other post."""
+    try:
+        r = con.execute("select output, meta, title from drafts where source_id = ?", (ref,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    m = json.loads((r or [None])[1] or "{}") if r else {}
+    return {**m, "output": r[0], "title": r[2]} if m.get("mode") == "voiceover" else None
+
+
+def voiceover_problems(cfg: dict, ref: str, render: dict, vd: dict) -> list[str]:
+    """The voiceover's own render record must be exactly the render in Metricool, and its playback check passed."""
+    import voiceover
+    from logbook import export_check, fingerprint
+    v, f = render.get("version"), render.get("file")
+    out = []
+    cur = Path(vd.get("output") or "")
+    if vd.get("version") != v or cur.name != f:
+        out.append(f"the voiceover's current render is v{vd.get('version')} {cur.name or 'none'}, not the render in "
+                   f"Metricool (v{v} {f})")
+    t = voiceover.load(cfg)["takes"].get(ref)
+    if not t:
+        out.append("production has no voiceover record for this post")
+    elif t.get("status") != "rendered" or t.get("version") != v or Path(t.get("output") or "").name != f:
+        out.append(f"the voiceover record is {t.get('status')} v{t.get('version')} "
+                   f"{Path(t.get('output') or '').name or 'no file'}, not the rendered v{v} {f}")
+    if cur.is_file() and render.get("sha256") and fingerprint(cur)["sha256"] != render["sha256"]:
+        out.append(f"the local file {cur.name} has changed since it went to Metricool (SHA-256 differs)")
+    chk = export_check(cfg, ref, v)
+    if chk is None:
+        out.append(f"no playback check on record for render v{v}")
+    elif chk.get("problems"):
+        out.append("render v" + str(v) + " failed its playback check: " + "; ".join(chk["problems"])[:200])
+    return out
+
+
 # ---------- size label ----------
 WEIGHT = re.compile(r"^\s*(\d{2,3}(?:\.\d)?)\s*(lbs?|kg)\s*·\s*([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})\b", re.I)
 SIZE_CONFLICT = "SIZE CONFLICT"
@@ -302,6 +385,10 @@ def topic_of(con: sqlite3.Connection, uuid: str, post: dict | None = None, ref: 
                 ref = r
                 break
     row = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone() if ref else None
+    if not row and ref and voiceover_draft(con, ref):  # a voiceover post: its card title and what Metricool shows
+        post = post or {}
+        return (f"title \"{voiceover_draft(con, ref).get('title') or ''}\"; "
+                f"caption: {(post.get('full_text') or '')[:400]}")
     if row:
         pl = json.loads(row[0] or "{}")
         pay = pl.get("payoff_lands") or {}
@@ -369,6 +456,8 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
         meta["render"] = render
     when = local_time(cfg, d.get("date:Publish time:start"))
     res = {"state": "blocked", "problems": problems, "nets": {}, "when": when}
+    vd = voiceover_draft(con, ref)
+    vo_copy: dict = {}
     try:  # the card, read by code
         c = notion_api.card(cfg, card_url)
         if c["archived"]:
@@ -386,19 +475,46 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
             sp = signoff_problem(cfg, card_url, render)
             if sp:
                 problems.append(sp)
-        row0 = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
-        zp = size_problem(json.loads((row0 or ["{}"])[0] or "{}"), c)
-        if zp:
-            problems.append(zp)
+        if not vd:  # a voiceover's label was checked against the confirmed measurements when it rendered
+            row0 = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
+            zp = size_problem(json.loads((row0 or ["{}"])[0] or "{}"), c)
+            if zp:
+                problems.append(zp)
+        if vd:  # the per-platform copy approved on the card, read by code
+            lines = notion_api.section_lines(cfg, card_url, COPY_HEAD)
+            if lines is None:
+                problems.append(f"the card has no \"{COPY_HEAD}\" section")
+            else:
+                vo_copy = card_copy(lines)
+                nets = meta.get("networks") or [n for n in (meta.get("metricool") or {}) if meta.get("per_network")]
+                problems += copy_missing(vo_copy, nets)
+                from publish import copy_problems
+                problems += copy_problems(cfg, {n: vo_copy[n] for n in nets if n in vo_copy})
     except notion_api.NotionError as e:
         problems.append(f"couldn't read the card directly from Notion ({str(e)[:200]})")
-    row = con.execute("select version, status, plan from scripts where source_id = ?", (ref,)).fetchone()
-    if not row or row[0] != render.get("version") or row[1] != "rendered":
-        problems.append(f"production's script record is {('v' + str(row[0]) + ' ' + row[1]) if row else 'missing'}, "
-                        f"not the rendered v{render.get('version')}")
+    if vd:  # the voiceover's own render record stands in for a script record
+        problems += voiceover_problems(cfg, ref, render, vd)
+        copy = vo_copy
+    else:
+        row = con.execute("select version, status, plan from scripts where source_id = ?", (ref,)).fetchone()
+        if not row or row[0] != render.get("version") or row[1] != "rendered":
+            problems.append(f"production's script record is {('v' + str(row[0]) + ' ' + row[1]) if row else 'missing'}, "
+                            f"not the rendered v{render.get('version')}")
+        copy = (json.loads(row[2] or "{}").get("copy") if row else None) or {}
+        nets = meta.get("networks") or [n for n in (meta.get("metricool") or {}) if meta.get("per_network")]
+        if nets and not all(copy.get(n) for n in nets):  # no copy in the script: Dot's copy on the card
+            try:
+                lines = notion_api.section_lines(cfg, card_url, COPY_HEAD)
+            except notion_api.NotionError as e:
+                lines = None
+                problems.append(f"couldn't read the card's \"{COPY_HEAD}\" ({str(e)[:120]})")
+            if lines is None:
+                problems.append(f"no approved post copy: the script has none and the card has no \"{COPY_HEAD}\" section")
+            else:
+                copy = card_copy(lines)
+                problems += copy_missing(copy, nets)
     if render.get("superseded"):
         problems.append(f"render v{render.get('version')} was superseded by a change request")
-    copy = (json.loads(row[2] or "{}").get("copy") if row else None) or {}
     if not render.get("sha256"):
         problems.append("the render file isn't on this Mac, so its fingerprint can't be checked")
     if not problems:
@@ -426,7 +542,8 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
     if bad:  # preflight: nothing is written unless every entry passes
         problems += [f"{n}: {why}" for n, why in bad.items()]
         return res
-    sp = spacing_check(cfg, con, ref, ents, posts, when, meta, compare)
+    # Editorial spacing between related posts applies to talking-head posts only; voiceovers are never spaced (Ose).
+    sp = {"sig": "", "matches": []} if vd else spacing_check(cfg, con, ref, ents, posts, when, meta, compare)
     if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:  # editorial call: Dot clears it or picks another time
         res.update(state="spacing", spacing=sp)
         problems += [f"{SPACING_PREFIX}: {m['net']}: \"{m['title']}\" is {m['gap_h']} h away ({m['date']}), "

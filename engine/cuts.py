@@ -69,8 +69,10 @@ Make posts from this take. Rules:
   Don't put B-roll on the first scene (the speaker should be seen first) unless the post opens with a shirtless clip.
   A lifting shot must cover at least {min_shot} s of lines (only the working part of a set is used: first rep to
   final rep, no setup, walking or racking). It's fine for a post to have no B-roll.
-- Shirtless opener: if a shirtless clip is listed, every post opens with it (front alone 4-5 s, or front + back at least 6 s;
-  exempt from the outfit rule).
+- Shirtless opener: if a shirtless clip is listed, MOST posts open with it (front alone 4-5 s, or front + back at least
+  6 s; exempt from the outfit rule): the title on the first frame and his real opening line over the shot, then cut to him
+  speaking or to the lift that supports the point. Set "face_first": true (with "opener_why") only when his expression or
+  delivery is the hook, or when the post has nothing to do with training, his body or his progress.
   If the speaker talks about his physique for a stretch (not a passing mention), you may ALSO put that shirtless clip
   over those consecutive scenes as a B-roll run (same entry format, clip = the shirtless file).
 - Planner brief from the content calendar (follow it where it applies): {brief}
@@ -93,6 +95,7 @@ Return ONLY one JSON object:
 {{"posts": [{{"name": "short working name", "scenes": [n, ...], "title": "on-screen title (see the title rule)",
              "subtitle": "short or null", "hook": "why the opening grabs", "context": "the line or scene that tells a new viewer why this matters, or 'self-contained'", "payoff": "what the viewer leaves with",
              "broll": [{{"scenes": [n, ...consecutive], "clip": "file name", "segment": 1, "why": "what it shows for these lines"}}],
+             "face_first": false, "opener_why": "only if face_first: why this post opens on his face",
              "audience": "who exactly this is for", "follow_reason": "specific reason to follow the series, or null",
              "quality": "why this is good enough to post", "pillar": "one pillar name", "hold": false, "recording_prompt": "if held: the missing payoff to film, else null",
              "payoff_lands": {{"promise": "what the title/hook promises", "kind": "spoken|visual|none", "scene": n,
@@ -195,8 +198,8 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
     look = talking_head_look(cfg, sid, man)
     lifts, shirtless = eligible(cfg, th_date)
     room = look.get("setting") == "room" and not look.get("voice_only")
-    if room:  # room talking head = one on-screen title, Ose on camera; no B-roll, opener or inserts
-        lifts, shirtless = [], []
+    if room:  # room talking head: Ose on camera with title and subtitle; no B-roll or inserts. An eligible physique
+        lifts = []  # opener is optional (founder 2026-12-10); production adds it only if every check passes
     cc = cfg.get("cuts") or {}
     noise = noise_db(man)
     noisy = noise is not None and noise > (cfg.get("audio") or {}).get("noisy_db", -26)
@@ -237,8 +240,9 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
                if noisy and not look.get("voice_only") else "")
               + ("\n- ROOM TAKE: he is talking on camera in his room. Room format: keep him on camera the whole time "
                  "with an on-screen title and a short contextual subtitle (what this is about, in a few words), verbatim "
-                 "captions and natural audio; no B-roll, no shirtless opener, no data card or other inserts. A complete "
-                 "room thought stands on its own without B-roll."
+                 "captions and natural audio; no B-roll, no data card or other inserts. An eligible shirtless opener is "
+                 "optional (production adds it only if it passes every check); after it, he stays on camera to the end. A "
+                 "complete room thought stands on its own without B-roll."
                  if room else ""))
     res = json_in(run_claude(prompt, timeout=600))
     by_file = {c["file"]: c for c in lifts + shirtless}
@@ -277,9 +281,12 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
             continue
         plan = json.loads(json.dumps(base))
         plan.update({"cut": k, "cut_name": p.get("name"), "drop": [n for n in sorted(valid) if n not in sc],
+                     "notes_for_drop": [n for n in sorted(valid) if n not in sc],  # the overview notes describe these scenes
                      "title": p.get("title") or base["title"], "subtitle": p.get("subtitle"),
                      "takeaway": p.get("payoff") or base.get("takeaway"), "broll": broll,
-                     "opener": opener(cfg, shirtless, target=first_sentence_s(base, sc[0], man)), "duration_s": length,
+                     "opener": None if p.get("face_first") else opener(cfg, shirtless, target=first_sentence_s(base, sc[0], man)),
+                     "opener_why": (p.get("opener_why") or "face-first: his delivery is the hook") if p.get("face_first") and shirtless
+                     else None, "duration_s": length,
                      "quality": p.get("quality"), "pillar": p.get("pillar"), "hook_note": p.get("hook"), "context_note": p.get("context"), "audience": p.get("audience"),
                      "follow_reason": p.get("follow_reason"), "hold": bool(p.get("hold")),
                      "recording_prompt": p.get("recording_prompt"), "noise_db": noise,
@@ -315,7 +322,8 @@ def first_sentence_s(base: dict, n: int, man: dict, cap: float = 10.0) -> float:
     return round(min(cap, max(4.0, end - t0 + 0.2)), 2)
 
 
-def opener(cfg: dict, shirtless: list[dict], target: float | None = None) -> dict | None:
+def opener(cfg: dict, shirtless: list[dict], target: float | None = None, weight: str | None = None,
+           height: str | None = None, used: list | None = None) -> dict | None:
     """Shirtless opener about as long as the first statement (target, seconds); 4-5 s front / 6 s front+back are guides."""
     if not shirtless:
         return None
@@ -324,34 +332,40 @@ def opener(cfg: dict, shirtless: list[dict], target: float | None = None) -> dic
     front = [c for c in shirtless if "back" not in (c.get("view") or "").lower()]
     back = [c for c in shirtless if "back" in (c.get("view") or "").lower()]
     clips = []
-    picks = (front[:1] + back[:1]) or shirtless[:1]
+    if not front:  # founder rule 2026-12-10: never open on the back pose alone; the back only ever follows a front pose
+        return None
     min_clip = float(cfg.get("min_clip_s") or 4.0)
-    if len(picks) == 2 and (target or 0) < 2 * min_clip:  # every shot >= min_clip: a short first line gets the front alone
-        picks = picks[:1]
+    picks = front[:1] + (back[:1] if (target or 0) >= 2 * min_clip else [])  # both need time to read, else front alone
     if len(picks) == 1:
         lens = [max(min_clip, target or 4.5)]
     else:
         each = max(min_clip, (target or 2 * min_clip) / 2)
         lens = [each, each]
+    import common
     for c, want in zip(picks, lens):
         s = c["segments"][0]
-        clips.append({"clip": c["file"], "in": s["in"], "out": min(s["out"], s["in"] + want), "view": c.get("view")})
+        length = min(want, s["out"] - s["in"])
+        # the shared picker: a stretch of the pose other posts' openers haven't used, where there's room (Ose, Dec 12)
+        a = (common.opener_starts(c["file"], [(s["in"], s["out"])], length, used or []) or [s["in"]])[0]
+        clips.append({"clip": c["file"], "in": a, "out": round(a + length, 2), "view": c.get("view")})
     lab = (cfg.get("broll") or {}).get("physique_label") or {}
-    weight = next((str(c["weight_lb"]) for c in shirtless if c.get("weight_lb")), None)
-    source = "clip tag" if weight else None
+    source = "card: Shoot-day weight (confirmed)" if weight else None
+    weight = weight or next((str(c["weight_lb"]) for c in shirtless if c.get("weight_lb")), None)
+    source = source or ("clip tag" if weight else None)
     for c in ([] if weight else shirtless):  # weight typed into the file name, e.g. "front 185lb.mov" (camera names like IMG_0231 don't count)
         stem = re.sub(r"^(IMG|DSC|PXL|VID)_?\d+", "", Path(c["file"]).stem, flags=re.I)
         m = re.search(r"(?<!\d)(\d{2,3}(?:\.\d)?)\s*(lbs?|kg)?(?![\d\w])", stem, re.I)
         if m:
             weight, source = m.group(1), f"file name {Path(c['file']).name}" + ("" if m.group(2) else " (no unit)")
             break
-    first = " · ".join(filter(None, [lab.get("height"), f"{weight} lb" if weight else None]))
+    # founder 2026-12-10: never guess the size: height only from the card's "Height (confirmed)"
+    first = " · ".join(filter(None, [height, f"{weight} lb" if weight else None]))
     if any(c.get("photo") for c in picks):  # a reused photo is a dated snapshot, never presented as today
         d = datetime.fromisoformat(local_date(picks[0].get("captured")))
         first = f"{d:%b} {d.day} check-in" + (" · " + first if first else "")
     return {"clips": clips, "label": [x for x in [first, lab.get("condition")] if x],
             "weight_missing": weight is None, "weight_lb": weight, "weight_source": source,
-            "height": lab.get("height"), "captured": local_date(picks[0].get("captured")) if picks else None,
+            "height": height, "height_missing": not height, "captured": local_date(picks[0].get("captured")) if picks else None,
             "photo": any(c.get("photo") for c in picks)}
 
 

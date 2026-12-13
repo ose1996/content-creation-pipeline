@@ -34,8 +34,22 @@ from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  #
 NOTION_W = "mcp__claude_ai_Notion__notion-create-pages,mcp__claude_ai_Notion__notion-update-page"
 NOTION_Q = "mcp__claude_ai_Notion__notion-query-data-sources,mcp__claude_ai_Notion__notion-fetch"
 MC = "mcp__metricool__getScheduledPosts,mcp__metricool__updateScheduledPost"
-INBOX_EVERY_MIN, METRICOOL_EVERY_MIN = 10, 15
+INBOX_EVERY_MIN, METRICOOL_EVERY_MIN, METRICOOL_QUIET_MIN = 10, 15, 60
+METRICOOL_NEAR = (timedelta(minutes=90), timedelta(hours=2))  # a post due in this window keeps the 15-minute check
 
+
+
+def save_reply(cfg: dict, con, ref: str, row: dict) -> None:
+    """A Production log answer for a post, kept with when it was written, the log row and the version it was about,
+    so a revision can tell a fresh answer from a stale one (script.py card_instruction)."""
+    base, ctag = (ref.split("#")[0], f"-{ref.split('#')[1]}") if "#" in ref else (ref, "")
+    d = cfg["data"] / "drafts" / base
+    d.mkdir(parents=True, exist_ok=True)
+    ver = con.execute("select version from scripts where source_id = ?", (ref,)).fetchone()
+    at = row.get("last_edited_time") or row.get("Last edited") or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with open(d / f"reply{ctag}.txt", "a") as f:
+        f.write(json.dumps({"at": at, "version": ver[0] if ver else None, "row": row.get("url"),
+                            "text": (row.get("Reply") or "").strip()}, ensure_ascii=False) + "\n")
 
 def iso_day(offset: int) -> str:
     """Start of the day `offset` days from today, with this machine's UTC offset (Metricool requires one)."""
@@ -47,6 +61,30 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def metricool_every(cfg: dict, snap: dict, now_local: datetime | None = None) -> int:
+    """How often the planner is read: every METRICOOL_EVERY_MIN while a queued post is due from 90 minutes ago to 2
+    hours ahead and isn't published on every network (to see it go live), otherwise every METRICOOL_QUIET_MIN. With
+    no snapshot yet, the short interval. Release reads the planner itself whenever it schedules."""
+    from zoneinfo import ZoneInfo
+    if not snap:
+        return METRICOOL_EVERY_MIN
+    tz = ZoneInfo((cfg.get("metricool") or {}).get("timezone", "America/New_York"))
+    now_l = (now_local or datetime.now(tz)).replace(tzinfo=None)
+    for p in snap.values():
+        if not isinstance(p, dict) or p.get("draft") or not p.get("date"):
+            continue
+        nets = p.get("networks") or {}
+        if nets and all(str(x.get("status")).upper() == "PUBLISHED" for x in nets.values()):
+            continue
+        try:
+            at = datetime.fromisoformat(str(p["date"])).replace(tzinfo=None)
+        except ValueError:
+            return METRICOOL_EVERY_MIN
+        if now_l - METRICOOL_NEAR[0] <= at <= now_l + METRICOOL_NEAR[1]:
+            return METRICOOL_EVERY_MIN
+    return METRICOOL_QUIET_MIN
+
+
 def due(cfg: dict, name: str, minutes: int, force: bool) -> bool:
     stamp = cfg["data"] / f".sync-{name}"
     if not force and stamp.exists() and datetime.now().timestamp() - stamp.stat().st_mtime < minutes * 60:
@@ -56,7 +94,9 @@ def due(cfg: dict, name: str, minutes: int, force: bool) -> bool:
 
 
 def page_id(url: str | None) -> str:
-    m = re.search(r"([0-9a-f]{32})", (url or "").replace("-", ""))
+    """The 32 hex digits that end a Notion link's path ("" if none). A title slug ending in a hex letter
+    ("…-Simple-4339…") must not shift it: same rule as notion_api.page_id."""
+    m = re.search(r"([0-9a-f]{32})(?![0-9a-f])", (url or "").split("?")[0].replace("-", ""))
     return m.group(1) if m else ""
 
 
@@ -74,15 +114,92 @@ B) For each item in this list, call notion-update-page (update_properties) on "p
 Skip A or B when its list is empty. Reply with only JSON: {{"created": <pages created>, "updated": <pages updated>, "errors": ["..."]}}"""
 
 
+def prop_value(ptype: str, v):
+    """A plain value (as queued for the Notion connector) → the Notion API's property value, by the property's type.
+    Raises for a type this doesn't write, so that item goes to the Claude write instead."""
+    import notion_api
+    if ptype in ("title", "rich_text"):
+        return {ptype: notion_api.rt("" if v is None else str(v))}
+    if ptype in ("select", "status"):
+        return {ptype: {"name": str(v)} if v else None}
+    if ptype == "url":
+        return {"url": v or None}
+    if ptype == "relation":
+        return {"relation": [{"id": page_id(u)} for u in (v if isinstance(v, list) else [v]) if u]}
+    if ptype == "number":
+        return {"number": v}
+    if ptype == "checkbox":
+        return {"checkbox": bool(v)}
+    raise ValueError(f"property type {ptype} isn't written by code")
+
+
+def write_by_api(cfg: dict, item: dict, schema: dict) -> None:
+    """One outbox item through the Notion API (no model): a new log row, or property updates on a page."""
+    import notion_api
+    if "update" in item:
+        page = notion_api.get(cfg, f"pages/{page_id(item['update'])}")
+        types = {k: v["type"] for k, v in (page.get("properties") or {}).items()}
+        missing = [k for k in item["props"] if k not in types]
+        if missing:
+            raise ValueError(f"no property {missing} on the page")
+        notion_api.write(cfg, f"pages/{page_id(item['update'])}",
+                         {"properties": {k: prop_value(types[k], v) for k, v in item["props"].items()}})
+        return
+    vals = {"Entry": item.get("entry"), "Who": "Production", "For": item.get("for"), "Type": item.get("type"),
+            "Status": item.get("status"), "Details": item.get("details"), "Ref": item.get("ref")}
+    if item.get("card"):
+        vals["Card"] = [item["card"]]
+    missing = [k for k in vals if k not in schema]
+    if missing:
+        raise ValueError(f"the log has no property {missing}")
+    notion_api.create_page(cfg, page_id(cfg["notion"]["log_open_view"].split("?")[0]),
+                           {k: prop_value(schema[k], v) for k, v in vals.items() if v is not None})
+
+
+def flush_by_api(cfg: dict, box: Path) -> int:
+    """Send what the Notion API can, one item at a time, rewriting the outbox after each one (a stop between items
+    never sends one twice). Items it can't send stay in the outbox for the Claude write. Returns how many it sent."""
+    import notion_api
+    items = [json.loads(x) for x in box.read_text().splitlines() if x.strip()]
+    for r in [i for i in items if "update" not in i]:  # the card's Production status follows the row that sets it
+        if r.get("prod_status") and r.get("card") and not r.get("prod_queued"):
+            r["prod_queued"] = True
+            items.append({"update": r["card"], "props": {"Production status": r["prod_status"]}})
+    try:
+        db = notion_api.get(cfg, f"databases/{page_id(cfg['notion']['log_open_view'].split('?')[0])}")
+        schema = {k: v["type"] for k, v in (db.get("properties") or {}).items()}
+    except Exception as e:  # noqa: BLE001
+        print(f"log: Notion API can't read the log's properties ({str(e)[:150]}); using the Claude write")
+        return 0
+    left, sent = list(items), 0
+    for it in items:
+        try:
+            write_by_api(cfg, it, schema)
+        except Exception as e:  # noqa: BLE001
+            print(f"log: one item left for the Claude write ({str(e)[:150]})")
+            continue
+        left.remove(it)
+        sent += 1
+        box.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in left))
+        with open(cfg["data"] / "outbox-sent.jsonl", "a") as f:
+            f.write(json.dumps(dict(it, sent=now(), by="api"), ensure_ascii=False) + "\n")
+    return sent
+
+
 def flush(cfg: dict) -> None:
     box = cfg["data"] / "outbox.jsonl"
     if not box.exists() or not box.read_text().strip():
+        return
+    sent = flush_by_api(cfg, box)
+    if sent:
+        print(f"log: {sent} item(s) sent through the Notion API")
+    if not box.read_text().strip():
         return
     items = [json.loads(x) for x in box.read_text().splitlines() if x.strip()]
     rows = [i for i in items if "update" not in i]
     updates = [{"page": i["update"], "props": i["props"]} for i in items if "update" in i]
     for r in rows:  # the card's Production status follows the latest row that sets it
-        if r.get("prod_status") and r.get("card"):
+        if r.get("prod_status") and r.get("card") and not r.get("prod_queued"):
             updates.append({"page": r["card"], "props": {"Production status": r["prod_status"]}})
     log = cfg["notion"]["log"]
     out = run_claude(FLUSH_PROMPT.format(log=log, log_id=log.split("//")[-1], rows=json.dumps(
@@ -119,21 +236,60 @@ Classify the message:
   approval, sign-off, health or personal facts; otherwise "Dot".
 Message ({who}, {kind}): {entry}
 {details}
-Production records (posts, scripts, Metricool entries; JSON): {records}
+Production records (voiceover takes and how the voiceover step works; posts, scripts, Metricool entries; JSON): {records}
 Recent production log lines: {log_tail}
 Reply with only JSON: {{"kind": "facts|unknown|request|decision", "answer": "2-6 short factual sentences",
 "decision_for": "Ose|Dot|null"}}"""
 
 
 def ref_for_card(con: sqlite3.Connection, card: str) -> list[str]:
+    """The posts of a card: scripted posts by their script record, voiceover posts by their draft record."""
     pid = page_id(card)
-    return [sid for sid, url in con.execute("select source_id, page_url from scripts where page_url is not null")
-            if page_id(url) == pid] if pid else []
+    if not pid:
+        return []
+    refs = [sid for sid, url in con.execute("select source_id, page_url from scripts where page_url is not null")
+            if page_id(url) == pid]
+    try:
+        vo = con.execute("select source_id, meta from drafts where meta like '%\"mode\": \"voiceover\"%'").fetchall()
+    except sqlite3.OperationalError:
+        vo = []
+    return refs + [sid for sid, m in vo if sid not in refs and page_id((json.loads(m or "{}") or {}).get("card")) == pid]
 
 
 def entries(meta: dict) -> dict:
     m = meta.get("metricool") or {}
     return m if meta.get("per_network") else ({"all": m} if m.get("uuid") else {})
+
+
+def align_copy(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: dict) -> None:
+    """Right before release: when the post's copy comes from the card ("Approved post copy": voiceovers, and scripts
+    without copy) and its unpublished Metricool drafts carry other text, put the card's copy into those drafts.
+    Drafts only: swap_media refuses anything queued or published. The video stays the same file. meta is
+    refreshed in place with what the swap recorded."""
+    from common import ready_dir
+    from publish import card_copy_of
+    row = con.execute("select status from publish where source_id = ?", (ref,)).fetchone()
+    if not row or row[0] != "draft":
+        return
+    nets = meta.get("networks") or [n for n in (meta.get("metricool") or {}) if meta.get("per_network")]
+    plan = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
+    scopy = (json.loads((plan or ["{}"])[0] or "{}") or {}).get("copy") or {}
+    if not nets or all(scopy.get(n) for n in nets):
+        return  # the script's approved copy is what went to Metricool and what release checks
+    cc, _ = card_copy_of(cfg, card, nets)
+    if not cc or cc == {n: (meta.get("captions") or {}).get(n) for n in nets}:
+        return  # no complete card copy (release holds it and says why), or the drafts already carry it
+    out = (con.execute("select output, title from drafts where source_id = ?", (ref,)).fetchone() or [None, None])
+    rdir = ready_dir(cfg)
+    if not out[0] or not rdir:
+        return
+    from revise import swap_into_metricool
+    print(f"{ref}: putting the card's approved copy into its Metricool drafts before release")
+    swap_into_metricool(cfg, con, ref, {"output": out[0], "title": out[1]}, rdir, new_copy=cc)
+    fresh = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
+    if fresh:
+        meta.clear()
+        meta.update(json.loads(fresh[0] or "{}"))
 
 
 def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, meta: dict, key: str,
@@ -143,6 +299,7 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     if not (cfg.get("approval") or {}).get("render_signoff"):
         print(f"{ref}: release checks need \"approval\": {{\"render_signoff\": true}} in pipeline.json; not scheduled")
         return
+    align_copy(cfg, con, ref, card, meta)
     r = release(cfg, con, ref, card, d, meta)
     when = r["when"]
     for n, st in r["nets"].items():
@@ -251,20 +408,106 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
         con.commit()
 
 
-def records(con: sqlite3.Connection) -> str:
+VOICEOVER_HOW = (  # what the voiceover step does, for answering questions about it (keep in step with voiceover.py)
+    "Drive 'Osefit Voiceover' (top level) is read through rclone; .m4a .mov .mp4 .m4v accepted; videos and screen "
+    "recordings give audio only. Each file is copied, size-checked and moved unchanged to Processed. Matching is by the "
+    "hook only: the take's opening words must be close (80%+, not exact) to the first line of one card's script "
+    "('Voiceover script' section; source/match/recording/plan/notes sections are never the script), beating every other "
+    "card by 15 points. File names, Drive file IDs and lifts never decide, so the card needs no Drive details. Ties are "
+    "asked, never guessed; the take must end with the sign-off; one take per card; '[Test]' cards are never matched; "
+    "production never creates cards. A take with no clear card waits and is matched again every time the cards change "
+    "(asked once per reason). A take not rendered yet moves when its card is removed or another card's hook fits it "
+    "instead; a rendered one is never moved (a question is posted; Metricool is untouched). Footage is checked after upload when planning: "
+    "setup/set-down around sets, then other same-lift clips, then clips slowed evenly to as low as 40%, else a blocker. "
+    "Template from the card's Format line: first sentence over the physique front (card's capture or newest one with a "
+    "confirmed measurements row), workout switching on each newly named lift, sign-off with a beat; no script analysis. "
+    "The plan is posted on the card (Pending, 'Voiceover plan vN ... plan <hash>'); blockers go to a Held log row. Render "
+    "only when the card is Approved at that version with the same plan hash; output to Ready, then Metricool as unpublished drafts (one per platform); a newer version swaps the video in.")
+
+
+def voiceover_records(cfg: dict | None) -> list[dict]:
+    p = cfg["data"] / "voiceover.json" if cfg else None
+    if not p or not p.exists():
+        return []
+    out = []
+    for tid, t in json.loads(p.read_text()).get("takes", {}).items():
+        m, plan = t.get("match") or {}, t.get("plan") or {}
+        out.append({"take": tid, "file": t.get("original"), "status": t.get("status"), "card": m.get("card_title"),
+                    "matched_by": m.get("by"), "why": (m.get("why") or t.get("why") or "")[:200] or None,
+                    "version": t.get("version"), "plan": plan.get("hash"), "blockers": (plan.get("blockers") or [])[:2],
+                    "shots": [f"{x['clip']}" + (f" at {x['speed']:.0%} speed" if x.get("speed") else "")
+                              for x in plan.get("timeline") or []],
+                    "received": t.get("received"), "posted": t.get("posted"), "rendered": t.get("output")})
+    return out
+
+
+def records(con: sqlite3.Connection, cfg: dict | None = None) -> str:
+    vo = {"voiceovers": voiceover_records(cfg), "voiceover_workflow": VOICEOVER_HOW}
     rec = {"scripts": [dict(zip(("ref", "version", "status", "note", "card", "title"), r)) for r in con.execute(
                "select source_id, version, status, substr(coalesce(note,''),1,300), page_url, "
                "json_extract(plan, '$.title') from scripts order by updated_at desc limit 15")],
            "publish": [{"ref": r[0], "status": r[1], "metricool": {n: {k: e.get(k) for k in ("uuid", "plannerUrl")}
                                                                    for n, e in entries(json.loads(r[2] or "{}")).items()}}
                        for r in con.execute("select source_id, status, meta from publish order by rowid desc limit 15")]}
-    return json.dumps(rec, ensure_ascii=False)[:9000]
+    return json.dumps(vo, ensure_ascii=False)[:7000] + "\n" + json.dumps(rec, ensure_ascii=False)[:9000]
+
+
+def utc_z(start: str | None) -> str | None:
+    """A Notion date as the view query returns it: a date stays a date, a date-time becomes UTC with ".000Z"
+    ("2026-12-11T18:40:00.000-05:00" → "2026-12-11T23:40:00.000Z"). Decision keys stored per post use this form."""
+    if not start or "T" not in start:
+        return start
+    t = datetime.fromisoformat(start.replace("Z", "+00:00"))
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def read_views(cfg: dict) -> dict:
+    """The two saved views, read by code through the Notion API (no model), as rows shaped like the view query's:
+    the open Production log rows (Status = Open, oldest first) and the cards with a Publish decision."""
+    import notion_api
+    nc = cfg["notion"]
+
+    def url(p):
+        return "https://app.notion.com/p/" + p["id"].replace("-", "")
+
+    def text(p, k):
+        v = notion_api.prop(p, k)
+        return v if isinstance(v, str) else None
+
+    log = []
+    for p in notion_api.query(cfg, page_id(nc["log_open_view"].split("?")[0]),
+                              {"filter": {"property": "Status", "select": {"equals": "Open"}},
+                               "sorts": [{"timestamp": "created_time", "direction": "ascending"}]}):
+        if p.get("archived") or p.get("in_trash"):
+            continue
+        r = {k: text(p, k) for k in ("Entry", "Details", "For", "Ref", "Reply", "Status", "Type", "Who")}
+        r["Card"] = ["https://app.notion.com/p/" + x["id"].replace("-", "")
+                     for x in notion_api.prop(p, "Card") or []]
+        r["url"] = url(p)
+        log.append(r)
+    decisions = []
+    for p in notion_api.query(cfg, page_id(nc["decisions_view"].split("?")[0]),
+                              {"filter": {"property": "Publish decision", "select": {"is_not_empty": True}}}):
+        if p.get("archived") or p.get("in_trash"):
+            continue
+        when = notion_api.prop(p, "Publish time") or {}
+        decisions.append({"Name": text(p, "Name"), "Publish decision": text(p, "Publish decision"),
+                          "Production status": text(p, "Production status"),
+                          "date:Publish time:start": utc_z(when.get("start")) if isinstance(when, dict) else None,
+                          "url": url(p)})
+    return {"log": log, "decisions": decisions}
 
 
 def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
-    res = json_in(run_claude(READ_PROMPT.format(log_view=cfg["notion"]["log_open_view"],
-                                                cal_view=cfg["notion"]["decisions_view"]),
-                             tools=NOTION_Q, timeout=600))
+    try:
+        res = read_views(cfg)
+    except Exception as e:  # noqa: BLE001  (the API can't read them now: read the views through Claude as before)
+        print(f"log: Notion API read failed ({str(e)[:150]}); reading the views through Claude")
+        res = json_in(run_claude(READ_PROMPT.format(log_view=cfg["notion"]["log_open_view"],
+                                                    cal_view=cfg["notion"]["decisions_view"]),
+                                 tools=NOTION_Q, timeout=600))
     if res.get("error"):
         print(f"log: could not read Notion ({str(res['error'])[:200]}); will retry")
         (cfg["data"] / ".sync-inbox").unlink(missing_ok=True)
@@ -273,19 +516,36 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
             or (r.get("Who") == "Production" and (r.get("Reply") or "").strip())]
     for d in res.get("decisions") or []:  # rows mode returns the date as "Publish time"
         d.setdefault("date:Publish time:start", d.get("Publish time"))
+    ob = cfg["data"] / "outbox.jsonl"  # rows production already answered this run, not yet sent: don't answer again
+    waiting = {json.loads(x).get("update") for x in ob.read_text().splitlines() if x.strip()} if ob.exists() else set()
+    rows = [r for r in rows if r.get("url") not in waiting]
     for r in rows:
         r["Entry"] = (r.get("Entry") or "").replace("\\[", "[").replace("\\]", "]")
+        r["Ref"] = re.sub(r"\\([\\_*#\[\]`~])", r"\1", r.get("Ref") or "")  # Notion markdown escapes "src\_…"
     for r in rows:
         ref = (r.get("Ref") or "").strip()
         if r.get("Who") == "Production":  # someone answered production's question
             base, ctag = (ref.split("#")[0], f"-{ref.split('#')[1]}") if "#" in ref else (ref, "")
             if ref and con.execute("select 1 from scripts where source_id = ? and status = 'held'", (ref,)).fetchone():
-                (cfg["data"] / "drafts" / base).mkdir(parents=True, exist_ok=True)
-                with open(cfg["data"] / "drafts" / base / f"reply{ctag}.txt", "a") as f:
-                    f.write(r["Reply"].strip() + "\n")
+                save_reply(cfg, con, ref, r)
                 con.execute("update scripts set status = 'pending' where source_id = ?", (ref,))
                 con.commit()
                 note = "Picked up: the script is checked again with this answer."
+            elif ref and (cur := con.execute("select version, status, page_url, json_extract(plan, '$.title') from scripts "
+                                             "where source_id = ?", (ref,)).fetchone()):
+                # the post has a card and isn't held: the answer goes into its next revision, and says where it stands
+                save_reply(cfg, con, ref, r)
+                state = {"pending": "is on the card waiting for review", "rendered": "is rendered"}.get(cur[1], cur[1])
+                note = (f"Picked up: {cur[3]} v{cur[0]} {state} ({(cur[2] or '').split('?')[0]}). Check whether it already "
+                        "does this; if not, set Changes requested on the card and this answer goes into that revision.")
+            elif re.fullmatch(r"src_[0-9a-f]+#c\d+", ref) and con.execute(
+                    "select 1 from sources where id = ?", (ref.split("#")[0],)).fetchone() \
+                    and not con.execute("select 1 from scripts where source_id = ?", (ref,)).fetchone():
+                from script import queue_cut  # an idea from a take that never got a card: plan it from the take
+                queue_cut(cfg, ref, f"{r['Entry']}\n{r.get('Details') or ''}\nREVIEWER'S ANSWER (takes precedence):\n"
+                                    f"{r['Reply']}")
+                note = ("Picked up: production plans this cut from the existing take on the next card check and "
+                        "posts it Pending on a new card. Nothing renders until it's approved.")
             elif ref and r["Entry"].startswith("Confirm unscheduling") and re.search(r"\bunschedule\b", r["Reply"], re.I) \
                     and not re.search(r"\b(don'?t|do not|no|not)\b", r["Reply"], re.I):
                 prow = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
@@ -302,15 +562,42 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 con.execute("update publish set meta = ? where source_id = ?", (json.dumps(pm), ref))
                 con.commit()
                 note = "Cleared: production releases at this time on this sync if every other check still passes."
+            elif r["Entry"].startswith("Check B-roll tags"):
+                from broll import apply_corrections
+                try:
+                    note = apply_corrections(cfg, r["Reply"])
+                except Exception as e:  # noqa: BLE001
+                    print(f"log: couldn't apply the B-roll correction ({str(e)[-150:]}); will retry")
+                    continue
             else:
                 note = "Noted."
             queue_update(cfg, r["url"], {"Status": "Done", "Reply": f"{r['Reply']}\n— production: {note}"})
             print(f"log: reply on {ref or r.get('Entry')} picked up")
+        elif re.match(r"\s*b-?roll\s*:", r["Entry"], re.I):  # "B-roll: IMG_0245 is a rack pull"
+            from broll import apply_corrections
+            try:
+                note = apply_corrections(cfg, f"{r['Entry']}\n{r.get('Details') or ''}")
+            except Exception as e:  # noqa: BLE001
+                print(f"log: couldn't apply the B-roll correction ({str(e)[-150:]}); will retry")
+                continue
+            queue_update(cfg, r["url"], {"Status": "Done", "Reply": f"Production: {note}"})
+            print(f"log: B-roll correction '{r['Entry'][:60]}' applied")
+        elif re.fullmatch(r"src_[0-9a-f]+#c\d+", ref) and con.execute(
+                "select 1 from sources where id = ?", (ref.split("#")[0],)).fetchone() \
+                and not con.execute("select 1 from scripts where source_id = ?", (ref,)).fetchone():
+            # a new cut asked for from a take already in production (Ref names a post that has no card yet)
+            from script import queue_cut
+            queue_cut(cfg, ref, f"{r['Entry']}\n{r.get('Details') or ''}", row=r["url"])
+            queue_update(cfg, r["url"], {"Reply": "Production (status): queued. The cut is planned from the existing "
+                                                  "take on the next card check and posted Pending on a new card; this row "
+                                                  "is closed with the link when it's posted. Nothing renders until it's "
+                                                  "approved."})
+            print(f"log: '{r.get('Entry')}' queued as a new cut from {ref}")
         else:  # a question, decision or note for production
             tail = (cfg["data"] / "watch.log").read_text()[-3000:] if (cfg["data"] / "watch.log").exists() else ""
             try:
                 ans = json_in(run_claude(ANSWER_PROMPT.format(who=r.get("Who"), kind=r.get("Type"), entry=r.get("Entry"),
-                                                              details=r.get("Details") or "", records=records(con),
+                                                              details=r.get("Details") or "", records=records(con, cfg),
                                                               log_tail=tail), timeout=300))
             except Exception as e:  # noqa: BLE001
                 print(f"log: couldn't answer '{r.get('Entry')}' ({str(e)[-150:]}); will retry")
@@ -333,7 +620,7 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                                              "Reply": f"Production (facts): {text or 'The records do not show this.'}\n"
                                                       "Not resolved: production's records don't fully answer this."})
                 print(f"log: '{r.get('Entry')}' left open: records don't fully answer it")
-    for d in res.get("decisions") or []:
+    for d in res.get("decisions") or [] if not NO_METRICOOL else []:
         apply_decision(cfg, con, d, snap)
 
 
@@ -471,11 +758,18 @@ def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) ->
                  "record and published links stay.", card=card_for(con, ref))
 
 
+NO_METRICOOL = False
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("pipeline")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--no-metricool", action="store_true", help="test runs: don't read or change Metricool or act on "
+                    "Publish decisions; the Production log is still read and answered")
     a = ap.parse_args()
+    global NO_METRICOOL
+    NO_METRICOOL = a.no_metricool
     cfg = pipeline(a.pipeline)
     if not (cfg.get("notion") or {}).get("log"):
         return
@@ -483,12 +777,14 @@ def main() -> None:
     snap_p = cfg["data"] / "metricool-snapshot.json"
     snap = json.loads(snap_p.read_text()) if snap_p.exists() else {}
     try:
-        if (cfg.get("metricool") or {}).get("brand_id") and due(cfg, "metricool", METRICOOL_EVERY_MIN, a.force):
+        if (cfg.get("metricool") or {}).get("brand_id") and not NO_METRICOOL \
+                and due(cfg, "metricool", metricool_every(cfg, snap), a.force):
             snap = metricool(cfg, con, snap)  # first, so decisions act on Metricool as it is now
         if due(cfg, "inbox", INBOX_EVERY_MIN, a.force):
             inbox(cfg, con, snap)
     except Exception as e:  # noqa: BLE001
         print(f"sync FAILED {str(e)[-300:]}")
+    con.commit()  # what the decisions changed (a bank, a decision applied) is kept; without it each sync redid them
     snap_p.write_text(json.dumps(snap, indent=1, ensure_ascii=False))
     try:
         flush(cfg)

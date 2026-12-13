@@ -189,3 +189,59 @@ class OverlapTest(unittest.TestCase):
         sc = [{"n": 1, "words": [0, 9]}, {"n": 12, "words": [236, 259]}, {"n": 13, "words": [236, 259]},
               {"n": 14, "words": [250, 270]}]
         self.assertEqual(script.overlapping(sc), {13, 14})
+
+
+class RetrySwapTest(unittest.TestCase):
+    """Pending Metricool swaps: retried while their render is current, dropped once it's replaced (no live calls)."""
+    def setUp(self):
+        import json
+        import sqlite3
+        import revise
+        self.json, self.revise, self.calls = json, revise, []
+        self.saved = revise.swap_into_metricool
+        revise.swap_into_metricool = lambda cfg, con, sid, res, rd: self.calls.append((sid, res["output"]))
+        self.con = sqlite3.connect(":memory:")
+        self.con.execute("create table publish (source_id text, status text, created_at text, meta text)")
+        self.con.execute("create table drafts (source_id text, status text, title text, output text, created_at text, meta text)")
+        self.con.execute("create table scripts (source_id text, version int, status text)")
+        self.con.execute("insert into publish values ('p', 'draft', '', ?)", (json.dumps(
+            {"swap_pending": {"output": "/out/x-v6_c2.mp4", "tries": 1}, "render": {"superseded": "earlier"}}),))
+        self.con.execute("insert into drafts values ('p', 'ready', 't', '/out/x-v6_c2.mp4', '', '{}')")
+        self.con.execute("insert into scripts values ('p', 6, 'rendered')")
+
+    def tearDown(self):
+        self.revise.swap_into_metricool = self.saved
+
+    def pending(self):
+        return self.json.loads(self.con.execute("select meta from publish").fetchone()[0]).get("swap_pending")
+
+    def test_current_render_is_retried(self):
+        script.retry_swaps({}, self.con, Path("/ready"))
+        self.assertEqual(self.calls, [("p", "/out/x-v6_c2.mp4")])
+
+    def test_change_request_drops_it(self):
+        self.con.execute("update scripts set version = 7, status = 'pending'")
+        script.retry_swaps({}, self.con, Path("/ready"))
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.pending())
+
+    def test_newer_render_drops_the_old_one(self):
+        self.con.execute("update drafts set output = '/out/x-v7_c2.mp4'")
+        script.retry_swaps({}, self.con, Path("/ready"))
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.pending())
+
+
+class UnscriptedTest(unittest.TestCase):
+    """The script step works from transcribed videos with no script yet, so a run cut off after transcribing catches up."""
+
+    def test_only_sources_without_any_drafts_row(self):
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        con.execute("create table sources (id text, manifest text)")
+        con.execute("create table drafts (source_id text, status text, title text, output text, created_at text, meta text)")
+        con.executemany("insert into sources values (?, ?)", [(s, f"{s}.json") for s in ("src_a", "src_b", "src_c", "src_d")])
+        con.executemany("insert into drafts (source_id, status) values (?, ?)",
+                        [("src_a#c1", "ready"), ("src_b", "skipped"), ("src_c#held", "held")])
+        self.assertEqual(script.unscripted(con), [("src_d", "src_d.json")])
+        self.assertEqual(script.unscripted(con, "src_a"), [])

@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Status page: one page, workspace/<name>/status.html, written once; watch.sh only updates its data
+(workspace/<name>/status-data.js) every minute, and the open page reloads that data every 30 seconds by itself.
+
+Shows what the watcher is doing right now, where every post stands (from production's own records, not a live card
+read), the renders in the ready folder, the newest B-roll and recent activity. Read-only: it never changes anything.
+Usage: python3 engine/status.py <pipeline>
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import pipeline  # noqa: E402
+
+STEPS = {"script.py": {"check": "Reading cards; rendering approved versions", "new": "Writing scripts for new videos"},
+         "sync.py": "Syncing the Production log and Metricool", "revise.py": "Checking cards for brief changes",
+         "broll.py": "Tagging new B-roll", "intake.py": "Receiving or transcribing videos",
+         "publish.py": "Sending drafts to Metricool", "ingest.py": "Transcribing a video"}
+KEEP = re.compile(r"posted script|rendered |approved|held|HELD|blocked|banked|Tagged|FAILED|Rendering|swap|"
+                  r"Dot asked|Got \d|received|transcribed|picked up|answered|passed to|Scheduled|published|"
+                  r"plan v\d+ posted|: (matched|unmatched|ambiguous|incomplete) ", re.I)
+
+
+def local(iso: str | None) -> str:
+    if not iso:
+        return ""
+    try:
+        d = datetime.fromisoformat(iso.replace("Z", "+00:00").replace(" ", "T"))
+        return (d.astimezone() if d.tzinfo else d).strftime("%b %-d, %-I:%M %p")
+    except ValueError:
+        return iso[:16]
+
+
+def running(root: Path) -> list[dict]:
+    r = subprocess.run(["ps", "-axo", "lstart=,command="], capture_output=True, text=True)
+    out = []
+    for line in r.stdout.splitlines():
+        m = re.search(r"engine/(\w+\.py)\s+\S+\s*(\w+)?", line)
+        if not m or m[1] == "status.py" or str(root) not in line:
+            continue
+        step = STEPS.get(m[1], m[1])
+        if isinstance(step, dict):
+            step = step.get(m[2] or "", m[1])
+        out.append({"what": step, "since": " ".join(line.split()[1:4])[:-3]})
+    return out
+
+
+def plain(status: str, note: str | None, version: int, pub: str | None) -> tuple[str, str]:
+    note = note or ""
+    if status == "pending":
+        return f"Waiting for Dot's review of v{version}", "wait"
+    if status == "rendered":
+        return {"scheduled": "Scheduled", "published": "Published", "draft": "Rendered; draft in Metricool"}.get(
+            pub or "", "Rendered") + f" (v{version})", "ok"
+    if status == "held":
+        if note.startswith("banked"):
+            return "Banked", "off"
+        if note.startswith("blocked"):
+            return f"Held: Dot asked for something production can't do yet (v{version})", "bad"
+        if "QA failed" in note:
+            return f"Held: v{version} failed playback checks", "bad"
+        return f"Held (v{version})", "bad"
+    return {"superseded": "Replaced", "manual": "Handled by hand"}.get(status, status), "off"
+
+
+VO_STATUS = {  # take status → (what it means, tone)
+    "received": ("Received: transcribing", "wait"), "prepared": ("Matching to a card", "wait"),
+    "matched": ("Matched: planning the edit", "wait"), "planned": ("Plan ready (not posted)", "wait"),
+    "posted": ("Plan v{v} pending your approval", "wait"), "rendered": ("Rendered v{v}: in the Ready folder", "ok"),
+    "blocked": ("Held: {why}", "bad"), "held": ("Held: {why}", "bad"), "failed": ("Couldn't read it: {why}", "bad"),
+    "unmatched": ("No card matched: question in the Production log", "bad"),
+    "ambiguous": ("More than one card fits: question in the Production log", "bad"),
+    "incomplete": ("Doesn't end with the sign-off: question in the Production log", "bad")}
+
+
+VO_PUBLISH = {"draft": ("Rendered v{v}: drafts in Metricool", "ok"), "copy": ("Rendered v{v}: waiting for Dot's post copy", "wait"),
+              "failed": ("Rendered v{v}: not in Metricool yet (see the Production log)", "bad"),
+              "scheduled": ("Scheduled (v{v})", "ok"), "published": ("Published (v{v})", "ok")}
+
+
+def voiceovers(d: Path) -> list[dict]:
+    """One row per voiceover recording: which card it went to and where it stands. Once rendered, where its Metricool
+    entries stand (drafts, scheduled, published) comes from the publish record."""
+    p = d / "voiceover.json"
+    if not p.exists():
+        return []
+    pubs = {}
+    if (d / "studio.db").exists():
+        con = sqlite3.connect(d / "studio.db")
+        if con.execute("select name from sqlite_master where name='publish'").fetchone():
+            pubs = dict(con.execute("select source_id, status from publish where source_id like 'vo_%'").fetchall())
+        con.close()
+    rows = []
+    for tid, t in json.loads(p.read_text()).get("takes", {}).items():
+        m, plan = t.get("match") or {}, t.get("plan") or {}
+        why = ((plan.get("blockers") or [None])[0] or t.get("why") or "see the Production log")[:140]
+        label, tone = VO_STATUS.get(t["status"], (t["status"], "off"))
+        if t["status"] == "rendered" and pubs.get(tid) in VO_PUBLISH:
+            label, tone = VO_PUBLISH[pubs[tid]]
+        rows.append({"title": m.get("card_title") or "(no card)", "file": t["original"],
+                     "status": label.format(v=t.get("version") or "", why=why), "tone": tone,
+                     "updated": local(t.get("rendered") or t.get("posted") or t.get("checked") or t.get("received")),
+                     "card": m.get("card") or "", "_at": t.get("received") or ""})
+    rows.sort(key=lambda r: r.pop("_at"), reverse=True)
+    return rows
+
+
+def data(cfg: dict) -> dict:
+    d, root = cfg["data"], Path(__file__).resolve().parents[1]
+    log, now = d / "watch.log", datetime.now().timestamp()
+    stamps = [("Last activity", log), ("Cards checked", d / ".scripts-checked"),
+              ("Production log synced", d / ".sync-inbox"), ("Metricool checked", d / ".sync-metricool")]
+    out = {"name": cfg.get("display_name", cfg["name"]), "updated": datetime.now().strftime("%-I:%M:%S %p"),
+           "now": running(root), "busy": (root / "workspace" / ".render.lock").exists(),
+           "beat": [{"what": k, "min": int((now - p.stat().st_mtime) // 60)} for k, p in stamps if p.exists()],
+           "posts": [], "ready": [], "broll": [], "activity": []}
+    db = d / "studio.db"
+    if db.exists():
+        con = sqlite3.connect(db)
+        pubs = dict(con.execute("select source_id, status from publish").fetchall()) \
+            if con.execute("select name from sqlite_master where name='publish'").fetchone() else {}
+        outs = dict(con.execute("select source_id, output from drafts where output is not null").fetchall())
+        today = datetime.now().astimezone().isoformat()[:10]
+        for sid, v, st, page, plan_s, upd, note in con.execute(
+                "select source_id, version, status, page_url, plan, updated_at, note from scripts "
+                "where status != 'superseded' order by updated_at desc"):
+            label, tone = plain(st, note, v, pubs.get(sid))
+            if tone == "off" and (upd or "") < today:
+                continue  # banked or finished before today: off the board
+            out["posts"].append({"title": json.loads(plan_s or "{}").get("title") or sid, "status": label, "tone": tone,
+                                 "file": (outs.get(sid) or "").rsplit("/", 1)[-1] if st == "rendered" else "",
+                                 "updated": local(upd), "card": (page or "").split("?")[0]})
+        con.close()
+    out["voiceovers"] = voiceovers(d)
+    from common import usage_summary
+    out["usage"] = usage_summary()
+    od = d.parent / "out"
+    if od.is_dir():
+        out["ready"] = [{"file": p.name, "min": int((now - p.stat().st_mtime) // 60)}
+                        for p in sorted(od.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]]
+    lp = d / "broll-library.json"
+    if lp.exists():
+        clips = [c for c in json.loads(lp.read_text()).get("clips", []) if not c.get("archived")]
+        out["broll"] = [{"file": c["file"], "what": c.get("exercise") or c.get("outfit") or "?",
+                         "usable": len(c.get("segments") or [])} for c in clips[-8:][::-1]]
+    if log.exists():
+        with open(log, "rb") as fh:
+            fh.seek(max(0, log.stat().st_size - 60000))
+            lines = fh.read().decode("utf-8", "replace").splitlines()[1:]
+        for ln in reversed(lines):
+            ln = ln.strip()
+            if not ln or re.match(r"^[A-Z_]+=\d+$", ln) or not KEEP.search(ln):
+                continue
+            m = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d):\d\d (.*)", ln)
+            when, text = (local(m[1]), m[2]) if m else ("", ln)
+            text = re.sub(r"(log: )?src_\w+(#c\d+)?: ", "", text.replace("\\_", "_"))
+            out["activity"].append({"when": when, "text": text[:260]})
+            if len(out["activity"]) >= 25:
+                break
+    return out
+
+
+PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Watcher status</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b0b0f,#e9ecf5);--mute:light-dark(#4a4f5c,#a3aac0);
+--zone:light-dark(#eef2ff,#141a33);--line:light-dark(#c9d2f2,#2a3360);--cob:light-dark(#1240e0,#7a95ff);--ok:light-dark(#0a7a3d,#4fd18b);
+--bad:light-dark(#c4150c,#ff6b61);--wait:light-dark(#9a5b00,#ffb84d)}
+*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,Inter,system-ui,sans-serif}
+header{background:#1240e0;color:#fff;padding:20px max(4vw,16px)}h1{margin:0;font-size:28px;letter-spacing:-.02em}
+header p{margin:4px 0 0;color:#dfe6ff}main{max-width:1180px;margin:0 auto;padding:20px max(4vw,16px);display:grid;gap:22px}
+h2{font-size:18px;margin:0 0 8px}.now{font-size:20px;font-weight:600;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.now small{font-weight:400;color:var(--mute);font-size:14px}.idle{color:var(--mute);font-weight:500;font-size:17px}
+.dot{width:12px;height:12px;border-radius:50%;background:var(--cob);animation:p 1.4s infinite}
+@keyframes p{50%{opacity:.3}}@media(prefers-reduced-motion:reduce){.dot{animation:none}}
+.beat{display:flex;flex-wrap:wrap;gap:4px 20px;list-style:none;padding:0;margin:8px 0 0;color:var(--mute);font-size:14px}
+.beat b{color:var(--ink);font-weight:500}.panel{background:var(--zone);padding:16px}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:13px;color:var(--mute);font-weight:600}.n{white-space:nowrap}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.wait{color:var(--wait)}.off{color:var(--mute)}.st{font-weight:600}
+.file{font:13px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;color:var(--mute)}a{color:var(--cob)}
+ul.l{margin:0;padding-left:18px}ul.l li{margin-bottom:4px}small{color:var(--mute)}.stale{color:var(--bad)}
+.use{display:flex;flex-wrap:wrap;gap:8px 36px;margin-bottom:8px}.use b{font-size:24px;display:block;letter-spacing:-.01em}
+.use span{color:var(--mute);font-size:14px}#steps td,#steps th{padding:4px 8px}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
+@media(max-width:760px){.two{grid-template-columns:minmax(0,1fr)}thead{display:none}tr{display:grid;padding:8px 0;border-bottom:1px solid var(--line)}
+td{border:0;padding:2px 0}}
+</style></head><body>
+<header><h1 id=title>Watcher status</h1><p id=upd>Loading…</p></header>
+<main>
+<section class=panel><h2>Right now</h2><div id=now></div><ul class=beat id=beat></ul></section>
+<section class=panel><h2>Claude usage</h2><div class=use id=use></div><table id=steps></table>
+<small>Every headless Claude call the watcher makes, as Claude Code reports it. Cost is Claude Code's API-price estimate,
+not your bill; on a subscription it shows how much of your usage the watcher is taking.</small></section>
+<section><h2>Posts</h2><table><thead><tr><th>Post</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=posts></tbody></table>
+<small>From production's records. Dot's latest card change shows here after the next card check (every 10 min).</small></section>
+<section><h2>Voiceovers</h2><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=vo></tbody></table>
+<small>Recordings from the Osefit Voiceover folder, matched to their cards.</small></section>
+<div class=two><section><h2>Recent activity</h2><ul class=l id=act></ul></section>
+<div><section><h2>Ready folder</h2><ul class=l id=ready></ul></section>
+<section style="margin-top:22px"><h2>B-roll library, newest</h2><ul class=l id=broll></ul></section></div></div>
+</main>
+<script>
+{
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c]));
+  const ago = m => m < 1 ? "just now" : m < 60 ? m + " min ago" : Math.floor(m / 60) + " h " + (m % 60) + " min ago";
+  let seen = 0;
+  window.showStatus = d => {
+    seen = Date.now();
+    document.getElementById("title").textContent = d.name + " watcher";
+    document.title = d.name + " watcher";
+    document.getElementById("upd").textContent = "Data from " + d.updated + "; checks for new data every 30 seconds.";
+    document.getElementById("now").innerHTML = d.now.length
+      ? d.now.map(x => `<div class=now><span class=dot></span>${esc(x.what)} <small>since ${esc(x.since)}</small></div>`).join("")
+      : d.busy ? "<div class=now><span class=dot></span>Busy</div>"
+      : "<div class='now idle'>Idle: waiting for new videos, card changes or replies</div>";
+    document.getElementById("beat").innerHTML = d.beat.map(b => `<li><b>${esc(b.what)}</b> ${ago(b.min)}</li>`).join("");
+    document.getElementById("posts").innerHTML = d.posts.map(p =>
+      `<tr><td>${esc(p.title)}</td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span>` +
+      (p.file ? `<div class=file>${esc(p.file)}</div>` : "") + `</td><td class=n>${esc(p.updated)}</td>` +
+      `<td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>`).join("") || "<tr><td colspan=4>No posts yet.</td></tr>";
+    const u = d.usage || {today: {calls: 0, cost_usd: 0, tokens: 0}, week: {calls: 0, cost_usd: 0, tokens: 0}, steps: {}};
+    const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n);
+    const usd = n => "$" + Number(n).toFixed(2);
+    document.getElementById("use").innerHTML =
+      `<div><b>${usd(u.today.cost_usd)}</b><span>today · ${u.today.calls} calls · ${tok(u.today.tokens)} tokens</span></div>` +
+      `<div><b>${usd(u.week.cost_usd)}</b><span>last 7 days · ${u.week.calls} calls · ${tok(u.week.tokens)} tokens</span></div>`;
+    const steps = Object.entries(u.steps).sort((a, b) => b[1].cost_usd - a[1].cost_usd);
+    document.getElementById("steps").innerHTML = steps.length
+      ? "<thead><tr><th>Today by step</th><th>Calls</th><th>Tokens</th><th>Est. cost</th></tr></thead><tbody>" +
+        steps.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.calls}</td><td>${tok(v.tokens)}</td><td>${usd(v.cost_usd)}</td></tr>`).join("") + "</tbody>"
+      : "";
+    document.getElementById("vo").innerHTML = (d.voiceovers || []).map(p =>
+      `<tr><td>${esc(p.title)}<div class=file>${esc(p.file)}</div></td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span></td>` +
+      `<td class=n>${esc(p.updated)}</td><td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>`).join("")
+      || "<tr><td colspan=4>No voiceovers yet.</td></tr>";
+    document.getElementById("act").innerHTML = d.activity.map(a => `<li><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>Nothing yet.</li>";
+    document.getElementById("ready").innerHTML = d.ready.map(r => `<li><span class=file>${esc(r.file)}</span> <small>${ago(r.min)}</small></li>`).join("") || "<li>Empty.</li>";
+    document.getElementById("broll").innerHTML = d.broll.map(c => `<li>${esc(c.file)}: ${esc(c.what)} <small>${c.usable} usable</small></li>`).join("") || "<li>Empty.</li>";
+  };
+  const load = () => {  // reload only the data file; the page itself stays
+    const s = document.createElement("script");
+    s.src = "status-data.js?t=" + Date.now();
+    s.onload = s.onerror = () => s.remove();
+    document.body.appendChild(s);
+    if (seen && Date.now() - seen > 3 * 60 * 1000)
+      document.getElementById("upd").innerHTML = "<span class=stale>No new data for over 3 minutes: is the watcher running?</span>";
+  };
+  load();
+  setInterval(load, 30000);
+}
+</script>
+</body></html>
+"""
+
+
+def write(p: Path, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix="." + p.name, suffix=".tmp")
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.replace(tmp, p)
+
+
+def main() -> None:
+    cfg = pipeline(sys.argv[1])
+    base = cfg["data"].parent
+    page = base / "status.html"
+    if not page.exists() or page.read_text() != PAGE:  # the page is written once (and again only if the code changes it)
+        write(page, PAGE)
+    write(base / "status-data.js", "showStatus(" + json.dumps(data(cfg), ensure_ascii=False) + ");\n")
+    print(page)
+
+
+if __name__ == "__main__":
+    main()

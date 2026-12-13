@@ -2,10 +2,12 @@
 """Publish stage: put each finished draft into Metricool as an UNPUBLISHED DRAFT with proposed captions,
 for the pipeline's reviewer (e.g. the Dot agent) to edit, approve and schedule. Nothing is published here.
 
-For every draft with status "ready" and no Metricool record yet:
-  1. captions per network: the post copy the reviewer approved in the pre-edit script (engine/script.py), else
-     proposed by Claude from the planner's Notion brief (approved copy there is used verbatim), the transcript,
-     title, pipeline rules and style notes
+For every draft with status "ready" and no Metricool record yet (scripted posts, and voiceover renders from
+engine/voiceover.py, whose card, version and transcript are in the draft's meta):
+  1. captions per network, only ever approved copy, used verbatim: the post copy the reviewer approved in the
+     pre-edit script (engine/script.py), else copy the Notion brief marks as approved, else the card's "Approved
+     post copy" section. Production never writes post copy here: without approved copy (or when it breaks the
+     hashtag rules) it asks Dot once in the Production log and checks the card again every COPY_RECHECK_MIN
   2. wait until the draft's copy in the Drive ready folder has synced (needs its Drive file id)
   3. create one Metricool post PER NETWORK with draft=true (video = the Drive file link) via Metricool's MCP connector:
      never several networks on one entry, never a shared caption; each entry is checked to carry only its network
@@ -73,7 +75,8 @@ def run_claude(prompt: str, tools: str = "", timeout: int = 300) -> str:
     cmd = [CLAUDE, "-p", "--output-format", "text"]
     if tools:
         cmd += ["--allowedTools", tools]
-    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+    from common import claude_cli
+    r = claude_cli(cmd, prompt, timeout)  # records the call's usage for the status page
     if r.returncode:
         raise RuntimeError("claude failed: " + (r.stderr or r.stdout)[-300:])
     return r.stdout
@@ -91,13 +94,25 @@ def load_brief(cfg: dict, sid: str) -> dict:
     return json.loads(p.read_text()) if p.exists() else {}
 
 
+def hashtag_rules(cfg: dict) -> str:
+    """The controlled hashtag set, spelled out for the caption writer (copy_problems checks the same set)."""
+    ht = cfg.get("hashtags") or {}
+    if not ht:
+        return ""
+    core = "; ".join(f"{k}: {' '.join(v)}" for k, v in (ht.get("core") or {}).items())
+    return (f"Approved hashtags, the ONLY ones allowed. Core pairs (use one pair whole, or one tag of it): {core}. "
+            f"Topic tags (at most one): {' '.join(ht.get('topic') or [])}. {ht.get('notes') or ''}")
+
+
 def propose_captions(cfg: dict, man: dict, title: str, networks: list[str], brief: dict | None = None) -> dict:
+    """Proposed captions per network, for the pre-edit script the reviewer approves (engine/script.py)."""
     brief = brief or {}
     approved = (brief.get("approved_copy") or {}) if brief.get("matched") else {}
     if approved and all(approved.get(n) for n in networks):  # the planner already signed off the copy
         return {n: approved[n] for n in networks}
     notes = cfg["dir"] / "style-notes.md"
-    rules = "\n".join(filter(None, [cfg.get("caption_rules", ""), notes.read_text() if notes.exists() else ""]))
+    rules = "\n".join(filter(None, [hashtag_rules(cfg), cfg.get("caption_rules", ""),
+                                     notes.read_text() if notes.exists() else ""]))
     prompt = CAPTION_PROMPT.format(
         display=cfg.get("display_name", cfg["name"]), creator=cfg.get("creator", ""),
         cta_rules=f"Product / call-to-action rules: {cfg['cta_rules']}\n" if cfg.get("cta_rules") else "",
@@ -105,6 +120,96 @@ def propose_captions(cfg: dict, man: dict, title: str, networks: list[str], brie
         rules=rules or "(none)")
     caps = json_in(run_claude(prompt))
     return {n: approved.get(n) or caps.get(n, {}) for n in networks}
+
+
+def drive_copy_problem(copy: Path, out: Path) -> str | None:
+    """None if the ready-folder copy can be read (downloading it if Drive made it online-only) and has exactly the
+    render's bytes. Reading it here also means the playback check that follows reads real bytes."""
+    from logbook import fingerprint
+    try:
+        got = fingerprint(copy)
+    except OSError as e:
+        return f"{DRIVE_UNREADABLE}: {copy.name} ({e})"
+    if out.is_file() and fingerprint(out)["sha256"] != got["sha256"]:
+        return f"the Drive ready copy of {copy.name} doesn't have the render's bytes"
+    return None
+
+
+# Failures production retries on its own (a few times, spaced out): the copy couldn't be read from Drive yet.
+# Anything else waits for a person (publish.py --only).
+DRIVE_UNREADABLE = "the Drive ready copy couldn't be read"
+RETRYABLE = (DRIVE_UNREADABLE, "QA failed before Metricool: missing picture", "Resource deadlock avoided")
+COPY_RECHECK_MIN = 10  # a post waiting for Dot's copy: how often its card is read again
+
+
+def card_copy_of(cfg: dict, card: str | None, networks: list[str]) -> tuple[dict | None, list[str]]:
+    """(copy, gaps): the card's complete "Approved post copy", or None and what is missing."""
+    import notion_api
+    from release import COPY_HEAD, card_copy, copy_missing
+    if not card:
+        return None, ["no card is linked to this post"]
+    try:
+        lines = notion_api.section_lines(cfg, card, COPY_HEAD)
+    except notion_api.NotionError as e:
+        return None, [f"couldn't read the card ({str(e)[:120]})"]
+    if lines is None:
+        return None, [f"the card has no \"{COPY_HEAD}\" section"]
+    c = card_copy(lines)
+    gaps = copy_missing(c, networks)
+    return (None, gaps) if gaps else ({n: c[n] for n in networks}, [])
+
+
+def copy_due(meta: dict, now: datetime | None = None) -> bool:
+    """A post waiting for approved copy whose card is due another read."""
+    last = meta.get("at")
+    now = now or datetime.now(timezone.utc)
+    return not last or now - datetime.fromisoformat(last) >= timedelta(minutes=COPY_RECHECK_MIN)
+
+
+def ask_for_copy(cfg: dict, con: sqlite3.Connection, sid: str, title: str, card: str | None, networks: list[str],
+                 problems: list[str], now: str) -> None:
+    """Wait for Dot's copy: asked once per distinct problem, nothing sent to Metricool."""
+    from release import COPY_HEAD
+    prev = json.loads((con.execute("select meta from publish where source_id = ? and status = 'copy'", (sid,))
+                       .fetchone() or ["{}"])[0] or "{}")
+    sig = "|".join(problems)
+    if prev.get("asked") != sig:
+        blocks = "\n".join({"tiktok": "TikTok\nTitle: …\nCaption: …", "youtube": "YouTube Shorts\nTitle: …\n"
+                             "Description: …\nTags: … (optional)", "instagram": "Instagram Reels\nCaption: …"}.get(n, n)
+                            for n in networks)
+        emit(cfg, sid, "Question", f"Need approved post copy: {title or sid}",
+             "Rendered and ready, but not sent to Metricool: production doesn't write post copy. "
+             + "; ".join(problems) + f".\nPlease add a heading \"{COPY_HEAD}\" on the card with one block per "
+             f"platform, as plain lines:\n{blocks}\nProduction reads the card every {COPY_RECHECK_MIN} minutes and "
+             "sends it as unpublished drafts with exactly that copy once it's there.", card=card, status="Open",
+             for_="Dot")
+    con.execute("insert or replace into publish values (?, 'copy', ?, ?)",
+                (sid, now, json.dumps({"awaiting_copy": True, "at": now, "asked": sig, "problems": problems})))
+    con.commit()
+    print(f"{sid}: waiting for approved post copy ({'; '.join(problems)[:200]})")
+RETRY_TRIES, RETRY_GAP_MIN = 3, 30
+
+
+def retry_due(meta: dict, now: datetime | None = None) -> bool:
+    """A failed send production may try again now: a retryable error, nothing created in Metricool, tries left,
+    and the gap since the last try has passed."""
+    if meta.get("metricool") or not any(k in (meta.get("error") or "") for k in RETRYABLE):
+        return False
+    if meta.get("tries", 1) >= RETRY_TRIES:
+        return False
+    last = meta.get("at")
+    now = now or datetime.now(timezone.utc)
+    return not last or now - datetime.fromisoformat(last) >= timedelta(minutes=RETRY_GAP_MIN)
+
+
+def pending(con: sqlite3.Connection) -> int:
+    """Drafts waiting to go to Metricool: never sent, or a failed send that is due a retry."""
+    n = 0
+    for sid, st, meta in con.execute("select d.source_id, p.status, p.meta from drafts d left join publish p "
+                                     "on p.source_id = d.source_id where d.status = 'ready'"):
+        m = json.loads(meta or "{}")
+        n += st is None or (st == "failed" and retry_due(m)) or (st == "copy" and copy_due(m))
+    return n
 
 
 def drive_link(path: Path, wait_s: int) -> str | None:
@@ -120,17 +225,22 @@ def drive_link(path: Path, wait_s: int) -> str | None:
         time.sleep(15)
 
 
-def share_anyone_with_link(cfg: dict, copy: Path) -> None:
+def share_anyone_with_link(cfg: dict, copy: Path, wait_s: int = 600) -> None:
     """Metricool only fetches Drive videos shared as "anyone with the link" (view only). rclone turns that on for
     just this file. Needs RCLONE_REMOTE (an rclone Google Drive remote for the same account) in local.env."""
     remote, root = cfg["env"].get("RCLONE_REMOTE"), cfg["env"].get("DRIVE_ROOT")
     if not remote or not root:
         raise RuntimeError("RCLONE_REMOTE / DRIVE_ROOT not set in local.env; can't share the video for Metricool")
     rel = copy.relative_to(root)
-    r = subprocess.run([shutil.which("rclone") or "/usr/local/bin/rclone", "link", f"{remote}:{rel}"],
-                       capture_output=True, text=True, timeout=120)
-    if r.returncode:
-        raise RuntimeError("rclone link failed: " + (r.stderr or r.stdout)[-300:])
+    deadline = time.time() + wait_s
+    while True:  # Drive for desktop can still be uploading after the file has its Drive id
+        r = subprocess.run([shutil.which("rclone") or "/usr/local/bin/rclone", "link", f"{remote}:{rel}"],
+                           capture_output=True, text=True, timeout=120)
+        if not r.returncode:
+            return
+        if "not found" not in (r.stderr or r.stdout) or time.time() > deadline:
+            raise RuntimeError("rclone link failed: " + (r.stderr or r.stdout)[-300:])
+        time.sleep(30)
 
 
 def copy_problems(cfg: dict, caps: dict) -> list[str]:
@@ -275,19 +385,28 @@ def main() -> None:
     ap.add_argument("--only", help="just this source id")
     ap.add_argument("--ready-dir", type=Path, required=True, help="folder the drafts were copied to (Drive)")
     ap.add_argument("--wait", type=int, default=0, help="seconds to wait for Drive upload (default: don't wait)")
+    ap.add_argument("--pending", action="store_true", help="print how many drafts are waiting to go, then stop")
     a = ap.parse_args()
     cfg = pipeline(a.pipeline)
     mc = cfg.get("metricool") or {}
+    if a.pending:
+        db = cfg["data"] / "studio.db"
+        print(pending(sqlite3.connect(db)) if db.exists() and mc.get("brand_id") else 0)
+        return
     if not mc.get("brand_id"):
         print("PUBLISHED=0 (no metricool.brand_id in pipeline.json)")
         return
     con = sqlite3.connect(cfg["data"] / "studio.db")
     con.execute("create table if not exists publish (source_id text primary key, status text, created_at text, meta text)")
-    q = ("select d.source_id, d.title, d.output, s.manifest from drafts d join sources s on s.id = (case when instr(d.source_id,'#') > 0 then substr(d.source_id, 1, instr(d.source_id,'#') - 1) else d.source_id end) "
+    q = ("select d.source_id, d.title, d.output, s.manifest from drafts d left join sources s on s.id = (case when instr(d.source_id,'#') > 0 then substr(d.source_id, 1, instr(d.source_id,'#') - 1) else d.source_id end) "
          "where d.status = 'ready'")
     rows = con.execute(q).fetchall()
     handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'scheduled', 'failed', 'gone', 'published')")}
-    # Failed ones are not retried automatically (avoids repeat attempts every minute); redo with --only.
+    failed = {sid: json.loads(m or "{}") for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")}
+    handled -= {sid for sid, m in failed.items() if retry_due(m)}
+    handled |= {sid for sid, m in con.execute("select source_id, meta from publish where status = 'copy'")
+                if not copy_due(json.loads(m or "{}"))}  # waiting for Dot's copy, card read recently
+    # Other failures are not retried automatically (avoids repeat attempts every minute); redo with --only.
     rows = [r for r in rows if r[0] == a.only] if a.only else [r for r in rows if r[0] not in handled]
     tz = mc.get("timezone", "America/New_York")
     networks = mc.get("networks", ["tiktok"])
@@ -301,7 +420,18 @@ def main() -> None:
         if not link:
             print(f"{sid}: waiting for Drive upload")
             continue
-        man = json.loads(Path(mpath).read_text())
+        dmeta = json.loads((con.execute("select meta from drafts where source_id = ?", (sid,)).fetchone() or ["{}"])[0]
+                           or "{}")
+        vo = dmeta.get("mode") == "voiceover"
+        if mpath:
+            man = json.loads(Path(mpath).read_text())
+        elif vo:  # a voiceover render: no source row; the take's own transcript
+            try:
+                man = {"transcript": json.loads(Path(dmeta.get("transcript") or "").read_text())}
+            except (OSError, json.JSONDecodeError):
+                man = {}
+        else:
+            continue
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         try:
             share_anyone_with_link(cfg, copy)
@@ -311,19 +441,30 @@ def main() -> None:
             plan = json.loads(plan_p.read_text()) if plan_p.exists() else {}
             if (plan.get("brief") or {}).get("page_url"):  # this post's own card (several posts per take)
                 brief = dict(brief, page_url=plan["brief"]["page_url"], matched=True)
+            if vo and dmeta.get("card"):  # a voiceover render belongs to the card its plan was approved on
+                brief = dict(brief, page_url=dmeta["card"], matched=True, name=brief.get("name") or title)
+            # Only approved copy goes to Metricool, verbatim; production never writes it here.
+            card = (card_for(con, sid) or dmeta.get("card") or (brief.get("page_url") if brief.get("matched")
+                                                               else None) or "").split("?")[0] or None
+            gaps: list[str] = []
+            bcopy = (brief.get("approved_copy") or {}) if brief.get("matched") else {}
             if plan.get("approved") and all((plan.get("copy") or {}).get(n) for n in networks):
                 caps = {n: plan["copy"][n] for n in networks}  # copy the reviewer approved in the pre-edit script
+            elif bcopy and all(bcopy.get(n) for n in networks):
+                caps = {n: bcopy[n] for n in networks}  # copy the planner marked approved on the brief
             else:
-                caps = propose_captions(cfg, man, title or "", networks, brief)
+                caps, gaps = card_copy_of(cfg, card, networks)  # the card's "Approved post copy"
+            cp = gaps or copy_problems(cfg, caps)
+            if cp:  # no approved copy, or it breaks the hashtag rules: Dot's call, not production's
+                ask_for_copy(cfg, con, sid, title or "", card, networks, cp, now)
+                continue
             # A placeholder date, never a chosen time: only the card's Publish time, after sign-off, schedules it.
             from release import placeholder
             when = placeholder(cfg)
-            cp = copy_problems(cfg, caps)
-            if cp:
-                raise RuntimeError("copy check failed before Metricool: " + "; ".join(cp))
+            bad = drive_copy_problem(copy, out)
+            if bad:
+                raise RuntimeError(bad)
             from autoedit import qa_video
-            dmeta = json.loads((con.execute("select meta from drafts where source_id = ?", (sid,)).fetchone() or ["{}"])[0]
-                               or "{}")
             # last gate: never send a sped-up, out-of-sync or frozen video (a planned still opener is not a freeze)
             probs = qa_video(copy, dmeta.get("expected_s"), still_until=dmeta.get("still_until") or 0.0)
             if probs:
@@ -363,11 +504,26 @@ def main() -> None:
                  card=card_for(con, sid) or (brief.get("page_url") or "").split("?")[0] or None,
                  for_="Ose", prod_status="In Metricool")
         except Exception as e:  # noqa: BLE001
-            con.execute("insert or replace into publish values (?, 'failed', ?, ?)", (sid, now, json.dumps({"error": str(e)[-800:]})))
+            prev = failed.get(sid) or {}
+            fm = {"error": str(e)[-800:], "at": now, "tries": prev.get("tries", 1) + 1 if sid in failed else 1}
+            row = con.execute("select meta from publish where source_id = ?", (sid,)).fetchone()
+            if row and (json.loads(row[0] or "{}") or {}).get("metricool"):  # entries were created: keep them
+                fm = {**json.loads(row[0]), **fm}
+            con.execute("insert or replace into publish values (?, 'failed', ?, ?)", (sid, now, json.dumps(fm)))
             print(f"{sid}: FAILED {str(e)[-300:]}")
-            if "QA failed" in str(e):
-                emit(cfg, sid, "Held", f"Not sent to Metricool, failed playback checks: {sid}", str(e)[-900:],
-                     status="Open", for_="Ose", prod_status="Held")
+            if any(k in str(e) for k in RETRYABLE) and not fm.get("metricool"):
+                last = fm["tries"] >= RETRY_TRIES
+                if fm["tries"] == 1 or last:  # logged once when it starts, once if production gives up
+                    emit(cfg, sid, "Held", (f"Not sent to Metricool after {fm['tries']} tries: " if last else
+                                            "Not in Metricool yet, retrying: ") + (title or sid), str(e)[-900:]
+                         + ("\nProduction stopped retrying, so it's stuck. Please look into it and tell Ose." if last
+                            else f"\nProduction tries again in {RETRY_GAP_MIN} minutes (up to {RETRY_TRIES} tries)."),
+                         card=card_for(con, sid), status="Open" if last else "Done", for_="Dot" if last else "Ose",
+                         prod_status="Held" if last else None)
+            elif "QA failed" in str(e):
+                emit(cfg, sid, "Held", f"Render stuck: not sent to Metricool, failed playback checks: {sid}",
+                     str(e)[-900:] + "\nPlease look into it and tell Ose.", card=card_for(con, sid),
+                     status="Open", for_="Dot", prod_status="Held")
         con.commit()
     print(f"PUBLISHED={done}")
 
