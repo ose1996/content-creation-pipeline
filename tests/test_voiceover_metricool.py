@@ -125,7 +125,8 @@ class LogbookForVoiceover(unittest.TestCase):
         self.assertIsNone(logbook.card_for(con, "src_unknown#c1"))
 
 
-HT = {"core": {"muscle": ["#BuildMuscle", "#StayLean"]}, "topic": ["#BackTraining", "#ArmTraining"], "notes": "n"}
+HT = {"core": {"muscle": ["#BuildMuscle", "#StayLean"]}, "topic": ["#BackTraining", "#ArmTraining"], "notes": "n",
+      "max_per_platform": {"tiktok": 3, "instagram": 4, "youtube": 0}}
 GOOD = {"tiktok": {"title": "Two Back Lifts", "text": "Two lifts, two jobs. #BuildMuscle #StayLean #BackTraining"}}
 BAD = {"tiktok": {"title": "Two Back Lifts", "text": "Two lifts. #BuildMuscle #StayLean #Triceps"}}
 

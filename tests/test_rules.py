@@ -62,7 +62,8 @@ class SizeLabelTest(unittest.TestCase):
 
 
 class CopyTest(unittest.TestCase):
-    CFG = {"hashtags": {"core": {"lean": ["#StayLean", "#BuildMuscle"]}, "topic": ["#BackDay"]}}
+    CFG = {"hashtags": {"core": {"lean": ["#StayLean", "#BuildMuscle"]}, "topic": ["#BackDay"],
+                        "max_per_platform": {"tiktok": 3, "instagram": 4, "youtube": 0}}}
 
     def test_good_copy(self):
         caps = {"tiktok": {"text": "x #BuildMuscle #StayLean"}, "youtube": {"title": "t", "description": "d"},

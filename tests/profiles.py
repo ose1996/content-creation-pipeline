@@ -45,6 +45,9 @@ GYM_VOICEOVER = {'matching': {'hook_min': 0.8, 'hook_lead': 0.15, 'preamble_word
  'drive_folder': 'Voiceover'}
 
 OSEFIT = {"signoff": "Good luck on your journey", "people": {"creator": "Ose", "reviewer": "Dot"},
+          "release": {"spacing_hours": 48},
+          "hashtags": {"core": {"muscle": ["#BuildMuscle", "#StayLean"]}, "topic": ["#BackTraining"],
+                       "max_per_platform": {"tiktok": 3, "instagram": 4, "youtube": 0}},
           "voiceover": GYM_VOICEOVER, "notion": {"calendar_db": "cal"}}
 
 

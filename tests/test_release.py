@@ -16,7 +16,8 @@ FILE, DID, SHA = "2099-01-01_why-rack-pulls_abc1c2.mp4", "1sEYfmZDdYEIFvhKcMm145
 COPY = {"tiktok": {"title": "Why Rack Pulls Come First", "text": "Rack pulls first. #BuildMuscle #StayLean"},
         "youtube": {"title": "Why I Put Rack Pulls First", "description": "Rack pulls first, rows second.", "tags": []}}
 CFG = {"env": {"NOTION_TOKEN": "test"}, "speaker": "Ose", "approval": {"render_signoff": True},
-       "metricool": {"brand_id": 1, "timezone": "America/New_York"}}
+       "metricool": {"brand_id": 1, "timezone": "America/New_York"},
+       "release": {"spacing_hours": 48}}  # a creator's own spacing guideline (the engine default is no spacing check)
 SIGNOFF = f"Ose approved render v2 · {FILE} · Drive file ID {DID}"
 
 

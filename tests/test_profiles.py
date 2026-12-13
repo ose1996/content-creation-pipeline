@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import inventory  # noqa: E402
 import logbook  # noqa: E402
+import publish  # noqa: E402
+import release  # noqa: E402
 import voiceover as vo  # noqa: E402
 from profiles import OSEFIT, osefit  # noqa: E402
 
@@ -97,6 +99,31 @@ class ExampleProfile(unittest.TestCase):
         self.assertIn("P_REVIEWER=Reviewer", out)
 
 
+class ExampleReleaseRules(unittest.TestCase):
+    """Phase 2: how posts go out comes from the profile's "release" and "hashtags" blocks."""
+    def setUp(self):
+        self.cfg = json.loads(json.dumps(EXAMPLE))
+
+    def test_no_spacing_check_and_no_hashtag_limits_by_default(self):
+        self.assertEqual(release.spacing_hours(self.cfg), 0)
+        posts = {"p": {"date": "2026-12-13T12:00:00", "networks": {"tiktok": {}}}}
+        from datetime import datetime
+        self.assertEqual(release.neighbours(self.cfg, posts, "tiktok", datetime(2026, 12, 13, 13), set()), [])
+        caps = {"tiktok": {"title": "t", "text": "#a #b #c #d #e"}, "youtube": {"title": "#x", "description": "y"}}
+        self.assertEqual(publish.copy_problems(self.cfg, caps), [])
+
+    def test_timezone_and_copy_heading_are_the_profiles(self):
+        self.assertEqual(common.tz_name({}), "UTC")
+        self.assertEqual(common.tz_name(self.cfg), "America/New_York")
+        self.assertEqual(release.copy_heading(dict(self.cfg, release={"copy_heading": "Caption"})), "Caption")
+        self.assertIn('"Caption" has no tiktok', release.copy_missing({}, ["tiktok"], "Caption")[0])
+
+    def test_retry_and_recheck_timings_are_the_profiles(self):
+        meta = {"error": publish.RETRYABLE[0], "tries": 3, "at": "2000-01-01T00:00:00+00:00"}
+        self.assertFalse(publish.retry_due(meta, cfg=self.cfg))  # 3 tries by default
+        self.assertTrue(publish.retry_due(meta, cfg=dict(self.cfg, release={"retry_tries": 5})))
+
+
 class OseFitProfile(unittest.TestCase):
     """The OseFit settings switch its rules back on, with the values it has always used."""
     def setUp(self):
@@ -115,6 +142,12 @@ class OseFitProfile(unittest.TestCase):
                                    voiceover={"drive_folder": "Osefit Voiceover"}))
         self.assertEqual([x[1] for x in f], ["OseFit Voiceover", "Voiceover / Processed", "OseFit Inbox",
                                              "Inbox / Processed", "OseFit B-roll", "B-roll / Archive"])
+
+    def test_its_release_rules_are_on(self):
+        self.assertEqual(release.spacing_hours(OSEFIT), 48)
+        bad = publish.copy_problems(OSEFIT, {"youtube": {"title": "#x", "description": ""},
+                                             "tiktok": {"title": "t", "text": "#BuildMuscle #StayLean #a #b"}})
+        self.assertEqual(len(bad), 2)
 
     def test_the_sign_off_is_required(self):
         card = {"url": "c", "title": "T", "hook": "I'm trying to build a wider back, so here's how."}

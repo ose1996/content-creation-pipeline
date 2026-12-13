@@ -26,9 +26,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
 from common import creator, pipeline, reviewer  # noqa: E402
 from logbook import card_for, emit  # noqa: E402
-from release import SPACING_H, read_planner, release, set_schedule  # noqa: E402
+from release import read_planner, release, set_schedule, spacing_hours  # noqa: E402
 from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
 
 NOTION_W = "mcp__claude_ai_Notion__notion-create-pages,mcp__claude_ai_Notion__notion-update-page"
@@ -68,7 +69,7 @@ def metricool_every(cfg: dict, snap: dict, now_local: datetime | None = None) ->
     from zoneinfo import ZoneInfo
     if not snap:
         return METRICOOL_EVERY_MIN
-    tz = ZoneInfo((cfg.get("metricool") or {}).get("timezone", "America/New_York"))
+    tz = ZoneInfo(common.tz_name(cfg))
     now_l = (now_local or datetime.now(tz)).replace(tzinfo=None)
     for p in snap.values():
         if not isinstance(p, dict) or p.get("draft") or not p.get("date"):
@@ -327,7 +328,7 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     elif r["state"] == "spacing":  # an editorial call for the reviewer, not a failure: the reviewer clears it or picks another time
         meta["spacing_asked"] = r["spacing"]["sig"]
         emit(cfg, ref, "Question", f"Check spacing: {d.get('Name')}",
-             f"Every release check passed, but on the same platform a closely related post is under {SPACING_H} hours "
+             f"Every release check passed, but on the same platform a closely related post is under {spacing_hours(cfg):g} hours "
              f"from {when:%a %b %d %I:%M %p}, with no other post between them:\n- "
              + "\n- ".join(f"{m['net']}: \"{m['title']}\" at {m['date']} ({m['gap_h']} h away). Topic {m['verdict']}: "
                            f"{m['why']}" for m in r["spacing"]["matches"])
@@ -372,7 +373,7 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
         ents = entries(meta)
         if decision == "Schedule" and not when_s:
             emit(cfg, ref, "Question", f"Need a Publish time: {d.get('Name')}", "Publish decision is Schedule but "
-                 "Publish time is empty. Set a date and time (ET).", card=card, status="Open", for_="reviewer")
+                 f"Publish time is empty. Set a date and time ({common.tz_name(cfg)}).", card=card, status="Open", for_="reviewer")
             meta["decision_applied"] = key
         elif decision == "Schedule" and (row[0] or "") != "scheduled":
             schedule_post(cfg, con, ref, card, d, meta, key, snap)
@@ -631,7 +632,7 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
 # ---------- 3. metricool ----------
 def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     mc = cfg["metricool"]
-    tz = mc.get("timezone", "America/New_York")
+    tz = common.tz_name(cfg)
     posts = read_planner(cfg, 60)
     if posts is None:
         print("metricool: could not read the planner; will retry")

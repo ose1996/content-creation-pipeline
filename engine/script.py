@@ -133,9 +133,10 @@ def preflight(cfg: dict, plan: dict, man: dict, key: str | None = None) -> list[
         raise RuntimeError("; ".join(probs))
     if plan.get("copy"):  # copy the reviewer wrote into the script: checked against the hashtag rules
         tags = re.findall(r"#\w+", ((plan.get("copy") or {}).get("tiktok") or {}).get("text", ""))
-        out.append(f"TikTok hashtags: {len(tags)} ({' '.join(tags) or 'none'}), from the controlled set; YouTube: no hashtags.")
+        out.append(f"TikTok hashtags: {len(tags)} ({' '.join(tags) or 'none'}), checked against the hashtag rules.")
     else:
-        out.append(f"Post copy: {common.reviewer(cfg)} writes it (card section \"Approved post copy\"); production doesn't. Checked against "
+        out.append(f"Post copy: {common.reviewer(cfg)} writes it (card section \"{common.release_rules(cfg)['copy_heading']}\"); "
+                   "production doesn't. Checked against "
                    "the hashtag rules before anything goes to Metricool.")
     noise, beat = plan.get("noise_db"), float(plan.get("on_camera_beat_s") or 0)
     if noise is not None and noise > (cfg.get("audio") or {}).get("noisy_db", -26) \
@@ -349,8 +350,9 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
           f"- Data card: " + (" / ".join(plan["data_card"]["lines"]) if plan.get("data_card") else "none"),
           f"- Caption spelling fixes: " + (", ".join(f"\"{f['w']}\"" for f in plan.get("fixes") or []) or "none"), "",
           "### Post copy (separate from on-screen text)",
-          f"<b>{common.reviewer(cfg)} writes the post copy; production doesn't.</b> Put it on this card under a heading \"Approved post "
-          "copy\", one block per platform (as below). Nothing goes to Metricool until it's there."]
+          f"<b>{common.reviewer(cfg)} writes the post copy; production doesn't.</b> Put it on this card under a heading "
+          f"\"{common.release_rules(cfg)['copy_heading']}\", one block per platform (as below). Nothing goes to Metricool "
+          "until it's there."]
     for n in nets:
         c = (plan.get("copy") or {}).get(n) or {}
         L.append(f"<b>{NET_NAMES.get(n, n)}</b>")

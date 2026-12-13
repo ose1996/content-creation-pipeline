@@ -72,5 +72,18 @@
    "skip_spacing": false,
    "metricool_drafts_after_render": false
   }
+ },
+ "release": {
+  "note": "How posts go out. copy_heading: the card section production reads the post copy from. spacing_hours: hold a post this close to a related one on the same platform (0 = off). The rest are timings: card re-read while waiting for copy, placeholder date for unpublished drafts, minimum lead before a publish time, and retries for a send that failed for a passing reason.",
+  "copy_heading": "Approved post copy",
+  "spacing_hours": 0,
+  "copy_recheck_min": 10,
+  "placeholder_days": 30,
+  "min_lead_min": 10,
+  "retry_tries": 3,
+  "retry_gap_min": 30
+ },
+ "hashtags": {
+  "note": "Optional controlled hashtag set. core: name → a pair of tags; topic: extra tags (at most one per post); max_per_platform: e.g. {\"tiktok\": 3, \"youtube\": 0} (0 = no hashtags). Empty: no check."
  }
 }

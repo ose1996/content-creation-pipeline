@@ -7,7 +7,7 @@ engine/voiceover.py, whose card, version and transcript are in the draft's meta)
   1. captions per network, only ever approved copy, used verbatim: the post copy the reviewer approved in the
      pre-edit script (engine/script.py), else copy the Notion brief marks as approved, else the card's "Approved
      post copy" section. Production never writes post copy here: without approved copy (or when it breaks the
-     hashtag rules) it asks the reviewer once in the Production log and checks the card again every COPY_RECHECK_MIN
+     hashtag rules) it asks the reviewer once in the Production log and checks the card again every release.copy_recheck_min
   2. wait until the draft's copy in the Drive ready folder has synced (needs its Drive file id)
   3. create one Metricool post PER NETWORK with draft=true (video = the Drive file link) via Metricool's MCP connector:
      never several networks on one entry, never a shared caption; each entry is checked to carry only its network
@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import creator, pipeline  # noqa: E402
+from common import creator, pipeline, release_rules, tz_name  # noqa: E402
 from brief import as_prompt  # noqa: E402
 from logbook import card_for, emit, link_preview  # noqa: E402
 
@@ -139,37 +139,37 @@ def drive_copy_problem(copy: Path, out: Path) -> str | None:
 # Anything else waits for a person (publish.py --only).
 DRIVE_UNREADABLE = "the Drive ready copy couldn't be read"
 RETRYABLE = (DRIVE_UNREADABLE, "QA failed before Metricool: missing picture", "Resource deadlock avoided")
-COPY_RECHECK_MIN = 10  # a post waiting for the reviewer's copy: how often its card is read again
 
 
 def card_copy_of(cfg: dict, card: str | None, networks: list[str]) -> tuple[dict | None, list[str]]:
     """(copy, gaps): the card's complete "Approved post copy", or None and what is missing."""
     import notion_api
-    from release import COPY_HEAD, card_copy, copy_missing
+    from release import card_copy, copy_heading, copy_missing
     if not card:
         return None, ["no card is linked to this post"]
     try:
-        lines = notion_api.section_lines(cfg, card, COPY_HEAD)
+        lines = notion_api.section_lines(cfg, card, copy_heading(cfg))
     except notion_api.NotionError as e:
         return None, [f"couldn't read the card ({str(e)[:120]})"]
     if lines is None:
-        return None, [f"the card has no \"{COPY_HEAD}\" section"]
+        return None, [f"the card has no \"{copy_heading(cfg)}\" section"]
     c = card_copy(lines)
-    gaps = copy_missing(c, networks)
+    gaps = copy_missing(c, networks, copy_heading(cfg))
     return (None, gaps) if gaps else ({n: c[n] for n in networks}, [])
 
 
-def copy_due(meta: dict, now: datetime | None = None) -> bool:
+def copy_due(meta: dict, now: datetime | None = None, cfg: dict | None = None) -> bool:
     """A post waiting for approved copy whose card is due another read."""
     last = meta.get("at")
     now = now or datetime.now(timezone.utc)
-    return not last or now - datetime.fromisoformat(last) >= timedelta(minutes=COPY_RECHECK_MIN)
+    return not last or now - datetime.fromisoformat(last) >= timedelta(minutes=release_rules(cfg)["copy_recheck_min"])
 
 
 def ask_for_copy(cfg: dict, con: sqlite3.Connection, sid: str, title: str, card: str | None, networks: list[str],
                  problems: list[str], now: str) -> None:
     """Wait for the reviewer's copy: asked once per distinct problem, nothing sent to Metricool."""
-    from release import COPY_HEAD
+    from release import copy_heading
+    heading, every = copy_heading(cfg), release_rules(cfg)["copy_recheck_min"]
     prev = json.loads((con.execute("select meta from publish where source_id = ? and status = 'copy'", (sid,))
                        .fetchone() or ["{}"])[0] or "{}")
     sig = "|".join(problems)
@@ -179,36 +179,34 @@ def ask_for_copy(cfg: dict, con: sqlite3.Connection, sid: str, title: str, card:
                             for n in networks)
         emit(cfg, sid, "Question", f"Need approved post copy: {title or sid}",
              "Rendered and ready, but not sent to Metricool: production doesn't write post copy. "
-             + "; ".join(problems) + f".\nPlease add a heading \"{COPY_HEAD}\" on the card with one block per "
-             f"platform, as plain lines:\n{blocks}\nProduction reads the card every {COPY_RECHECK_MIN} minutes and "
+             + "; ".join(problems) + f".\nPlease add a heading \"{heading}\" on the card with one block per "
+             f"platform, as plain lines:\n{blocks}\nProduction reads the card every {every} minutes and "
              "sends it as unpublished drafts with exactly that copy once it's there.", card=card, status="Open",
              for_="reviewer")
     con.execute("insert or replace into publish values (?, 'copy', ?, ?)",
                 (sid, now, json.dumps({"awaiting_copy": True, "at": now, "asked": sig, "problems": problems})))
     con.commit()
     print(f"{sid}: waiting for approved post copy ({'; '.join(problems)[:200]})")
-RETRY_TRIES, RETRY_GAP_MIN = 3, 30
-
-
-def retry_due(meta: dict, now: datetime | None = None) -> bool:
+def retry_due(meta: dict, now: datetime | None = None, cfg: dict | None = None) -> bool:
     """A failed send production may try again now: a retryable error, nothing created in Metricool, tries left,
     and the gap since the last try has passed."""
     if meta.get("metricool") or not any(k in (meta.get("error") or "") for k in RETRYABLE):
         return False
-    if meta.get("tries", 1) >= RETRY_TRIES:
+    r = release_rules(cfg)
+    if meta.get("tries", 1) >= r["retry_tries"]:
         return False
     last = meta.get("at")
     now = now or datetime.now(timezone.utc)
-    return not last or now - datetime.fromisoformat(last) >= timedelta(minutes=RETRY_GAP_MIN)
+    return not last or now - datetime.fromisoformat(last) >= timedelta(minutes=r["retry_gap_min"])
 
 
-def pending(con: sqlite3.Connection) -> int:
+def pending(con: sqlite3.Connection, cfg: dict | None = None) -> int:
     """Drafts waiting to go to Metricool: never sent, or a failed send that is due a retry."""
     n = 0
     for sid, st, meta in con.execute("select d.source_id, p.status, p.meta from drafts d left join publish p "
                                      "on p.source_id = d.source_id where d.status = 'ready'"):
         m = json.loads(meta or "{}")
-        n += st is None or (st == "failed" and retry_due(m)) or (st == "copy" and copy_due(m))
+        n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st == "copy" and copy_due(m, cfg=cfg))
     return n
 
 
@@ -244,15 +242,17 @@ def share_anyone_with_link(cfg: dict, copy: Path, wait_s: int = 600) -> None:
 
 
 def copy_problems(cfg: dict, caps: dict) -> list[str]:
-    """Each platform's own copy, checked: TikTok 1-3 hashtags and Instagram 1-4, all from the controlled set
-    (core tags or an audience pair, plus at most one topic tag); YouTube Shorts no hashtags at all."""
+    """Each platform's own copy, checked against the profile's hashtag rules (pipeline.json "hashtags"): every tag from
+    the controlled set (core tags or an audience pair, plus at most one topic tag), and per platform at most
+    max_per_platform[net] tags (at least 1 where the limit is above 0; 0 = no hashtags at all). No rules: no check."""
     out = []
     ht = cfg.get("hashtags") or {}
+    limits = ht.get("max_per_platform") or {}
     pairs = {frozenset(v) for v in (ht.get("core") or {}).values()}
     core_tags = set().union(*pairs) if pairs else set()
     topic = set(ht.get("topic") or [])
-    for net, most in (("tiktok", 3), ("instagram", 4)):
-        if net not in caps or not ht:
+    for net, most in limits.items():
+        if net not in caps or not most or net == "youtube":
             continue
         tags = re.findall(r"#\w+", (caps.get(net) or {}).get("text", ""))
         core, extra = [t for t in tags if t in core_tags], [t for t in tags if t in topic]
@@ -262,7 +262,7 @@ def copy_problems(cfg: dict, caps: dict) -> list[str]:
             out.append(f"{NET_LABEL.get(net, net)} hashtags {tags} are outside the controlled set "
                        f"(1-{most} tags: core tags or an audience pair, plus at most one topic tag)")
     yt = caps.get("youtube")
-    if yt is not None and "#" in (yt.get("title", "") + yt.get("description", "")):
+    if yt is not None and limits.get("youtube") == 0 and "#" in (yt.get("title", "") + yt.get("description", "")):
         out.append("YouTube copy has hashtags; it must be hashtag-free")
     return out
 
@@ -391,7 +391,7 @@ def main() -> None:
     mc = cfg.get("metricool") or {}
     if a.pending:
         db = cfg["data"] / "studio.db"
-        print(pending(sqlite3.connect(db)) if db.exists() and mc.get("brand_id") else 0)
+        print(pending(sqlite3.connect(db), cfg) if db.exists() and mc.get("brand_id") else 0)
         return
     if not mc.get("brand_id"):
         print("PUBLISHED=0 (no metricool.brand_id in pipeline.json)")
@@ -403,12 +403,12 @@ def main() -> None:
     rows = con.execute(q).fetchall()
     handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'scheduled', 'failed', 'gone', 'published')")}
     failed = {sid: json.loads(m or "{}") for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")}
-    handled -= {sid for sid, m in failed.items() if retry_due(m)}
+    handled -= {sid for sid, m in failed.items() if retry_due(m, cfg=cfg)}
     handled |= {sid for sid, m in con.execute("select source_id, meta from publish where status = 'copy'")
-                if not copy_due(json.loads(m or "{}"))}  # waiting for the reviewer's copy, card read recently
+                if not copy_due(json.loads(m or "{}"), cfg=cfg)}  # waiting for the reviewer's copy, card read recently
     # Other failures are not retried automatically (avoids repeat attempts every minute); redo with --only.
     rows = [r for r in rows if r[0] == a.only] if a.only else [r for r in rows if r[0] not in handled]
-    tz = mc.get("timezone", "America/New_York")
+    tz = tz_name(cfg)
     networks = mc.get("networks", ["tiktok"])
     done = 0
     for sid, title, output, mpath in rows:
@@ -512,12 +512,13 @@ def main() -> None:
             con.execute("insert or replace into publish values (?, 'failed', ?, ?)", (sid, now, json.dumps(fm)))
             print(f"{sid}: FAILED {str(e)[-300:]}")
             if any(k in str(e) for k in RETRYABLE) and not fm.get("metricool"):
-                last = fm["tries"] >= RETRY_TRIES
+                last = fm["tries"] >= release_rules(cfg)["retry_tries"]
                 if fm["tries"] == 1 or last:  # logged once when it starts, once if production gives up
                     emit(cfg, sid, "Held", (f"Not sent to Metricool after {fm['tries']} tries: " if last else
                                             "Not in Metricool yet, retrying: ") + (title or sid), str(e)[-900:]
                          + (f"\nProduction stopped retrying, so it's stuck. Please look into it and tell {creator(cfg)}." if last
-                            else f"\nProduction tries again in {RETRY_GAP_MIN} minutes (up to {RETRY_TRIES} tries)."),
+                            else f"\nProduction tries again in {release_rules(cfg)['retry_gap_min']} minutes "
+                                 f"(up to {release_rules(cfg)['retry_tries']} tries)."),
                          card=card_for(con, sid), status="Open" if last else "Done", for_="reviewer" if last else "creator",
                          prod_status="Held" if last else None)
             elif "QA failed" in str(e):

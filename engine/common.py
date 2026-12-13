@@ -185,6 +185,26 @@ def ready_dir(cfg: dict) -> Path | None:
     return d if d and d.is_dir() else None
 
 
+RELEASE_DEFAULTS = {  # pipeline.json "release": how posts go out; neutral defaults, a profile sets its own
+    "copy_heading": "Approved post copy",  # the card section the post copy is read from, one block per platform
+    "spacing_hours": 0,       # hold a post this close to a related one on the same platform (0: no spacing check)
+    "copy_recheck_min": 10,   # a post waiting for its copy: how often its card is read again
+    "placeholder_days": 30,   # unpublished drafts carry a placeholder date this far ahead, at noon
+    "min_lead_min": 10,       # never schedule closer to now than this
+    "retry_tries": 3,         # a send that failed for a passing reason (Drive not ready) is tried this often
+    "retry_gap_min": 30,      # minutes between those tries
+}
+
+
+def release_rules(cfg: dict | None) -> dict:
+    return {**RELEASE_DEFAULTS, **((cfg or {}).get("release") or {})}
+
+
+def tz_name(cfg: dict | None) -> str:
+    """The profile's timezone (pipeline.json metricool.timezone): publish times on cards are read in it."""
+    return ((cfg or {}).get("metricool") or {}).get("timezone") or "UTC"
+
+
 def people(cfg: dict) -> dict:
     """Who the profile's people are (pipeline.json "people"): the creator on camera, the reviewer who approves edits,
     and the heading of the reviewer's notes on a card. Names are also the Production log's For/Who options."""
