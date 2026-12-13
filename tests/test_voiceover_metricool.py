@@ -184,9 +184,10 @@ class SendToMetricool(unittest.TestCase):
                 mock.patch.object(self.pub, "link_in_notion", return_value="linked") as lin, \
                 mock.patch.object(self.pub, "link_preview", return_value={"version": 2, "file": "f"}), \
                 mock.patch.object(self.pub, "emit") as em, \
+                mock.patch.object(self.pub, "blocked") as bl, \
                 mock.patch("release.placeholder", return_value=__import__("datetime").datetime(2027, 1, 1, 9)):
             self.pub.main()
-        self.sl, self.qa, self.lin = sl, qa_m, lin
+        self.sl, self.qa, self.lin, self.bl = sl, qa_m, lin, bl
         row = self.con.execute("select status, meta from publish where source_id = 'vo_abc'").fetchone()
         return row[0], json.loads(row[1]), md, em
 
@@ -274,8 +275,9 @@ class SendToMetricool(unittest.TestCase):
             self.age(meta)
             status, meta, md, em = self.send(fingerprint_error=err)
             self.assertEqual(meta["tries"], n)
-        self.assertEqual(em.call_args.kwargs["status"], "Open")
-        self.assertIn("after 3 tries", em.call_args[0][3])
+        self.bl.assert_called_once()  # production gave up: reported as blocked, with the reason
+        self.assertIn("after 3 tries", self.bl.call_args[0][2])
+        self.assertIn("deadlock", self.bl.call_args[0][3])
         self.assertFalse(self.pub.retry_due({**meta, "at": "2000-01-01T00:00:00+00:00"}), "no fourth try")
 
     def test_only_drive_failures_retry_and_never_after_entries_exist(self):

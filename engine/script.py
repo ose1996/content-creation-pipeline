@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from logbook import emit, queue_update  # noqa: E402
+from logbook import blocked, emit, queue_update, trouble, trouble_cleared  # noqa: E402
 from autoedit import FFMPEG, brief_sig, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
 from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
 from common import pipeline  # noqa: E402
@@ -944,6 +944,8 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
             con.execute("insert or replace into drafts values (?, 'failed', null, null, ?, ?)",
                         (sid, now(), json.dumps({"reason": "script: " + str(e)[-400:]})))
             print(f"  FAILED {str(e)[-300:]}")
+            blocked(cfg, sid, f"No script written for the take {man.get('filename') or sid}", str(e)[-600:],
+                    for_="creator", unblock="tell the creator: this take needs a look before it can be planned.")
         con.commit()
     print(f"SCRIPTS_POSTED={posted}")
 
@@ -1472,12 +1474,12 @@ def hold_conflict(cfg: dict, con: sqlite3.Connection, sid: str, plan: dict, vers
                 ("blocked: conflicting instructions: " + (instr["conflict"] or "")[:300], json.dumps(plan), now(), sid))
     con.commit()
     print(f"{sid}: v{version} held: the card note and a newer Production log answer conflict ({instr['conflict']})")
-    emit(cfg, sid, "Held", f"Two instructions conflict: {plan.get('title')} v{version}",
-         f"Production holds only this cut until one instruction is chosen. They disagree on: {instr['conflict']}\n\n"
-         f"1) Card, {instr['source']}:\n{instr['note'][:1500]}\n\n2) Production log answer(s):\n"
-         + "\n".join(f"({x.get('at')}) {x['text'][:1500]}" for x in instr["used"])
-         + "\n\nTo decide: edit the card's note (it then counts as newest) and set Changes requested, or answer here.",
-         card=page.split("?")[0], status="Open", for_="creator", prod_status="Held")
+    blocked(cfg, sid, f"Two instructions conflict: {plan.get('title')} v{version}",
+            f"Production holds only this cut until one instruction is chosen. They disagree on: {instr['conflict']}\n\n"
+            f"1) Card, {instr['source']}:\n{instr['note'][:1500]}\n\n2) Production log answer(s):\n"
+            + "\n".join(f"({x.get('at')}) {x['text'][:1500]}" for x in instr["used"]),
+            card=page.split("?")[0], for_="creator",
+            unblock="edit the card's note (it then counts as newest) and set Changes requested, or answer in the log.")
 
 
 def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None,
@@ -1521,7 +1523,9 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                                    tools=NOTION_READ, timeout=600))
         except Exception as e:  # noqa: BLE001
             print(f"{sid}: could not read Notion ({str(e)[-200:]}); will retry")
+            trouble(cfg, sid, "reading the card", str(e)[-400:], card=page.split("?")[0])
             continue
+        trouble_cleared(cfg, sid, "reading the card")
         review, ver = (r.get("review") or "").strip(), (r.get("version") or "")
         same = ver.strip().startswith(f"v{version} ") or ver.strip() == f"v{version}"
         if psig and not (same and review in ("Approved", "Changes requested")):
@@ -1557,10 +1561,11 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                             ("approved with changes production can't make: " + "; ".join(final["unsupported"]), now(), sid))
                 held += 1
                 print(f"{sid}: HELD approved v{version} asks for {final['unsupported']}")
-                emit(cfg, sid, "Held", f"Held after approval: {final.get('title') or plan.get('title')} v{version}",
-                     "Production can't render this yet because the approval asks for:\n- " + "\n- ".join(final["unsupported"])
-                     + "\nReply here: say which of these can be ignored, or what to do instead. The script is checked "
-                     "again with your answer.", card=page.split("?")[0], status="Open", for_="reviewer", prod_status="Held")
+                blocked(cfg, sid, f"Not rendered after approval: {final.get('title') or plan.get('title')} v{version}",
+                        "The approval asks for things production can't do:\n- " + "\n- ".join(final["unsupported"]),
+                        card=page.split("?")[0], for_="reviewer",
+                        unblock="reply in the log: say which of these can be ignored, or what to do instead. The script "
+                                "is checked again with your answer.")
                 con.commit()
                 continue
             if final.get("opener_held") and not re.search(r"face[- ]first", (r.get("notes") or ""), re.I):
@@ -1569,11 +1574,11 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 con.commit()
                 held += 1
                 print(f"{sid}: v{version} approved; not rendered: the physique opener is held ({final['opener_held']})")
-                emit(cfg, sid, "Held", f"Approved but not rendered: {plan.get('title')} v{version}",
-                     f"The physique opener is held, and the rule is no face-first render instead. Missing: "
-                     f"{final['opener_held']}. Fix that (e.g. set the card's Shoot-day weight (confirmed)) and set "
-                     f"Changes requested, or approve again with \"face-first\" in {common.notes_heading(cfg)} to render without it.",
-                     card=page.split("?")[0], status="Open", for_="creator", prod_status="Held")
+                blocked(cfg, sid, f"Approved but not rendered: {plan.get('title')} v{version}",
+                        f"The physique opener is held, and the rule is no face-first render instead. Missing: "
+                        f"{final['opener_held']}.", card=page.split("?")[0], for_="creator",
+                        unblock="fix that (e.g. set the card's Shoot-day weight (confirmed)) and set Changes requested, "
+                                f"or approve again with \"face-first\" in {common.notes_heading(cfg)} to render without it.")
                 continue
             if not final.get("mode") == "full_take":
                 settle_ending(final, man)  # the out-point comes from the audio, also for versions posted before this rule
@@ -1617,15 +1622,15 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                     con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
                                 (str(e)[-500:], now(), sid))
                     con.commit()
-                    emit(cfg, sid, "Held", f"Render stuck: {plan.get('title')} v{version} failed playback checks",
-                         str(e)[-900:] + "\nNothing was sent to Drive or Metricool. It stays stuck until production's "
-                         f"render or its checks are fixed. Please look into it and tell {common.creator(cfg)}.",
-                         card=page.split("?")[0], status="Open", for_="reviewer", prod_status="Held")
+                    blocked(cfg, sid, f"Render failed playback checks: {plan.get('title')} v{version}",
+                            str(e)[-900:] + "\nNothing was sent to Drive or Metricool.", card=page.split("?")[0],
+                            for_="reviewer", unblock=f"tell {common.creator(cfg)}: production's render or its checks "
+                                                     "need a fix.")
                 elif render_failed_again(cfg, sid, version, str(e)) == RENDER_STUCK_AFTER:  # told once, not every try
-                    emit(cfg, sid, "Held", f"Render stuck: {plan.get('title')} v{version} failed {RENDER_STUCK_AFTER} times",
-                         str(e)[-900:] + "\nProduction keeps retrying on every card check, but the same render keeps "
-                         f"failing. Nothing was sent to Drive or Metricool. Please look into it and tell {common.creator(cfg)}.",
-                         card=page.split("?")[0], status="Open", for_="reviewer", prod_status="Held")
+                    blocked(cfg, sid, f"Render failed {RENDER_STUCK_AFTER} times: {plan.get('title')} v{version}",
+                            str(e)[-900:] + "\nProduction keeps retrying on every card check, but the same render keeps "
+                            "failing. Nothing was sent to Drive or Metricool.", card=page.split("?")[0], for_="reviewer",
+                            unblock=f"tell {common.creator(cfg)}: the render needs a fix.")
                 continue
             con.execute("update drafts set status = 'ready', title = ?, output = ?, meta = ? where source_id = ?",
                         (res["title"], res["output"], json.dumps(res), sid))
@@ -1675,21 +1680,21 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             acted = record_acted(cfg, instr, f"revised to v{version + 1}") if instr else None
             nxt["acted_on"] = {k: instr.get(k) for k in ("post", "version", "source", "note", "note_at")} if instr else None
             # what can't be done doesn't stop the rest: the version is posted with it named on the card
-            blocked = list(nxt.get("unsupported") or [])
+            cant = list(nxt.get("unsupported") or [])
             nxt["flags"] = base_flags(plan.get("flags")) + [f"v{version + 1} addresses: {reason[:300]}"] + \
                 ([acted] if acted else []) + \
-                [f"Not possible from this take: {x}" for x in blocked][:5] + \
+                [f"Not possible from this take: {x}" for x in cant][:5] + \
                 [f"Check: {x}" for x in as_list(ch.get("notes_for_reviewer")) if str(x).strip()][:5]
             nxt["unsupported"] = []
-            if blocked:
-                print(f"{sid}: v{version + 1} posts without: {blocked}")
+            if cant:
+                print(f"{sid}: v{version + 1} posts without: {cant}")
             try:
                 if post_new_version(cfg, con, sid, man, nxt, version + 1, reason[:500]):
                     revised += 1
                     reply_f.unlink(missing_ok=True)  # answered by this version
-                    if blocked:
+                    if cant:
                         emit(cfg, sid, "Note", f"v{version + 1} posted without part of the request: {nxt.get('title')}",
-                             "Posted for review as an option. Not in this version, and why:\n- " + "\n- ".join(blocked),
+                             "Posted for review as an option. Not in this version, and why:\n- " + "\n- ".join(cant),
                              card=page.split("?")[0], for_="creator")
                 else:
                     held += 1
@@ -1830,11 +1835,13 @@ def cuts_from_takes(cfg: dict, con: sqlite3.Connection, only: str | None) -> int
                              whole=True, cfg=cfg)
         except Exception as e:  # noqa: BLE001
             print(f"{key}: couldn't plan the requested cut ({str(e)[-200:]}); will retry")
+            trouble(cfg, key, "planning the requested cut", str(e)[-400:], for_="reviewer")
             continue
+        trouble_cleared(cfg, key, "planning the requested cut")
         nxt = apply_changes(plan, ch, words, library, cfg=cfg)
-        blocked = list(nxt.pop("unsupported", None) or [])
+        cant = list(nxt.pop("unsupported", None) or [])
         nxt["flags"] = ["New post planned from the existing take on request"] + \
-            [f"Not possible from this take: {x}" for x in blocked][:5] + \
+            [f"Not possible from this take: {x}" for x in cant][:5] + \
             [f"Check: {x}" for x in as_list(ch.get("notes_for_reviewer")) if str(x).strip()][:5]
         try:
             ok = post_new_version(cfg, con, key, man, nxt, 1, "requested cut from the existing take")
@@ -1843,7 +1850,9 @@ def cuts_from_takes(cfg: dict, con: sqlite3.Connection, only: str | None) -> int
             where = traceback.extract_tb(e.__traceback__)[-1]
             print(f"{key}: couldn't post the requested cut ({type(e).__name__}: {str(e)[-300:]} at "
                   f"{Path(where.filename).name}:{where.lineno}); will retry")
+            trouble(cfg, key, "posting the requested cut", f"{type(e).__name__}: {str(e)[-300:]}", for_="creator")
             continue
+        trouble_cleared(cfg, key, "posting the requested cut")
         con.commit()
         row = con.execute("select page_url from scripts where source_id = ?", (key,)).fetchone()
         item.update(status="done", result=(f"posted v1 Pending: {row[0]}" if ok and row else

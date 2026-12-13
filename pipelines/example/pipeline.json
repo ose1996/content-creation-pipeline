@@ -32,7 +32,12 @@
    "In review",
    "Approved",
    "Idea"
-  ]
+  ],
+  "blocked": {
+   "note": "When production can't do something it posts a Blocked row in the log and sets the card's Production status to status. reason_property: a text property on the content calendar for the reason (empty: the reason is only in the log). Add both to Notion first: the status as a Production status option, the property as text.",
+   "status": "Blocked",
+   "reason_property": ""
+  }
  },
  "speaker": "the creator",
  "people": {

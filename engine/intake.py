@@ -79,7 +79,12 @@ def receive(cfg: dict, drive_in: Path, fetch=None) -> int:
         did = drive_id(f)
         if not did:
             print(f"{f.name}: no Drive file ID yet (still uploading?); will retry")
+            from logbook import trouble
+            trouble(cfg, f"file:{f.name}", f"picking up {f.name} from the Drive inbox", "Drive shows no file ID yet",
+                    after_min=60, unblock="check the upload finished in Drive. Production picks it up by itself.")
             continue
+        from logbook import trouble_cleared
+        trouble_cleared(cfg, f"file:{f.name}", f"picking up {f.name} from the Drive inbox")
         rec = st["drive"].get(did)
         local = cfg["inbox"] / rec["local"] if rec else None
         if not (local and local.exists() and complete(local, f)):  # not copied yet, or the copy is incomplete
@@ -87,7 +92,11 @@ def receive(cfg: dict, drive_in: Path, fetch=None) -> int:
             if not fetch(f, local) or not complete(local, f):
                 local.unlink(missing_ok=True)
                 print(f"{f.name}: could not copy it completely yet; will retry")
+                from logbook import trouble
+                trouble(cfg, f"file:{f.name}", f"copying {f.name} from the Drive inbox", "the copy stays incomplete",
+                        after_min=60, unblock="check the upload finished in Drive. Production picks it up by itself.")
                 continue
+            trouble_cleared(cfg, f"file:{f.name}", f"copying {f.name} from the Drive inbox")
             st["drive"][did] = {"original": f.name, "local": local.name, "bytes": local.stat().st_size,
                                 "sid": source_id(local), "received": now().isoformat(timespec="seconds")}
             save(cfg, st)  # recorded before the original moves: a restart reuses this copy

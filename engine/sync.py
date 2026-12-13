@@ -28,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import creator, pipeline, reviewer  # noqa: E402
-from logbook import card_for, emit  # noqa: E402
+from logbook import blocked, card_for, emit, status_props, trouble, trouble_cleared  # noqa: E402
 from release import read_planner, release, set_schedule, spacing_hours  # noqa: E402
 from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
 
@@ -165,7 +165,7 @@ def flush_by_api(cfg: dict, box: Path) -> int:
     for r in [i for i in items if "update" not in i]:  # the card's Production status follows the row that sets it
         if r.get("prod_status") and r.get("card") and not r.get("prod_queued"):
             r["prod_queued"] = True
-            items.append({"update": r["card"], "props": {"Production status": r["prod_status"]}})
+            items.append({"update": r["card"], "props": status_props(cfg, r)})
     try:
         db = notion_api.get(cfg, f"databases/{page_id(cfg['notion']['log_open_view'].split('?')[0])}")
         schema = {k: v["type"] for k, v in (db.get("properties") or {}).items()}
@@ -201,7 +201,7 @@ def flush(cfg: dict) -> None:
     updates = [{"page": i["update"], "props": i["props"]} for i in items if "update" in i]
     for r in rows:  # the card's Production status follows the latest row that sets it
         if r.get("prod_status") and r.get("card") and not r.get("prod_queued"):
-            updates.append({"page": r["card"], "props": {"Production status": r["prod_status"]}})
+            updates.append({"page": r["card"], "props": status_props(cfg, r)})
     log = cfg["notion"]["log"]
     out = run_claude(FLUSH_PROMPT.format(log=log, log_id=log.split("//")[-1], rows=json.dumps(
         [{k: r.get(k) for k in ("entry", "for", "type", "status", "details", "ref", "card")} for r in rows],
@@ -230,8 +230,12 @@ what succeeded or failed); never invent, never decide. Say plainly what the reco
 Classify the message:
 - "facts": it only asks what happened or what the state is, and the records fully answer it.
 - "unknown": it asks for facts the records don't fully show (someone still needs to find out).
-- "request": it asks production to DO something (a new version, a fix, a re-render). Production acts through the
-  card (Changes requested, versions), never from this log row: report what the records show about it so far.
+- "request": it asks production to DO something (a new version, a fix, a re-render) that production's steps will
+  do through the card (Changes requested, versions), never from this log row. Report what the records show about it
+  so far and say what triggers it and when (e.g. "on the next card check after Changes requested").
+- "blocked": it asks production to do something the records show it CAN'T do or already failed to do (a revision it
+  blocked, a step production has no way to take, something stuck). Give the reason from the records in "why" and
+  what would unblock it in "unblock" (who must do what). Never promise it will happen by itself.
 - "decision": it needs a choice by a person (editorial, approval, release, scheduling, anything for {creator} or the
   reviewer). Give the relevant facts, decide nothing, and say whose decision it is: "{creator}" for the creator's own
   approval, sign-off, health or personal facts; otherwise "{reviewer}".
@@ -239,8 +243,9 @@ Message ({who}, {kind}): {entry}
 {details}
 Production records (voiceover takes and how the voiceover step works; posts, scripts, Metricool entries; JSON): {records}
 Recent production log lines: {log_tail}
-Reply with only JSON: {{"kind": "facts|unknown|request|decision", "answer": "2-6 short factual sentences",
-"decision_for": "{creator}|{reviewer}|null"}}"""
+Reply with only JSON: {{"kind": "facts|unknown|request|blocked|decision", "answer": "2-6 short factual sentences",
+"decision_for": "{creator}|{reviewer}|null", "why": "if blocked: the reason, else null",
+"unblock": "if blocked: who must do what, else null"}}"""
 
 
 def ref_for_card(con: sqlite3.Connection, card: str) -> list[str]:
@@ -513,8 +518,10 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                                  tools=NOTION_Q, timeout=600))
     if res.get("error"):
         print(f"log: could not read Notion ({str(res['error'])[:200]}); will retry")
+        trouble(cfg, "production-log", "reading the Production log and decisions", str(res["error"]))
         (cfg["data"] / ".sync-inbox").unlink(missing_ok=True)
         return
+    trouble_cleared(cfg, "production-log", "reading the Production log and decisions")
     rows = [r for r in res.get("log") or [] if (r.get("Who") != "Production" and r.get("For") in ("Production", "Everyone"))
             or (r.get("Who") == "Production" and (r.get("Reply") or "").strip())]
     for d in res.get("decisions") or []:  # rows mode returns the date as "Publish time"
@@ -615,6 +622,16 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 who = cre if ans.get("decision_for") == cre else rev
                 queue_update(cfg, r["url"], {"For": who, "Reply": f"Production (facts): {text}\nDecision left to {who}."})
                 print(f"log: '{r.get('Entry')}' passed to {who}")
+            elif kind == "blocked":  # production can't do it: say so, with the reason, on the row and the card
+                why = (ans.get("why") or text or "production's records show it can't do this").strip()
+                unblock = (ans.get("unblock") or "").strip()
+                asker = r.get("Who") if r.get("Who") in (rev, cre) else rev
+                queue_update(cfg, r["url"], {"For": asker, "Reply": f"Production (blocked): {why}"
+                                             + (f"\nTo unblock: {unblock}" if unblock else "")})
+                blocked(cfg, ref or r["url"], f"Can't do: {r.get('Entry')}"[:180], why,
+                        card=card_for(con, ref) if ref else None, unblock=unblock,
+                        for_="reviewer" if asker == rev else "creator")
+                print(f"log: '{r.get('Entry')}' blocked: {why[:150]}")
             elif kind == "request":  # production acts through the card; the row stays open until it's delivered
                 queue_update(cfg, r["url"], {"For": r.get("Who") if r.get("Who") in (rev, cre) else rev,
                                              "Reply": f"Production (status): {text}\nNot done yet: production acts on "
@@ -636,7 +653,9 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     posts = read_planner(cfg, 60)
     if posts is None:
         print("metricool: could not read the planner; will retry")
+        trouble(cfg, "metricool", "reading the Metricool planner", "the planner couldn't be read")
         return snap
+    trouble_cleared(cfg, "metricool", "reading the Metricool planner")
     owner, media_ref = {}, {}  # uuid -> post ref, media -> post ref
     for ref, meta_s in con.execute("select source_id, meta from publish"):
         for n, e in entries(json.loads(meta_s or "{}")).items():
@@ -789,6 +808,11 @@ def main() -> None:
             inbox(cfg, con, snap)
     except Exception as e:  # noqa: BLE001
         print(f"sync FAILED {str(e)[-300:]}")
+        trouble(cfg, "sync", "the Notion and Metricool sync", str(e)[-400:],
+                unblock="if the error is about Claude's sign-in or usage limit, run `claude setup-token` or wait for the "
+                        "limit to reset. Production keeps retrying by itself and clears this once it works.")
+    else:
+        trouble_cleared(cfg, "sync", "the Notion and Metricool sync")
     con.commit()  # what the decisions changed (a bank, a decision applied) is kept; without it each sync redid them
     snap_p.write_text(json.dumps(snap, indent=1, ensure_ascii=False))
     try:
