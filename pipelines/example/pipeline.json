@@ -65,6 +65,7 @@
    "tail_max_s": 0
   },
   "templates": {},
+  "templates_note": "templates: id → {name, beats: [[beat, cue]], labels: card text that marks this type besides its id, subtitle: {heading: the card section holding it (e.g. Citation), until: \"hook\" (leaves at the cut to the footage) or \"video\", required: true, max_chars: 70}, result: {heading: the card section with an optional approved result, show_s: 4, max_chars: 90, label: \"Study result\"}, examples_ok: true lets a comparison with one side filmed show that side as an example}. Unset: no subtitle, no result overlay, every named lift needs footage.",
   "face_first": [],
   "opener": {
    "note": "physique: open on the newest moving front-pose clip over the hook.",
@@ -95,6 +96,8 @@
  "broll": {
   "physique_opener": false,
   "tag_notes": [],
+  "scenes": {},
+  "scenes_note": "scenes: non-lift footage tags → what counts, e.g. {\"meal prep\": \"cooking or portioning meals into containers\"}. Tagged in the exercise field like lifts and reviewed the same way; add a voiceover.footage.classes entry with the same name so reads pair with it. Empty: lift footage only.",
   "physique_note": "physique_opener: true opens most posts on same-day shirtless physique footage (people check, clean front pose, size label); off, no prompt mentions shirtless or physique footage. tag_notes: extra lines for the B-roll tagger, e.g. how to name a lift it often gets wrong."
  }
 }

@@ -58,7 +58,7 @@ Rules from the creator:
   set starts or ends, leave it out and say why in excluded.
 - outfit: garment types and colours (e.g. "black sleeveless top, grey sweatpants"){shirtless_outfit}.
 - exercise: the movement and equipment, e.g. "chest-supported T-bar row (Hoist machine)"; null for non-workout clips.
-- Nothing usable (camera blocked, only walking or resting): segments [] and say why in excluded.
+{scenes_rule}- Nothing usable (camera blocked, only walking or resting): segments [] and say why in excluded.
 {tag_notes}
 What he said on camera the same day (his names for the lifts he did; use them when the footage matches, but don't
 name a lift just because he mentioned it):
@@ -349,6 +349,16 @@ def past_fixes(cfg: dict, n: int = 15) -> str:
     return "\n".join(f"- {f['file']}: {f['field']} was \"{f['was']}\", is \"{f['now']}\"" for f in fx) or "(none)"
 
 
+def scenes_rule(scenes: dict) -> str:
+    """The profile's non-lift footage tags (broll.scenes: tag → what counts) as a tagging rule; "" when none."""
+    if not scenes:
+        return ""
+    return ("- Non-lift footage he uses too: when the clip shows one of these, start exercise with the exact tag, then a "
+            "colon and a short description (e.g. \"" + next(iter(scenes)) + ": …\"). Its usable stretches are steady, "
+            "in-focus shots of it (kind says what each shows); walking or moving counts when the tag is about it. Tags: "
+            + "; ".join(f"{k} ({v})" if v else k for k, v in scenes.items()) + ".\n")
+
+
 def tag(cfg: dict, f: dict) -> list[dict]:
     from ingest import probe
     from publish import json_in, run_claude
@@ -368,6 +378,7 @@ def tag(cfg: dict, f: dict) -> list[dict]:
         view_key=common.physique(cfg, '"view": null | "front" | "back", '),
         shirtless_key=common.physique(cfg, ', "shirtless": true | false'), shirtless_outfit=common.physique(cfg, ', or "shirtless, <bottoms>"'),
         tag_notes="".join(f"- {n}\n" for n in ([tag_notes] if isinstance(tag_notes, str) else tag_notes)),
+        scenes_rule=scenes_rule(br.get("scenes") or {}),
         display=cfg.get("display_name", cfg["name"]), creator=cfg.get("creator", ""), name=name,
         dur=meta["duration_s"], sheets="\n".join(str(s) for s in shots), cols=COLS, rows=ROWS, per=COLS * ROWS,
         step=step, workout=br.get("workout_shots", "a full set, unrack to re-rack, no setup, walking or resting"),
@@ -453,7 +464,8 @@ Library entries (file · exercise · outfit · shirtless):
 Correction: {text}
 
 Map it to changes on the files above (use the exact file names; "0245" means IMG_0245.MOV). Only change what the
-correction says. Fields: exercise (the lift, as precise as the correction), outfit, shirtless (true/false), unusable
+correction says. Fields: exercise (the lift, as precise as the correction; for non-lift footage its tag, a colon
+and a short description), outfit, shirtless (true/false), unusable
 (true if the clip shouldn't be used at all). Reply with only JSON:
 {{"changes": [{{"file": "IMG_0245.MOV", "exercise": "rack pull"}}], "unclear": "what you couldn't map, or empty"}}"""
 

@@ -225,10 +225,15 @@ def set_kind(kind: str) -> str:
     return "full set" if FULL_SET.search(kind or "") else "final reps" if FINAL_REPS.search(kind or "") else "set"
 
 
-def lifting_analysis(entries: list[dict]) -> str:
+def lifting_analysis(entries: list[dict], scenes: tuple = ()) -> str:
     out = []
     for c in entries:
         segs = c.get("segments") or []
+        what = str(c.get("exercise") or "")
+        if any(what.lower().startswith(s.lower()) for s in scenes):  # non-lift footage (broll.scenes): no sets
+            rng = "; ".join(f"{mmss(x['in'])}–{mmss(x['out'])}" for x in segs)
+            out.append(f"Footage: {what}.\nUsable: {rng or 'none'}.")
+            continue
         rng = "; ".join(f"{set_kind(x.get('kind', ''))} {mmss(x['in'])}–{mmss(x['out'])}" for x in segs)
         skip = "; ".join(f"{mmss(x['in'])}–{mmss(x['out'])} {str(x.get('why') or '')[:50]}"
                          for x in (c.get("excluded") or [])[:4])
@@ -261,7 +266,7 @@ def read_words(path: str | None) -> list[dict]:
         return []
 
 
-def analysis(f: dict, takes: dict, con: sqlite3.Connection | None, lib_all: list[dict]) -> str:
+def analysis(f: dict, takes: dict, con: sqlite3.Connection | None, lib_all: list[dict], scenes: tuple = ()) -> str:
     """The row's Analysis, from cached transcripts and footage tags only; "" when nothing is saved for it yet."""
     text = ""
     if f["lane"] == "Voiceover":
@@ -293,7 +298,7 @@ def analysis(f: dict, takes: dict, con: sqlite3.Connection | None, lib_all: list
         if ents and any(c.get("shirtless") for c in ents):
             text = physique_analysis([c for c in ents if c.get("shirtless")], f.get("uploaded"))
         elif ents:
-            text = lifting_analysis(ents)
+            text = lifting_analysis(ents, scenes)
     return text[:ANALYSIS_MAX]
 
 
@@ -316,7 +321,8 @@ def wanted(cfg: dict, files: list[dict]) -> dict:
         else:
             st, links, note = reference_state(f, lib)
         out[f["id"]] = {"file": f, "state": st, "links": links, "note": note,
-                        "analysis": analysis(f, takes, con, lib_all)}
+                        "analysis": analysis(f, takes, con, lib_all,
+                                             tuple(((cfg.get("broll") or {}).get("scenes") or {}).keys()))}
     if con:
         con.close()
     return out

@@ -80,6 +80,7 @@ TAIL_MAX = 0.0        # footage.tail_max_s: seconds of set-down after a set, lik
 UNUSABLE = re.compile(UNUSABLE_DEFAULT, re.I)  # footage.unusable: excluded stretches never shown, by their reason
 TEMPLATES: dict = {}  # templates: id → {name, beats: [[id, description], ...]}
 FACE_FIRST: set = set()  # face_first: template ids that are face to camera, never a voiceover
+SCENES: set = set()      # broll.scenes: non-lift footage classes (meal prep, cardio…): any steady stretch, no sets
 PHYSIQUE_OPENER = False  # opener.physique: the hook plays over the newest moving front-pose clip
 STAMP_PX = None       # label.size_px: the height/weight label's size (None: the renderer's default)
 
@@ -88,7 +89,7 @@ def configure(cfg: dict) -> dict:
     """Load the profile's voiceover rules (pipeline.json "voiceover") into this module. Called by every entry point;
     a missing setting falls back to the generic default above. Returns the voiceover block."""
     global HOOK_MIN, HOOK_LEAD, HOOK_PREAMBLE, TEST_CARD, FAMILIES, PARENT, SLOW_MIN, LEAD_MAX, TAIL_MAX, UNUSABLE
-    global TEMPLATES, FACE_FIRST, PHYSIQUE_OPENER, STAMP_PX
+    global TEMPLATES, FACE_FIRST, PHYSIQUE_OPENER, STAMP_PX, SCENES
     vo = cfg.get("voiceover") or {}
     m, f, lab = vo.get("matching") or {}, vo.get("footage") or {}, vo.get("label") or {}
     HOOK_MIN = float(m.get("hook_min", 0.80))
@@ -103,8 +104,11 @@ def configure(cfg: dict) -> dict:
     LEAD_MAX = float(f.get("lead_max_s", 0.0))
     TAIL_MAX = float(f.get("tail_max_s", 0.0))
     UNUSABLE = re.compile(f.get("unusable") or UNUSABLE_DEFAULT, re.I)
-    TEMPLATES = {k: {"name": t.get("name"), "beats": [tuple(x) for x in t.get("beats") or []]}
+    TEMPLATES = {k: {"name": t.get("name"), "beats": [tuple(x) for x in t.get("beats") or []],
+                     "labels": [str(x) for x in t.get("labels") or []], "subtitle": t.get("subtitle") or None,
+                     "result": t.get("result") or None, "examples_ok": bool(t.get("examples_ok"))}
                  for k, t in (vo.get("templates") or {}).items()}
+    SCENES = set(((cfg.get("broll") or {}).get("scenes") or {}).keys())  # footage classes that aren't lifts
     FACE_FIRST = set(vo.get("face_first") or [])
     PHYSIQUE_OPENER = bool((vo.get("opener") or {}).get("physique"))
     STAMP_PX = lab.get("size_px")
@@ -221,6 +225,10 @@ def card_script(cfg: dict, page: str) -> dict | None:
     intro = "\n".join(p["text"] for p in secs[0]["paras"]) if secs else ""
     tm = re.search(r"\b([a-z]+(?:-[a-z]+)*-v\d+)\b", intro + "\n" + "\n".join(shots))
     template = tm.group(1) if tm else None
+    if not template:  # a card labelled with a template's name ("Research Voiceover") where the profile lists it
+        text = (intro + "\n" + "\n".join(s["heading"] for s in secs)).lower()
+        template = next((k for k, t in TEMPLATES.items() for lb in t["labels"] if lb.lower() in text), None)
+    fields = card_fields(secs, TEMPLATES.get(template))
     # recordings the card names as its voiceover ("RPReplay_….mp4 is the recording for this brief")
     recs = sorted({m.group(0).strip().lower() for s in secs for p in s["paras"]
                    if REC_CONTEXT.search(s["heading"] + " " + p["text"]) for m in REC_NAME.finditer(p["text"])})
@@ -235,8 +243,91 @@ def card_script(cfg: dict, page: str) -> dict | None:
     return {"heading": read["heading"] if read else None, "hook": hook, "template": template, "recordings": recs,
             "drive_ids": ids,
             "lifts": families(intro + "\n" + "\n".join(shots)),
-            "notes_hash": hashlib.sha1(json.dumps([template, shots]).encode()).hexdigest()[:10],
-            "shots": "\n".join(shots)}
+            "notes_hash": hashlib.sha1(json.dumps([template, shots] + ([fields] if fields else [])).encode()).hexdigest()[:10],
+            "shots": "\n".join(shots), **({"fields": fields} if fields else {})}
+
+
+def card_fields(secs: list[dict], tpl: dict | None) -> dict:
+    """The card sections a template reads besides the shot notes: its subtitle (e.g. "Citation") and its result
+    (e.g. "Approved result"), by exact heading; "" when the section is missing or empty."""
+    out = {}
+    for key in ("subtitle", "result"):
+        head = ((tpl or {}).get(key) or {}).get("heading")
+        if not head:
+            continue
+        sec = next((s for s in secs if s["heading"].strip().rstrip(":").strip().lower() == head.lower()), None)
+        out[key] = "\n".join(p["text"].strip() for p in (sec or {}).get("paras") or [] if p["text"].strip())
+    return out
+
+
+NUM_WORDS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen "
+                                         "fourteen fifteen sixteen seventeen eighteen nineteen twenty".split())}
+NUM_WORDS.update(thirty=30, forty=40, fifty=50, sixty=60, seventy=70, eighty=80, ninety=90, hundred=100)
+SHOW_WHEN = re.compile(r"^\s*show (?:it )?(?:when|after|as) \w+ says\s*[:\-]?\s*[\"“']?(.+?)[\"”']?\s*$", re.I)
+STUDY_WORDING = re.compile(r"\b(stud(?:y|ies)|research|trial|participants|subjects|meta-?analysis)\b", re.I)
+
+
+def numbers_in(text: str) -> list[float]:
+    return [float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", text or "")]
+
+
+def spoken_number(w: str) -> float | None:
+    """A transcript word as a number: "3.4", "20%", "8kg", "eight" → the value; anything else None."""
+    t = w.lower().strip(".,!?\"'()")
+    m = re.fullmatch(r"[~+\-]?(\d[\d,]*(?:\.\d+)?)(?:%|kg|lbs?|g|x|k)?", t)
+    return float(m[1].replace(",", "")) if m else NUM_WORDS.get(t)
+
+
+def result_overlay(words: list, v0: float, lo: float, hi: float, text: str, rc: dict, notes: list,
+                   questions: list, who: str = "the creator") -> dict | None:
+    """The card's approved result, word for word, from when the creator says it (the first number in it, or the words a
+    "Show when he says: …" line names) until a few seconds later, never past the sign-off. Blank → no overlay.
+    Timing that isn't clear (said never, or more than once) → one question, no guess."""
+    head = rc.get("heading") or "Approved result"
+    lines, cue = [], None
+    for ln in (x.strip() for x in (text or "").splitlines()):
+        m = SHOW_WHEN.match(ln) if ln else None
+        if m:
+            cue = m[1]
+        elif ln:
+            lines.append(ln)
+    if not lines:
+        return None
+    if sum(len(x) for x in lines) > int(rc.get("max_chars") or 90):
+        questions.append(f"the card's \"{head}\" is {sum(len(x) for x in lines)} characters; the result overlay holds "
+                         f"{int(rc.get('max_chars') or 90)}. What's the short approved wording?")
+        return None
+    span = [(i, w) for i, w in enumerate(words) if lo - 0.05 <= w["start"] - v0 < hi]
+    if cue:
+        want, what = words_of(cue), f"\"{cue}\""
+        hits = [i for k, (i, _) in enumerate(span)
+                if [x for _, w in span[k:k + len(want) + 2] for x in words_of(w["w"])][:len(want)] == want]
+    else:
+        nums = numbers_in(" ".join(lines))
+        if not nums:
+            questions.append(f"the card's \"{head}\" has no number to line it up with what {who} says. Which words should "
+                             f"it appear on? Add a line to \"{head}\": Show when he says: <his words>")
+            return None
+        what = f"the number {nums[0]:g}"
+        hits = [i for i, w in span if spoken_number(w["w"]) == nums[0]]
+    if len(hits) != 1:
+        where = ", ".join(mmss(words[i]["start"] - v0) for i in hits)
+        questions.append(f"the approved result can't be timed: {who} says {what} "
+                         + (f"{len(hits)} times ({where})" if hits else "nowhere between the cut and the sign-off")
+                         + f". Which words should it appear on? Add a line to \"{head}\": Show when he says: <his words>")
+        return None
+    a = round(words[hits[0]]["start"] - v0, 2)
+    b = round(min(a + float(rc.get("show_s") or 4.0), hi), 2)
+    if b - a < 1.5:
+        questions.append(f"the approved result would show only {b - a:.1f} s: {who} says {what} at {mmss(a)}, right before "
+                         f"the sign-off. Which earlier words should it appear on? Add a line to \"{head}\": Show when "
+                         "he says: <his words>")
+        return None
+    label = [] if STUDY_WORDING.search(" ".join(lines)) else [rc.get("label") or "Study result"]
+    notes.append(f"Result overlay (the card's \"{head}\", word for word"
+                 + (f", under a \"{label[0]}\" label so it reads as the study's result, not {who}'s" if label else "")
+                 + f"): {mmss(a)}–{mmss(b)}, from when {who} says {what}.")
+    return {"lines": label + lines, "from": a, "to": b, "when": what}
 
 
 def voiceover_cards(cfg: dict) -> list[dict]:
@@ -885,7 +976,7 @@ def requested_workout(lib: list[dict], named: list[str], shots: dict, done: list
 def workout_done(timeline: list, asked: list, done: list, not_done: list) -> None:
     """Each requested workout clip, checked against the finished timeline: used as asked, used in part, or not used."""
     for name, a, b in asked:
-        got = [x for x in timeline if x["what"].startswith("workout") and clip_stem(x["clip"]) == name]
+        got = [x for x in timeline if x["what"].startswith(("workout", "footage")) and clip_stem(x["clip"]) == name]
         if not got:
             not_done.append(f"workout clip {name}: not used; it isn't footage of the lift those lines are about, or "
                             "the lines were already covered")
@@ -907,7 +998,7 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
     the opener and the cut; what can't be done as asked is named on the plan and the standing rules fill in."""
     m, blockers, notes = take["match"], [], []
     shots = merge_shots(take.get("shots"), (revision or {}).get("shots"))
-    shots_done, shots_not_done = [], []
+    shots_done, shots_not_done, questions = [], [], []
     words = json.loads(Path(take["transcript"]).read_text()).get("words") or []
     # transcript words ↔ normalised words: the hook's start as matched against the card
     flat = []
@@ -993,6 +1084,30 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
     if k is not None:
         beats_out.append({"beat": "sign-off", "from": round(words[sign_start]["start"] - v0, 2), "to": D,
                           "text": tx(sign_start, last_i), "beat_after_s": round(v1 - end_word, 2)})
+
+    # the template's on-screen text from the card (research: the citation during the hook, the approved result)
+    tpl, fields = TEMPLATES.get(tid) or {}, card.get("fields") or {}
+    subtitle = result = None
+    if tpl.get("subtitle"):
+        sc = tpl["subtitle"]
+        head, most = sc.get("heading") or "Citation", int(sc.get("max_chars") or 70)
+        sub = " ".join((fields.get("subtitle") or "").split())
+        if not sub:
+            if sc.get("required", True):
+                questions.append(f"the card's \"{head}\" section is empty. What study citation goes under the title?")
+        elif len(sub) > most:
+            questions.append(f"the citation in \"{head}\" is {len(sub)} characters (\"{sub[:90]}\"); under the title it "
+                             f"fits {most}. What's the short form?")
+        else:
+            subtitle = sub
+            notes.append(f"Subtitle: the card's \"{head}\" (\"{sub}\"), under the title "
+                         + (f"until the cut to the demonstration at {mmss(cut_at)}" if sc.get("until", "hook") == "hook"
+                            else "for the whole video") + "; separate from the spoken captions.")
+    if tpl.get("result"):
+        sign_t = round(words[sign_start]["start"] - v0, 2) if k is not None else D
+        result = result_overlay(words, v0, cut_at, sign_t, fields.get("result") or "", tpl["result"], notes, questions,
+                                common.creator(cfg))
+    blockers += questions
 
     # physique opener (creator, Dec 11 1:11 PM ET): the newest usable MOVING front pose, at normal speed for the whole
     # spoken hook, and the latest confirmed height and weight, whatever day they were measured. No date matching, no
@@ -1120,6 +1235,17 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
                        and sp["fam"] in families(c.get("exercise") or "", parents=True)),
                       key=lambda c: c.get("captured") or "", reverse=True)
         need = sp["to"] - sp["from"] - sum(g["out"] - g["in"] for c in pool for g in c.get("segments") or [])
+        if not pool and not more and tpl.get("examples_ok"):
+            # one side of a comparison isn't filmed: show the side that is, as an example, never unrelated footage
+            for f in [x for x in dict.fromkeys(first) if x and x != sp["fam"]]:  # only what this read talks about
+                ex = sorted((c for c in lib if not c.get("shirtless") and c.get("segments")
+                             and f in families(c.get("exercise") or "", parents=True)),
+                            key=lambda c: c.get("captured") or "", reverse=True)
+                if ex:
+                    more = ex
+                    notes.append(f"Nothing filmed shows {sp['fam']}; the lines about it show the {f} footage as an "
+                                 "example, cut as separate clips (not presented as one session).")
+                    break
         if more and (not pool or need > 0.05):
             pool += more
             notes.append(f"For the {sp['fam']} lines the library's {', '.join(c['file'] for c in more)} "
@@ -1157,8 +1283,10 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
             take_s = min(setlen, left)
             if setlen <= left and 0.05 < left - setlen < min_clip and j + 1 < len(cands) and left - min_clip >= min_clip:
                 take_s = left - min_clip  # leave the next set a real shot, not a flash: this one shows its ending
-            a, part = (s_in, "whole working set") if take_s >= setlen - 0.01 else (
-                round(s_out - take_s * speed, 2), "uninterrupted ending through the final rep")
+            scene = bool(set(families(c.get("exercise") or "")) & SCENES)
+            a, part = (s_in, "whole stretch" if scene else "whole working set") if take_s >= setlen - 0.01 else (
+                round(s_out - take_s * speed, 2), "steady ending of the stretch" if scene
+                else "uninterrupted ending through the final rep")
             if lead and a < s["in"]:
                 part = f"{s['in'] - a:.1f} s of setup, then the " + part
             if tail:
@@ -1166,7 +1294,8 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
             if speed < 1:
                 part += f", slowed to {speed:.0%} speed"
             shown_s = min((s_out - a) / speed, left)
-            timeline.append({"from": round(t0, 3), "to": round(t0 + shown_s, 3), "what": f"workout: {part}",
+            timeline.append({"from": round(t0, 3), "to": round(t0 + shown_s, 3),
+                             "what": f"{'footage' if scene else 'workout'}: {part}",
                              "clip": c["file"], "in": round(a, 2), "out": round(s_out, 2), "exercise": c.get("exercise"),
                              "set": s.get("kind"), **({"speed": speed} if speed < 1 else {})})
             t0 += shown_s
@@ -1197,10 +1326,16 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
                       "beat_s": round(v1 - end_word, 2)},
             "hook": {"text": " ".join(w["w"] for w in words[first_i:hook_last_i + 1]), "cut_at": cut_at,
                      "heard": hook_heard},
-            "overlay": {"title": card["title"], "label": label, "label_until": cut_at, "stamp_px": STAMP_PX},
+            "overlay": {"title": card["title"], "label": label, "label_until": cut_at, "stamp_px": STAMP_PX,
+                        **({"subtitle": subtitle} if subtitle else {}),
+                        **({"subtitle_until": cut_at} if subtitle and (tpl.get("subtitle") or {}).get("until", "hook")
+                           == "hook" else {}),
+                        **({"result": result} if result else {})},
             "captured": cap, "caption_fixes": fixes_done,
             "timeline": timeline, "captions": caps, "missing": missing, "blockers": blockers, "notes": notes}
     workout_done(timeline, asked_work, shots_done, shots_not_done)
+    if questions:
+        plan["questions"] = questions
     if shots:
         plan.update(shots=shots, shots_done=shots_done, shots_not_done=shots_not_done)
     plan["hash"] = plan_hash(plan)
@@ -1242,7 +1377,12 @@ def to_markdown(plan: dict, version: int, cfg: dict | None = None) -> str:
          f"- On-screen title: \"{o['title']}\". Label: " + (f"\"{' / '.join(o['label'])}\" until {mmss(o['label_until'])}"
                                                            + (f", large ({o['stamp_px']} px; title 56 px)"
                                                               if o.get("stamp_px") else "")
-                                                           if o["label"] else "none") + ".", "",
+                                                           if o["label"] else "none") + ".",
+         *([f"- Subtitle under the title: \"{o['subtitle']}\""
+            + (f" until {mmss(o['subtitle_until'])} (the cut to the demonstration)." if o.get("subtitle_until") is not None
+               else " for the whole video.")] if o.get("subtitle") else []),
+         *([f"- Result overlay {mmss(o['result']['from'])}–{mmss(o['result']['to'])}, from when {who['creator']} says "
+            f"{o['result']['when']}: \"{' / '.join(o['result']['lines'])}\"."] if o.get("result") else []), "",
          "### Timeline (output time → source)"]
     for x in plan["timeline"]:
         L.append(f"- {mmss(x['from'])}–{mmss(x['to'])}: {x['what']} · {x.get('still_of') or x['clip']}"
@@ -1297,7 +1437,7 @@ def blocker_on_card(cfg: dict, take: dict, card: dict, blockers: list[str]) -> N
         print(f"{take['original']}: couldn't write the blocker on the card ({str(e)[:120]}); it's in the Production log")
 
 
-def footage_gaps(lifts: list[str], lib: list[dict]) -> list[str]:
+def footage_gaps(lifts: list[str], lib: list[dict], examples_ok: bool = False) -> list[str]:
     """The named lifts with no saved range that shows them at normal speed (a full set, or its continuous final reps),
     read from the B-roll library's tags only."""
     from inventory import set_kind
@@ -1305,10 +1445,14 @@ def footage_gaps(lifts: list[str], lib: list[dict]) -> list[str]:
     for c in lib:
         if c.get("shirtless"):
             continue
-        if any(set_kind(x.get("kind", "")) in ("full set", "final reps") and x["out"] - x["in"] >= 2
+        fam = set(families(c.get("exercise") or "", parents=True))
+        if any((fam & SCENES or set_kind(x.get("kind", "")) in ("full set", "final reps")) and x["out"] - x["in"] >= 2
                for x in c.get("segments") or []):
-            have |= set(families(c.get("exercise") or "", parents=True))
-    return [x for x in lifts if x not in have]
+            have |= fam
+    missing = [x for x in lifts if x not in have]
+    if examples_ok and len(missing) < len(lifts):
+        return []  # a comparison with one side filmed: that side is shown as an example
+    return missing
 
 
 def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
@@ -1328,7 +1472,8 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
                                       ).encode()).hexdigest()[:10]
         if t["status"] == "blocked" and t.get("sig") == sig:
             continue  # nothing changed since the blockers were logged
-        missing = footage_gaps(card.get("lifts") or [], lib)
+        missing = footage_gaps(card.get("lifts") or [], lib,
+                               (TEMPLATES.get(card.get("template")) or {}).get("examples_ok", False))
         if missing:  # checked before any plan is written; the other recordings keep moving
             t.update(status="blocked", sig=sig, footage_gaps=missing,
                      why="no saved footage shows " + ", ".join(missing) + " at normal speed")
@@ -1350,8 +1495,10 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
         if plan["blockers"]:
             t.update(status="blocked", plan=plan)
             blocker_on_card(cfg, t, card, plan["blockers"])
-            block(cfg, tid, f"Voiceover plan not posted: {card['title']}",
-                  "These can't be done as asked:\n- " + "\n- ".join(plan["blockers"]), card=card["url"], for_="creator",
+            asks = set(plan.get("questions") or []) >= set(plan["blockers"])  # only card questions: the reviewer's
+            block(cfg, tid, f"{'Question' if asks else 'Voiceover plan not posted'}: {card['title']}",
+                  ("Before this plan can be posted:\n- " if asks else "These can't be done as asked:\n- ")
+                  + "\n- ".join(plan["blockers"]), card=card["url"], for_="reviewer" if asks else "creator",
                   unblock="fix what's listed (on the card or in the footage). Production plans this again by itself "
                           "whenever the card or the B-roll library changes.")
             print(f"{t['original']}: blocked ({len(plan['blockers'])})")
@@ -1548,6 +1695,18 @@ def retry_after_check_fix(st: dict) -> list[str]:
     return back
 
 
+def text_props(o: dict, props: dict) -> None:
+    """The plan's template text for the renderer: the subtitle (leaving at the cut when the plan says so) and the
+    approved result card. Plans without them add nothing, so other formats render exactly as before."""
+    if o.get("subtitle"):
+        props["hook"]["subtitle"] = o["subtitle"]
+        if o.get("subtitle_until") is not None:
+            props["hook"]["subtitleUntil"] = o["subtitle_until"]
+    if o.get("result"):
+        props["dataCard"] = {"lines": o["result"]["lines"], "from": o["result"]["from"], "to": o["result"]["to"],
+                             "underTitle": True}
+
+
 def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -> None:
     for tid, t in st["takes"].items():
         if t["status"] != "posted":
@@ -1694,6 +1853,7 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
              "shots": [{k: s[k] for k in ("src", "at", "startFrom")} for s in shots[1:]], "words": words,
              "_meta": {"pipeline": cfg["name"], "source_id": take["id"], "voiceover_plan": plan["hash"],
                        "variant": {"music": False}}}
+    text_props(o, props)
     if o["label"]:
         win = [{"from": 0.0, "to": o["label_until"]}]
         props["hook"].update(stamp=o["label"], stampWindows=win, **({"stampSize": o["stamp_px"]} if o.get("stamp_px") else {}))

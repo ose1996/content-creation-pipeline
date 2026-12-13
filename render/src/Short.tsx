@@ -62,6 +62,7 @@ export type ShortProps = {
     title: string; subtitle?: string; stamp?: string[];
     stampSize?: number;     // px; default 40. The voiceover physique label is larger, to read on a phone
     persistTitle?: boolean; // keep title + subtitle on screen for the whole video
+    subtitleUntil?: number; // seconds: the subtitle leaves here while the title stays (unset: as long as the title)
     stampUntil?: number;    // seconds: the stamp (e.g. height/weight on a physique opener) leaves with that shot
     stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (physique shots)
     fadeOut?: boolean;      // the opening (shirtless) shot cross-fades into the next shot
@@ -69,7 +70,7 @@ export type ShortProps = {
   captionsLow?: { until?: number; windows?: { from: number; to: number }[]; top: number }; // captions sit lower over close physique shots
   shots: Shot[];
   words: Word[]; // verbatim transcript, word timestamps in seconds
-  dataCard?: { lines: string[]; from: number };
+  dataCard?: { lines: string[]; from: number; to?: number; underTitle?: boolean }; // underTitle: small, just below the title
 };
 
 const shadow = "0 2px 6px rgba(0,0,0,0.85), 0 0 2px rgba(0,0,0,0.9)";
@@ -209,9 +210,20 @@ export const Short: React.FC<ShortProps> = (p) => {
       <Sequence durationInFrames={titleFrames}>
         <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text, ...edge(th, 0.8) }}>
           <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
-          {p.hook.subtitle && <div style={{ fontWeight: 600, fontSize: 42, marginTop: 12 }}>{p.hook.subtitle}</div>}
+          {p.hook.subtitle && p.hook.subtitleUntil === undefined && <div style={{ fontWeight: 600, fontSize: 42, marginTop: 12 }}>{p.hook.subtitle}</div>}
         </div>
       </Sequence>
+      {p.hook.subtitle && p.hook.subtitleUntil !== undefined && Math.round(p.hook.subtitleUntil * FPS) > 0 && (
+        <Sequence durationInFrames={Math.min(titleFrames, Math.round(p.hook.subtitleUntil * FPS))}>
+          {/* under an invisible copy of the title, so it sits exactly where a full-length subtitle would */}
+          <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text }}>
+            <div style={{ visibility: "hidden", fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
+            <div style={{ fontWeight: 600, fontSize: 42, marginTop: 12, ...edge(th, 0.8) }}>
+              <FadeOut len={Math.min(titleFrames, Math.round(p.hook.subtitleUntil * FPS))} fade={FADE}>{p.hook.subtitle}</FadeOut>
+            </div>
+          </div>
+        </Sequence>
+      )}
       {p.hook.stamp && (p.hook.stampWindows && p.hook.stampWindows.length
         ? p.hook.stampWindows.map((w) => ({ from: Math.round(w.from * FPS), len: Math.round((w.to - w.from) * FPS) }))
         : [{ from: 0, len: p.hook.stampUntil ? Math.round(p.hook.stampUntil * FPS) : titleFrames }]
@@ -230,8 +242,20 @@ export const Short: React.FC<ShortProps> = (p) => {
         </Sequence>
       ))}
 
-      {p.dataCard && (
-        <Sequence from={Math.round(p.dataCard.from * FPS)}>
+      {p.dataCard && p.dataCard.underTitle && (
+        <Sequence from={Math.round(p.dataCard.from * FPS)}
+          durationInFrames={Math.max(1, Math.round(((p.dataCard.to ?? p.durationInSeconds) - p.dataCard.from) * FPS))}>
+          <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text }}>
+            <div style={{ visibility: "hidden", fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
+            <div style={{ marginTop: 26, fontWeight: 700, fontSize: 38, lineHeight: 1.3, textWrap: "balance", ...edge(th, 0.7) } as React.CSSProperties}>
+              {p.dataCard.lines.map((l, i) => <Reveal key={l} delay={i * 8}>{l}</Reveal>)}
+            </div>
+          </div>
+        </Sequence>
+      )}
+      {p.dataCard && !p.dataCard.underTitle && (
+        <Sequence from={Math.round(p.dataCard.from * FPS)}
+          durationInFrames={p.dataCard.to !== undefined ? Math.max(1, Math.round((p.dataCard.to - p.dataCard.from) * FPS)) : undefined}>
           <div style={{ position: "absolute", top: 820, left: 100, right: 100, textAlign: "center", fontFamily, fontWeight: 700, fontSize: 44, lineHeight: 1.6, color: th.text, ...edge(th, 0.7) }}>
             {p.dataCard.lines.map((l, i) => <Reveal key={l} delay={i * 8}>{l}</Reveal>)}
           </div>
