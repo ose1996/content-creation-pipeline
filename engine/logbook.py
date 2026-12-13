@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Production log: every decision production makes is queued here and sent to the shared Notion "Production log"
-(pipeline.json notion.log) by engine/sync.py, so the reviewer (e.g. Dot) and the creator see what happened and why.
+(pipeline.json notion.log) by engine/sync.py, so the reviewer and the creator (pipeline.json "people") see what
+happened and why.
 
 emit() only appends to workspace/<name>/data/outbox.jsonl (cheap, no network); sync.py flushes it.
 """
@@ -17,9 +18,13 @@ from pathlib import Path
 def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card: str | None = None,
          status: str = "Done", for_: str = "Everyone", prod_status: str | None = None) -> None:
     """Queue one log row. kind: a Type option of the log (Held, Rendered, Question, ...). status Open = needs an answer.
+    for_: "creator" or "reviewer" (the profile's people, by name in the log) or a For option as is.
     prod_status: also set the card's "Production status" to this value."""
     if not (cfg.get("notion") or {}).get("log"):
         return
+    if for_ in ("creator", "reviewer"):
+        from common import people
+        for_ = people(cfg)[for_]
     row = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "ref": ref, "type": kind,
            "entry": entry[:180], "details": details[:1900], "card": card, "status": status, "for": for_,
            "prod_status": prod_status}

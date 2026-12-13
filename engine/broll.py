@@ -8,7 +8,7 @@ timed contact sheets, and ask the model for the library entry: exercise, outfit,
 stretch (a workout set from the unrack or first movement through the last rep and re-rack; for shirtless footage only
 moments with no other person in frame). Code checks every time against the clip and drops what doesn't fit.
 A file still growing waits for the next run; a failure is retried (5 min, 30 min) and after 3 tries goes to the
-Production log for Ose. Photos aren't tagged here. With RCLONE_REMOTE set, Drive is listed and read through rclone:
+Production log for the creator. Photos aren't tagged here. With RCLONE_REMOTE set, Drive is listed and read through rclone:
 under launchd macOS refuses the watcher most Drive folders on the Mac.
 
 Usage: python3 engine/broll.py <pipeline> index      tag what's new (watch.sh runs this before scripting)
@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
 from common import pipeline  # noqa: E402
 
 VIDEO_EXT = {".mov", ".mp4", ".m4v"}
@@ -36,6 +37,10 @@ COLS, ROWS = 5, 4  # frames per contact sheet: COLS x ROWS, left to right, top t
 MAX_FRAMES = 240
 MIN_SEG_S = 2.0  # shorter stretches aren't usable shots
 
+SHIRTLESS_RULE = """- Shirtless footage (the creator with no top on): give separate entries for a front view and a back view if both
+  are shown, with view "front" or "back". Segments are only stretches where NO other person is anywhere in frame (his
+  own reflection in a mirror doesn't count). Say in people_check where anyone else appears.
+"""
 TAG_PROMPT = """You are tagging one B-roll clip for {display}'s video library. About the creator: {creator}
 
 File: {name} ({dur:.1f} s long). Frames from it are in these contact-sheet images, read in order:
@@ -48,18 +53,13 @@ Rules from the creator:
 - Workout footage: {workout}
 - One exercise per clip entry; if the clip has several sets, give each set its own segment.
 - Other people: {people}
-- Shirtless footage (the creator with no top on): give separate entries for a front view and a back view if both
-  are shown, with view "front" or "back". Segments are only stretches where NO other person is anywhere in frame (his
-  own reflection in a mirror doesn't count). Say in people_check where anyone else appears.
-- Times are seconds into the clip, to the nearest {step:g} s. Put a set's start on the first frame of real movement
+{shirtless_rule}- Times are seconds into the clip, to the nearest {step:g} s. Put a set's start on the first frame of real movement
   and its end on the frame after the last rep (or the re-rack), never mid-rep. Don't guess: if you can't tell where a
   set starts or ends, leave it out and say why in excluded.
-- outfit: garment types and colours (e.g. "black sleeveless top, grey sweatpants"), or "shirtless, <bottoms>".
+- outfit: garment types and colours (e.g. "black sleeveless top, grey sweatpants"){shirtless_outfit}.
 - exercise: the movement and equipment, e.g. "chest-supported T-bar row (Hoist machine)"; null for non-workout clips.
 - Nothing usable (camera blocked, only walking or resting): segments [] and say why in excluded.
-- Name lifts precisely. A barbell pulled from the rack's safeties, pins or blocks above the floor (the bar starts
-  around knee height, a partial pull) is a rack pull, not a deadlift; check where the bar rests between reps.
-
+{tag_notes}
 What he said on camera the same day (his names for the lifts he did; use them when the footage matches, but don't
 name a lift just because he mentioned it):
 {said}
@@ -68,7 +68,7 @@ Corrections the creator made to earlier tags (don't repeat these mistakes):
 {fixes}
 
 Reply with only JSON:
-{{"entries": [{{"view": null | "front" | "back", "exercise": "..." | null, "outfit": "...", "shirtless": true | false,
+{{"entries": [{{{view_key}"exercise": "..." | null, "outfit": "..."{shirtless_key},
   "people_check": "where other people appear, or 'none'",
   "segments": [{{"in": 0.0, "out": 0.0, "kind": "what this stretch shows, e.g. 'T-bar row set 1, first pull to last rep'"}}],
   "excluded": [{{"in": 0.0, "out": 0.0, "why": "..."}}]}}]}}"""
@@ -229,8 +229,7 @@ start + {fine:g} x (r x {cols} + c) seconds.
 Rules: {workout}
 A start goes on the first frame of real movement (the unrack or first pull), after any adjusting, sitting down,
 lying down or grip setup. An end goes on the frame after the last rep finishes (or the re-rack), never mid-rep.
-For shirtless footage, a boundary must also keep every other person out of frame.
-
+{shirtless_bound}
 {items}
 
 Reply with only JSON: {{"boundaries": [{{"id": "s0-in", "t": 0.0}}, ...]}} using the ids above. If a sheet doesn't show
@@ -264,6 +263,9 @@ def refine(cfg: dict, clip: Path, name: str, dur: float, entries: list[dict], wo
         return
     br = cfg.get("broll") or {}
     reply = ask(REFINE_PROMPT.format(name=name, dur=dur, cols=COLS, rows=ROWS, fine=FINE_STEP, items="\n".join(items),
+                                     shirtless_bound=common.physique(
+                                         cfg, "For shirtless footage, a boundary must also keep every other person out "
+                                              "of frame.\n"),
                                      workout=br.get("workout_shots", "a full set, no setup, walking or resting")))
     for b in reply.get("boundaries") or []:
         hit = where.get(str(b.get("id")))
@@ -277,7 +279,7 @@ def refine(cfg: dict, clip: Path, name: str, dur: float, entries: list[dict], wo
         e["segments"] = [sg for sg in e["segments"] if sg["out"] - sg["in"] >= MIN_SEG_S]
 
 
-def clean(entries: list, name: str, dur: float, captured: str | None) -> list[dict]:
+def clean(entries: list, name: str, dur: float, captured: str | None, physique: bool = True) -> list[dict]:
     """Model reply → library entries. Times are clamped to the clip; empty, reversed or too-short stretches dropped;
     shirtless entries without a people check get no segments (the rule is no other people)."""
     out, views = [], set()
@@ -285,7 +287,7 @@ def clean(entries: list, name: str, dur: float, captured: str | None) -> list[di
         if not isinstance(e, dict):
             continue
         view = e.get("view") if e.get("view") in ("front", "back") else None
-        shirtless = bool(e.get("shirtless"))
+        shirtless = bool(e.get("shirtless")) and physique  # a profile without the physique opener has none
         segs = []
         for s in e.get("segments") or []:
             try:
@@ -360,14 +362,19 @@ def tag(cfg: dict, f: dict) -> list[dict]:
         raise RuntimeError("not a readable video")
     shots, step = sheets(cfg, cache, meta["duration_s"], cfg["data"] / "broll-index" / Path(name).stem)
     br = cfg.get("broll") or {}
-    prompt = TAG_PROMPT.format(
+    tag_notes = br.get("tag_notes") or []
+    prompt = common.speak(cfg, TAG_PROMPT).format(
+        shirtless_rule=common.physique(cfg, common.speak(cfg, SHIRTLESS_RULE)),
+        view_key=common.physique(cfg, '"view": null | "front" | "back", '),
+        shirtless_key=common.physique(cfg, ', "shirtless": true | false'), shirtless_outfit=common.physique(cfg, ', or "shirtless, <bottoms>"'),
+        tag_notes="".join(f"- {n}\n" for n in ([tag_notes] if isinstance(tag_notes, str) else tag_notes)),
         display=cfg.get("display_name", cfg["name"]), creator=cfg.get("creator", ""), name=name,
         dur=meta["duration_s"], sheets="\n".join(str(s) for s in shots), cols=COLS, rows=ROWS, per=COLS * ROWS,
         step=step, workout=br.get("workout_shots", "a full set, unrack to re-rack, no setup, walking or resting"),
-        people=br.get("no_other_people", "fine in workout footage; never in shirtless footage"),
+        people=br.get("no_other_people", "fine in workout footage" + common.physique(cfg, "; never in shirtless footage")),
         said=same_day_words(cfg, meta.get("created")), fixes=past_fixes(cfg))
     reply = json_in(run_claude(prompt, tools="Read", timeout=600))
-    entries = clean(reply.get("entries"), name, meta["duration_s"], meta.get("created"))
+    entries = clean(reply.get("entries"), name, meta["duration_s"], meta.get("created"), common.physique_on(cfg))
     if not entries:
         raise RuntimeError("the reply had no library entry")
     refine(cfg, cache, name, meta["duration_s"], entries, cfg["data"] / "broll-index" / Path(name).stem)
@@ -396,7 +403,7 @@ def index(cfg: dict, tagger=None) -> dict:
                 emit(cfg, f"broll:{name}", "Question", f"Couldn't tag B-roll {name}",
                      f"Production tried {rec['attempts']} times and stopped. Last error: {rec['error'][-300:]}. The "
                      "planner can't use this clip until it's tagged. Fix the cause and reply here; nothing else "
-                     "happens to it meanwhile.", status="Open", for_="Ose")
+                     "happens to it meanwhile.", status="Open", for_="creator")
             else:
                 rec["next_try"] = (now() + timedelta(minutes=BACKOFF_MIN[rec["attempts"] - 1])).isoformat(timespec="seconds")
                 res["FAILED"] += 1
@@ -429,7 +436,7 @@ def describe(e: dict) -> str:
 
 
 def report(cfg: dict, entries: list[dict]) -> None:
-    """One Production log row per batch, so Ose or Dot can correct a tag by replying."""
+    """One Production log row per batch, so the creator or the reviewer can correct a tag by replying."""
     from logbook import emit
     emit(cfg, "broll", "Question", f"Check B-roll tags: {len(entries)} new",
          "Production tagged new B-roll for the planner:\n" + "\n".join(describe(e) for e in entries)

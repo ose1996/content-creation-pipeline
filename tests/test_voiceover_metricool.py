@@ -125,7 +125,8 @@ class LogbookForVoiceover(unittest.TestCase):
         self.assertIsNone(logbook.card_for(con, "src_unknown#c1"))
 
 
-HT = {"core": {"muscle": ["#BuildMuscle", "#StayLean"]}, "topic": ["#BackTraining", "#ArmTraining"], "notes": "n"}
+HT = {"core": {"muscle": ["#BuildMuscle", "#StayLean"]}, "topic": ["#BackTraining", "#ArmTraining"], "notes": "n",
+      "max_per_platform": {"tiktok": 3, "instagram": 4, "youtube": 0}}
 GOOD = {"tiktok": {"title": "Two Back Lifts", "text": "Two lifts, two jobs. #BuildMuscle #StayLean #BackTraining"}}
 BAD = {"tiktok": {"title": "Two Back Lifts", "text": "Two lifts. #BuildMuscle #StayLean #Triceps"}}
 
@@ -209,7 +210,7 @@ class SendToMetricool(unittest.TestCase):
         self.assertEqual(status, "copy")
         md.assert_not_called()
         kind, entry, details = em.call_args[0][2:5]
-        self.assertEqual((kind, em.call_args.kwargs["for_"], em.call_args.kwargs["status"]), ("Question", "Dot", "Open"))
+        self.assertEqual((kind, em.call_args.kwargs["for_"], em.call_args.kwargs["status"]), ("Question", "reviewer", "Open"))
         self.assertIn("Need approved post copy", entry)
         self.assertIn("Approved post copy", details)
         self.assertEqual(self.pub.pending(self.con), 0, "the card isn't read again straight away")
@@ -238,7 +239,7 @@ class SendToMetricool(unittest.TestCase):
         self.assertEqual(status, "copy")
         md.assert_not_called()
         self.assertIn("#Triceps", em.call_args[0][4])
-        self.assertEqual(em.call_args.kwargs["for_"], "Dot")
+        self.assertEqual(em.call_args.kwargs["for_"], "reviewer")
 
     def test_online_only_copy_that_cannot_be_read_is_retried_not_sent(self):
         status, meta, md, em = self.send(fingerprint_error=OSError(11, "Resource deadlock avoided"))

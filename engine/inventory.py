@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The OseFit Recording Inventory in Notion: one row per original Drive recording, kept up to date by the watcher.
+"""The profile's Recording Inventory in Notion: one row per original Drive recording, kept up to date by the watcher.
 
 Usage: inventory.py <pipeline> sync [--force]     (run by watch.sh; at most every INVENTORY_EVERY_MIN unless --force)
        inventory.py <pipeline> show               (what a sync would write; writes nothing)
@@ -44,12 +44,20 @@ def inventory_db(cfg: dict) -> str | None:
 
 def folders(cfg: dict) -> list[tuple[str, str, str, bool]]:
     """(Drive path, the row's 'Current folder', intake lane, is the top of an intake folder)."""
-    vo = (cfg.get("voiceover") or {}).get("drive_folder") or "Osefit Voiceover"
-    inbox = (cfg.get("drive") or {}).get("inbox") or "Osefit Inbox"
-    br = (cfg.get("broll") or {}).get("drive_folder") or "Osefit B-roll"
-    return [(vo, "OseFit Voiceover", "Voiceover", True), (f"{vo}/Processed", "Voiceover / Processed", "Voiceover", False),
-            (inbox, "OseFit Inbox", "Talking head", True), (f"{inbox}/Processed", "Inbox / Processed", "Talking head", False),
-            (br, "OseFit B-roll", "Reference footage", False), (f"{br}/Archive", "B-roll / Archive", "Reference footage", False)]
+    vo = (cfg.get("voiceover") or {}).get("drive_folder")
+    inbox = (cfg.get("drive") or {}).get("inbox")
+    br = (cfg.get("broll") or {}).get("drive_folder")
+    name = cfg.get("display_name") or cfg.get("name") or ""
+    out = []  # only the folders this profile has
+    if vo:
+        out += [(vo, f"{name} Voiceover", "Voiceover", True), (f"{vo}/Processed", "Voiceover / Processed", "Voiceover", False)]
+    if inbox:
+        out += [(inbox, f"{name} Inbox", "Talking head", True),
+                (f"{inbox}/Processed", "Inbox / Processed", "Talking head", False)]
+    if br:
+        out += [(br, f"{name} B-roll", "Reference footage", False),
+                (f"{br}/Archive", "B-roll / Archive", "Reference footage", False)]
+    return out
 
 
 def drive_files(cfg: dict) -> list[dict]:
@@ -166,7 +174,7 @@ def talking_head_state(cfg: dict, f: dict, con: sqlite3.Connection | None, cards
 def reference_state(f: dict, lib: dict) -> tuple[str, list[str], str]:
     c = lib.get(f["name"])
     if not c:
-        return "Available", [], "Not tagged yet." if f["folder"] == "OseFit B-roll" else "Archived; not in the library."
+        return "Available", [], "Archived; not in the library." if f["folder"] == "B-roll / Archive" else "Not tagged yet."
     what = c.get("exercise") or ("physique capture" if c.get("shirtless") else c.get("outfit") or "untagged")
     return "Available", [], f"Reference only: {what}; {len(c.get('segments') or [])} usable range(s)."[:220]
 

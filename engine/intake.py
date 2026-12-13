@@ -158,7 +158,7 @@ def transcribe(cfg: dict, run_ingest=None) -> dict:
                      f"Production stopped retrying. The copy is {cfg['inbox'] / f.name} on the Mac, and the original is in "
                      f"the Drive inbox's Processed folder. Last error: {rec['error'][-300:]}. Fix the cause, then reply "
                      "here or re-run intake.py transcribe; nothing else happens to this video meanwhile.",
-                     status="Open", for_="Ose")
+                     status="Open", for_="creator")
             else:
                 rec["next_try"] = (now() + timedelta(minutes=BACKOFF_MIN[min(rec["attempts"], len(BACKOFF_MIN)) - 1])
                                    ).isoformat(timespec="seconds")

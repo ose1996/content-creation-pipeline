@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Voiceover-first posts: Ose records one complete read of a card's script; production pairs it with existing footage.
+"""Voiceover-first posts: the creator records one complete read of a card's script; production pairs it with existing footage.
 
 The script and shot notes live on the content-calendar card, under a heading that starts "New voiceover" or "Read
 this" (an "Earlier draft … don't record" section never counts). Nothing here rewrites the story: the read plays whole,
-at Ose's own pace, from its first word through the sign-off and a natural beat after it. No length target, no time cap,
+at the creator's own pace, from its first word through the sign-off and a natural beat after it. No length target, no time cap,
 no pause removal, no splitting, no ending trim.
 
   receive    copy each new recording from the Drive voiceover folder (pipeline.json voiceover.drive_folder) to this
@@ -12,18 +12,18 @@ no pause removal, no splitting, no ending trim.
              track is used, never its picture.
   match      transcribe each take (Whisper) and match it to ONE card: by the card title in the file name, or by the
              card's exact hook spoken at the start. No match, two candidates, a title that points at one card and a
-             hook at another, or two takes for one card: logged for Ose, nothing combined, nothing guessed.
+             hook at another, or two takes for one card: logged for the creator, nothing combined, nothing guessed.
   plan       one plan per matched take, from the card, the take and the B-roll library, by fixed code: the voice
              range, the cut from the physique opener to the workout (when the full hook has been heard), the label
              (confirmed height + that capture's weight only), the workout shots (classified by exercise; the whole
              working set when it fits, else its uninterrupted ending through the final rep; nothing reused), and the
-             captions (what Ose actually says). The Notion review is generated from that same plan, with its hash.
+             captions (what the creator actually says). The Notion review is generated from that same plan, with its hash.
              Anything that can't be done (missing footage, an unconfirmed label, a bystander) is a blocker: logged
              exactly, and the plan is not posted.
   check      a posted plan is rendered only when its card says Approved for exactly that version, the card's read
              hasn't changed since, and the card shows the posted plan's hash. The export is checked at normal speed
              (captions vs what's heard, the full ending, the voice untouched). It goes to Drive Ready with its link on
-             the card; Ose's sign-off on the finished file and the separate Publish decision stay as they are.
+             the card; the creator's sign-off on the finished file and the separate Publish decision stay as they are.
   metricool  each take's current render goes into the drafts table as "ready", so publish.py puts it in Metricool
              as unpublished drafts (one per platform, captions from the card). A newer version of a take that is
              already there swaps the video inside the existing drafts (revise.swap_into_metricool).
@@ -57,43 +57,65 @@ READ_HEAD = re.compile(r"^\s*((new|current) voiceover|voiceover\b|read this)", r
 SKIP_HEAD = re.compile(r"reference only|don.?t record|do not record|earlier draft|set aside", re.I)
 # "Voiceover source and match", "Voiceover recording", "Voiceover plan v2", "Voiceover notes": about the read, not the read
 NOT_SCRIPT = re.compile(r"\b(source|match(?:ing)?|recordings?|notes?|plans?|review)\b", re.I)
-TEST_CARD = re.compile(r"^\s*\\?\[test\\?\]", re.I)  # "[Test] …" cards are never a real recording's card
 SHOT_HEAD = re.compile(r"\bshot|footage", re.I)
-HOOK_MIN = 0.80       # how alike the start of the take must be to the card's hook (word by word): close, not exact
-HOOK_LEAD = 0.15      # the best card must beat every other card by this much, or production asks instead of picking
 WAITING = ("unmatched", "ambiguous")  # no clear card yet: matched again whenever the cards change, for as long as it takes
 MOVABLE = ("matched", "blocked", "posted", "planned")  # not rendered yet: may move to the card whose hook fits
-HOOK_PREAMBLE = 6     # words the take may start with before the hook ("okay, take two")
 PLAN_RULES = "7"     # bump when the planning rules change: blocked takes are planned again
-SLOW_MIN = 0.4        # slowest a workout clip may play (40% speed) when there isn't enough footage for a line
-LEAD_MAX = 8.0        # seconds of setup before a set's first rep that may be shown when a line needs more picture
-TAIL_MAX = 5.0        # seconds of set-down after the final rep, likewise
-UNUSABLE = re.compile(r"talk|selfie|camera|phone|blocked|empty|rest\b|resting|walking (?:off|away|back|to the)|"
-                      r"walks|unstrap|lets go|bystander|person", re.I)
-STAMP_PX = 60       # the height/weight label, large enough to read on a phone (title 56, captions 62)
 END_BEAT = 1.0        # natural beat kept after the sign-off (never into further speech)
 LEAD_IN = 0.25        # breath before the first word
-FAMILIES = {          # exercise classes: footage is paired with the read only within the class it talks about
-    # specific variations first: "hammer curls" is a hammer curl, not just any curl
-    "hammer curl": [r"hammer curls?"], "barbell curl": [r"barbell curls?", r"ez[- ]?bar(?: curls?)?"],
-    "rack pull": [r"rack[- ]?pulls?"], "deadlift": [r"dead[- ]?lifts?"], "pull-up": [r"pull[- ]?ups?", r"chin[- ]?ups?"],
-    "curl": [r"\bcurls?\b", r"\bcurling\b"], "triceps": [r"triceps?", r"push[- ]?downs?"],
-    "lateral raise": [r"lateral raises?"], "bench press": [r"\bbench"], "row": [r"\brows?\b", r"\browing\b"],
-    "squat": [r"\bsquats?\b"], "shoulder press": [r"shoulder press", r"overhead press"],
-}
-# OseFit Production Templates (Notion), the beats between the spoken hook and the sign-off. A voiceover plan is posted
-# only when Ose's recording supplies every beat of the card's template, in order.
-TEMPLATES = {
-    "gym-decision-v1": {"name": "Gym Decision + Proof", "beats": [
-        ("setup", "Setup: names the lift and the reason a choice had to be made; the line that explains the situation"),
-        ("decision_proof", "Decision + proof: the full why and one real example (the example to protect)"),
-        ("payoff", "Payoff: what he changed, why it helped, or what to try next; the actionable advice")]},
-    "progress-check-v1": {"name": "Physique Check-in", "beats": [
-        ("setup", "Setup: what he is checking or comparing"),
-        ("observation", "Observation: one specific visible change or first-person observation"),
-        ("payoff", "Payoff: what he is doing next or wants to track")]},
-}
-FACE_FIRST = {"room-take-v1"}  # face to camera: never a voiceover
+UNUSABLE_DEFAULT = (r"talk|selfie|camera|phone|blocked|empty|rest\b|resting|walking (?:off|away|back|to the)|"
+                    r"walks|unstrap|lets go|bystander|person")
+
+# Everything below is the profile's (pipeline.json "voiceover"), set by configure(cfg). These defaults are generic:
+# matching on the hook, no footage classes or templates, no slowed or extended footage, no physique opener or label.
+HOOK_MIN = 0.80       # matching.hook_min: how alike the start of the take must be to a card's hook (close, not exact)
+HOOK_LEAD = 0.15      # matching.hook_lead: the best card must beat every other card by this much, or production asks
+HOOK_PREAMBLE = 6     # matching.preamble_words: words the take may start with before the hook ("okay, take two")
+TEST_CARD = re.compile(r"^\s*\\?\[test\\?\]", re.I)  # matching.test_prefix: such cards never get a real recording
+FAMILIES: dict = {}   # footage.classes: class → patterns; footage is paired with the read only within the class it names
+PARENT: dict = {}     # footage.parents: a specific class → its general class ("hammer curl" → "curl")
+SLOW_MIN = 1.0        # footage.slow_min: slowest a clip may play when there isn't enough footage for a line (1 = never)
+LEAD_MAX = 0.0        # footage.lead_max_s: seconds of setup before a set that may be shown when a line needs more picture
+TAIL_MAX = 0.0        # footage.tail_max_s: seconds of set-down after a set, likewise
+UNUSABLE = re.compile(UNUSABLE_DEFAULT, re.I)  # footage.unusable: excluded stretches never shown, by their reason
+TEMPLATES: dict = {}  # templates: id → {name, beats: [[id, description], ...]}
+FACE_FIRST: set = set()  # face_first: template ids that are face to camera, never a voiceover
+PHYSIQUE_OPENER = False  # opener.physique: the hook plays over the newest moving front-pose clip
+STAMP_PX = None       # label.size_px: the height/weight label's size (None: the renderer's default)
+
+
+def configure(cfg: dict) -> dict:
+    """Load the profile's voiceover rules (pipeline.json "voiceover") into this module. Called by every entry point;
+    a missing setting falls back to the generic default above. Returns the voiceover block."""
+    global HOOK_MIN, HOOK_LEAD, HOOK_PREAMBLE, TEST_CARD, FAMILIES, PARENT, SLOW_MIN, LEAD_MAX, TAIL_MAX, UNUSABLE
+    global TEMPLATES, FACE_FIRST, PHYSIQUE_OPENER, STAMP_PX
+    vo = cfg.get("voiceover") or {}
+    m, f, lab = vo.get("matching") or {}, vo.get("footage") or {}, vo.get("label") or {}
+    HOOK_MIN = float(m.get("hook_min", 0.80))
+    HOOK_LEAD = float(m.get("hook_lead", 0.15))
+    HOOK_PREAMBLE = int(m.get("preamble_words", 6))
+    pre = m.get("test_prefix", "[Test]")
+    TEST_CARD = re.compile(r"^\s*" + re.escape(pre).replace(r"\[", r"\\?\[").replace(r"\]", r"\\?\]"), re.I) \
+        if pre else re.compile(r"(?!)")
+    FAMILIES = {k: list(v) for k, v in (f.get("classes") or {}).items()}
+    PARENT = dict(f.get("parents") or {})
+    SLOW_MIN = float(f.get("slow_min", 1.0))
+    LEAD_MAX = float(f.get("lead_max_s", 0.0))
+    TAIL_MAX = float(f.get("tail_max_s", 0.0))
+    UNUSABLE = re.compile(f.get("unusable") or UNUSABLE_DEFAULT, re.I)
+    TEMPLATES = {k: {"name": t.get("name"), "beats": [tuple(x) for x in t.get("beats") or []]}
+                 for k, t in (vo.get("templates") or {}).items()}
+    FACE_FIRST = set(vo.get("face_first") or [])
+    PHYSIQUE_OPENER = bool((vo.get("opener") or {}).get("physique"))
+    STAMP_PX = lab.get("size_px")
+    return vo
+
+
+def enabled(cfg: dict) -> bool:
+    """The voiceover lane runs only for a profile with a voiceover folder and a content calendar."""
+    return bool((cfg.get("voiceover") or {}).get("drive_folder") and (cfg.get("notion") or {}).get("calendar_db"))
+
+
 NUM = {"0": "zero", "1": "one", "2": "two", "3": "three", "4": "four", "5": "five", "6": "six", "7": "seven",
        "8": "eight", "9": "nine", "10": "ten", "11": "eleven", "12": "twelve"}
 
@@ -106,9 +128,6 @@ def words_of(text: str) -> list[str]:
     t = (text or "").lower().replace("’", "'").replace("‘", "'")
     t = re.sub(r"[^a-z0-9' ]+", " ", t)
     return [NUM.get(w, w) for w in (x.strip("'") for x in t.split()) if w]
-
-
-PARENT = {"hammer curl": "curl", "barbell curl": "curl"}
 
 
 def mentions(text: str) -> list[tuple[int, int, str]]:
@@ -135,14 +154,14 @@ def families(text: str, parents: bool = False) -> list[str]:
 # ---------- config and state ----------
 
 def vo_cfg(cfg: dict) -> dict:
-    return dict({"drive_folder": "Osefit Voiceover"}, **(cfg.get("voiceover") or {}))
+    return dict(cfg.get("voiceover") or {})
 
 
 def drive_folder(cfg: dict) -> Path | None:
     if cfg.get("_vo_drive"):  # tests
         return Path(cfg["_vo_drive"])
-    root = cfg["env"].get("DRIVE_ROOT")
-    return Path(root) / vo_cfg(cfg)["drive_folder"] if root else None
+    root, folder = cfg["env"].get("DRIVE_ROOT"), vo_cfg(cfg).get("drive_folder")
+    return Path(root) / folder if root and folder else None
 
 
 def takes_dir(cfg: dict) -> Path:
@@ -410,7 +429,7 @@ def named_on_card(card: dict, filename: str) -> bool:
 
 
 def lift_match(take_lifts: list[str], card: dict) -> float:
-    """How well the lifts Ose names in the take fit the lifts the card's title, promise and shot notes are about."""
+    """How well the lifts the creator names in the take fit the lifts the card's title, promise and shot notes are about."""
     t = set(take_lifts)
     c = set(families(card["title"])) | set(card.get("lifts") or [])
     return len(t & c) / len(t | c) if t and c else 0.0
@@ -442,12 +461,12 @@ def match_take(cfg: dict, take: dict, cards: list[dict]) -> dict:
             f"'{c['title']}' {sc:.0%}" for (sc, _), c in cands))
         return res
     (sc, at), c = cands[0]
-    signoff = words_of(cfg.get("signoff") or "Good luck on your journey")
-    has_signoff = " ".join(signoff) in " ".join(tw[-(len(signoff) + 8):])
+    signoff = words_of(cfg.get("signoff") or "")
+    has_signoff = not signoff or " ".join(signoff) in " ".join(tw[-(len(signoff) + 8):])
     res.update(card=c["url"], card_title=c["title"], by="hook", hook_score=sc, hook_at_word=at, signoff_heard=has_signoff)
     if not has_signoff:
-        res.update(status="incomplete", why="the take doesn't end with the sign-off (\"" +
-                   (cfg.get("signoff") or "Good luck on your journey") + "\"), so it isn't one complete read")
+        res.update(status="incomplete", why="the take doesn't end with the sign-off (\"" + cfg["signoff"]
+                   + "\"), so it isn't one complete read")
     else:
         res.update(status="matched")
     return res
@@ -455,7 +474,7 @@ def match_take(cfg: dict, take: dict, cards: list[dict]) -> dict:
 
 def match_all(cfg: dict, st: dict, cards: list[dict]) -> None:
     """Match every new or waiting take. A take with no clear card waits: it is matched again whenever the cards change
-    (run() resets it), and Ose is asked once per reason, not on every retry. Production never starts a card itself."""
+    (run() resets it), and the creator is asked once per reason, not on every retry. Production never starts a card itself."""
     fresh = {tid: t for tid, t in st["takes"].items() if t["status"] in ("received", "prepared")}
     for tid, t in fresh.items():
         try:
@@ -465,7 +484,7 @@ def match_all(cfg: dict, st: dict, cards: list[dict]) -> None:
             t.update(status="failed", why=str(e)[-300:])
             log(cfg, tid, "Question", f"Voiceover couldn't be read: {t['original']}",
                 f"{t['original']} ({t['kind']}): {t['why']}. The original is unchanged in the voiceover folder's "
-                "Processed subfolder.", status="Open", for_="Ose")
+                "Processed subfolder.", status="Open", for_="creator")
             continue
         t["match"] = match_take(cfg, t, cards)
     bound = {t["match"]["card"] for tid, t in st["takes"].items() if tid not in fresh
@@ -491,7 +510,7 @@ def match_all(cfg: dict, st: dict, cards: list[dict]) -> None:
             t.pop("asked", None)
             log(cfg, tid, "Note", f"Voiceover matched: {t['original']} → {m['card_title']}",
                 f"Matched by its hook ({m['hook_score']:.0%} alike; ends with the sign-off). Kind: {t['kind']}. "
-                "Original kept in Processed.", card=m["card"], for_="Ose")
+                "Original kept in Processed.", card=m["card"], for_="creator")
             print(f"{t['original']}: matched → {m['card_title']}")
             continue
         # asked again only when the reason changes: still no card (whatever the closest one is now), or a new tie
@@ -503,19 +522,19 @@ def match_all(cfg: dict, st: dict, cards: list[dict]) -> None:
         unsure.append((tid, t, m))
         print(f"{t['original']}: {m['status']} ({m['why']})")
     fix = ("Nothing was combined or guessed; the originals are unchanged in Processed. When this voiceover's card is in "
-           "Notion with its script (the first line is the hook he opens with), production matches it on its own: it "
+           + common.speak(cfg, "Notion with its script (the first line is the hook he opens with), ") + "production matches it on its own: it "
            "checks again whenever the cards change. A recording that doesn't end with the sign-off needs a new take.")
     if len(unsure) == 1:
         tid, t, m = unsure[0]
         near = ", ".join(f"'{n}' {s:.0%}" for s, n in m.get("near") or []) or "none"  # lift fit
         log(cfg, tid, "Question", f"Voiceover waiting for its card ({m['status']}): {t['original']}",
             f"{m['why']}. Heard at the start: \"{m['heard_start'][:220]}\". Closest cards by lifts: {near}. " + fix,
-            status="Open", for_="Ose")
+            status="Open", for_="creator")
     elif unsure:  # one question for the whole batch; the matched recordings above keep moving
         lines = [f"- {t['original']} [{tid}]: {m['status']}: {m['why']}. Starts: \"{m['heard_start'][:90]}\""
                  for tid, t, m in unsure]
         log(cfg, unsure[0][0], "Question", f"{len(unsure)} voiceovers waiting for their cards",
-            "\n".join(lines)[:1600] + "\n" + fix, status="Open", for_="Ose")
+            "\n".join(lines)[:1600] + "\n" + fix, status="Open", for_="creator")
 
 
 RESET = ("match", "version", "posted", "plan", "sig", "revision", "footage_gaps", "why", "asked")
@@ -524,7 +543,7 @@ RESET = ("match", "version", "posted", "plan", "sig", "revision", "footage_gaps"
 def rehome(cfg: dict, st: dict, cards: list[dict]) -> None:
     """After the cards change: a take not rendered yet whose card is gone (deleted, or a test card) is matched again;
     one whose card's hook doesn't fit it moves when another card's hook clearly does. A rendered take (or anything
-    sent to Metricool) is never moved or reset: Ose is asked once instead."""
+    sent to Metricool) is never moved or reset: the creator is asked once instead."""
     by_url = {c["url"]: c for c in cards}
     for tid, t in st["takes"].items():
         cur = (t.get("match") or {}).get("card")
@@ -549,13 +568,13 @@ def rehome(cfg: dict, st: dict, cards: list[dict]) -> None:
             log(cfg, tid, "Note", f"Voiceover re-matched: {t['original']}",
                 f"Its card '{old}' " + ("is gone or is a test card" if card is None else "doesn't fit its hook") +
                 (f"; '{m['card_title']}' does, so it moves there and gets a fresh plan." if elsewhere else
-                 "; it waits for its card in Notion."), card=m.get("card") or cur, for_="Ose")
+                 "; it waits for its card in Notion."), card=m.get("card") or cur, for_="creator")
             print(f"{t['original']}: re-matching (was '{old}')")
         elif t.get("move_asked") != m.get("card"):
             t["move_asked"] = m.get("card")
             log(cfg, tid, "Question", f"Rendered voiceover on the wrong card? {t['original']}",
                 f"It is {t['status']} on '{old}', but " + f"'{m.get('card_title')}' fits its hook better" + ". Nothing was moved or changed (its render and "
-                "anything in Metricool stay as they are): say what to do.", card=cur, status="Open", for_="Ose")
+                "anything in Metricool stay as they are): say what to do.", card=cur, status="Open", for_="creator")
 
 
 # ---------- 3. plan ----------
@@ -573,9 +592,19 @@ def local_day(iso: str | None) -> str:
         return "?"
 
 
+def label_cfg(cfg: dict) -> dict:
+    """The physique label's source (pipeline.json voiceover.label): the measurements database, its display name and
+    the property that marks a row confirmed. Empty: no label."""
+    lab = dict((cfg.get("voiceover") or {}).get("label") or {})
+    if lab and not lab.get("measurements_db"):
+        lab["measurements_db"] = (cfg.get("notion") or {}).get("measurements_db")
+    return lab if lab.get("measurements_db") else {}
+
+
 def measurements(cfg: dict) -> list[dict]:
-    """Every row of the OseFit Physique Measurements table: the one place the physique label comes from."""
-    db = (cfg.get("notion") or {}).get("measurements_db")
+    """Every row of the profile's measurements table: the one place the physique label comes from."""
+    lab = label_cfg(cfg)
+    db, confirmed = lab.get("measurements_db"), lab.get("confirmed_property") or "Confirmed"
     if "_measurements" not in cfg and not db:
         return []
     if "_measurements" not in cfg:
@@ -583,7 +612,7 @@ def measurements(cfg: dict) -> list[dict]:
                                  "day": ((notion_api.prop(p, "Capture day") or {}) or {}).get("start"),
                                  "height": (notion_api.prop(p, "Height") or "").strip() or None,
                                  "weight": notion_api.prop(p, "Weight (lb)"),
-                                 "confirmed": bool(notion_api.prop(p, "Confirmed by Ose")), "url": p.get("url")}
+                                 "confirmed": bool(notion_api.prop(p, confirmed)), "url": p.get("url")}
                                 for p in notion_api.query(cfg, db) if not p.get("archived") and not p.get("in_trash")]
     return cfg["_measurements"]
 
@@ -602,17 +631,18 @@ def local_iso_day(iso: str | None) -> str | None:
         return None
 
 
-def size_label(row: dict | None, captured: str | None) -> tuple[list[str], list[str]]:
+def size_label(row: dict | None, captured: str | None, cfg: dict | None = None) -> tuple[list[str], list[str]]:
     """The physique label from the measurements table: confirmed height and the weight from THAT capture day only.
     (label, blockers). Never from a card, never guessed."""
-    where = "the OseFit Physique Measurements table"
+    lab = label_cfg(cfg) if cfg else {}
+    where = lab.get("name") or "the measurements table"
     if row is None:
         return [], [f"{where} has no row for this physique capture, so the label can't be made"]
     if row.get("ambiguous"):
         return [], [f"{where} has {row['ambiguous']} rows for this capture; keep one"]
     b = []
     if not row["confirmed"]:
-        b.append(f"the {where} row isn't ticked 'Confirmed by Ose'")
+        b.append(f"the {where} row isn't ticked '{lab.get('confirmed_property') or 'Confirmed'}'")
     if not row["height"]:
         b.append(f"the {where} row has no height")
     if row["weight"] in (None, ""):
@@ -633,7 +663,8 @@ def latest_label(cfg: dict) -> tuple[list[str], list[str], dict | None]:
     post: (label, blockers, row)."""
     rows = [r for r in measurements(cfg) if r["confirmed"] and r["height"] and r["weight"] not in (None, "")]
     if not rows:
-        return [], ["the OseFit Physique Measurements table has no confirmed row with a height and a weight"], None
+        return [], [f"{label_cfg(cfg).get('name') or 'the measurements table'} has no confirmed row with a height and a "
+                    "weight"], None
     r = max(rows, key=lambda x: x["day"] or "")
     h = re.sub(r"\s*\(.*?\)", "", r["height"]).replace("'", "′").replace('"', "″").strip()
     w = r["weight"]
@@ -673,7 +704,8 @@ def front_still(cfg: dict, name: str, t: float) -> tuple[Path | None, str | None
             seen[k] = confirm_still(cfg, {"sid": "voiceover-checks"}, cache, t)
             store.write_text(json.dumps(seen, indent=1))
         if not seen[k]:
-            return None, f"in the still of {name} at {t // 60:.0f}:{t % 60:05.2f} his mouth is open (he'd look like he's speaking)"
+            return None, (f"in the still of {name} at {t // 60:.0f}:{t % 60:05.2f} "
+                          + common.speak(cfg, "his mouth is open (he'd look like he's speaking)"))
     return still, None
 
 
@@ -759,7 +791,7 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
     for i, w in enumerate(words):
         flat += [i] * len(words_of(w["w"]))
     first_i = flat[m["hook_at_word"]] if flat else 0
-    # the script is the recording: the hook is Ose's first spoken sentence, wherever he ends it
+    # the script is the recording: the hook is the creator's first spoken sentence, wherever he ends it
     hook_last_i = next((i for i in range(first_i, min(len(words), first_i + 45))
                         if re.search(r"[.!?]$", words[i]["w"])), None)
     if hook_last_i is None:
@@ -778,12 +810,13 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
     if hook_heard is False:  # the voice runs on unbroken; only the picture changes here, so this places the cut
         notes.append(f"The hook's last word (\"{words[hook_last_i]['w']}\") runs straight into the next one; the cut to "
                      "the workout is placed at the first pause after it. The voice isn't cut.")
-    signoff = words_of(cfg.get("signoff") or "Good luck on your journey")
+    signoff = words_of(cfg.get("signoff") or "")
     tw = [(i, x) for i, w in enumerate(words) for x in words_of(w["w"])]
     k = max((j for j in range(len(tw) - len(signoff) + 1) if [x for _, x in tw[j:j + len(signoff)]] == signoff),
-            default=None)
+            default=None) if signoff else None
     if k is None:
-        blockers.append(f"the recording has no sign-off (\"{cfg.get('signoff') or 'Good luck on your journey'}\")")
+        if signoff:
+            blockers.append(f"the recording has no sign-off (\"{cfg['signoff']}\")")
         last_i = len(words) - 1
     else:  # the sign-off line runs to its sentence end ("…journey, guys.")
         last_i = tw[k + len(signoff) - 1][0]
@@ -803,15 +836,15 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
                      "almost no beat after the sign-off; nothing is added to the audio.")
     cut_at = round(hook_end - v0, 3)
 
-    # the card's template, filled from what Ose actually said: hook, the template's beats, sign-off
+    # the card's template, filled from what the creator actually said: hook, the template's beats, sign-off
     tid, beats_out = card.get("template"), []
     sign_i = tw[k][0] if k is not None else last_i + 1
     sign_start = max((a for a, _ in sentences_of(words, first_i, last_i + 1) if a <= sign_i), default=sign_i)
     body = sentences_of(words, hook_last_i + 1, sign_start)
     tx = lambda a, b: " ".join(w["w"] for w in words[a:b + 1])  # noqa: E731
     beats_out.append({"beat": "hook", "from": 0.0, "to": cut_at, "text": tx(first_i, hook_last_i),
-                      "over": "physique front"})
-    # Ose's reads are edited before they reach Notion: production only edits. The middle is one span, not analysed.
+                      **({"over": "physique front"} if PHYSIQUE_OPENER else {})})
+    # the creator's reads are edited before they reach Notion: production only edits. The middle is one span, not analysed.
     if body:
         a, z = body[0][0], body[-1][1]
         beats_out.append({"beat": "read", "from": round(max(cut_at, words[a]["start"] - v0), 2),
@@ -820,18 +853,18 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
         beats_out.append({"beat": "sign-off", "from": round(words[sign_start]["start"] - v0, 2), "to": D,
                           "text": tx(sign_start, last_i), "beat_after_s": round(v1 - end_word, 2)})
 
-    # physique opener (Ose, Dec 11 1:11 PM ET): the newest usable MOVING front pose, at normal speed for the whole
+    # physique opener (creator, Dec 11 1:11 PM ET): the newest usable MOVING front pose, at normal speed for the whole
     # spoken hook, and the latest confirmed height and weight, whatever day they were measured. No date matching, no
     # photo, freeze frame or still fallback. "Usable" = the front pose lasts the whole hook and that exact range is
     # clear of other people (mirrors included).
     named = named_clips(card["shots"])
     byfile = {c["file"]: c for c in lib}
     timeline, cap = [], None
-    label, lb, mrow = latest_label(cfg)
+    label, lb, mrow = latest_label(cfg) if PHYSIQUE_OPENER and label_cfg(cfg) else ([], [], None)
     blockers += lb
     fronts = sorted((c for c in lib if c.get("shirtless") and "#" not in c["file"] and c.get("segments")
                      and Path(c["file"]).suffix.lower() in VIDEO_EXT),
-                    key=lambda c: c.get("captured") or "", reverse=True)
+                    key=lambda c: c.get("captured") or "", reverse=True) if PHYSIQUE_OPENER else []
     why_not = []
     for c in fronts:
         seg = c["segments"][0]
@@ -839,7 +872,7 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
             why_not.append(f"{c['file']}: its front pose ({seg['out'] - seg['in']:.1f} s) is shorter than the hook "
                            f"({cut_at:.1f} s)")
             continue
-        # a different stretch than other posts' openers where there's room, clear of other people (Ose, Dec 12)
+        # a different stretch than other posts' openers where there's room, clear of other people (creator, Dec 12)
         a = common.clear_start(cfg, c["file"], [(float(seg["in"]), float(seg["out"]))], cut_at, used or [], why_not)
         if a is None:
             continue
@@ -852,8 +885,9 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
             notes.append("Newer physique footage not used: " + "; ".join(why_not))
         break
     else:
-        blockers.append("no usable moving front-pose footage for the hook: " + ("; ".join(why_not)
-                        or "the B-roll library has no shirtless front-pose video"))
+        if PHYSIQUE_OPENER:
+            blockers.append("no usable moving front-pose footage for the hook: " + ("; ".join(why_not)
+                            or "the B-roll library has no shirtless front-pose video"))
     if mrow:
         notes.append(f"Label from the latest confirmed row of the measurements table ({mrow['clip'] or 'no clip'}, "
                      f"{mrow['day'] or 'no day'}), shown large; no date on screen.")
@@ -863,7 +897,8 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
     # uninterrupted ending through the final rep; no set is used twice
     spoken = " ".join(w["w"] for w in words if v0 <= w["start"] < v1)
     want = families(card["title"] + "\n" + spoken) or families(card["shots"])
-    after = [w for w in words if v0 <= w["start"] < v1 and w["start"] - v0 >= cut_at - 0.05]
+    pic_at = cut_at if PHYSIQUE_OPENER else 0.0  # where the workout picture starts
+    after = [w for w in words if v0 <= w["start"] < v1 and w["start"] - v0 >= pic_at - 0.05]
     text, starts = "", []
     for w in after:
         starts.append(len(text))
@@ -881,14 +916,14 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
         new = [f for f in at.get(k, []) if f not in shown]
         # a lift not shown yet is named: its footage starts on that word, unless the current shot would be under
         # min_clip; then it waits for the next time that lift is named
-        long_enough = bool(spans[-1]["words"]) and w["start"] - max(spans[-1]["words"][0]["start"], v0 + cut_at) >= min_clip
+        long_enough = bool(spans[-1]["words"]) and w["start"] - max(spans[-1]["words"][0]["start"], v0 + pic_at) >= min_clip
         if new and long_enough:
             cur = new[0]
             shown.add(cur)
             spans.append({"fam": cur, "words": []})
         spans[-1]["words"].append(w)
     for k, sp in enumerate(spans):
-        sp["from"] = cut_at if k == 0 else round(sp["words"][0]["start"] - v0, 3)
+        sp["from"] = pic_at if k == 0 else round(sp["words"][0]["start"] - v0, 3)
     for k, sp in enumerate(spans):
         sp["to"] = spans[k + 1]["from"] if k + 1 < len(spans) else D
     named_work = [byfile[f] for n in named for f in byfile if f.rsplit(".", 1)[0] == n and not byfile[f].get("shirtless")]
@@ -996,14 +1031,16 @@ def mmss(t: float) -> str:
     return f"{int(t // 60)}:{t % 60:04.1f}"
 
 
-def to_markdown(plan: dict, version: int) -> str:
+def to_markdown(plan: dict, version: int, cfg: dict | None = None) -> str:
     """The Notion review, generated only from the plan the renderer uses."""
+    who = common.people(cfg or {})
     v, h, o = plan["voice"], plan["hook"], plan["overlay"]
     L = [f"## Voiceover plan v{version} · {plan['take']['id']} · plan {plan['hash']}", "",
          f"Take: {plan['take']['original']} ({plan['take']['kind']}), played as recorded.", "",
          f"### Template: {plan['template']['id'] or 'none'}" + (f" · {plan['template']['name']}"
                                                                  if plan['template']['name'] else "")
-         + " (hook over the physique, the read over the workout, sign-off with a beat)",
+         + (" (hook over the physique, the read over the workout, sign-off with a beat)" if plan["template"]["beats"]
+            and plan["template"]["beats"][0].get("over") else " (the read over the workout)"),
          *[f"- {b['beat'][0].upper() + b['beat'][1:]} ({mmss(b['from'])}–{mmss(b['to'])}"
            + (f", over the {b['over']}" if b.get("over") else "")
            + (f", then a {b['beat_after_s']:.1f} s beat" if "beat_after_s" in b else "") + f"): \"{b['text']}\""
@@ -1025,20 +1062,20 @@ def to_markdown(plan: dict, version: int) -> str:
                  + (f" ({x['exercise']})" if x.get("exercise") else ""))
     for g in plan["missing"]:
         L.append(f"- {mmss(g['from'])}–{mmss(g['to'])}: MISSING {g['seconds']} s of {g['exercise']} footage")
-    L += ["", "### Captions (what Ose says)", " ".join(c["w"] for c in plan["captions"]), ""]
+    L += ["", f"### Captions (what {who['creator']} says)", " ".join(c["w"] for c in plan["captions"]), ""]
     for f in plan.get("caption_fixes") or []:
         L.insert(-1, f"- Caption spelling fix (audio unchanged): \"{f['heard']}\" → \"{f['correct']}\" ({f['times']}×)")
     rv = plan.get("revision")
     if rv:
         L += [f"### Revision of v{rv['from_version']}",
-              f"- Dot's notes on v{rv['from_version']}: " + (f"\"{rv['notes'][:600]}\"" if rv.get("notes") else "none written"),
+              f"- {who['notes_heading']} on v{rv['from_version']}: " + (f"\"{rv['notes'][:600]}\"" if rv.get("notes") else "none written"),
               *[f"- Done: {x}" for x in rv.get("done") or []],
               *[f"- Not done in this version: {x}" for x in rv.get("not_done") or []], ""]
     if plan["notes"]:
         L += ["### Notes", *[f"- {n}" for n in plan["notes"]], ""]
     if plan["blockers"]:
         L += ["### Blockers (not renderable)", *[f"- {b}" for b in plan["blockers"]], ""]
-    L += ["### Dot's notes", "- (write changes requested here)"]
+    L += [f"### {who['notes_heading']}", "- (write changes requested here)"]
     return "\n".join(L)
 
 
@@ -1046,7 +1083,7 @@ def to_markdown(plan: dict, version: int) -> str:
 
 def post(cfg: dict, take: dict, plan: dict, version: int) -> None:
     from script import post_script
-    md = to_markdown(plan, version)
+    md = to_markdown(plan, version, cfg)
     post_script(cfg, {"brief": {"page_url": plan["card"]["url"]}, "version": version, "sid": take["id"]}, md)
     take.update(status="posted", version=version, posted=now(), plan=plan)
     d = Path(take["local"]).parent
@@ -1054,7 +1091,7 @@ def post(cfg: dict, take: dict, plan: dict, version: int) -> None:
     (d / f"plan-v{version}.md").write_text(md)
     log(cfg, take["id"], "Note", f"Voiceover plan v{version} posted for review: {plan['title']}",
         f"Plan {plan['hash']} from {take['original']}. Review it on the card; nothing renders before approval.",
-        card=plan["card"]["url"], for_="Ose", prod_status="Script posted")
+        card=plan["card"]["url"], for_="creator", prod_status="Script posted")
 
 
 def blocker_on_card(cfg: dict, take: dict, card: dict, blockers: list[str]) -> None:
@@ -1116,18 +1153,18 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
         except Exception as e:  # noqa: BLE001
             t.update(status="blocked", sig=sig, why=str(e)[-300:])
             log(cfg, tid, "Held", f"Voiceover plan failed: {card['title']}", str(e)[-500:], card=card["url"],
-                status="Open", for_="Ose")
+                status="Open", for_="creator")
             continue
         t["sig"] = sig
         d = Path(t["local"]).parent
         (d / "plan-latest.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
-        (d / "plan-latest.md").write_text(to_markdown(plan, (card.get("version") or 0) + 1))
+        (d / "plan-latest.md").write_text(to_markdown(plan, (card.get("version") or 0) + 1, cfg))
         if plan["blockers"]:
             t.update(status="blocked", plan=plan)
             blocker_on_card(cfg, t, card, plan["blockers"])
             log(cfg, tid, "Held", f"Voiceover plan blocked: {card['title']}",
                 "Not posted, because these can't be done as asked:\n- " + "\n- ".join(plan["blockers"]),
-                card=card["url"], status="Open", for_="Ose", prod_status="Held")
+                card=card["url"], status="Open", for_="creator", prod_status="Held")
             print(f"{t['original']}: blocked ({len(plan['blockers'])})")
         elif posting:
             post(cfg, t, plan, (card.get("version") or 0) + 1)
@@ -1141,14 +1178,15 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
             "written; the other recordings went ahead:\n" + "\n".join(
                 f"- {c['title']} ({t['original']}): {', '.join(m)}" for _, t, c, m in gaps)
             + "\nUpload a set to the B-roll folder, or change the lifts on the card; production plans it on its next run.",
-            status="Open", for_="Ose")
+            status="Open", for_="creator")
 
 
+REVISE_PHYSIQUE = """the opener is the newest usable moving front-pose footage at normal speed over the whole spoken hook,
+checked clear of other people; the label is the latest confirmed height and weight only, in large text in safe space,
+no date; """
 REVISE_PROMPT = """Production made a cut plan for a voiceover video. The reviewer marked it "Changes requested" and wrote
 the notes below. Production's standing rules ALREADY apply to the new version, so they are done, not requests to
-carry out: the opener is the newest usable moving front-pose footage at normal speed over the whole spoken hook,
-checked clear of other people; the label is the latest confirmed height and weight only, in large text in safe space,
-no date; the voice plays whole at its original speed, untouched; workout footage follows the lifts he names.
+carry out: {physique_rules}the voice plays whole at its original speed, untouched; workout footage follows the lifts he names.
 Besides those, production can only fix caption SPELLING (the audio is never changed).
 Caption lines the notes are about (the rest are unchanged): {captions}
 New plan's opener and footage: {timeline}
@@ -1178,12 +1216,13 @@ def caption_lines_for(plan: dict, notes: str) -> str:
 
 
 def revision_requests(cfg: dict, notes: str, plan: dict) -> dict:
-    """Dot's notes → what this revision changes. Caption fixes are applied and checked by code."""
+    """the reviewer's notes → what this revision changes. Caption fixes are applied and checked by code."""
     if not notes.strip():
         return {"caption_fixes": [], "done_by_rules": [], "not_done": []}
     from publish import json_in, run_claude
     tl = "; ".join(f"{x['what']} {x['clip']} {x['in']}–{x['out']} s" for x in plan["timeline"])
-    res = json_in(run_claude(REVISE_PROMPT.format(captions=caption_lines_for(plan, notes), timeline=tl,
+    template = common.speak(cfg, REVISE_PROMPT.replace("{physique_rules}", REVISE_PHYSIQUE if PHYSIQUE_OPENER else ""))
+    res = json_in(run_claude(template.format(captions=caption_lines_for(plan, notes), timeline=tl,
                                                   notes=notes[:4000]), timeout=300))
     return {"caption_fixes": [f for f in res.get("caption_fixes") or [] if isinstance(f, dict)],
             "done_by_rules": [str(x)[:200] for x in res.get("done_by_rules") or []],
@@ -1235,7 +1274,7 @@ def revise_requested(cfg: dict, st: dict, cards: list[dict]) -> None:
             blocker_on_card(cfg, t, card, [f"Revision of v{ver} not made: {b}" for b in blockers])
             log(cfg, tid, "Held", f"Voiceover revision blocked: {card['title']} v{ver}",
                 "Changes requested on v" + str(ver) + ", but no new version could be made:\n- " + "\n- ".join(blockers),
-                card=url, status="Open", for_="Dot", prod_status="Held")
+                card=url, status="Open", for_="reviewer", prod_status="Held")
             print(f"{t['original']}: revision of v{ver} blocked ({len(blockers)})")
             continue
         new["revision"] = {"from_version": ver, "notes": notes, "not_done": req["not_done"],
@@ -1281,15 +1320,15 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
                 latest_label(cfg)[0] != plan["overlay"]["label"]:
             t["status"] = "matched"  # the template, shot notes or measurements changed: re-plan as a new Pending version
             log(cfg, tid, "Note", f"Voiceover v{ver} not rendered: the card or the measurements changed after posting",
-                "A new plan will be posted for review.", card=plan["card"]["url"], for_="Ose")
+                "A new plan will be posted for review.", card=plan["card"]["url"], for_="creator")
             continue
         page_text = "\n".join(s["heading"] for s in notion_api.sections(cfg, plan["card"]["url"]))
         if f"plan {plan['hash']}" not in page_text:
             t["status"] = "held"
             log(cfg, tid, "Held", f"Render stuck: {plan['title']} v{ver}: the card doesn't show plan {plan['hash']}",
                 "Approved, but the card's review copy isn't the plan production would render, so nothing rendered. "
-                "It stays stuck until the card shows the current plan. Please look into it and tell Ose.",
-                card=plan["card"]["url"], status="Open", for_="Dot", prod_status="Held")
+                f"It stays stuck until the card shows the current plan. Please look into it and tell {common.creator(cfg)}.",
+                card=plan["card"]["url"], status="Open", for_="reviewer", prod_status="Held")
             continue
         if not rendering:
             print(f"{t['original']}: v{ver} approved; not rendered (--no-render)")
@@ -1300,8 +1339,8 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
             t.update(status="held", why=str(e)[-300:], qa_version=QA_VERSION)
             log(cfg, tid, "Held", f"Render stuck: {plan['title']} v{ver} failed its checks", str(e)[-600:]
                 + "\nNothing went to Drive or Metricool. Production renders it again by itself only after a fix to "
-                "the checks; until then it stays stuck. Please look into it and tell Ose.",
-                card=plan["card"]["url"], status="Open", for_="Dot", prod_status="Held")
+                f"the checks; until then it stays stuck. Please look into it and tell {common.creator(cfg)}.",
+                card=plan["card"]["url"], status="Open", for_="reviewer", prod_status="Held")
             continue
         link = None
         if ready_dir:
@@ -1317,12 +1356,12 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
             check = None
         queue_update(cfg, plan["card"]["url"], {"Footage or edit": f"Render v{ver} · {out.name} · "
                                                 f"{link or 'Drive ready folder'} · {playback(check)} · awaiting "
-                                                "Ose's sign-off on this exact file before any schedule"})
+                                                f"{common.creator(cfg)}'s sign-off on this exact file before any schedule"})
         t.update(status="rendered", output=str(out), link=link, rendered=now())
         log(cfg, tid, "Rendered", f"Voiceover v{ver} rendered: {out.name}",
             "Passed playback checks and the by-ear export check (captions match what's heard, ending heard in full, "
-            "voice untouched). Awaiting Ose's sign-off on this exact file; the Publish decision is separate. "
-            "Metricool drafts follow.", card=plan["card"]["url"], for_="Ose", prod_status="Rendered")
+            f"voice untouched). Awaiting {common.creator(cfg)}'s sign-off on this exact file; the Publish decision is separate. "
+            "Metricool drafts follow.", card=plan["card"]["url"], for_="creator", prod_status="Rendered")
 
 
 def draft_meta(t: dict) -> dict:
@@ -1442,7 +1481,10 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
 
 def pending(cfg: dict) -> tuple[int, int]:
     """(new: recordings in the folder or takes not matched yet, waiting: takes to re-plan or plans awaiting review).
-    Cheap: a folder listing and the state file."""
+    Cheap: a folder listing and the state file. (0, 0) for a profile without the voiceover lane."""
+    if not enabled(cfg):
+        return 0, 0
+    configure(cfg)
     st = load(cfg)
     new = len(listing(cfg)) + sum(1 for t in st["takes"].values() if t["status"] in ("received", "prepared"))
     retry = sum(1 for t in st["takes"].values() if t["status"] == "held" and "QA failed" in str(t.get("why") or "")
@@ -1466,8 +1508,10 @@ def recheck(cfg: dict, st: dict, cards: list[dict]) -> None:
 
 
 def run(cfg: dict, posting: bool = True, rendering: bool = True, ready_dir: Path | None = None) -> dict:
-    cfg.setdefault("notion", {}).setdefault("calendar_db", cfg["notion"].get("calendar_db")
-                                            or "42d9a9fc328e818aa86dda1dfa75100f")
+    if not enabled(cfg):
+        print("VOICEOVER off (no voiceover.drive_folder or notion.calendar_db in this profile)")
+        return {}
+    configure(cfg)
     got = receive(cfg)
     st = load(cfg)
     need_cards = any(t["status"] in ("received", "prepared", "matched", "blocked", "posted", "rendered") + WAITING
@@ -1486,7 +1530,7 @@ def run(cfg: dict, posting: bool = True, rendering: bool = True, ready_dir: Path
         retry_after_check_fix(st)
     check_posted(cfg, st, rendering, ready_dir)
     save(cfg, st)
-    if rendering and ready_dir:
+    if rendering and ready_dir and (vo_cfg(cfg).get("release") or {}).get("metricool_drafts_after_render"):
         queue_for_metricool(cfg, st, ready_dir)
     counts = {}
     for t in st["takes"].values():

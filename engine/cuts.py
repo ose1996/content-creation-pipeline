@@ -25,9 +25,21 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from autoedit import FFMPEG, plan_draft  # noqa: E402
+import common  # noqa: E402
 from common import pipeline  # noqa: E402
 from publish import json_in, run_claude  # noqa: E402
 
+PHYSIQUE_CURRENT = " Physique footage shown as current must be from the same day as the voiceover."
+PHYSIQUE_FIRST = " unless the post opens with a shirtless clip"
+SHIRTLESS_OPENER = """- Shirtless opener: if a shirtless clip is listed, MOST posts open with it (front alone 4-5 s, or front + back at least
+  6 s; exempt from the outfit rule): the title on the first frame and his real opening line over the shot, then cut to him
+  speaking or to the lift that supports the point. Set "face_first": true (with "opener_why") only when his expression or
+  delivery is the hook, or when the post has nothing to do with training, his body or his progress.
+  If the speaker talks about his physique for a stretch (not a passing mention), you may ALSO put that shirtless clip
+  over those consecutive scenes as a B-roll run (same entry format, clip = the shirtless file).
+"""
+FACE_FIRST_JSON = """             "face_first": false, "opener_why": "only if face_first: why this post opens on his face",
+"""
 CUT_PROMPT = """You are the editor for {display}. About the creator: {creator}
 
 A talking-head take was recorded {th_when}. The speaker wears: {th_outfit}.{voice_only}
@@ -53,7 +65,7 @@ Make posts from this take. Rules:
   that only restates the plan, gives context or gives advice without the promised reason does NOT deliver a "why"
   title. {first_title}If nothing in the take delivers it, set kind "none", "hold": true and a recording prompt for the
   missing line: that take is source material, not a finished clip. Never invent the payoff.
-- ENDING: end on the speaker's own close ("Good luck on your journey" or the take's natural sign-off) ONLY together with
+- ENDING: end on the speaker's own close ({signoff_eg}the take's natural sign-off) ONLY together with
   the statement he said right before it, as one contiguous stretch. If that can't fit, leave the sign-off out and end
   on a complete statement. Never tack the sign-off onto an unrelated line.
 - Never END a post on a trailing filler tag ("right?", "you know?", "okay?"): end the last scene on the meaningful
@@ -65,17 +77,11 @@ Make posts from this take. Rules:
   (hybrid edits; a workout-only post with no talking-head picture is exempt) and the footage honestly illustrates
   what is said: when he talks about a specific movement, show that movement or a relevant variation of it (it needn't
   be the exact variation); when he talks about training in general (even listing several lifts), any same-session
-  workout set may cover it. Physique footage shown as current must be from the same day as the voiceover.
-  Don't put B-roll on the first scene (the speaker should be seen first) unless the post opens with a shirtless clip.
+  workout set may cover it.{physique_current}
+  Don't put B-roll on the first scene (the speaker should be seen first){physique_first}.
   A lifting shot must cover at least {min_shot} s of lines (only the working part of a set is used: first rep to
   final rep, no setup, walking or racking). It's fine for a post to have no B-roll.
-- Shirtless opener: if a shirtless clip is listed, MOST posts open with it (front alone 4-5 s, or front + back at least
-  6 s; exempt from the outfit rule): the title on the first frame and his real opening line over the shot, then cut to him
-  speaking or to the lift that supports the point. Set "face_first": true (with "opener_why") only when his expression or
-  delivery is the hook, or when the post has nothing to do with training, his body or his progress.
-  If the speaker talks about his physique for a stretch (not a passing mention), you may ALSO put that shirtless clip
-  over those consecutive scenes as a B-roll run (same entry format, clip = the shirtless file).
-- Planner brief from the content calendar (follow it where it applies): {brief}
+{shirtless_opener}- Planner brief from the content calendar (follow it where it applies): {brief}
 - B-roll already used in other posts (prefer different clips or sets; reuse only if nothing else fits): {avoid}
 - A run's lines must not last longer than the chosen set's usable length; pick the set with "segment" (its number).
 - ONE WORKOUT PER POST: B-roll in a post shows a single exercise, one set, in full. Don't hop between lifts.
@@ -95,8 +101,7 @@ Return ONLY one JSON object:
 {{"posts": [{{"name": "short working name", "scenes": [n, ...], "title": "on-screen title (see the title rule)",
              "subtitle": "short or null", "hook": "why the opening grabs", "context": "the line or scene that tells a new viewer why this matters, or 'self-contained'", "payoff": "what the viewer leaves with",
              "broll": [{{"scenes": [n, ...consecutive], "clip": "file name", "segment": 1, "why": "what it shows for these lines"}}],
-             "face_first": false, "opener_why": "only if face_first: why this post opens on his face",
-             "audience": "who exactly this is for", "follow_reason": "specific reason to follow the series, or null",
+{face_first_json}             "audience": "who exactly this is for", "follow_reason": "specific reason to follow the series, or null",
              "quality": "why this is good enough to post", "pillar": "one pillar name", "hold": false, "recording_prompt": "if held: the missing payoff to film, else null",
              "payoff_lands": {{"promise": "what the title/hook promises", "kind": "spoken|visual|none", "scene": n,
                                "quote": "the speaker's exact words that deliver it", "clip": "file name if visual",
@@ -129,17 +134,17 @@ def talking_head_look(cfg: dict, sid: str, man: dict) -> dict:
     subprocess.run([str(FFMPEG), "-v", "error", "-y", "-i", man["path"], "-vf",
                     f"fps=1/6,scale=320:-2,tile={min(n, 6)}x{(n + 5) // 6}:padding=4:color=white", "-frames:v", "1",
                     str(sheet)], check=True)
-    out = run_claude(f"Look at the image {sheet} (frames from one video of the same person). Describe ONLY what the "
+    out = run_claude(common.speak(cfg, f"Look at the image {sheet} (frames from one video of the same person). Describe ONLY what the "
                      "main speaker wears, as a short phrase (garment types and colours, e.g. 'black sleeveless top, grey "
-                     "sweatpants'), whether he is shirtless, and where he is filming: 'room' (indoors at home, e.g. bedroom or "
+                     "sweatpants'), " + common.physique(cfg, "whether he is shirtless, ") + "and where he is filming: 'room' (indoors at home, e.g. bedroom or "
                      "living room), 'gym', 'car' or 'other', and whether his FACE is on camera (visible and facing the camera in "
                      "most frames; false if the frames show only his body, the floor, a wall or the room without his face). "
                      "Reply with only JSON: "
-                     '{"outfit": "...", "shirtless": true|false, "setting": "room|gym|car|other", "face_visible": true|false}',
-                     tools="Read")
+                     '{"outfit": "...", ' + common.physique(cfg, '"shirtless": true|false, ')
+                     + '"setting": "room|gym|car|other", "face_visible": true|false}'), tools="Read")
     look = json_in(out)
     if look.get("face_visible") is False:  # he speaks off camera: the take supplies audio only
-        look["voice_only"], look["voice_only_reason"] = True, "his face is not on camera"
+        look["voice_only"], look["voice_only_reason"] = True, common.speak(cfg, "his face is not on camera")
     cache.write_text(json.dumps(look))
     return look
 
@@ -177,6 +182,8 @@ def eligible(cfg: dict, th_date: str) -> tuple[list[dict], list[dict]]:
             continue
         age = (d0 - datetime.fromisoformat(cd).date()).days
         if c.get("shirtless"):
+            if not common.physique_on(cfg):  # a profile without the physique opener never uses shirtless clips
+                continue
             photo = Path(c["file"].split("#")[0]).suffix.lower() in PHOTO_EXT
             if c.get("segments") and (age == 0 or (photo and 0 <= age <= 6)):  # weekly photo opener (dated snapshot)
                 shirtless.append(dict(c, photo=photo, age_days=age))
@@ -198,7 +205,7 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
     look = talking_head_look(cfg, sid, man)
     lifts, shirtless = eligible(cfg, th_date)
     room = look.get("setting") == "room" and not look.get("voice_only")
-    if room:  # room talking head: Ose on camera with title and subtitle; no B-roll or inserts. An eligible physique
+    if room:  # room talking head: the creator on camera with title and subtitle; no B-roll or inserts. An eligible physique
         lifts = []  # opener is optional (founder 2026-12-10); production adds it only if every check passes
     cc = cfg.get("cuts") or {}
     noise = noise_db(man)
@@ -212,8 +219,13 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
            f"{round(sum(s['out'] - s['in'] for s in c['segments']), 1)} s usable (opener; also physique talk)" for c in shirtless]
     notes = cfg["dir"] / "style-notes.md"
     b = base.get("brief") or {}
-    prompt = CUT_PROMPT.format(
+    def phys(t: str) -> str:  # a piece only profiles with the physique opener get, in the profile's pronoun
+        return common.physique(cfg, common.speak(cfg, t))
+    prompt = common.speak(cfg, CUT_PROMPT).format(
+        physique_current=phys(PHYSIQUE_CURRENT), physique_first=phys(PHYSIQUE_FIRST),
+        shirtless_opener=phys(SHIRTLESS_OPENER), face_first_json=phys(FACE_FIRST_JSON),
         display=cfg.get("display_name", cfg["name"]), creator=cfg.get("creator", ""),
+        signoff_eg=f"\"{cfg['signoff']}\" or " if cfg.get("signoff") else "",
         th_when=f"on {th_date}" if th_date else "(date unknown)", th_outfit=look.get("outfit", "unknown"),
         scenes=scenes_txt, broll="\n".join(br) or "(none)", target=cc.get("target_max_s", 60),
         hard=cc.get("hard_max_s", 90), max_posts=max(1, min(4, int(sum(dur.values()) // 20))),
@@ -228,22 +240,23 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
         joins=cc.get("joins") or "join only at sentence boundaries",
         length=cc.get("length") or "under 60 s, max 90 s",
         voice_only=(f"\nAUDIO ONLY: this take's picture can't be used ({look.get('voice_only_reason') or 'a blank wall'}). "
-                    "Every scene of every post must be covered by real B-roll that fits what is said (after the shirtless "
-                    "opener), never filler, so a post may only use as many lines as the B-roll can cover; the first scene "
+                    "Every scene of every post must be covered by real B-roll that fits what is said"
+                    + phys(" (after the shirtless opener)") + ", never filler, so a post may only use as many lines as the B-roll can cover; the first scene "
                     "may start on B-roll. If nothing fits, make fewer or no posts." if look.get("voice_only") else ""),
         min_shot=(cfg.get("broll") or {}).get("min_shot_s", 6),
         last_exercise=last_exercise or "none",
         growth=cc.get("growth") or "", lanes=cc.get("lanes") or "", holds=cc.get("holds") or "",
         pillars="; ".join(cfg.get("pillars") or []) or "none defined",
-        noisy=("\n- NOISY TAKE: this take has loud background noise. Viewers must see him speaking (in sync) before any workout "
-               "B-roll: right after the shirtless opener, or on the first scene, keep him on camera for a beat."
-               if noisy and not look.get("voice_only") else "")
+        noisy=common.speak(cfg, ("\n- NOISY TAKE: this take has loud background noise. Viewers must see him speaking (in sync) "
+               "before any workout B-roll: " + phys("right after the shirtless opener, or ") + "on the first scene, keep him on "
+               "camera for a beat." if noisy and not look.get("voice_only") else "")
               + ("\n- ROOM TAKE: he is talking on camera in his room. Room format: keep him on camera the whole time "
                  "with an on-screen title and a short contextual subtitle (what this is about, in a few words), verbatim "
-                 "captions and natural audio; no B-roll, no data card or other inserts. An eligible shirtless opener is "
-                 "optional (production adds it only if it passes every check); after it, he stays on camera to the end. A "
-                 "complete room thought stands on its own without B-roll."
-                 if room else ""))
+                 "captions and natural audio; no B-roll, no data card or other inserts. "
+                 + (phys("An eligible shirtless opener is optional (production adds it only if it passes every check); "
+                         "after it, he stays on camera to the end. ") or "He stays on camera to the end. ")
+                 + "A complete room thought stands on its own without B-roll."
+                 if room else "")))
     res = json_in(run_claude(prompt, timeout=600))
     by_file = {c["file"]: c for c in lifts + shirtless}
     valid = {sc["n"] for sc in base["scenes"]}
@@ -285,7 +298,7 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
                      "title": p.get("title") or base["title"], "subtitle": p.get("subtitle"),
                      "takeaway": p.get("payoff") or base.get("takeaway"), "broll": broll,
                      "opener": None if p.get("face_first") else opener(cfg, shirtless, target=first_sentence_s(base, sc[0], man)),
-                     "opener_why": (p.get("opener_why") or "face-first: his delivery is the hook") if p.get("face_first") and shirtless
+                     "opener_why": (p.get("opener_why") or common.speak(cfg, "face-first: his delivery is the hook")) if p.get("face_first") and shirtless
                      else None, "duration_s": length,
                      "quality": p.get("quality"), "pillar": p.get("pillar"), "hook_note": p.get("hook"), "context_note": p.get("context"), "audience": p.get("audience"),
                      "follow_reason": p.get("follow_reason"), "hold": bool(p.get("hold")),
@@ -345,7 +358,7 @@ def opener(cfg: dict, shirtless: list[dict], target: float | None = None, weight
     for c, want in zip(picks, lens):
         s = c["segments"][0]
         length = min(want, s["out"] - s["in"])
-        # the shared picker: a stretch of the pose other posts' openers haven't used, where there's room (Ose, Dec 12)
+        # the shared picker: a stretch of the pose other posts' openers haven't used, where there's room (creator, Dec 12)
         a = (common.opener_starts(c["file"], [(s["in"], s["out"])], length, used or []) or [s["in"]])[0]
         clips.append({"clip": c["file"], "in": a, "out": round(a + length, 2), "view": c.get("view")})
     lab = (cfg.get("broll") or {}).get("physique_label") or {}

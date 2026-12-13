@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from autoedit import brief_sig  # noqa: E402
 from brief import page_key, post_brief  # noqa: E402
+import common  # noqa: E402
 from common import pipeline  # noqa: E402
 from publish import build_info, drive_link, share_anyone_with_link, swap_media  # noqa: E402
 
@@ -61,10 +62,10 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
             net_copy = None
             if net != "all" and approved.get(net):  # the new version's approved copy goes in with its video
-                info = build_info(cfg, {net: approved[net]}, link, datetime.now(), mc.get("timezone", "America/New_York"))
+                info = build_info(cfg, {net: approved[net]}, link, datetime.now(), common.tz_name(cfg))
                 net_copy = {"text": info.get("text") or "", "tiktok_title": (info.get("tiktokData") or {}).get("title"),
                             "youtube_title": (info.get("youtubeData") or {}).get("title")}
-            sw = swap_media(str(mc["brand_id"]), mc.get("timezone", "America/New_York"), link,
+            sw = swap_media(str(mc["brand_id"]), common.tz_name(cfg), link,
                             uuid=m.get("uuid"), old_media=old_media, copy=net_copy)
             if sw["status"] != "not_found":
                 m.update({k: sw.get(k) for k in ("uuid", "id", "media") if sw.get(k)})
@@ -137,7 +138,7 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
          + ("Nothing in Metricool changed; production retries the swap on every script check (about every 10 "
             "minutes) and logs when it's done. The drafts stay unpublished." if retrying else
             "Reply here if the drafts should be recreated or updated by hand."),
-         card=card_for(con, sid), status="Open", for_="Dot")
+         card=card_for(con, sid), status="Open", for_="reviewer")
 
 
 def record_brief(con: sqlite3.Connection, sid: str, rec: dict) -> None:
@@ -191,7 +192,7 @@ def main() -> None:
                 continue
         except Exception:  # noqa: BLE001
             continue  # can't read the card directly: don't guess, try next time
-        # Only the card's "Recording brief" text, read by code, can start a new version. Dot's notes and the review
+        # Only the card's "Recording brief" text, read by code, can start a new version. the reviewer's notes and the review
         # sections go through the script check, and a model's summary of the brief varies between reads.
         fp = notion_api.brief_fingerprint(cfg, pg)
         if not fp:
@@ -233,7 +234,7 @@ def main() -> None:
                 emit(cfg, sid, "Held", f"Couldn't write a new script version after the brief changed: {b.get('name') or sid}",
                      f"The card's brief changed, but the new script failed a check: {str(e)[-600:]}. Nothing was "
                      "re-rendered or sent. Fix the brief or reply here; production retries when the brief changes again.",
-                     card=card_for(con, sid), status="Open", for_="Dot")
+                     card=card_for(con, sid), status="Open", for_="reviewer")
             except Exception:  # noqa: BLE001
                 pass
     print(f"REVISED={revised}")

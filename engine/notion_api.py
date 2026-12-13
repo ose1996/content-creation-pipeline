@@ -153,7 +153,7 @@ PLACEHOLDER = re.compile(r"^\(?\s*write changes requested here\s*\)?$", re.I)
 
 
 def version_notes(cfg: dict, page: str, version: int) -> dict | None:
-    """The reviewer's notes for ONE script version, read straight from the card: the lines under "Dot's notes" inside
+    """The reviewer's notes for ONE script version, read straight from the card: the lines under the notes heading inside
     the "Pre-edit script v<version> …" section (placeholders left out), with the latest edit time among them.
     {"text": "...", "edited": ISO time or None, "blocks": n}; None if the card has no section for that version."""
     want = re.compile(rf"^(pre-edit script|voiceover plan) v{version}\b", re.I)
@@ -183,7 +183,9 @@ def version_notes(cfg: dict, page: str, version: int) -> dict | None:
             if inside and HEADINGS[t] <= sec_level:
                 break  # the next version's section
             if inside:
-                in_notes = name.lower().rstrip(":") == "dot's notes" or name.lower().rstrip(":") == "dot’s notes"
+                from common import notes_heading
+                want_notes = notes_heading(cfg).lower().replace("’", "'")
+                in_notes = name.lower().rstrip(":").replace("’", "'") == want_notes
             continue
         if inside and in_notes and t in TEXT_BLOCKS:
             take(b)
@@ -208,7 +210,7 @@ def card(cfg: dict, url: str) -> dict:
 
 def brief_fingerprint(cfg: dict, page: str | None) -> str | None:
     """What production re-versions on: only the text under the card's "Recording brief" heading, read by code.
-    Dot's notes, review sections, scripts and properties don't count. None if unreadable or there's no such section."""
+    The reviewer's notes, review sections, scripts and properties don't count. None if unreadable or there's no such section."""
     import hashlib
     if not page:
         return None

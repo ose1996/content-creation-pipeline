@@ -21,7 +21,7 @@ class PreEditScriptsLeaveCopyToDot(unittest.TestCase):
         self.assertFalse(hasattr(script, "propose_captions"))
         src = Path(script.__file__).read_text()
         self.assertNotIn("propose_captions(", src)
-        self.assertIn("Dot writes the post copy; production doesn't.", src)
+        self.assertIn("writes the post copy; production doesn't.</b>", src)  # the reviewer, by name
 
 
 class ReleaseReadsDotsCopyFromTheCard(ReleaseTest):

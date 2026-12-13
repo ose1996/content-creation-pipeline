@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Sync production with the shared Notion "Production log" and with Metricool, so nothing between the reviewer
-(e.g. Dot), the creator and this machine gets lost.
+"""Sync production with the shared Notion "Production log" and with Metricool, so nothing between the reviewer,
+the creator (pipeline.json "people") and this machine gets lost.
 
 Each run (engine/watch.sh calls it; every step is cheap when there's nothing to do):
   1. flush:     send queued log rows and card updates (engine/logbook.py outbox) to Notion
@@ -26,9 +26,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import pipeline  # noqa: E402
+import common  # noqa: E402
+from common import creator, pipeline, reviewer  # noqa: E402
 from logbook import card_for, emit  # noqa: E402
-from release import SPACING_H, read_planner, release, set_schedule  # noqa: E402
+from release import read_planner, release, set_schedule, spacing_hours  # noqa: E402
 from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
 
 NOTION_W = "mcp__claude_ai_Notion__notion-create-pages,mcp__claude_ai_Notion__notion-update-page"
@@ -68,7 +69,7 @@ def metricool_every(cfg: dict, snap: dict, now_local: datetime | None = None) ->
     from zoneinfo import ZoneInfo
     if not snap:
         return METRICOOL_EVERY_MIN
-    tz = ZoneInfo((cfg.get("metricool") or {}).get("timezone", "America/New_York"))
+    tz = ZoneInfo(common.tz_name(cfg))
     now_l = (now_local or datetime.now(tz)).replace(tzinfo=None)
     for p in snap.values():
         if not isinstance(p, dict) or p.get("draft") or not p.get("date"):
@@ -231,15 +232,15 @@ Classify the message:
 - "unknown": it asks for facts the records don't fully show (someone still needs to find out).
 - "request": it asks production to DO something (a new version, a fix, a re-render). Production acts through the
   card (Changes requested, versions), never from this log row: report what the records show about it so far.
-- "decision": it needs a choice by a person (editorial, approval, release, scheduling, anything for Ose or the
-  reviewer). Give the relevant facts, decide nothing, and say whose decision it is: "Ose" for the creator's own
-  approval, sign-off, health or personal facts; otherwise "Dot".
+- "decision": it needs a choice by a person (editorial, approval, release, scheduling, anything for {creator} or the
+  reviewer). Give the relevant facts, decide nothing, and say whose decision it is: "{creator}" for the creator's own
+  approval, sign-off, health or personal facts; otherwise "{reviewer}".
 Message ({who}, {kind}): {entry}
 {details}
 Production records (voiceover takes and how the voiceover step works; posts, scripts, Metricool entries; JSON): {records}
 Recent production log lines: {log_tail}
 Reply with only JSON: {{"kind": "facts|unknown|request|decision", "answer": "2-6 short factual sentences",
-"decision_for": "Ose|Dot|null"}}"""
+"decision_for": "{creator}|{reviewer}|null"}}"""
 
 
 def ref_for_card(con: sqlite3.Connection, card: str) -> list[str]:
@@ -323,27 +324,27 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     if r["state"] == "expired":
         emit(cfg, ref, "Question", f"Need a new Publish time: {d.get('Name')}",
              "Not scheduled: " + "; ".join(r["problems"]) + ". Production never moves a slot on its own. Set a new "
-             "Publish time on the card once Ose has approved it.", card=card, status="Open", for_="Dot")
-    elif r["state"] == "spacing":  # an editorial call for Dot, not a failure: Dot clears it or picks another time
+             f"Publish time on the card once {creator(cfg)} has approved it.", card=card, status="Open", for_="reviewer")
+    elif r["state"] == "spacing":  # an editorial call for the reviewer, not a failure: the reviewer clears it or picks another time
         meta["spacing_asked"] = r["spacing"]["sig"]
         emit(cfg, ref, "Question", f"Check spacing: {d.get('Name')}",
-             f"Every release check passed, but on the same platform a closely related post is under {SPACING_H} hours "
+             f"Every release check passed, but on the same platform a closely related post is under {spacing_hours(cfg):g} hours "
              f"from {when:%a %b %d %I:%M %p}, with no other post between them:\n- "
              + "\n- ".join(f"{m['net']}: \"{m['title']}\" at {m['date']} ({m['gap_h']} h away). Topic {m['verdict']}: "
                            f"{m['why']}" for m in r["spacing"]["matches"])
              + "\nNothing was written to Metricool. Reply \"Spacing OK\" here to release at this time, or set a new "
-               "Publish time on the card.", card=card, status="Open", for_="Dot")
+               "Publish time on the card.", card=card, status="Open", for_="reviewer")
     elif r["state"] == "partial":
         emit(cfg, ref, "Held", f"Partly scheduled: {d.get('Name')}",
              f"Queued at {when:%a %b %d %I:%M %p}: {', '.join(n for n, s in r['nets'].items() if s == 'queued') or 'none'}. "
              "Not verified: " + "; ".join(r["problems"]) + ". Production retries only the missing ones while the time "
-             "is ahead, and never duplicates an entry.", card=card, status="Open", for_="Dot")
+             "is ahead, and never duplicates an entry.", card=card, status="Open", for_="reviewer")
     else:
-        size_q = any(p.startswith("SIZE CONFLICT") for p in r["problems"])  # only Ose can say which weight is right
+        size_q = any(p.startswith("SIZE CONFLICT") for p in r["problems"])  # only the creator can say which weight is right
         emit(cfg, ref, "Held", f"Not scheduled, release checks failed: {d.get('Name')}",
              "Nothing was written to Metricool. What failed:\n- " + "\n- ".join(r["problems"]) + "\nProduction checks "
              "again every sync and schedules once all of these pass.", card=card, status="Open",
-             for_="Ose" if size_q else "Dot")
+             for_="creator" if size_q else "reviewer")
 
 
 def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> None:
@@ -372,7 +373,7 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
         ents = entries(meta)
         if decision == "Schedule" and not when_s:
             emit(cfg, ref, "Question", f"Need a Publish time: {d.get('Name')}", "Publish decision is Schedule but "
-                 "Publish time is empty. Set a date and time (ET).", card=card, status="Open", for_="Dot")
+                 f"Publish time is empty. Set a date and time ({common.tz_name(cfg)}).", card=card, status="Open", for_="reviewer")
             meta["decision_applied"] = key
         elif decision == "Schedule" and (row[0] or "") != "scheduled":
             schedule_post(cfg, con, ref, card, d, meta, key, snap)
@@ -387,7 +388,7 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
                     emit(cfg, ref, "Question", f"Confirm unscheduling: {d.get('Name')}",
                          f"Publish decision is now {decision}, but this post is scheduled ({', '.join(queued)}). "
                          "Production takes it out of the queue only after a reply on this row saying \"Unschedule\". "
-                         "Until then it stays scheduled.", card=card, status="Open", for_="Dot")
+                         "Until then it stays scheduled.", card=card, status="Open", for_="reviewer")
                     meta["unschedule_asked"] = key
             else:
                 done = []
@@ -409,7 +410,7 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
 
 
 VOICEOVER_HOW = (  # what the voiceover step does, for answering questions about it (keep in step with voiceover.py)
-    "Drive 'Osefit Voiceover' (top level) is read through rclone; .m4a .mov .mp4 .m4v accepted; videos and screen "
+    "Drive '{folder}' (top level) is read through rclone; .m4a .mov .mp4 .m4v accepted; videos and screen "
     "recordings give audio only. Each file is copied, size-checked and moved unchanged to Processed. Matching is by the "
     "hook only: the take's opening words must be close (80%+, not exact) to the first line of one card's script "
     "('Voiceover script' section; source/match/recording/plan/notes sections are never the script), beating every other "
@@ -442,7 +443,9 @@ def voiceover_records(cfg: dict | None) -> list[dict]:
 
 
 def records(con: sqlite3.Connection, cfg: dict | None = None) -> str:
-    vo = {"voiceovers": voiceover_records(cfg), "voiceover_workflow": VOICEOVER_HOW}
+    vo = {"voiceovers": voiceover_records(cfg),
+          "voiceover_workflow": VOICEOVER_HOW.replace("{folder}", ((cfg or {}).get("voiceover") or {}).get("drive_folder")
+                                                      or "the voiceover folder")}
     rec = {"scripts": [dict(zip(("ref", "version", "status", "note", "card", "title"), r)) for r in con.execute(
                "select source_id, version, status, substr(coalesce(note,''),1,300), page_url, "
                "json_extract(plan, '$.title') from scripts order by updated_at desc limit 15")],
@@ -558,7 +561,7 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                     and not re.search(r"\b(don'?t|do not|not)\b", r["Reply"], re.I):
                 prow = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
                 pm = json.loads((prow or ["{}"])[0] or "{}")
-                pm["spacing_ok"] = pm.get("spacing_asked")  # only for the posts and time Dot was shown
+                pm["spacing_ok"] = pm.get("spacing_asked")  # only for the posts and time the reviewer was shown
                 con.execute("update publish set meta = ? where source_id = ?", (json.dumps(pm), ref))
                 con.commit()
                 note = "Cleared: production releases at this time on this sync if every other check still passes."
@@ -594,9 +597,11 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                                                   "approved."})
             print(f"log: '{r.get('Entry')}' queued as a new cut from {ref}")
         else:  # a question, decision or note for production
+            cre, rev = creator(cfg), reviewer(cfg)
             tail = (cfg["data"] / "watch.log").read_text()[-3000:] if (cfg["data"] / "watch.log").exists() else ""
             try:
-                ans = json_in(run_claude(ANSWER_PROMPT.format(who=r.get("Who"), kind=r.get("Type"), entry=r.get("Entry"),
+                ans = json_in(run_claude(ANSWER_PROMPT.format(creator=cre, reviewer=rev,
+                                                              who=r.get("Who"), kind=r.get("Type"), entry=r.get("Entry"),
                                                               details=r.get("Details") or "", records=records(con, cfg),
                                                               log_tail=tail), timeout=300))
             except Exception as e:  # noqa: BLE001
@@ -607,16 +612,16 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 queue_update(cfg, r["url"], {"Status": "Done", "Reply": "Production: " + text})
                 print(f"log: answered '{r.get('Entry')}'")
             elif kind == "decision":  # facts only; the decision stays open with whoever makes it
-                who = "Ose" if ans.get("decision_for") == "Ose" else "Dot"
+                who = cre if ans.get("decision_for") == cre else rev
                 queue_update(cfg, r["url"], {"For": who, "Reply": f"Production (facts): {text}\nDecision left to {who}."})
                 print(f"log: '{r.get('Entry')}' passed to {who}")
             elif kind == "request":  # production acts through the card; the row stays open until it's delivered
-                queue_update(cfg, r["url"], {"For": r.get("Who") if r.get("Who") in ("Dot", "Ose") else "Dot",
+                queue_update(cfg, r["url"], {"For": r.get("Who") if r.get("Who") in (rev, cre) else rev,
                                              "Reply": f"Production (status): {text}\nNot done yet: production acts on "
                                                       "this through the card. Close this row once it's delivered."})
                 print(f"log: '{r.get('Entry')}' acknowledged as a request; left open")
             else:  # the records don't fully answer it: stays open
-                queue_update(cfg, r["url"], {"For": "Dot" if r.get("Who") != "Dot" else "Ose",
+                queue_update(cfg, r["url"], {"For": rev if r.get("Who") != rev else cre,
                                              "Reply": f"Production (facts): {text or 'The records do not show this.'}\n"
                                                       "Not resolved: production's records don't fully answer this."})
                 print(f"log: '{r.get('Entry')}' left open: records don't fully answer it")
@@ -627,7 +632,7 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
 # ---------- 3. metricool ----------
 def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     mc = cfg["metricool"]
-    tz = mc.get("timezone", "America/New_York")
+    tz = common.tz_name(cfg)
     posts = read_planner(cfg, 60)
     if posts is None:
         print("metricool: could not read the planner; will retry")

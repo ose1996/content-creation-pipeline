@@ -185,6 +185,84 @@ def ready_dir(cfg: dict) -> Path | None:
     return d if d and d.is_dir() else None
 
 
+RELEASE_DEFAULTS = {  # pipeline.json "release": how posts go out; neutral defaults, a profile sets its own
+    "copy_heading": "Approved post copy",  # the card section the post copy is read from, one block per platform
+    "spacing_hours": 0,       # hold a post this close to a related one on the same platform (0: no spacing check)
+    "copy_recheck_min": 10,   # a post waiting for its copy: how often its card is read again
+    "placeholder_days": 30,   # unpublished drafts carry a placeholder date this far ahead, at noon
+    "min_lead_min": 10,       # never schedule closer to now than this
+    "retry_tries": 3,         # a send that failed for a passing reason (Drive not ready) is tried this often
+    "retry_gap_min": 30,      # minutes between those tries
+}
+
+
+def release_rules(cfg: dict | None) -> dict:
+    return {**RELEASE_DEFAULTS, **((cfg or {}).get("release") or {})}
+
+
+def tz_name(cfg: dict | None) -> str:
+    """The profile's timezone (pipeline.json metricool.timezone): publish times on cards are read in it."""
+    return ((cfg or {}).get("metricool") or {}).get("timezone") or "UTC"
+
+
+PRONOUN_FORMS = {  # template words (written for "he") → the profile's pronoun (people.pronoun)
+    "she": {"he": "she", "He": "She", "him": "her", "his": "her", "His": "Her", "himself": "herself", "man": "woman",
+            "he's": "she's", "he'd": "she'd"},
+    "they": {"he": "they", "He": "They", "him": "them", "his": "their", "His": "Their", "himself": "themselves",
+             "man": "person", "he's": "they're", "he'd": "they'd"},
+}
+THEY_VERBS = {"is": "are", "was": "were", "has": "have", "does": "do", "talks": "talk", "stays": "stay", "names": "name",
+              "opens": "open", "speaks": "speak"}
+
+
+def speak(cfg: dict | None, text: str) -> str:
+    """A prompt or message TEMPLATE in the profile's pronoun (pipeline.json people.pronoun: he, she or they; default
+    they; no profile at all: unchanged). Templates are written with he/his/him; apply this before any transcript, card or other quoted text goes in,
+    so quoted words are never changed. With "he" the text is returned unchanged."""
+    import re
+    if cfg is None:  # no profile at hand: the template as written
+        return text
+    pr = (cfg.get("people") or {}).get("pronoun") or "they"
+    forms = PRONOUN_FORMS.get(pr)
+    if not forms:
+        return text
+    if pr == "they":
+        text = re.sub(r"\b([Hh])e (" + "|".join(THEY_VERBS) + r")\b",
+                      lambda m: ("They " if m[1] == "H" else "they ") + THEY_VERBS[m[2]], text)
+    return re.sub(r"\b(he's|he'd|himself|He|he|him|His|his|man)\b", lambda m: forms.get(m[1], m[1]), text)
+
+
+def physique_on(cfg: dict | None) -> bool:
+    """The profile opens posts on shirtless physique footage (pipeline.json broll.physique_opener)."""
+    return bool(((cfg or {}).get("broll") or {}).get("physique_opener"))
+
+
+def physique(cfg: dict | None, text: str) -> str:
+    """A piece of a prompt or message that only applies when the profile uses the physique opener; else empty."""
+    return text if physique_on(cfg) else ""
+
+
+def people(cfg: dict) -> dict:
+    """Who the profile's people are (pipeline.json "people"): the creator on camera, the reviewer who approves edits,
+    and the heading of the reviewer's notes on a card. Names are also the Production log's For/Who options."""
+    p = cfg.get("people") or {}
+    creator = p.get("creator") or cfg.get("speaker") or "Creator"
+    reviewer = p.get("reviewer") or "Reviewer"
+    return {"creator": creator, "reviewer": reviewer, "notes_heading": p.get("notes_heading") or f"{reviewer}'s notes"}
+
+
+def creator(cfg: dict) -> str:
+    return people(cfg)["creator"]
+
+
+def reviewer(cfg: dict) -> str:
+    return people(cfg)["reviewer"]
+
+
+def notes_heading(cfg: dict) -> str:
+    return people(cfg)["notes_heading"]
+
+
 def shell(name: str) -> str:
     c = pipeline(name)
     e = c["env"]
@@ -200,6 +278,8 @@ def shell(name: str) -> str:
         "DRIVE_OUT": f"{root}/{drive['ready']}" if root and drive.get("ready") else "",
         "PHOTOS_ALBUM": (c.get("photos") or {}).get("album", "") if e.get("USE_PHOTOS", "0") == "1" else "",
         "NOTIFY_CMD": e.get("NOTIFY_CMD", ""),
+        "P_CREATOR": creator(c),
+        "P_REVIEWER": reviewer(c),
     }
     out = [f"{k}={shlex.quote(val)}" for k, val in v.items()]
     if e.get("WATCH_NO_PUBLISH") == "1":  # test runs: set in the pipeline's local.env, read by watch.sh
@@ -259,7 +339,7 @@ def people_clear(cfg: dict, clip: str, a: float, b: float) -> tuple[bool | None,
                            capture_output=True, text=True)
         if r.returncode:
             return None, f"frames of {name} couldn't be read: {(r.stderr or '').strip()[-120:]}"
-        res = json_in(run_claude(PEOPLE_PROMPT.format(sheet=sheet), tools="Read"))
+        res = json_in(run_claude(speak(cfg, PEOPLE_PROMPT).format(sheet=sheet), tools="Read"))
         seen = json.loads(store.read_text()) if store.exists() else {}  # re-read: another step may have written
         seen[k] = {"other_person": bool(res.get("other_person")), "where": res.get("where") or ""}
         store.write_text(json.dumps(seen, indent=1))

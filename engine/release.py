@@ -30,14 +30,14 @@ import subprocess
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import common
 from zoneinfo import ZoneInfo
 
 import notion_api
 from publish import (DRIVE_ID_ATTR, LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, build_info, json_in, planner_day,
                      run_claude)
 
-PLACEHOLDER_DAYS = 30           # unpublished drafts get a placeholder date this far ahead, at noon
-MIN_LEAD = timedelta(minutes=10)  # never schedule closer to now than this
 MC_READ = "mcp__metricool__getScheduledPosts"
 MC_WRITE = "mcp__metricool__getScheduledPosts,mcp__metricool__updateScheduledPost"
 
@@ -70,7 +70,7 @@ def condense(raw: list) -> list:
 def read_planner(cfg: dict, days_ahead: int = 91) -> dict | None:
     """Every Metricool entry from PLANNER_LOOKBACK_DAYS back to days_ahead ahead, by uuid; None if unreadable."""
     mc = cfg["metricool"]
-    out = run_claude(LIST_PROMPT.format(brand=mc["brand_id"], tz=mc.get("timezone", "America/New_York"),
+    out = run_claude(LIST_PROMPT.format(brand=mc["brand_id"], tz=common.tz_name(cfg),
                                         start=planner_day(-PLANNER_LOOKBACK_DAYS), end=planner_day(days_ahead)),
                      tools=MC_READ, timeout=600)
     try:
@@ -91,12 +91,12 @@ Reply with only JSON: {{"uuid": "...", "id": "<new id>", "date": "<publicationDa
 
 def placeholder(cfg: dict) -> datetime:
     """The date an unpublished draft carries until a real time is approved: never a chosen time."""
-    return (datetime.now(ZoneInfo(tz_of(cfg))) + timedelta(days=PLACEHOLDER_DAYS)).replace(
+    return (datetime.now(ZoneInfo(tz_of(cfg))) + timedelta(days=common.release_rules(cfg)["placeholder_days"])).replace(
         hour=12, minute=0, second=0, microsecond=0, tzinfo=None)
 
 
 def tz_of(cfg: dict) -> str:
-    return (cfg.get("metricool") or {}).get("timezone", "America/New_York")
+    return common.tz_name(cfg)
 
 
 def set_schedule(cfg: dict, uuid: str, when: datetime | None, only_if_draft: bool = False,
@@ -189,7 +189,11 @@ def signoff_problem(cfg: dict, card_url: str, render: dict) -> str | None:
 
 
 # ---------- voiceover posts ----------
-COPY_HEAD = "Approved post copy"
+COPY_HEAD = common.RELEASE_DEFAULTS["copy_heading"]  # the default; a profile's is copy_heading(cfg)
+
+
+def copy_heading(cfg: dict | None) -> str:
+    return common.release_rules(cfg)["copy_heading"]
 NET_BY_NAME = {"tiktok": "tiktok", "youtube": "youtube", "youtube shorts": "youtube", "instagram": "instagram",
                "instagram reels": "instagram"}
 FIELD = re.compile(r"^\s*[-•]?\s*(title|caption|text|description|tags)\s*:\s*(.*)$", re.I)
@@ -220,14 +224,14 @@ def card_copy(lines: list[str]) -> dict:
     return out
 
 
-def copy_missing(copy: dict, nets: list[str]) -> list[str]:
+def copy_missing(copy: dict, nets: list[str], heading: str = COPY_HEAD) -> list[str]:
     miss = []
     for n in nets:
         c = copy.get(n) or {}
         need = ("title", "description") if n == "youtube" else (("title", "text") if n == "tiktok" else ("text",))
         gaps = [f for f in need if not c.get(f)]
         if gaps:
-            miss.append(f"the card's \"{COPY_HEAD}\" has no {n} {' or '.join(gaps)}")
+            miss.append(f"the card's \"{heading}\" has no {n} {' or '.join(gaps)}")
     return miss
 
 
@@ -272,8 +276,8 @@ WEIGHT = re.compile(r"^\s*(\d{2,3}(?:\.\d)?)\s*(lbs?|kg)\s*·\s*([A-Za-z]{3})[a-
 SIZE_CONFLICT = "SIZE CONFLICT"
 
 
-def size_problem(plan: dict, card: dict) -> str | None:
-    """A public post with a physique beat needs a size label with Ose's confirmed height and a shoot-day weight
+def size_problem(plan: dict, card: dict, who: str = "The creator") -> str | None:
+    """A public post with a physique beat needs a size label with the creator's confirmed height and a shoot-day weight
     verified for the footage's capture date: from the card ("Shoot-day weight (confirmed)", e.g. "185 lb · Dec 9")
     or from a weight with its unit typed into the original clip's file name. The label in the render must show it."""
     op = plan.get("opener") or {}
@@ -299,11 +303,11 @@ def size_problem(plan: dict, card: dict) -> str | None:
     src = op.get("weight_source") or ""
     file_w = op.get("weight_lb") if src.startswith("file name") and "(no unit)" not in src and cap_d else None
     if card_w and file_w and float(card_w) != float(file_w):
-        return (f"{SIZE_CONFLICT}: the card says {card_w} lb but the clip's {src} says {file_w} lb. Ose needs to say "
+        return (f"{SIZE_CONFLICT}: the card says {card_w} lb but the clip's {src} says {file_w} lb. {who} needs to say "
                 "which is right; the physique beat can't be released until then")
     verified = card_w or file_w
     if not verified:
-        return ("no verified shoot-day weight for the physique beat: put Ose's confirmed weight on the card "
+        return (f"no verified shoot-day weight for the physique beat: put {who}'s confirmed weight on the card "
                 f"(\"Shoot-day weight (confirmed)\", e.g. \"185 lb · {cap_d:%b} {cap_d.day}\")" if cap_d else
                 "no verified shoot-day weight and no capture date for the physique footage")
     if not op.get("weight_lb") or float(op["weight_lb"]) != float(verified):
@@ -362,7 +366,10 @@ def entry_problem(cfg: dict, net: str, e: dict, p: dict | None, render: dict, co
 
 
 # ---------- editorial spacing ----------
-SPACING_H = 48  # a starting guideline between closely related posts on one platform, not a universal block
+def spacing_hours(cfg: dict | None) -> float:
+    """A starting guideline between closely related posts on one platform, not a universal block (release.spacing_hours;
+    0: no spacing check)."""
+    return float(common.release_rules(cfg)["spacing_hours"] or 0)
 SPACING_PREFIX = "SPACING"
 TOPIC_PROMPT = """Two short videos from the same creator may go out close together on {net}. Compare their topics.
 POST A (about to be scheduled): {a}
@@ -408,7 +415,7 @@ def compare_topics(cfg: dict, net: str, a: str, b: str) -> dict:
 
 def neighbours(cfg: dict, posts: dict, net: str, when: datetime, own: set) -> list[tuple[dict, float]]:
     """The post just before and just after `when` on this platform (scheduled or published, never drafts), each with
-    its gap in hours, when that gap is under SPACING_H. A post in between always counts as separating them."""
+    its gap in hours, when that gap is under spacing_hours(cfg). A post in between always counts as separating them."""
     timeline = []
     for u, p in posts.items():
         t = local_time(cfg, p.get("date"))
@@ -418,12 +425,12 @@ def neighbours(cfg: dict, posts: dict, net: str, when: datetime, own: set) -> li
     before = max((x for x in timeline if x[0] < when), key=lambda x: x[0], default=None)
     after = min((x for x in timeline if x[0] >= when), key=lambda x: x[0], default=None)
     return [(p, abs((t - when).total_seconds()) / 3600) for t, p in (x for x in (before, after) if x)
-            if abs((t - when).total_seconds()) < SPACING_H * 3600]
+            if abs((t - when).total_seconds()) < spacing_hours(cfg) * 3600]
 
 
 def spacing_check(cfg: dict, con: sqlite3.Connection, ref: str, ents: dict, posts: dict, when: datetime,
                   meta: dict, compare=compare_topics) -> dict:
-    """{"sig": what was compared, "matches": [...]}: neighbours within SPACING_H on the same platform whose topic is
+    """{"sig": what was compared, "matches": [...]}: neighbours within spacing_hours on the same platform whose topic is
     similar or unclear. Verdicts are cached per pair, so a waiting post doesn't ask the model every sync."""
     own = {str(e["uuid"]) for e in ents.values()}
     pairs = [(n, p, gap) for n in ents if n != "all" for p, gap in neighbours(cfg, posts, n, when, own)]
@@ -477,17 +484,17 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
                 problems.append(sp)
         if not vd:  # a voiceover's label was checked against the confirmed measurements when it rendered
             row0 = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
-            zp = size_problem(json.loads((row0 or ["{}"])[0] or "{}"), c)
+            zp = size_problem(json.loads((row0 or ["{}"])[0] or "{}"), c, common.creator(cfg))
             if zp:
                 problems.append(zp)
         if vd:  # the per-platform copy approved on the card, read by code
-            lines = notion_api.section_lines(cfg, card_url, COPY_HEAD)
+            lines = notion_api.section_lines(cfg, card_url, copy_heading(cfg))
             if lines is None:
-                problems.append(f"the card has no \"{COPY_HEAD}\" section")
+                problems.append(f"the card has no \"{copy_heading(cfg)}\" section")
             else:
                 vo_copy = card_copy(lines)
                 nets = meta.get("networks") or [n for n in (meta.get("metricool") or {}) if meta.get("per_network")]
-                problems += copy_missing(vo_copy, nets)
+                problems += copy_missing(vo_copy, nets, copy_heading(cfg))
                 from publish import copy_problems
                 problems += copy_problems(cfg, {n: vo_copy[n] for n in nets if n in vo_copy})
     except notion_api.NotionError as e:
@@ -502,17 +509,17 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
                             f"not the rendered v{render.get('version')}")
         copy = (json.loads(row[2] or "{}").get("copy") if row else None) or {}
         nets = meta.get("networks") or [n for n in (meta.get("metricool") or {}) if meta.get("per_network")]
-        if nets and not all(copy.get(n) for n in nets):  # no copy in the script: Dot's copy on the card
+        if nets and not all(copy.get(n) for n in nets):  # no copy in the script: the reviewer's copy on the card
             try:
-                lines = notion_api.section_lines(cfg, card_url, COPY_HEAD)
+                lines = notion_api.section_lines(cfg, card_url, copy_heading(cfg))
             except notion_api.NotionError as e:
                 lines = None
-                problems.append(f"couldn't read the card's \"{COPY_HEAD}\" ({str(e)[:120]})")
+                problems.append(f"couldn't read the card's \"{copy_heading(cfg)}\" ({str(e)[:120]})")
             if lines is None:
-                problems.append(f"no approved post copy: the script has none and the card has no \"{COPY_HEAD}\" section")
+                problems.append(f"no approved post copy: the script has none and the card has no \"{copy_heading(cfg)}\" section")
             else:
                 copy = card_copy(lines)
-                problems += copy_missing(copy, nets)
+                problems += copy_missing(copy, nets, copy_heading(cfg))
     if render.get("superseded"):
         problems.append(f"render v{render.get('version')} was superseded by a change request")
     if not render.get("sha256"):
@@ -521,9 +528,10 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
         dp = drive_check(cfg, render)
         if dp:
             problems.append(dp)
-    if when and when <= datetime.now(ZoneInfo(tz_of(cfg))).replace(tzinfo=None) + MIN_LEAD:
+    lead = common.release_rules(cfg)["min_lead_min"]
+    if when and when <= datetime.now(ZoneInfo(tz_of(cfg))).replace(tzinfo=None) + timedelta(minutes=lead):
         res["state"] = "expired"
-        problems.append(f"the approved time {when:%a %b %d %I:%M %p} has passed or is under {MIN_LEAD.seconds // 60} "
+        problems.append(f"the approved time {when:%a %b %d %I:%M %p} has passed or is under {lead:g} "
                         "minutes away")
     if problems:
         return res
@@ -542,9 +550,10 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
     if bad:  # preflight: nothing is written unless every entry passes
         problems += [f"{n}: {why}" for n, why in bad.items()]
         return res
-    # Editorial spacing between related posts applies to talking-head posts only; voiceovers are never spaced (Ose).
-    sp = {"sig": "", "matches": []} if vd else spacing_check(cfg, con, ref, ents, posts, when, meta, compare)
-    if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:  # editorial call: Dot clears it or picks another time
+    # Editorial spacing between related posts; a profile can exempt voiceovers (voiceover.release.skip_spacing)
+    skip = vd and ((cfg.get("voiceover") or {}).get("release") or {}).get("skip_spacing")
+    sp = {"sig": "", "matches": []} if skip else spacing_check(cfg, con, ref, ents, posts, when, meta, compare)
+    if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:  # editorial call: the reviewer clears it or picks another time
         res.update(state="spacing", spacing=sp)
         problems += [f"{SPACING_PREFIX}: {m['net']}: \"{m['title']}\" is {m['gap_h']} h away ({m['date']}), "
                      f"topic {m['verdict']}: {m['why']}" for m in sp["matches"]]
