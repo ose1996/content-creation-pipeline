@@ -60,7 +60,7 @@ NOT_SCRIPT = re.compile(r"\b(source|match(?:ing)?|recordings?|notes?|plans?|revi
 SHOT_HEAD = re.compile(r"\bshot|footage", re.I)
 WAITING = ("unmatched", "ambiguous")  # no clear card yet: matched again whenever the cards change, for as long as it takes
 MOVABLE = ("matched", "blocked", "posted", "planned")  # not rendered yet: may move to the card whose hook fits
-PLAN_RULES = "8"     # bump when the planning rules change: blocked takes are planned again
+PLAN_RULES = "9"     # bump when the planning rules change: blocked takes are planned again
 END_BEAT = 1.0        # natural beat kept after the sign-off (never into further speech)
 LEAD_IN = 0.25        # breath before the first word
 UNUSABLE_DEFAULT = (r"talk|selfie|camera|phone|blocked|empty|rest\b|resting|walking (?:off|away|back|to the)|"
@@ -548,7 +548,7 @@ def match_all(cfg: dict, st: dict, cards: list[dict]) -> None:
             "\n".join(lines)[:1600] + "\n" + fix, status="Open", for_="creator")
 
 
-RESET = ("match", "version", "posted", "plan", "sig", "revision", "footage_gaps", "why", "asked")
+RESET = ("match", "version", "posted", "plan", "sig", "revision", "footage_gaps", "why", "asked", "shots")
 
 
 def rehome(cfg: dict, st: dict, cards: list[dict]) -> None:
@@ -810,10 +810,104 @@ def fix_captions(caps: list[dict], fixes: list[dict]) -> tuple[list[dict], list[
     return caps, done, probs
 
 
+SHOT_KEYS = ("workout", "avoid", "opener", "cut_after")
+
+
+def clip_stem(name: str | None) -> str:
+    """"IMG_0279.MOV", "IMG\\_0279", "img 0279" → "IMG_0279"; any other file name without its extension."""
+    hit = named_clips(str(name or ""))
+    return hit[0] if hit else str(name or "").split("#")[0].rsplit(".", 1)[0].strip()
+
+
+def merge_shots(old: dict | None, new: dict | None) -> dict:
+    """Shot requests from earlier revisions, with the newest revision's requests replacing them field by field."""
+    out = {k: v for k, v in (old or {}).items() if k in SHOT_KEYS and v}
+    out.update({k: v for k, v in (new or {}).items() if k in SHOT_KEYS and v})
+    return out
+
+
+def requested_cut(words: list, first_i: int, hook_last_i: int, last_i: int, word: str) -> int | None:
+    """The transcript index of the spoken word the opener should cut after: its first occurrence from the hook's last
+    word on (never inside the hook, never in the sign-off line)."""
+    want = words_of(word or "")
+    if not want:
+        return None
+    for i in range(hook_last_i, last_i):
+        got = [x for j in range(max(first_i, i - len(want) + 1), i + 1) for x in words_of(words[j]["w"])]
+        if got[-len(want):] == want:
+            return i
+    return None
+
+
+def requested_workout(lib: list[dict], named: list[str], shots: dict, done: list, not_done: list) -> tuple[list, list]:
+    """The notes' workout clips (in order, each optionally an exact source range) and clips to leave out → the library
+    and named-clip order the planner uses. A range must sit inside one tagged usable set, or it isn't used."""
+    lib = list(lib)
+    avoid = {clip_stem(x) for x in shots.get("avoid") or []}
+    first = []
+    for r in shots.get("workout") or []:
+        r = r if isinstance(r, dict) else {"clip": r}
+        name = clip_stem(r.get("clip"))
+        k = next((j for j, c in enumerate(lib) if clip_stem(c["file"]) == name and not c.get("shirtless")), None)
+        if k is None:
+            not_done.append(f"workout clip {r.get('clip')}: not a tagged workout clip in the B-roll library")
+            continue
+        c = lib[k]
+        if r.get("in") is not None or r.get("out") is not None:
+            segs = c.get("segments") or []
+            try:
+                a = float(r["in"]) if r.get("in") is not None else None
+                b = float(r["out"]) if r.get("out") is not None else None
+            except (TypeError, ValueError):
+                not_done.append(f"workout clip {c['file']}: the requested times aren't numbers")
+                continue
+            seg = next((g for g in segs if (a is None or g["in"] - 0.5 <= a < g["out"])
+                        and (b is None or g["in"] < b <= g["out"] + 0.5) and (a is None or b is None or a < b)), None)
+            if not seg:
+                sets = ", ".join(f"{g['in']:g}–{g['out']:g} s" for g in segs) or "none"
+                not_done.append(f"workout clip {c['file']} {a if a is not None else '…'}–{b if b is not None else '…'} s: "
+                                f"not inside one tagged usable set (its sets: {sets}), so it isn't used")
+                continue
+            a = max(seg["in"], a) if a is not None else seg["in"]
+            b = min(seg["out"], b) if b is not None else seg["out"]
+            lib[k] = dict(c, segments=[{"in": round(a, 2), "out": round(b, 2),
+                                        "kind": f"{seg.get('kind') or 'set'} (requested range)"}])
+            first.append((name, round(a, 2), round(b, 2)))
+        else:
+            first.append((name, None, None))
+    for x in sorted(avoid):
+        done.append(f"workout: {x} left out, as the notes ask")
+    asked = [n for n, _, _ in first]
+    named = [n for n in asked + [n for n in named if n not in asked] if n not in avoid]
+    return [c for c in lib if clip_stem(c["file"]) not in avoid], named, first
+
+
+def workout_done(timeline: list, asked: list, done: list, not_done: list) -> None:
+    """Each requested workout clip, checked against the finished timeline: used as asked, used in part, or not used."""
+    for name, a, b in asked:
+        got = [x for x in timeline if x["what"].startswith("workout") and clip_stem(x["clip"]) == name]
+        if not got:
+            not_done.append(f"workout clip {name}: not used; it isn't footage of the lift those lines are about, or "
+                            "the lines were already covered")
+            continue
+        x = got[0]
+        if a is None:
+            done.append(f"workout: {x['clip']} {x['in']:g}–{x['out']:g} s, as the notes ask")
+        elif abs(x["in"] - a) <= 0.1 and abs(x["out"] - b) <= 0.1:
+            done.append(f"workout: {x['clip']} {a:g}–{b:g} s, exactly as the notes ask")
+        else:
+            done.append(f"workout: {x['clip']} {x['in']:g}–{x['out']:g} s (asked {a:g}–{b:g} s; the lines are shorter, "
+                        "so it shows the uninterrupted ending of that range)")
+
+
 def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dict | None = None,
                used: list | None = None) -> dict:
-    """One plan: what the review shows and what the renderer uses. Blockers stop it from being posted."""
+    """One plan: what the review shows and what the renderer uses. Blockers stop it from being posted.
+    Shot requests from revisions (the take's saved ones, then this revision's) choose the workout clips and ranges,
+    the opener and the cut; what can't be done as asked is named on the plan and the standing rules fill in."""
     m, blockers, notes = take["match"], [], []
+    shots = merge_shots(take.get("shots"), (revision or {}).get("shots"))
+    shots_done, shots_not_done = [], []
     words = json.loads(Path(take["transcript"]).read_text()).get("words") or []
     # transcript words ↔ normalised words: the hook's start as matched against the card
     flat = []
@@ -864,6 +958,24 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
         notes.append(f"The recording stops {max(0.0, v1 - end_word):.1f} s after \"{words[last_i]['w']}\", so there's "
                      "almost no beat after the sign-off; nothing is added to the audio.")
     cut_at = round(hook_end - v0, 3)
+    if shots.get("cut_after"):
+        j = requested_cut(words, first_i, hook_last_i, last_i, shots["cut_after"])
+        if j is None:
+            shots_not_done.append(f"cut after \"{shots['cut_after']}\": that word isn't spoken between the end of the "
+                                  "hook and the sign-off, so the cut stays at the end of the hook")
+        else:
+            nx = words[j + 1]["start"] if j + 1 < len(words) else dur
+            e, _ = ear_end(narr, words[j]["start"] + 0.35, nx, words[j]["w"])
+            longest = max((g["out"] - float(g["in"]) for c in lib if c.get("shirtless") and "#" not in c["file"]
+                           for g in (c.get("segments") or [])[:1]), default=0.0)
+            if PHYSIQUE_OPENER and round(e - v0, 3) > longest + 0.05:
+                shots_not_done.append(f"cut after \"{words[j]['w']}\" at {mmss(e - v0)}: the longest usable front pose "
+                                      f"is {longest:.1f} s, so the opener can't last that long; the cut stays at the "
+                                      "end of the hook")
+                j = None
+        if j is not None:
+            cut_at = round(e - v0, 3)
+            shots_done.append(f"cut to the workout after \"{words[j]['w']}\" at {mmss(cut_at)}, as the notes ask")
 
     # the card's template, filled from what the creator actually said: hook, the template's beats, sign-off
     tid, beats_out = card.get("template"), []
@@ -895,21 +1007,56 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
                      and Path(c["file"]).suffix.lower() in VIDEO_EXT),
                     key=lambda c: c.get("captured") or "", reverse=True) if PHYSIQUE_OPENER else []
     why_not = []
+    want_op = shots.get("opener") if isinstance(shots.get("opener"), dict) else (
+        {"clip": shots["opener"]} if shots.get("opener") else {})
+    asked_op = None
+    if PHYSIQUE_OPENER and want_op.get("clip"):
+        hit = [c for c in fronts if clip_stem(c["file"]) == clip_stem(want_op["clip"])]
+        if hit:
+            asked_op = hit[0]
+            fronts = hit + [c for c in fronts if c is not asked_op]
+        else:
+            shots_not_done.append(f"opener {want_op['clip']}: not a usable moving front-pose clip in the B-roll "
+                                  "library, so the standing rule chose the opener")
     for c in fronts:
         seg = c["segments"][0]
-        if seg["out"] - float(seg["in"]) < cut_at:
+        if c is asked_op and want_op.get("in") is not None:  # the exact start the notes ask for
+            try:
+                a = float(want_op["in"])
+            except (TypeError, ValueError):
+                a = None
+            if a is None or not (seg["in"] - 0.05 <= a and a + cut_at <= seg["out"] + 0.05):
+                shots_not_done.append(f"opener {c['file']} from {want_op['in']} s: the front pose there "
+                                      f"({seg['in']:g}–{seg['out']:g} s) doesn't last the whole hook ({cut_at:.1f} s)")
+                continue
+            ok, where = common.people_clear(cfg, c["file"], a, a + cut_at)
+            if ok is not True:
+                shots_not_done.append(f"opener {c['file']} {a:.1f}–{a + cut_at:.1f} s: "
+                                      + ("another person is in frame" if ok is False else "the people check couldn't run")
+                                      + (f" ({where})" if where else ""))
+                continue
+        elif seg["out"] - float(seg["in"]) < cut_at:
             why_not.append(f"{c['file']}: its front pose ({seg['out'] - seg['in']:.1f} s) is shorter than the hook "
                            f"({cut_at:.1f} s)")
+            if c is asked_op:
+                shots_not_done.append(f"opener {c['file']}: its front pose ({seg['out'] - seg['in']:.1f} s) is shorter "
+                                      f"than the hook ({cut_at:.1f} s)")
             continue
         # a different stretch than other posts' openers where there's room, clear of other people (creator, Dec 12)
-        a = common.clear_start(cfg, c["file"], [(float(seg["in"]), float(seg["out"]))], cut_at, used or [], why_not)
+        else:
+            a = common.clear_start(cfg, c["file"], [(float(seg["in"]), float(seg["out"]))], cut_at, used or [], why_not)
         if a is None:
+            if c is asked_op:
+                shots_not_done.append(f"opener {c['file']}: no stretch of it lasts the hook clear of other people")
             continue
         cap = c.get("captured")
         timeline.append({"from": 0.0, "to": cut_at, "what": "physique front (moving, normal speed)", "clip": c["file"],
                          "in": round(a, 2), "out": round(a + cut_at, 2)})
-        notes.append(f"Opener: {c['file']} source {a:.2f}–{a + cut_at:.2f} s, the newest usable moving front pose, at "
-                     "normal speed over the whole spoken hook; checked clear of other people.")
+        notes.append(f"Opener: {c['file']} source {a:.2f}–{a + cut_at:.2f} s, "
+                     + ("the one the notes ask for" if c is asked_op else "the newest usable moving front pose")
+                     + ", at normal speed over the whole spoken hook; checked clear of other people.")
+        if c is asked_op:
+            shots_done.append(f"opener: {c['file']} {a:.1f}–{a + cut_at:.1f} s, as the notes ask")
         if why_not:
             notes.append("Newer physique footage not used: " + "; ".join(why_not))
         break
@@ -955,6 +1102,10 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
         sp["from"] = pic_at if k == 0 else round(sp["words"][0]["start"] - v0, 3)
     for k, sp in enumerate(spans):
         sp["to"] = spans[k + 1]["from"] if k + 1 < len(spans) else D
+    asked_work = []
+    if shots.get("workout") or shots.get("avoid"):
+        lib, named, asked_work = requested_workout(lib, named, shots, shots_done, shots_not_done)
+        byfile = {c["file"]: c for c in lib}
     named_work = [byfile[f] for n in named for f in byfile if f.rsplit(".", 1)[0] == n and not byfile[f].get("shirtless")]
     for c in named_work:
         fam = families(c.get("exercise") or "", parents=True)
@@ -975,7 +1126,8 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
                          f"{'is' if len(more) == 1 else 'are'} also used (not named on the card).")
         t0 = sp["from"]
         cands = [(c, g) for c in pool for g in c.get("segments") or [] if (c["file"], g["in"], g["out"]) not in used]
-        cands = one_set(cands, sp["to"] - sp["from"])
+        if not asked_work:  # clips the notes ask for keep their order; else one continuous set wins
+            cands = one_set(cands, sp["to"] - sp["from"])
         # not enough working sets for these lines: show a few seconds of setup before a set (and its set-down after),
         # never footage of him talking to camera, walking off or resting, and never another set's reps
         short = (sp["to"] - sp["from"]) - sum(g["out"] - g["in"] for _, g in cands)
@@ -1048,6 +1200,9 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
             "overlay": {"title": card["title"], "label": label, "label_until": cut_at, "stamp_px": STAMP_PX},
             "captured": cap, "caption_fixes": fixes_done,
             "timeline": timeline, "captions": caps, "missing": missing, "blockers": blockers, "notes": notes}
+    workout_done(timeline, asked_work, shots_done, shots_not_done)
+    if shots:
+        plan.update(shots=shots, shots_done=shots_done, shots_not_done=shots_not_done)
     plan["hash"] = plan_hash(plan)
     return plan
 
@@ -1216,18 +1371,53 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
 
 
 REVISE_PHYSIQUE = """the opener is the newest usable moving front-pose footage at normal speed over the whole spoken hook,
-checked clear of other people; the label is the latest confirmed height and weight only, in large text in safe space,
-no date; """
+checked clear of other people (unless the notes name a different opener); the label is the latest confirmed height and
+weight only, in large text in safe space, no date; """
+REVISE_OPENER = """
+- "opener": the front-pose clip that opens the video, and optionally its start in the source: {{"clip": "IMG_0285.MOV",
+  "in": 0.0}}. It still has to last the whole spoken hook and be clear of other people; production checks that."""
 REVISE_PROMPT = """Production made a cut plan for a voiceover video. The reviewer marked it "Changes requested" and wrote
 the notes below. Production's standing rules ALREADY apply to the new version, so they are done, not requests to
-carry out: {physique_rules}the voice plays whole at its original speed, untouched; workout footage follows the lifts he names.
-Besides those, production can only fix caption SPELLING (the audio is never changed).
+carry out: {physique_rules}the voice plays whole at its original speed, untouched; workout footage follows the lifts he names,
+a whole set or its uninterrupted ending through the final rep, one continuous set when one is long enough.
+Besides those, production can make two kinds of change:
+1) caption SPELLING fixes (the audio is never changed);
+2) FOOTAGE and TIMING changes, rebuilt from this same recording and the footage library below. Fill "shots" ONLY with
+what the notes (or the card's current shot notes, where the notes point to them) actually ask for; leave the rest out.
+Times are seconds in the source clip (0:15.6 = 15.6).
+- "workout": the workout clips to use, in order, each optionally with an exact source range:
+  [{{"clip": "IMG_0279.MOV", "in": 15.6, "out": 44.0}}]. Only clips in the library below.
+- "avoid": clips the notes say not to use, e.g. ["IMG_0251.MOV"].{opener_field}
+- "cut_after": the spoken word after which the picture cuts from the opener to the workout, e.g. "pull-ups".
+Slow motion, loops, other speeds, new recordings or words that weren't said can't be done: list them in not_done.
 Caption lines the notes are about (the rest are unchanged): {captions}
-New plan's opener and footage: {timeline}
+Current plan's opener and footage: {timeline}
+Card's current shot notes: {shot_notes}
+Footage library (file · lift · usable sets, seconds in the source): {library}
 Reviewer's notes: {notes}
 Reply with only JSON: {{"caption_fixes": [{{"heard": "words exactly as they appear in the captions", "correct": "..."}}],
+"shots": {{"workout": [...] or null, "avoid": [...] or null, "opener": {{...}} or null, "cut_after": "..." or null}},
 "done_by_rules": ["each request the standing rules above already carry out, briefly"],
-"not_done": ["each other request this revision does not carry out, briefly, e.g. post copy, a different clip"]}}"""
+"not_done": ["each other request this revision does not carry out, briefly, e.g. post copy, slow motion"]}}"""
+
+
+def library_text(lib: list[dict], card: dict | None) -> str:
+    """The clips a revision may pick from: the card's lifts and named clips, and front-pose clips for the opener."""
+    want = set((card or {}).get("lifts") or [])
+    named = set(named_clips((card or {}).get("shots") or ""))
+    out = []
+    for c in lib:
+        if not c.get("segments"):
+            continue
+        front = c.get("shirtless") and "#" not in c["file"]
+        if c.get("shirtless") and not (front and PHYSIQUE_OPENER):
+            continue
+        fam = set(families(c.get("exercise") or "", parents=True))
+        if not front and want and not (fam & want) and clip_stem(c["file"]) not in named:
+            continue
+        sets = ", ".join(f"{g['in']:g}–{g['out']:g} ({g.get('kind') or 'set'})" for g in c["segments"])
+        out.append(f"{c['file']} · {'front pose (opener)' if front else c.get('exercise')} · {sets}")
+    return "\n".join(out[:40]) or "(no tagged clips)"
 
 
 def caption_lines_for(plan: dict, notes: str) -> str:
@@ -1249,16 +1439,23 @@ def caption_lines_for(plan: dict, notes: str) -> str:
     return " / ".join(hit)[:3000] or "(none of the captions: the notes name no caption words)"
 
 
-def revision_requests(cfg: dict, notes: str, plan: dict) -> dict:
-    """the reviewer's notes → what this revision changes. Caption fixes are applied and checked by code."""
+def revision_requests(cfg: dict, notes: str, plan: dict, card: dict | None = None, lib: list | None = None) -> dict:
+    """the reviewer's notes → what this revision changes: caption fixes (the fast path) and footage or timing changes
+    ("shots"), both applied and checked by code."""
     if not notes.strip():
-        return {"caption_fixes": [], "done_by_rules": [], "not_done": []}
+        return {"caption_fixes": [], "shots": {}, "done_by_rules": [], "not_done": []}
     from publish import json_in, run_claude
     tl = "; ".join(f"{x['what']} {x['clip']} {x['in']}–{x['out']} s" for x in plan["timeline"])
-    template = common.speak(cfg, REVISE_PROMPT.replace("{physique_rules}", REVISE_PHYSIQUE if PHYSIQUE_OPENER else ""))
+    template = common.speak(cfg, REVISE_PROMPT.replace("{physique_rules}", REVISE_PHYSIQUE if PHYSIQUE_OPENER else "")
+                            .replace("{opener_field}", REVISE_OPENER if PHYSIQUE_OPENER else ""))
     res = json_in(run_claude(template.format(captions=caption_lines_for(plan, notes), timeline=tl,
-                                                  notes=notes[:4000]), timeout=300))
+                                             shot_notes=((card or {}).get("shots") or "(none)")[:3000],
+                                             library=library_text(lib or [], card), notes=notes[:4000]), timeout=300))
+    sh = res.get("shots") if isinstance(res.get("shots"), dict) else {}
+    if not PHYSIQUE_OPENER:
+        sh.pop("opener", None)
     return {"caption_fixes": [f for f in res.get("caption_fixes") or [] if isinstance(f, dict)],
+            "shots": {k: v for k, v in sh.items() if k in SHOT_KEYS and v},
             "done_by_rules": [str(x)[:200] for x in res.get("done_by_rules") or []],
             "not_done": [str(x)[:200] for x in res.get("not_done") or []]}
 
@@ -1294,17 +1491,19 @@ def revise_requested(cfg: dict, st: dict, cards: list[dict]) -> None:
         try:
             used = common.used_openers(cfg, st["takes"], tid)
             first = build_plan(cfg, t, card, lib, used=used)
-            req = revision_requests(cfg, notes, first)
+            req = revision_requests(cfg, notes, first, card, lib)
             new = build_plan(cfg, t, card, lib, revision=req, used=used)
         except Exception as e:  # noqa: BLE001
             req, new = None, {"blockers": [f"re-planning failed: {str(e)[-300:]}"]}
         blockers = list(new.get("blockers") or [])
         if not blockers and new["hash"] == plan["hash"]:
-            asked = [x for x in (req or {}).get("not_done") or []]
+            asked = [x for x in (req or {}).get("not_done") or []] + list(new.get("shots_not_done") or [])
             blockers.append(f"the revised plan would be identical to v{ver}. "
                             + (f"Production couldn't act on: {'; '.join(asked)[:900]}. " if asked else "")
-                            + "A voiceover revision can only fix caption spelling; the footage, its timing and the "
-                            "opener follow production's own planning rules, so changing those needs a fix to the rules")
+                            + "A voiceover revision can fix caption spelling and change the footage from this "
+                            "recording and the B-roll library (clips, exact source ranges inside a tagged set, clips to "
+                            "leave out, the opener and the cut point); it can't change the audio, slow footage down or "
+                            "use footage that isn't in the library")
         t["revision"] = {"key": key, "from_version": ver, "at": now()}
         if blockers:
             t["revision"]["result"] = "blocked"
@@ -1316,9 +1515,12 @@ def revise_requested(cfg: dict, st: dict, cards: list[dict]) -> None:
                           "need a fix. Production tries this request again by itself after any such fix.")
             print(f"{t['original']}: revision of v{ver} blocked ({len(blockers)})")
             continue
-        new["revision"] = {"from_version": ver, "notes": notes, "not_done": req["not_done"],
-                           "done": req["done_by_rules"] + [f"caption \"{f['heard']}\" → \"{f['correct']}\""
-                                                           for f in new.get("caption_fixes") or []]}
+        new["revision"] = {"from_version": ver, "notes": notes,
+                           "not_done": list(new.get("shots_not_done") or []) + req["not_done"],
+                           "done": list(new.get("shots_done") or []) + req["done_by_rules"]
+                           + [f"caption \"{f['heard']}\" → \"{f['correct']}\"" for f in new.get("caption_fixes") or []]}
+        if new.get("shots"):  # kept with the take, so a later re-plan of this card keeps the requested shots
+            t["shots"] = new["shots"]
         new["hash"] = plan_hash(new)
         post(cfg, t, new, ver + 1)
         t["revision"]["result"] = f"v{ver + 1}"
