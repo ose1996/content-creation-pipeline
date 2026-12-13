@@ -629,7 +629,7 @@ class RevisionPlansShareOneUsedList(unittest.TestCase):
                                                            "review": "Changes requested"}), \
                 mock.patch("notion_api.version_notes", lambda cfg, u, v: {"text": "Use a different opener"}), \
                 mock.patch("voiceover.build_plan", build), \
-                mock.patch("voiceover.revision_requests", lambda cfg, n, p: {}), \
+                mock.patch("voiceover.revision_requests", lambda cfg, n, p, card=None, lib=None: {}), \
                 mock.patch("voiceover.blocker_on_card", lambda *a: None), mock.patch("voiceover.log", lambda *a, **k: None), \
                 mock.patch("voiceover.library", lambda cfg: []), \
                 mock.patch("common.used_openers", lambda cfg, takes=None, but=None: [

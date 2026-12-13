@@ -357,7 +357,7 @@ class RevisionTest(unittest.TestCase):
         vo.build_plan = lambda cfg, t, c, lib, revision=None, used=None: {
             "hash": "new", "blockers": [], "caption_fixes": [], "timeline": [], "captions": [], "card": {}, "take": {},
             "template": {}, "voice": {}, "hook": {}, "overlay": {}}
-        vo.revision_requests = lambda cfg, notes, plan: {"caption_fixes": [], "done_by_rules": [], "not_done": []}
+        vo.revision_requests = lambda cfg, notes, plan, card=None, lib=None: {"caption_fixes": [], "done_by_rules": [], "not_done": []}
         vo.library = lambda cfg: []
 
         def post(cfg, t, plan, version):
