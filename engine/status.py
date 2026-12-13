@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
 from common import pipeline  # noqa: E402
 
 STEPS = {"script.py": {"check": "Reading cards; rendering approved versions", "new": "Writing scripts for new videos"},
@@ -26,7 +27,7 @@ STEPS = {"script.py": {"check": "Reading cards; rendering approved versions", "n
          "broll.py": "Tagging new B-roll", "intake.py": "Receiving or transcribing videos",
          "publish.py": "Sending drafts to Metricool", "ingest.py": "Transcribing a video"}
 KEEP = re.compile(r"posted script|rendered |approved|held|HELD|blocked|banked|Tagged|FAILED|Rendering|swap|"
-                  r"Dot asked|Got \d|received|transcribed|picked up|answered|passed to|Scheduled|published|"
+                  r"asked for changes|banked \d|Got \d|received|transcribed|picked up|answered|passed to|Scheduled|published|"
                   r"plan v\d+ posted|: (matched|unmatched|ambiguous|incomplete) ", re.I)
 
 
@@ -57,7 +58,7 @@ def running(root: Path) -> list[dict]:
 def plain(status: str, note: str | None, version: int, pub: str | None) -> tuple[str, str]:
     note = note or ""
     if status == "pending":
-        return f"Waiting for Dot's review of v{version}", "wait"
+        return f"Waiting for {WHO['reviewer']}'s review of v{version}", "wait"
     if status == "rendered":
         return {"scheduled": "Scheduled", "published": "Published", "draft": "Rendered; draft in Metricool"}.get(
             pub or "", "Rendered") + f" (v{version})", "ok"
@@ -65,7 +66,7 @@ def plain(status: str, note: str | None, version: int, pub: str | None) -> tuple
         if note.startswith("banked"):
             return "Banked", "off"
         if note.startswith("blocked"):
-            return f"Held: Dot asked for something production can't do yet (v{version})", "bad"
+            return f"Held: {WHO['reviewer']} asked for something production can't do yet (v{version})", "bad"
         if "QA failed" in note:
             return f"Held: v{version} failed playback checks", "bad"
         return f"Held (v{version})", "bad"
@@ -82,7 +83,7 @@ VO_STATUS = {  # take status → (what it means, tone)
     "incomplete": ("Doesn't end with the sign-off: question in the Production log", "bad")}
 
 
-VO_PUBLISH = {"draft": ("Rendered v{v}: drafts in Metricool", "ok"), "copy": ("Rendered v{v}: waiting for Dot's post copy", "wait"),
+VO_PUBLISH = {"draft": ("Rendered v{v}: drafts in Metricool", "ok"), "copy": ("Rendered v{v}: waiting for {who}'s post copy", "wait"),
               "failed": ("Rendered v{v}: not in Metricool yet (see the Production log)", "bad"),
               "scheduled": ("Scheduled (v{v})", "ok"), "published": ("Published (v{v})", "ok")}
 
@@ -107,14 +108,18 @@ def voiceovers(d: Path) -> list[dict]:
         if t["status"] == "rendered" and pubs.get(tid) in VO_PUBLISH:
             label, tone = VO_PUBLISH[pubs[tid]]
         rows.append({"title": m.get("card_title") or "(no card)", "file": t["original"],
-                     "status": label.format(v=t.get("version") or "", why=why), "tone": tone,
+                     "status": label.format(v=t.get("version") or "", why=why, who=WHO["reviewer"]), "tone": tone,
                      "updated": local(t.get("rendered") or t.get("posted") or t.get("checked") or t.get("received")),
                      "card": m.get("card") or "", "_at": t.get("received") or ""})
     rows.sort(key=lambda r: r.pop("_at"), reverse=True)
     return rows
 
 
+WHO = {"reviewer": "the reviewer"}  # the profile's reviewer, set from the config in data()
+
+
 def data(cfg: dict) -> dict:
+    WHO["reviewer"] = common.reviewer(cfg)
     d, root = cfg["data"], Path(__file__).resolve().parents[1]
     log, now = d / "watch.log", datetime.now().timestamp()
     stamps = [("Last activity", log), ("Cards checked", d / ".scripts-checked"),
@@ -203,9 +208,9 @@ td{border:0;padding:2px 0}}
 <small>Every headless Claude call the watcher makes, as Claude Code reports it. Cost is Claude Code's API-price estimate,
 not your bill; on a subscription it shows how much of your usage the watcher is taking.</small></section>
 <section><h2>Posts</h2><table><thead><tr><th>Post</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=posts></tbody></table>
-<small>From production's records. Dot's latest card change shows here after the next card check (every 10 min).</small></section>
+<small>From production's records. The reviewer's latest card change shows here after the next card check (every 10 min).</small></section>
 <section><h2>Voiceovers</h2><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=vo></tbody></table>
-<small>Recordings from the Osefit Voiceover folder, matched to their cards.</small></section>
+<small>Recordings from the voiceover folder, matched to their cards.</small></section>
 <div class=two><section><h2>Recent activity</h2><ul class=l id=act></ul></section>
 <div><section><h2>Ready folder</h2><ul class=l id=ready></ul></section>
 <section style="margin-top:22px"><h2>B-roll library, newest</h2><ul class=l id=broll></ul></section></div></div>

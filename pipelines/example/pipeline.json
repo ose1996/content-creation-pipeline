@@ -5,7 +5,9 @@
  "product": "",
  "cta_rules": "How (or whether) to mention a product or call to action. Leave empty for none.",
  "signoff": "",
- "approval": {"render_signoff": false},
+ "approval": {
+  "render_signoff": false
+ },
  "drive": {
   "inbox": "My Channel Inbox",
   "ready": "My Channel Ready"
@@ -32,5 +34,43 @@
    "Idea"
   ]
  },
- "speaker": "the creator"
+ "speaker": "the creator",
+ "people": {
+  "note": "Names production uses in the Production log, notifications and the card's notes heading. creator: the person on camera; reviewer: who approves edits; notes_heading defaults to \"<reviewer>'s notes\".",
+  "creator": "Sam",
+  "reviewer": "Reviewer"
+ },
+ "voiceover": {
+  "note": "Off: leave drive_folder empty. Set it (and notion.calendar_db) to plan voiceover posts from recordings dropped in that Drive folder. Every setting below is optional; these are the engine's defaults.",
+  "drive_folder": "",
+  "matching": {
+   "note": "A recording matches the card whose script's first line (the hook) it opens with.",
+   "hook_min": 0.8,
+   "hook_lead": 0.15,
+   "preamble_words": 6,
+   "test_prefix": "[Test]"
+  },
+  "footage": {
+   "note": "classes: name → regex patterns naming it in a read; footage is paired only within the class the read names. slow_min 1 = never slow footage; lead/tail = seconds of setup/set-down allowed.",
+   "classes": {},
+   "parents": {},
+   "slow_min": 1.0,
+   "lead_max_s": 0,
+   "tail_max_s": 0
+  },
+  "templates": {},
+  "face_first": [],
+  "opener": {
+   "note": "physique: open on the newest moving front-pose clip over the hook.",
+   "physique": false
+  },
+  "label": {
+   "note": "A height/weight label from a Notion measurements table, e.g. measurements_db, name, confirmed_property, size_px. Empty: no label."
+  },
+  "release": {
+   "note": "skip_spacing: voiceovers aren't held for post spacing. metricool_drafts_after_render: send each render to Metricool as drafts straight away.",
+   "skip_spacing": false,
+   "metricool_drafts_after_render": false
+  }
+ }
 }

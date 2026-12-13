@@ -56,6 +56,7 @@ class Fixture:
         (self.data / "voiceover.json").write_text(json.dumps({"takes": {"vo_b8c98d": self.take}}))
         self.cfg = {"name": "t", "data": self.data, "env": {"NOTION_TOKEN": "x"}, "speaker": "Ose",
                     "approval": {"render_signoff": True}, "notion": {},
+                    "voiceover": {"release": {"skip_spacing": True}},
                     "metricool": {"brand_id": 1, "timezone": "America/New_York", "networks": ["tiktok", "youtube"]}}
         self.con = sqlite3.connect(self.data / "studio.db")
         self.con.execute("create table scripts (source_id text, version int, status text, plan text, page_url text)")

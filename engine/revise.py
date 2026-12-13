@@ -137,7 +137,7 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
          + ("Nothing in Metricool changed; production retries the swap on every script check (about every 10 "
             "minutes) and logs when it's done. The drafts stay unpublished." if retrying else
             "Reply here if the drafts should be recreated or updated by hand."),
-         card=card_for(con, sid), status="Open", for_="Dot")
+         card=card_for(con, sid), status="Open", for_="reviewer")
 
 
 def record_brief(con: sqlite3.Connection, sid: str, rec: dict) -> None:
@@ -191,7 +191,7 @@ def main() -> None:
                 continue
         except Exception:  # noqa: BLE001
             continue  # can't read the card directly: don't guess, try next time
-        # Only the card's "Recording brief" text, read by code, can start a new version. Dot's notes and the review
+        # Only the card's "Recording brief" text, read by code, can start a new version. the reviewer's notes and the review
         # sections go through the script check, and a model's summary of the brief varies between reads.
         fp = notion_api.brief_fingerprint(cfg, pg)
         if not fp:
@@ -233,7 +233,7 @@ def main() -> None:
                 emit(cfg, sid, "Held", f"Couldn't write a new script version after the brief changed: {b.get('name') or sid}",
                      f"The card's brief changed, but the new script failed a check: {str(e)[-600:]}. Nothing was "
                      "re-rendered or sent. Fix the brief or reply here; production retries when the brief changes again.",
-                     card=card_for(con, sid), status="Open", for_="Dot")
+                     card=card_for(con, sid), status="Open", for_="reviewer")
             except Exception:  # noqa: BLE001
                 pass
     print(f"REVISED={revised}")

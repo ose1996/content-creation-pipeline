@@ -185,6 +185,27 @@ def ready_dir(cfg: dict) -> Path | None:
     return d if d and d.is_dir() else None
 
 
+def people(cfg: dict) -> dict:
+    """Who the profile's people are (pipeline.json "people"): the creator on camera, the reviewer who approves edits,
+    and the heading of the reviewer's notes on a card. Names are also the Production log's For/Who options."""
+    p = cfg.get("people") or {}
+    creator = p.get("creator") or cfg.get("speaker") or "Creator"
+    reviewer = p.get("reviewer") or "Reviewer"
+    return {"creator": creator, "reviewer": reviewer, "notes_heading": p.get("notes_heading") or f"{reviewer}'s notes"}
+
+
+def creator(cfg: dict) -> str:
+    return people(cfg)["creator"]
+
+
+def reviewer(cfg: dict) -> str:
+    return people(cfg)["reviewer"]
+
+
+def notes_heading(cfg: dict) -> str:
+    return people(cfg)["notes_heading"]
+
+
 def shell(name: str) -> str:
     c = pipeline(name)
     e = c["env"]
@@ -200,6 +221,8 @@ def shell(name: str) -> str:
         "DRIVE_OUT": f"{root}/{drive['ready']}" if root and drive.get("ready") else "",
         "PHOTOS_ALBUM": (c.get("photos") or {}).get("album", "") if e.get("USE_PHOTOS", "0") == "1" else "",
         "NOTIFY_CMD": e.get("NOTIFY_CMD", ""),
+        "P_CREATOR": creator(c),
+        "P_REVIEWER": reviewer(c),
     }
     out = [f"{k}={shlex.quote(val)}" for k, val in v.items()]
     if e.get("WATCH_NO_PUBLISH") == "1":  # test runs: set in the pipeline's local.env, read by watch.sh

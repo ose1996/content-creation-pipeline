@@ -101,17 +101,17 @@ check_scripts() {
   h=$(echo "$chk_out" | sed -nE 's/^HELD=([0-9]+).*/\1/p')
   bk=$(echo "$chk_out" | sed -nE 's/^BANKED=([0-9]+).*/\1/p')
   if [ "${r:-0}" -gt 0 ]; then
-    notify "Dot approved $r script(s); rendered to Drive → $(basename "${DRIVE_OUT:-ready}")." Glass
+    notify "$P_REVIEWER approved $r script(s); rendered to Drive → $(basename "${DRIVE_OUT:-ready}")." Glass
     publish force
   fi
-  [ "${v:-0}" -gt 0 ] && notify "Dot asked for changes; posted $v new script version(s) in Notion for review."
-  [ "${bk:-0}" -gt 0 ] && notify "Dot banked $bk script(s); no new version."
-  [ "${h:-0}" -gt 0 ] && notify "$h script(s) held: production couldn't make a version that does what Dot asked. The reasons are in the Production log." Basso
+  [ "${v:-0}" -gt 0 ] && notify "$P_REVIEWER asked for changes; posted $v new script version(s) in Notion for review."
+  [ "${bk:-0}" -gt 0 ] && notify "$P_REVIEWER banked $bk script(s); no new version."
+  [ "${h:-0}" -gt 0 ] && notify "$h script(s) held: production couldn't make a version that does what $P_REVIEWER asked. The reasons are in the Production log." Basso
   echo "$chk_out" | grep -q "FAILED render" && notify "Rendering an approved script failed. See workspace/$NAME/data/watch.log" Basso
   return 0
 }
 
-# Voiceover-first posts (engine/voiceover.py): Ose's reads from the Drive voiceover folder, matched to their cards,
+# Voiceover-first posts (engine/voiceover.py): the creator's reads from the Drive voiceover folder, matched to their cards,
 # planned against existing footage and posted Pending; an approved plan renders (not with WATCH_NO_PUBLISH=1). New
 # recordings go now; takes waiting on a card change or a review are looked at every SCRIPT_CHECK_MIN.
 vo_due=0
@@ -148,12 +148,12 @@ revise() {
   touch "$P_DATA/.revise-checked"
   rev_out=$(python3 "$ROOT/engine/revise.py" "$NAME" --ready-dir "$DRIVE_OUT" 2>&1); echo "$rev_out" >> "$LOG"
   r=$(echo "$rev_out" | sed -nE 's/^REVISED=([0-9]+).*/\1/p')
-  [ "${r:-0}" -gt 0 ] && notify "Notion brief changed: posted $r new script version(s) for Dot to approve before re-rendering."
-  echo "$rev_out" | grep -q "FAILED" && notify "Dot changed a brief, but the new script version failed a check. Details are in the Production log." Basso
+  [ "${r:-0}" -gt 0 ] && notify "Notion brief changed: posted $r new script version(s) for $P_REVIEWER to approve before re-rendering."
+  echo "$rev_out" | grep -q "FAILED" && notify "$P_REVIEWER changed a brief, but the new script version failed a check. Details are in the Production log." Basso
   return 0
 }
 
-# Shared Production log + Metricool reconcile (engine/sync.py): queued log rows, Dot's replies and Publish decisions,
+# Shared Production log + Metricool reconcile (engine/sync.py): queued log rows, the reviewer's replies and Publish decisions,
 # changes made in Metricool by anyone else.
 sync_due=0
 if python3 -c "import json,sys; sys.exit(0 if (json.load(open('$ROOT/pipelines/$NAME/pipeline.json')).get('notion') or {}).get('log') else 1)" 2>/dev/null; then
@@ -164,7 +164,7 @@ sync_log() {
   [ "$sync_due" -eq 1 ] || return 0
   sy_args=(); [ "$NO_PUB" = 1 ] && sy_args+=(--no-metricool)
   sy_out=$(python3 "$ROOT/engine/sync.py" "$NAME" "${sy_args[@]+"${sy_args[@]}"}" 2>&1); echo "$sy_out" >> "$LOG"
-  echo "$sy_out" | grep -q "passed to Ose" && notify "Dot left something in the Production log that needs you." Glass
+  echo "$sy_out" | grep -q "passed to $P_CREATOR" && notify "$P_REVIEWER left something in the Production log that needs you." Glass
   echo "$sy_out" | grep -q "FAILED" && notify "Production log sync failed. See workspace/$NAME/data/watch.log" Basso
   return 0
 }
@@ -195,7 +195,7 @@ transcribe_and_script() {
   edit_out=$(python3 "$ROOT/engine/script.py" "$NAME" new 2>&1); echo "$edit_out" >> "$LOG"
   d=$(echo "$edit_out" | sed -nE 's/^SCRIPTS_POSTED=([0-9]+)/\1/p')
   failed=$(echo "$edit_out" | grep -c "FAILED")
-  [ "${d:-0}" -gt 0 ] && notify "$d edit script(s) posted on the Notion content calendar. Waiting for Dot's approval before rendering." Glass
+  [ "${d:-0}" -gt 0 ] && notify "$d edit script(s) posted on the Notion content calendar. Waiting for $P_REVIEWER's approval before rendering." Glass
   [ "$failed" -gt 0 ] && notify "$failed video(s) failed at the script step. See workspace/$NAME/data/watch.log" Basso
   hd=$(echo "$edit_out" | grep -c "HELD post")
   [ "$hd" -gt 0 ] && notify "$hd post idea(s) held for a missing payoff; what to film next is in workspace/$NAME/data/watch.log"
@@ -266,7 +266,7 @@ if [ "$photos_due" -eq 1 ]; then
   photos_new=$(echo "$summary" | sed -nE 's/.*exported: ([0-9]+).*/\1/p'); photos_new=${photos_new:-0}
   n=$((n + photos_new))
 fi
-[ "$n" -gt 0 ] && notify "Got $n new video(s). Writing the edit script for Dot (~3 min each)."
+[ "$n" -gt 0 ] && notify "Got $n new video(s). Writing the edit script for $P_REVIEWER (~3 min each)."
 transcribe_and_script
 voiceovers
 inventory force

@@ -8,7 +8,7 @@ timed contact sheets, and ask the model for the library entry: exercise, outfit,
 stretch (a workout set from the unrack or first movement through the last rep and re-rack; for shirtless footage only
 moments with no other person in frame). Code checks every time against the clip and drops what doesn't fit.
 A file still growing waits for the next run; a failure is retried (5 min, 30 min) and after 3 tries goes to the
-Production log for Ose. Photos aren't tagged here. With RCLONE_REMOTE set, Drive is listed and read through rclone:
+Production log for the creator. Photos aren't tagged here. With RCLONE_REMOTE set, Drive is listed and read through rclone:
 under launchd macOS refuses the watcher most Drive folders on the Mac.
 
 Usage: python3 engine/broll.py <pipeline> index      tag what's new (watch.sh runs this before scripting)
@@ -396,7 +396,7 @@ def index(cfg: dict, tagger=None) -> dict:
                 emit(cfg, f"broll:{name}", "Question", f"Couldn't tag B-roll {name}",
                      f"Production tried {rec['attempts']} times and stopped. Last error: {rec['error'][-300:]}. The "
                      "planner can't use this clip until it's tagged. Fix the cause and reply here; nothing else "
-                     "happens to it meanwhile.", status="Open", for_="Ose")
+                     "happens to it meanwhile.", status="Open", for_="creator")
             else:
                 rec["next_try"] = (now() + timedelta(minutes=BACKOFF_MIN[rec["attempts"] - 1])).isoformat(timespec="seconds")
                 res["FAILED"] += 1
@@ -429,7 +429,7 @@ def describe(e: dict) -> str:
 
 
 def report(cfg: dict, entries: list[dict]) -> None:
-    """One Production log row per batch, so Ose or Dot can correct a tag by replying."""
+    """One Production log row per batch, so the creator or the reviewer can correct a tag by replying."""
     from logbook import emit
     emit(cfg, "broll", "Question", f"Check B-roll tags: {len(entries)} new",
          "Production tagged new B-roll for the planner:\n" + "\n".join(describe(e) for e in entries)

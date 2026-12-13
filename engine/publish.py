@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Publish stage: put each finished draft into Metricool as an UNPUBLISHED DRAFT with proposed captions,
-for the pipeline's reviewer (e.g. the Dot agent) to edit, approve and schedule. Nothing is published here.
+for the pipeline's reviewer (pipeline.json "people") to edit, approve and schedule. Nothing is published here.
 
 For every draft with status "ready" and no Metricool record yet (scripted posts, and voiceover renders from
 engine/voiceover.py, whose card, version and transcript are in the draft's meta):
   1. captions per network, only ever approved copy, used verbatim: the post copy the reviewer approved in the
      pre-edit script (engine/script.py), else copy the Notion brief marks as approved, else the card's "Approved
      post copy" section. Production never writes post copy here: without approved copy (or when it breaks the
-     hashtag rules) it asks Dot once in the Production log and checks the card again every COPY_RECHECK_MIN
+     hashtag rules) it asks the reviewer once in the Production log and checks the card again every COPY_RECHECK_MIN
   2. wait until the draft's copy in the Drive ready folder has synced (needs its Drive file id)
   3. create one Metricool post PER NETWORK with draft=true (video = the Drive file link) via Metricool's MCP connector:
      never several networks on one entry, never a shared caption; each entry is checked to carry only its network
@@ -36,7 +36,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import pipeline  # noqa: E402
+from common import creator, pipeline  # noqa: E402
 from brief import as_prompt  # noqa: E402
 from logbook import card_for, emit, link_preview  # noqa: E402
 
@@ -139,7 +139,7 @@ def drive_copy_problem(copy: Path, out: Path) -> str | None:
 # Anything else waits for a person (publish.py --only).
 DRIVE_UNREADABLE = "the Drive ready copy couldn't be read"
 RETRYABLE = (DRIVE_UNREADABLE, "QA failed before Metricool: missing picture", "Resource deadlock avoided")
-COPY_RECHECK_MIN = 10  # a post waiting for Dot's copy: how often its card is read again
+COPY_RECHECK_MIN = 10  # a post waiting for the reviewer's copy: how often its card is read again
 
 
 def card_copy_of(cfg: dict, card: str | None, networks: list[str]) -> tuple[dict | None, list[str]]:
@@ -168,7 +168,7 @@ def copy_due(meta: dict, now: datetime | None = None) -> bool:
 
 def ask_for_copy(cfg: dict, con: sqlite3.Connection, sid: str, title: str, card: str | None, networks: list[str],
                  problems: list[str], now: str) -> None:
-    """Wait for Dot's copy: asked once per distinct problem, nothing sent to Metricool."""
+    """Wait for the reviewer's copy: asked once per distinct problem, nothing sent to Metricool."""
     from release import COPY_HEAD
     prev = json.loads((con.execute("select meta from publish where source_id = ? and status = 'copy'", (sid,))
                        .fetchone() or ["{}"])[0] or "{}")
@@ -182,7 +182,7 @@ def ask_for_copy(cfg: dict, con: sqlite3.Connection, sid: str, title: str, card:
              + "; ".join(problems) + f".\nPlease add a heading \"{COPY_HEAD}\" on the card with one block per "
              f"platform, as plain lines:\n{blocks}\nProduction reads the card every {COPY_RECHECK_MIN} minutes and "
              "sends it as unpublished drafts with exactly that copy once it's there.", card=card, status="Open",
-             for_="Dot")
+             for_="reviewer")
     con.execute("insert or replace into publish values (?, 'copy', ?, ?)",
                 (sid, now, json.dumps({"awaiting_copy": True, "at": now, "asked": sig, "problems": problems})))
     con.commit()
@@ -405,7 +405,7 @@ def main() -> None:
     failed = {sid: json.loads(m or "{}") for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")}
     handled -= {sid for sid, m in failed.items() if retry_due(m)}
     handled |= {sid for sid, m in con.execute("select source_id, meta from publish where status = 'copy'")
-                if not copy_due(json.loads(m or "{}"))}  # waiting for Dot's copy, card read recently
+                if not copy_due(json.loads(m or "{}"))}  # waiting for the reviewer's copy, card read recently
     # Other failures are not retried automatically (avoids repeat attempts every minute); redo with --only.
     rows = [r for r in rows if r[0] == a.only] if a.only else [r for r in rows if r[0] not in handled]
     tz = mc.get("timezone", "America/New_York")
@@ -455,7 +455,7 @@ def main() -> None:
             else:
                 caps, gaps = card_copy_of(cfg, card, networks)  # the card's "Approved post copy"
             cp = gaps or copy_problems(cfg, caps)
-            if cp:  # no approved copy, or it breaks the hashtag rules: Dot's call, not production's
+            if cp:  # no approved copy, or it breaks the hashtag rules: the reviewer's call, not production's
                 ask_for_copy(cfg, con, sid, title or "", card, networks, cp, now)
                 continue
             # A placeholder date, never a chosen time: only the card's Publish time, after sign-off, schedules it.
@@ -502,7 +502,7 @@ def main() -> None:
                  + "\nWatch the video. Production schedules only after the card records the creator's sign-off on "
                  "this exact render; then set the Publish decision (Schedule + Publish time, Hold or Bank).",
                  card=card_for(con, sid) or (brief.get("page_url") or "").split("?")[0] or None,
-                 for_="Ose", prod_status="In Metricool")
+                 for_="creator", prod_status="In Metricool")
         except Exception as e:  # noqa: BLE001
             prev = failed.get(sid) or {}
             fm = {"error": str(e)[-800:], "at": now, "tries": prev.get("tries", 1) + 1 if sid in failed else 1}
@@ -516,14 +516,14 @@ def main() -> None:
                 if fm["tries"] == 1 or last:  # logged once when it starts, once if production gives up
                     emit(cfg, sid, "Held", (f"Not sent to Metricool after {fm['tries']} tries: " if last else
                                             "Not in Metricool yet, retrying: ") + (title or sid), str(e)[-900:]
-                         + ("\nProduction stopped retrying, so it's stuck. Please look into it and tell Ose." if last
+                         + (f"\nProduction stopped retrying, so it's stuck. Please look into it and tell {creator(cfg)}." if last
                             else f"\nProduction tries again in {RETRY_GAP_MIN} minutes (up to {RETRY_TRIES} tries)."),
-                         card=card_for(con, sid), status="Open" if last else "Done", for_="Dot" if last else "Ose",
+                         card=card_for(con, sid), status="Open" if last else "Done", for_="reviewer" if last else "creator",
                          prod_status="Held" if last else None)
             elif "QA failed" in str(e):
                 emit(cfg, sid, "Held", f"Render stuck: not sent to Metricool, failed playback checks: {sid}",
-                     str(e)[-900:] + "\nPlease look into it and tell Ose.", card=card_for(con, sid),
-                     status="Open", for_="Dot", prod_status="Held")
+                     str(e)[-900:] + f"\nPlease look into it and tell {creator(cfg)}.", card=card_for(con, sid),
+                     status="Open", for_="reviewer", prod_status="Held")
         con.commit()
     print(f"PUBLISHED={done}")
 

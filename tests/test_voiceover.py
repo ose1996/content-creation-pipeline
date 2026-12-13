@@ -7,6 +7,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "engine"))
 import voiceover as vo  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from profiles import OSEFIT, osefit  # noqa: E402,F401
+
+
+def setUpModule():
+    vo.configure(OSEFIT)  # these tests are about a fitness creator's voiceover rules (tests/profiles.py)
+
+
 
 RACK = {"url": "u-rack", "title": "How I Progress My Rack Pulls",
         "hook": "You shouldn’t waste time at the gym trying to figure out how much weight you’re going to lift.",
@@ -19,7 +27,7 @@ PULL = {"url": "u-pull", "title": "What I Focus on During Pull-Ups",
 BACK = {"url": "u-back", "title": "Two Back Lifts, Two Jobs",
         "hook": "If I’m keeping back day short, these two lifts have different jobs.",
         "read": "If I’m keeping back day short, these two lifts have different jobs.\nThat’s how I make the time count."}
-CFG = {"signoff": "Good luck on your journey"}
+CFG = osefit()
 
 
 def take(text: str, name: str = "New Recording 1.m4a") -> dict:

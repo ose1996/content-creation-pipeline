@@ -53,7 +53,7 @@ Make posts from this take. Rules:
   that only restates the plan, gives context or gives advice without the promised reason does NOT deliver a "why"
   title. {first_title}If nothing in the take delivers it, set kind "none", "hold": true and a recording prompt for the
   missing line: that take is source material, not a finished clip. Never invent the payoff.
-- ENDING: end on the speaker's own close ("Good luck on your journey" or the take's natural sign-off) ONLY together with
+- ENDING: end on the speaker's own close ({signoff_eg}the take's natural sign-off) ONLY together with
   the statement he said right before it, as one contiguous stretch. If that can't fit, leave the sign-off out and end
   on a complete statement. Never tack the sign-off onto an unrelated line.
 - Never END a post on a trailing filler tag ("right?", "you know?", "okay?"): end the last scene on the meaningful
@@ -198,7 +198,7 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
     look = talking_head_look(cfg, sid, man)
     lifts, shirtless = eligible(cfg, th_date)
     room = look.get("setting") == "room" and not look.get("voice_only")
-    if room:  # room talking head: Ose on camera with title and subtitle; no B-roll or inserts. An eligible physique
+    if room:  # room talking head: the creator on camera with title and subtitle; no B-roll or inserts. An eligible physique
         lifts = []  # opener is optional (founder 2026-12-10); production adds it only if every check passes
     cc = cfg.get("cuts") or {}
     noise = noise_db(man)
@@ -214,6 +214,7 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
     b = base.get("brief") or {}
     prompt = CUT_PROMPT.format(
         display=cfg.get("display_name", cfg["name"]), creator=cfg.get("creator", ""),
+        signoff_eg=f"\"{cfg['signoff']}\" or " if cfg.get("signoff") else "",
         th_when=f"on {th_date}" if th_date else "(date unknown)", th_outfit=look.get("outfit", "unknown"),
         scenes=scenes_txt, broll="\n".join(br) or "(none)", target=cc.get("target_max_s", 60),
         hard=cc.get("hard_max_s", 90), max_posts=max(1, min(4, int(sum(dur.values()) // 20))),
@@ -345,7 +346,7 @@ def opener(cfg: dict, shirtless: list[dict], target: float | None = None, weight
     for c, want in zip(picks, lens):
         s = c["segments"][0]
         length = min(want, s["out"] - s["in"])
-        # the shared picker: a stretch of the pose other posts' openers haven't used, where there's room (Ose, Dec 12)
+        # the shared picker: a stretch of the pose other posts' openers haven't used, where there's room (creator, Dec 12)
         a = (common.opener_starts(c["file"], [(s["in"], s["out"])], length, used or []) or [s["in"]])[0]
         clips.append({"clip": c["file"], "in": a, "out": round(a + length, 2), "view": c.get("view")})
     lab = (cfg.get("broll") or {}).get("physique_label") or {}

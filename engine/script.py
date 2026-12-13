@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-edit approval: nothing is rendered until the reviewer (e.g. the Dot agent) approves a written edit script.
+"""Pre-edit approval: nothing is rendered until the reviewer (pipeline.json "people") approves a written edit script.
 
   new     for each newly ingested video: plan the edit (autoedit.plan_draft) and propose post copy (publish.py),
           write it as a versioned "Pre-edit script" on the matching content-calendar card in Notion (or a new
@@ -91,7 +91,7 @@ def preflight(cfg: dict, plan: dict, man: dict, key: str | None = None) -> list[
     for clip, a, b in ranges:
         clear, where = common.people_clear(cfg, clip, a, b)  # cached per range: never asked twice
         oc = next((c for c in op.get("clips") or [] if c["clip"] == clip and c["in"] == a), None)
-        if clear is False and oc:  # someone else in the opener's stretch: the next best stretch first (Ose, Dec 12)
+        if clear is False and oc:  # someone else in the opener's stretch: the next best stretch first (creator, Dec 12)
             why_not = []
             x = common.clear_start(cfg, clip, opener_ranges(cfg, clip), round(b - a, 2),
                                    common.used_openers(cfg, but=key), why_not)
@@ -131,11 +131,11 @@ def preflight(cfg: dict, plan: dict, man: dict, key: str | None = None) -> list[
     probs = copy_problems(cfg, plan.get("copy") or {})
     if probs:
         raise RuntimeError("; ".join(probs))
-    if plan.get("copy"):  # copy Dot wrote into the script: checked against the hashtag rules
+    if plan.get("copy"):  # copy the reviewer wrote into the script: checked against the hashtag rules
         tags = re.findall(r"#\w+", ((plan.get("copy") or {}).get("tiktok") or {}).get("text", ""))
         out.append(f"TikTok hashtags: {len(tags)} ({' '.join(tags) or 'none'}), from the controlled set; YouTube: no hashtags.")
     else:
-        out.append("Post copy: Dot writes it (card section \"Approved post copy\"); production doesn't. Checked against "
+        out.append(f"Post copy: {common.reviewer(cfg)} writes it (card section \"Approved post copy\"); production doesn't. Checked against "
                    "the hashtag rules before anything goes to Metricool.")
     noise, beat = plan.get("noise_db"), float(plan.get("on_camera_beat_s") or 0)
     if noise is not None and noise > (cfg.get("audio") or {}).get("noisy_db", -26) \
@@ -249,10 +249,10 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
     # the planner's overview notes describe the scenes it planned: shown only while the cut still has those scenes
     current = sorted(plan.get("notes_for_drop") or []) == sorted(plan.get("drop") or []) and "notes_for_drop" in plan
     L = [f"## {heading(plan)}" + (f" · post {plan['cut']}: {plan.get('cut_name')}" if plan.get("cut") else ""), "",
-         f"<b>For Dot:</b> production renders nothing until this exact version is approved. Correct anything below "
+         f"<b>For {common.reviewer(cfg)}:</b> production renders nothing until this exact version is approved. Correct anything below "
          f"directly (title, subtitle, data card, spoken excerpts to drop, caption spelling, post copy), then set "
          f"<b>Pre-edit review</b> to <b>Approved</b>, or to <b>Changes requested</b> with the reason under "
-         f"\"Dot's notes\". Approving the edit clears rendering only: release needs {speaker(cfg)}'s sign-off on the "
+         f"\"{common.notes_heading(cfg)}\". Approving the edit clears rendering only: release needs {speaker(cfg)}'s sign-off on the "
          f"finished render under the card's Founder sign-off heading.", "",
          "<b>Renderer limits</b> (not editorial rules): production can keep, drop or restore whole scenes, remove exact "
          "words inside a scene, set a scene's exact source start or end time, change on-screen text and caption spelling, and pick B-roll; it can't add words, reorder "
@@ -349,7 +349,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
           f"- Data card: " + (" / ".join(plan["data_card"]["lines"]) if plan.get("data_card") else "none"),
           f"- Caption spelling fixes: " + (", ".join(f"\"{f['w']}\"" for f in plan.get("fixes") or []) or "none"), "",
           "### Post copy (separate from on-screen text)",
-          "<b>Dot writes the post copy; production doesn't.</b> Put it on this card under a heading \"Approved post "
+          f"<b>{common.reviewer(cfg)} writes the post copy; production doesn't.</b> Put it on this card under a heading \"Approved post "
           "copy\", one block per platform (as below). Nothing goes to Metricool until it's there."]
     for n in nets:
         c = (plan.get("copy") or {}).get(n) or {}
@@ -359,7 +359,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
                   f"- Tags: {', '.join(c.get('tags') or [])}"]
         else:
             L += ([f"- Title: {c.get('title', '')}"] if n == "tiktok" else []) + [f"- Caption: {c.get('text', '')}"]
-    L += ["", "### Dot's notes", "- (write changes requested here)", ""]
+    L += ["", f"### {common.notes_heading(cfg)}", "- (write changes requested here)", ""]
     return "\n".join(L)
 
 
@@ -390,7 +390,7 @@ Return ONLY one JSON object:
   "version": "<value of the property Script version, or null>",
   "section": "<the full text of the section headed '{heading}' up to the next 'Pre-edit script' heading or
               the end of the page, verbatim>",
-  "notes": "<everything written under that section's 'Dot's notes' heading plus any page comments made after
+  "notes": "<everything written under that section's '{notes_heading}' heading plus any page comments made after
             {since}, verbatim; empty string if none>"}}"""
 
 RECONCILE_PROMPT = """A reviewer approved this pre-edit script for a short video, possibly after correcting it.
@@ -733,7 +733,8 @@ def revision_view(plan: dict, note: str) -> dict:
 
 def relevant_library(library: dict, plan: dict, note: str) -> dict:
     """Only the clips an edit note can need: those already in the cut, and those of the lifts the note or the scenes
-    it touches name. Never the whole library for one note."""
+    it touches name (the profile's footage classes, loaded by voiceover.configure). Never the whole library for one
+    note."""
     from voiceover import families
     hit = affected_scenes(plan, note)
     text = note + " " + " ".join(sc.get("spoken") or "" for sc in plan.get("scenes") or [] if int(sc["n"]) in hit)
@@ -789,7 +790,7 @@ def apply_changes(plan: dict, ch: dict, words: list, library: dict | None = None
                for n in plan.get("networks") or []}
         p["copy"] = {n: v for n, v in new.items() if isinstance(v, dict)} or None
         if p["copy"] is None or len(p["copy"]) < len(plan.get("networks") or []):
-            p.pop("copy")  # incomplete: Dot's copy is read from the card's "Approved post copy" instead
+            p.pop("copy")  # incomplete: the reviewer's copy is read from the card's "Approved post copy" instead
     p["unsupported"] = list(ch.get("unsupported") or [])
     if "cut_words" in ch:  # the revision states the complete set of word cuts
         cuts = []
@@ -884,7 +885,7 @@ def unscripted(con: sqlite3.Connection, only: str | None = None) -> list:
 
 
 def talking_head_lane(cfg: dict) -> bool:
-    """OseFit Inbox recordings are talking heads (pipeline.json "inbox_lane": "talking_head"): one post per take, the
+    """Inbox recordings are talking heads (pipeline.json "inbox_lane": "talking_head"): one post per take, the
     original picture and sound, unnecessary pauses removed, a title and subtitle, captions. No B-roll, physique opener
     or data card, and no splitting into several posts."""
     return cfg.get("inbox_lane") == "talking_head"
@@ -955,7 +956,7 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
             source_material(cfg, con, key, plan, why)
             return False
     plan["networks"] = plan.get("networks") or mc.get("networks", ["tiktok"])
-    # Post copy is Dot's to write (card section "Approved post copy"); the script leaves it blank.
+    # Post copy is the reviewer's to write (card section "Approved post copy"); the script leaves it blank.
     plan.pop("payoff_ok", None)  # verified for this posting only; a later version is checked again
     settle_ending(plan, man)
     settle_opener(cfg, plan, man, key)
@@ -975,7 +976,7 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
     print(f"  posted script v{version} → {page}")
     emit(cfg, key, "Note", f"Script v{version} posted for review: {plan['title']}",
          (f"Why a new version: {note}" if note else "New post from a recording.") + " Review it on the card.",
-         card=page.split("?")[0], for_="Dot", prod_status="Script posted")
+         card=page.split("?")[0], for_="reviewer", prod_status="Script posted")
     return True
 
 
@@ -985,7 +986,7 @@ def settle_opener(cfg: dict, plan: dict, man: dict, key: str | None = None) -> N
     Otherwise the post goes out standalone with the reason on the card. The people check is in preflight."""
     from cuts import eligible, first_sentence_s, local_date, opener
     import common
-    # a different stretch than other posts' openers where there's room (Ose, Dec 12); this post's own versions don't count
+    # a different stretch than other posts' openers where there's room (creator, Dec 12); this post's own versions don't count
     used = common.used_openers(cfg, but=key)
     if plan.get("lane") == "talking_head":  # talking heads never get a physique opener
         plan["opener"] = None
@@ -1211,7 +1212,7 @@ def source_material(cfg: dict, con: sqlite3.Connection, key: str, plan: dict, wh
     print(f"{key}: no script posted, the payoff doesn't land: {why}")
     emit(cfg, key, "Held", f"Source material, not a finished clip: {plan.get('title')}",
          f"No script was posted. {why[0].upper() + why[1:]}. Production keeps the take as source material. "
-         f"To finish it, record: {prompt}", card=page.split("?")[0] if page else None, status="Open", for_="Dot",
+         f"To finish it, record: {prompt}", card=page.split("?")[0] if page else None, status="Open", for_="reviewer",
          prod_status="Banked")
 
 
@@ -1401,7 +1402,7 @@ def read_replies(path: Path) -> list[dict]:
 
 def card_instruction(cfg: dict, sid: str, page: str, version: int, model_notes: str, reply_f: Path,
                      ask=None) -> dict:
-    """What a revision acts on: the note under "Dot's notes" in THIS version's section of the card, read by fixed code
+    """What a revision acts on: the note under "the reviewer's notes" in THIS version's section of the card, read by fixed code
     (with its edit time). A Production log answer is used only if it is about this version and newer than that note;
     an older one is stale and ignored (and recorded as ignored). A newer answer that contradicts the card note isn't
     resolved by production: the result carries "conflict" and the caller holds only this cut."""
@@ -1413,7 +1414,7 @@ def card_instruction(cfg: dict, sid: str, page: str, version: int, model_notes: 
         vn = None
     note = (vn or {}).get("text") or ""
     note_at = (vn or {}).get("edited")
-    source = f"Dot's notes on v{version}" + (f" (edited {note_at})" if note_at else "")
+    source = f"{common.notes_heading(cfg)} on v{version}" + (f" (edited {note_at})" if note_at else "")
     if not note:
         note, source = (model_notes or "").strip(), f"the card's notes and comments for v{version} (read by the model)"
     used, ignored = [], []
@@ -1457,7 +1458,7 @@ def record_acted(cfg: dict, instr: dict, outcome: str) -> str:
 
 
 def hold_conflict(cfg: dict, con: sqlite3.Connection, sid: str, plan: dict, version: int, page: str, instr: dict) -> None:
-    """Conflicting current instructions: hold only this cut and put both in front of Ose. Nothing else waits."""
+    """Conflicting current instructions: hold only this cut and put both in front of the creator. Nothing else waits."""
     record_acted(cfg, instr, "held: conflicting instructions")
     plan["held_sig"] = card_sig(cfg, page)
     con.execute("update scripts set status = 'held', note = ?, plan = ?, updated_at = ? where source_id = ?",
@@ -1469,7 +1470,7 @@ def hold_conflict(cfg: dict, con: sqlite3.Connection, sid: str, plan: dict, vers
          f"1) Card, {instr['source']}:\n{instr['note'][:1500]}\n\n2) Production log answer(s):\n"
          + "\n".join(f"({x.get('at')}) {x['text'][:1500]}" for x in instr["used"])
          + "\n\nTo decide: edit the card's note (it then counts as newest) and set Changes requested, or answer here.",
-         card=page.split("?")[0], status="Open", for_="Ose", prod_status="Held")
+         card=page.split("?")[0], status="Open", for_="creator", prod_status="Held")
 
 
 def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None,
@@ -1508,7 +1509,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
         if psig and psig == plan.get("pending_sig"):
             continue  # waiting for review and nothing on the card changed since it was last read in full
         try:
-            r = json_in(run_claude(READ_PROMPT.format(page=page, heading=heading(plan), since=since),
+            r = json_in(run_claude(READ_PROMPT.format(page=page, heading=heading(plan), since=since,
+                                                      notes_heading=common.notes_heading(cfg)),
                                    tools=NOTION_READ, timeout=600))
         except Exception as e:  # noqa: BLE001
             print(f"{sid}: could not read Notion ({str(e)[-200:]}); will retry")
@@ -1551,7 +1553,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 emit(cfg, sid, "Held", f"Held after approval: {final.get('title') or plan.get('title')} v{version}",
                      "Production can't render this yet because the approval asks for:\n- " + "\n- ".join(final["unsupported"])
                      + "\nReply here: say which of these can be ignored, or what to do instead. The script is checked "
-                     "again with your answer.", card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
+                     "again with your answer.", card=page.split("?")[0], status="Open", for_="reviewer", prod_status="Held")
                 con.commit()
                 continue
             if final.get("opener_held") and not re.search(r"face[- ]first", (r.get("notes") or ""), re.I):
@@ -1563,8 +1565,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 emit(cfg, sid, "Held", f"Approved but not rendered: {plan.get('title')} v{version}",
                      f"The physique opener is held, and the rule is no face-first render instead. Missing: "
                      f"{final['opener_held']}. Fix that (e.g. set the card's Shoot-day weight (confirmed)) and set "
-                     "Changes requested, or approve again with \"face-first\" in Dot's notes to render without it.",
-                     card=page.split("?")[0], status="Open", for_="Ose", prod_status="Held")
+                     f"Changes requested, or approve again with \"face-first\" in {common.notes_heading(cfg)} to render without it.",
+                     card=page.split("?")[0], status="Open", for_="creator", prod_status="Held")
                 continue
             if not final.get("mode") == "full_take":
                 settle_ending(final, man)  # the out-point comes from the audio, also for versions posted before this rule
@@ -1584,7 +1586,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                     emit(cfg, sid, "Note", f"Not rendered: approval would change the video: {plan.get('title')}",
                          f"v{version} was approved, but rendering it would change: {why}. Production posted v{version + 1} "
                          "with those changes as Pending instead. Approve that version to render.",
-                         card=page.split("?")[0], for_="Dot")
+                         card=page.split("?")[0], for_="reviewer")
                 con.commit()
                 continue
             final["approved"] = True
@@ -1610,13 +1612,13 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                     con.commit()
                     emit(cfg, sid, "Held", f"Render stuck: {plan.get('title')} v{version} failed playback checks",
                          str(e)[-900:] + "\nNothing was sent to Drive or Metricool. It stays stuck until production's "
-                         "render or its checks are fixed. Please look into it and tell Ose.",
-                         card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
+                         f"render or its checks are fixed. Please look into it and tell {common.creator(cfg)}.",
+                         card=page.split("?")[0], status="Open", for_="reviewer", prod_status="Held")
                 elif render_failed_again(cfg, sid, version, str(e)) == RENDER_STUCK_AFTER:  # told once, not every try
                     emit(cfg, sid, "Held", f"Render stuck: {plan.get('title')} v{version} failed {RENDER_STUCK_AFTER} times",
                          str(e)[-900:] + "\nProduction keeps retrying on every card check, but the same render keeps "
-                         "failing. Nothing was sent to Drive or Metricool. Please look into it and tell Ose.",
-                         card=page.split("?")[0], status="Open", for_="Dot", prod_status="Held")
+                         f"failing. Nothing was sent to Drive or Metricool. Please look into it and tell {common.creator(cfg)}.",
+                         card=page.split("?")[0], status="Open", for_="reviewer", prod_status="Held")
                 continue
             con.execute("update drafts set status = 'ready', title = ?, output = ?, meta = ? where source_id = ?",
                         (res["title"], res["output"], json.dumps(res), sid))
@@ -1681,7 +1683,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                     if blocked:
                         emit(cfg, sid, "Note", f"v{version + 1} posted without part of the request: {nxt.get('title')}",
                              "Posted for review as an option. Not in this version, and why:\n- " + "\n- ".join(blocked),
-                             card=page.split("?")[0], for_="Ose")
+                             card=page.split("?")[0], for_="creator")
                 else:
                     held += 1
                     remember_held(con, sid, json.loads(con.execute("select plan from scripts where source_id = ?",
@@ -1689,8 +1691,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             except Exception as e:  # noqa: BLE001
                 print(f"{sid}: FAILED posting the next version: {str(e)[-300:]}")
                 emit(cfg, sid, "Held", f"Couldn't post the next version: {plan.get('title')}",
-                     f"Dot asked for changes on v{version}; production made the revision but couldn't post it: "
-                     f"{str(e)[-500:]}. It tries again on the next check.", card=page.split("?")[0], status="Open", for_="Dot")
+                     f"{common.reviewer(cfg)} asked for changes on v{version}; production made the revision but couldn't post it: "
+                     f"{str(e)[-500:]}. It tries again on the next check.", card=page.split("?")[0], status="Open", for_="reviewer")
         con.commit()
     print(f"RENDERED={rendered}\nREVISED={revised}\nHELD={held}\nBANKED={banked}")
 
@@ -1704,12 +1706,12 @@ def note_of(con: sqlite3.Connection, sid: str) -> str:
 
 
 def card_sig(cfg: dict, page: str | None) -> str | None:
-    """What a held post is re-read on, read by code (no model): the card's review state, version and Dot's notes."""
+    """What a held post is re-read on, read by code (no model): the card's review state, version and the reviewer's notes."""
     import hashlib
     import notion_api
     try:
         c = notion_api.card(cfg, page)
-        notes = notion_api.section_lines(cfg, page, "Dot's notes") or []
+        notes = notion_api.section_lines(cfg, page, common.notes_heading(cfg)) or []
     except Exception:  # noqa: BLE001  (unreadable now: try on the next check)
         return None
     text = "\n".join([str(c.get("review")), str(c.get("script_version_text"))] + [n.strip() for n in notes if n.strip()])
@@ -1733,7 +1735,7 @@ def render_failed_again(cfg: dict, sid: str, version: int, why: str) -> int:
 
 
 def pending_sig(cfg: dict, page: str | None) -> str | None:
-    """What a pending card is re-read on, read by code (no model): card_sig (review, version, Dot's notes) plus the
+    """What a pending card is re-read on, read by code (no model): card_sig (review, version, the reviewer's notes) plus the
     page's comments. None when any of it can't be read, and then the card is read in full as before."""
     import hashlib
     import notion_api
@@ -1842,7 +1844,7 @@ def cuts_from_takes(cfg: dict, con: sqlite3.Connection, only: str | None) -> int
         if not ok and not row:  # keep the plan as source material, so the same request isn't planned again
             emit(cfg, key, "Held", f"Requested cut not posted: {nxt.get('title')}",
                  "The cut was planned from the existing take, but its title's payoff doesn't land in the kept lines. "
-                 "Reply with a different angle or title to plan it again.", status="Open", for_="Dot", prod_status="Banked")
+                 "Reply with a different angle or title to plan it again.", status="Open", for_="reviewer", prod_status="Banked")
         posted += bool(ok)
         print(f"{key}: requested cut → {item['result']}")
         if item.get("row"):  # close the request with what was delivered
@@ -1894,6 +1896,8 @@ def main() -> None:
     ap.add_argument("--no-render", action="store_true", help="test runs: approved scripts wait instead of rendering")
     a = ap.parse_args()
     cfg = pipeline(a.pipeline)
+    import voiceover
+    voiceover.configure(cfg)  # the profile's footage classes, for edit notes that name a lift
     if not (cfg.get("notion") or {}).get("calendar"):
         sys.exit("no notion.calendar in pipeline.json: the pre-edit approval step needs it")
     con = db(cfg)

@@ -18,8 +18,16 @@ import script  # noqa: E402
 import voiceover as vo  # noqa: E402
 import common  # noqa: E402
 import cuts  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from profiles import OSEFIT, osefit  # noqa: E402,F401
 
-CFG = {"signoff": "Good luck on your journey"}
+
+def setUpModule():
+    vo.configure(OSEFIT)  # these tests are about a fitness creator's voiceover rules (tests/profiles.py)
+
+
+
+CFG = osefit()
 READ = ("I keep back day short. I start with rack pulls, then T-bar rows. That's how I make the time count. "
         "Good luck on your journey.")
 ROW = {"file": "IMG_0222.MOV", "captured": "2026-12-06T17:25:06-05:00", "exercise": "chest-supported T-bar row",
@@ -407,13 +415,13 @@ class HeldRenderIsRetriedAfterACheckFix(unittest.TestCase):
         (d / "voiceover.json").write_text(json.dumps({"takes": {"old": {
             "status": "held", "version": 2, "original": "a.mp4", "why": "QA failed: x"}}}))
         with mock.patch("voiceover.listing", lambda cfg: []):
-            self.assertEqual(vo.pending({"data": d}), (0, 1))
+            self.assertEqual(vo.pending(osefit(data=d)), (0, 1))
 
 
 class StuckRendersGoToDot(unittest.TestCase):
     def test_a_voiceover_render_that_fails_its_checks_is_reported_to_dot(self):
         d = Path(tempfile.mkdtemp())
-        cfg = {"data": d, "notion": {"log": "log"}}
+        cfg = osefit(data=d, notion={"log": "log"})
         plan = {"card": {"url": "u", "notes_hash": "n"}, "overlay": {"label": ["x"]}, "hash": "h1", "title": "Rack Pulls"}
         st = {"takes": {"t": {"status": "posted", "version": 2, "plan": plan, "original": "a.mp4"}}}
         with mock.patch("notion_api.card", lambda cfg, u: {"script_version": 2, "review": "Approved"}), \

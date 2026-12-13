@@ -30,6 +30,8 @@ import subprocess
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import common
 from zoneinfo import ZoneInfo
 
 import notion_api
@@ -272,8 +274,8 @@ WEIGHT = re.compile(r"^\s*(\d{2,3}(?:\.\d)?)\s*(lbs?|kg)\s*·\s*([A-Za-z]{3})[a-
 SIZE_CONFLICT = "SIZE CONFLICT"
 
 
-def size_problem(plan: dict, card: dict) -> str | None:
-    """A public post with a physique beat needs a size label with Ose's confirmed height and a shoot-day weight
+def size_problem(plan: dict, card: dict, who: str = "The creator") -> str | None:
+    """A public post with a physique beat needs a size label with the creator's confirmed height and a shoot-day weight
     verified for the footage's capture date: from the card ("Shoot-day weight (confirmed)", e.g. "185 lb · Dec 9")
     or from a weight with its unit typed into the original clip's file name. The label in the render must show it."""
     op = plan.get("opener") or {}
@@ -299,11 +301,11 @@ def size_problem(plan: dict, card: dict) -> str | None:
     src = op.get("weight_source") or ""
     file_w = op.get("weight_lb") if src.startswith("file name") and "(no unit)" not in src and cap_d else None
     if card_w and file_w and float(card_w) != float(file_w):
-        return (f"{SIZE_CONFLICT}: the card says {card_w} lb but the clip's {src} says {file_w} lb. Ose needs to say "
+        return (f"{SIZE_CONFLICT}: the card says {card_w} lb but the clip's {src} says {file_w} lb. {who} needs to say "
                 "which is right; the physique beat can't be released until then")
     verified = card_w or file_w
     if not verified:
-        return ("no verified shoot-day weight for the physique beat: put Ose's confirmed weight on the card "
+        return (f"no verified shoot-day weight for the physique beat: put {who}'s confirmed weight on the card "
                 f"(\"Shoot-day weight (confirmed)\", e.g. \"185 lb · {cap_d:%b} {cap_d.day}\")" if cap_d else
                 "no verified shoot-day weight and no capture date for the physique footage")
     if not op.get("weight_lb") or float(op["weight_lb"]) != float(verified):
@@ -477,7 +479,7 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
                 problems.append(sp)
         if not vd:  # a voiceover's label was checked against the confirmed measurements when it rendered
             row0 = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
-            zp = size_problem(json.loads((row0 or ["{}"])[0] or "{}"), c)
+            zp = size_problem(json.loads((row0 or ["{}"])[0] or "{}"), c, common.creator(cfg))
             if zp:
                 problems.append(zp)
         if vd:  # the per-platform copy approved on the card, read by code
@@ -502,7 +504,7 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
                             f"not the rendered v{render.get('version')}")
         copy = (json.loads(row[2] or "{}").get("copy") if row else None) or {}
         nets = meta.get("networks") or [n for n in (meta.get("metricool") or {}) if meta.get("per_network")]
-        if nets and not all(copy.get(n) for n in nets):  # no copy in the script: Dot's copy on the card
+        if nets and not all(copy.get(n) for n in nets):  # no copy in the script: the reviewer's copy on the card
             try:
                 lines = notion_api.section_lines(cfg, card_url, COPY_HEAD)
             except notion_api.NotionError as e:
@@ -542,9 +544,10 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
     if bad:  # preflight: nothing is written unless every entry passes
         problems += [f"{n}: {why}" for n, why in bad.items()]
         return res
-    # Editorial spacing between related posts applies to talking-head posts only; voiceovers are never spaced (Ose).
-    sp = {"sig": "", "matches": []} if vd else spacing_check(cfg, con, ref, ents, posts, when, meta, compare)
-    if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:  # editorial call: Dot clears it or picks another time
+    # Editorial spacing between related posts; a profile can exempt voiceovers (voiceover.release.skip_spacing)
+    skip = vd and ((cfg.get("voiceover") or {}).get("release") or {}).get("skip_spacing")
+    sp = {"sig": "", "matches": []} if skip else spacing_check(cfg, con, ref, ents, posts, when, meta, compare)
+    if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:  # editorial call: the reviewer clears it or picks another time
         res.update(state="spacing", spacing=sp)
         problems += [f"{SPACING_PREFIX}: {m['net']}: \"{m['title']}\" is {m['gap_h']} h away ({m['date']}), "
                      f"topic {m['verdict']}: {m['why']}" for m in sp["matches"]]
