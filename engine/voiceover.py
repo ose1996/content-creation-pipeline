@@ -1804,7 +1804,7 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
     if short:
         raise RuntimeError("QA failed: " + "; ".join(short))
     out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{ae.slug(plan['title'])}-vo-v{take['version']}_{take['id'][3:9]}.mp4"
-    ae.render(cfg, job, props, out)
+    ae.render(cfg, job, props, out, post=take["id"], title=plan["title"])
     still_until = plan["timeline"][0]["to"] if plan["timeline"][0].get("still_of") else 0.0
     probs = ae.qa_video(out, D, still_until=still_until)
     if not probs:
@@ -1812,6 +1812,7 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
                                  words)
         (Path(take["local"]).parent / f"export-check-v{take['version']}.json").write_text(json.dumps(check, indent=1))
         probs = check["problems"]
+    ae.clear_progress()  # the export checks are done: nothing is rendering now
     if probs:
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
         out.rename(bad)

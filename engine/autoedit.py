@@ -492,8 +492,31 @@ def reap_render_browsers() -> int:
     return len(gone)
 
 
-def render(cfg: dict, job_dir: Path, props: dict, out: Path) -> None:
+PROGRESS = ROOT / "workspace" / ".render-progress.json"  # the render in progress, for the status page's bar
+
+
+def set_progress(new: bool = False, **kw) -> None:
+    """Record how far the render is (written atomically; read by status.py). new=True starts a fresh record."""
+    try:
+        cur = {} if new or not PROGRESS.exists() else json.loads(PROGRESS.read_text())
+    except (OSError, ValueError):
+        cur = {}
+    cur.update(kw, updated=time.time(), pid=os.getpid())
+    tmp = PROGRESS.with_name(PROGRESS.name + ".tmp")
+    tmp.write_text(json.dumps(cur))
+    tmp.replace(PROGRESS)
+
+
+def clear_progress() -> None:
+    PROGRESS.unlink(missing_ok=True)
+
+
+def render(cfg: dict, job_dir: Path, props: dict, out: Path, post: str | None = None, title: str | None = None) -> None:
+    """Render with Remotion. Its frame progress ("Rendered N/M", then "Stitched N/M") is read as it prints and kept in
+    PROGRESS for the status page; afterwards the record says "checking" until the caller clears it."""
     (job_dir / "job.json").write_text(json.dumps(props, indent=1))
+    set_progress(new=True, post=post or (props.get("_meta") or {}).get("source_id"), title=title,
+                 video_s=props.get("durationInSeconds"), started=time.time(), stage="starting")
     nb = node_bin(cfg["env"])
     env = {**os.environ, "PATH": f"{nb}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
     cmd = [str(nb / "npx"), "remotion", "render", "src/index.ts", "Short", str(out),
@@ -502,12 +525,29 @@ def render(cfg: dict, job_dir: Path, props: dict, out: Path) -> None:
     if cfg["env"].get("RENDER_BROWSER"):
         cmd.append(f"--browser-executable={cfg['env']['RENDER_BROWSER']}")
     reap_render_browsers()
+    tail, last = [], 0.0
     try:
-        r = subprocess.run(cmd, cwd=RENDER, env=env, capture_output=True, text=True)
+        with open(job_dir / "render-stderr.log", "w+") as err:
+            p = subprocess.Popen(cmd, cwd=RENDER, env=env, stdout=subprocess.PIPE, stderr=err, text=True, bufsize=1)
+            for line in p.stdout:
+                tail = (tail + [line])[-20:]
+                m = re.search(r"\b(Rendered|Stitched) (\d+)/(\d+)", line)
+                if m and (time.time() - last >= 1 or m[2] == m[3]):
+                    eta = re.search(r"time remaining: ([^,\n]+)", line)
+                    set_progress(stage=m[1].lower(), done=int(m[2]), total=int(m[3]), eta=eta[1].strip() if eta else None)
+                    last = time.time()
+            rc = p.wait()
+            err.seek(0)
+            stderr = err.read()
+    except BaseException:
+        clear_progress()
+        raise
     finally:  # however the render ends, its browser mustn't outlive it
         reap_render_browsers()
-    if r.returncode or not out.exists():
-        raise RuntimeError("render failed: " + (r.stderr or r.stdout)[-600:])
+    if rc or not out.exists():
+        clear_progress()
+        raise RuntimeError("render failed: " + (stderr or "".join(tail))[-600:])
+    set_progress(stage="checking")
 
 
 # ---------- 4. deliver ----------
@@ -687,7 +727,7 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     short = clips_cover(props)
     if short:
         raise RuntimeError("QA failed: " + "; ".join(short) + " (a clip would run out: sped-up or frozen picture)")
-    render(cfg, job, props, out)
+    render(cfg, job, props, out, post=f"{sid}#c{plan['cut']}" if plan.get("cut") else sid, title=title)
     still = opener_end if any((c.get("clip") or "").split("#")[0].lower().endswith((".jpg", ".jpeg", ".png", ".heic"))
                               for c in ((plan.get("opener") or {}).get("clips") or [])) else 0.0
     probs = qa_video(out, props.get("durationInSeconds"), still_until=still or 0.0)
@@ -697,6 +737,7 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         (cfg["data"] / "drafts" / sid / f"export-check{('-c' + str(plan['cut'])) if plan.get('cut') else ''}"
                                          f"-v{plan.get('version')}.json").write_text(json.dumps(check, indent=1))
         probs = check["problems"]
+    clear_progress()  # the export checks are done: nothing is rendering now
     if probs:  # never let a broken video reach Drive or Metricool
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
         out.rename(bad)

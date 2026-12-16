@@ -9,6 +9,7 @@ Usage: python3 engine/status.py <pipeline>
 from __future__ import annotations
 
 import json
+import time
 import os
 import re
 import sqlite3
@@ -53,6 +54,54 @@ def running(root: Path) -> list[dict]:
             step = step.get(m[2] or "", m[1])
         out.append({"what": step, "since": " ".join(line.split()[1:4])[:-3]})
     return out
+
+
+RENDER_RATE = 18.0  # seconds of rendering per second of video on this Mac (past renders, Dec 2026: 15-19)
+
+
+def progress(root: Path) -> dict | None:
+    """The render in progress, for the bar under its row: {"post", "pct", "label"}. From Remotion's own frame count
+    (autoedit.PROGRESS) while it renders; for a render started before that record existed, an estimate from the video's
+    length and past render speed. None when nothing is rendering."""
+    lock = root / "workspace" / ".render.lock"
+    if not lock.exists():
+        return None
+    f, now, p = root / "workspace" / ".render-progress.json", time.time(), None
+    try:
+        p = json.loads(f.read_text()) if f.exists() else None
+        if p:
+            os.kill(int(p["pid"]), 0)  # the render's process is still there
+    except (OSError, ValueError, KeyError, TypeError):
+        p = None
+    if not p:
+        jobs = [j for j in (root / "render" / "public" / "jobs").glob("*/*/job.json")
+                if j.stat().st_mtime >= lock.stat().st_mtime]
+        if not jobs:
+            return None
+        j = max(jobs, key=lambda x: x.stat().st_mtime)
+        try:
+            p = {"post": j.parent.name, "video_s": json.loads(j.read_text()).get("durationInSeconds"),
+                 "started": j.stat().st_mtime, "stage": "estimate"}
+        except (OSError, ValueError):
+            return None
+    est = float(p.get("video_s") or 0) * RENDER_RATE
+    took = now - float(p.get("started") or now)
+    stage, done, total = p.get("stage"), int(p.get("done") or 0), int(p.get("total") or 0)
+    left = lambda s: f"about {max(1, round(s / 60))} min left" if s > 0 else "taking longer than usual"  # noqa: E731
+    if stage == "rendered" and total:
+        pct = 0.9 * done / total
+        label = f"Rendering frame {done} of {total}" + (f" · {p['eta']} left" if p.get("eta") else "")
+    elif stage == "stitched" and total:
+        pct = 0.9 + 0.08 * done / total
+        label = f"Encoding the video · {done} of {total}"
+    elif stage == "checking":
+        pct, label = 0.98, "Rendered · checking the export by ear"
+    elif stage == "starting":
+        pct, label = 0.01, "Starting the render"
+    else:  # estimated
+        pct = min(took / est, 0.99) if est else 0.5
+        label = f"Rendering · estimated from past renders · {left(est - took)}"
+    return {"post": p.get("post") or "", "pct": max(1, min(99, round(pct * 100))), "label": label}
 
 
 def plain(status: str, note: str | None, version: int, pub: str | None) -> tuple[str, str]:
@@ -107,7 +156,7 @@ def voiceovers(d: Path) -> list[dict]:
         label, tone = VO_STATUS.get(t["status"], (t["status"], "off"))
         if t["status"] == "rendered" and pubs.get(tid) in VO_PUBLISH:
             label, tone = VO_PUBLISH[pubs[tid]]
-        rows.append({"title": m.get("card_title") or "(no card)", "file": t["original"],
+        rows.append({"id": tid, "title": m.get("card_title") or "(no card)", "file": t["original"],
                      "status": label.format(v=t.get("version") or "", why=why, who=WHO["reviewer"]), "tone": tone,
                      "updated": local(t.get("rendered") or t.get("posted") or t.get("checked") or t.get("received")),
                      "card": m.get("card") or "", "_at": t.get("received") or ""})
@@ -125,7 +174,7 @@ def data(cfg: dict) -> dict:
     stamps = [("Last activity", log), ("Cards checked", d / ".scripts-checked"),
               ("Production log synced", d / ".sync-inbox"), ("Metricool checked", d / ".sync-metricool")]
     out = {"name": cfg.get("display_name", cfg["name"]), "updated": datetime.now().strftime("%-I:%M:%S %p"),
-           "now": running(root), "busy": (root / "workspace" / ".render.lock").exists(),
+           "now": running(root), "busy": (root / "workspace" / ".render.lock").exists(), "progress": progress(root),
            "beat": [{"what": k, "min": int((now - p.stat().st_mtime) // 60)} for k, p in stamps if p.exists()],
            "posts": [], "ready": [], "broll": [], "activity": []}
     db = d / "studio.db"
@@ -141,7 +190,7 @@ def data(cfg: dict) -> dict:
             label, tone = plain(st, note, v, pubs.get(sid))
             if tone == "off" and (upd or "") < today:
                 continue  # banked or finished before today: off the board
-            out["posts"].append({"title": json.loads(plan_s or "{}").get("title") or sid, "status": label, "tone": tone,
+            out["posts"].append({"id": sid, "title": json.loads(plan_s or "{}").get("title") or sid, "status": label, "tone": tone,
                                  "file": (outs.get(sid) or "").rsplit("/", 1)[-1] if st == "rendered" else "",
                                  "updated": local(upd), "card": (page or "").split("?")[0]})
         con.close()
@@ -197,6 +246,8 @@ th{font-size:13px;color:var(--mute);font-weight:600}.n{white-space:nowrap}
 ul.l{margin:0;padding-left:18px}ul.l li{margin-bottom:4px}small{color:var(--mute)}.stale{color:var(--bad)}
 .use{display:flex;flex-wrap:wrap;gap:8px 36px;margin-bottom:8px}.use b{font-size:24px;display:block;letter-spacing:-.01em}
 .use span{color:var(--mute);font-size:14px}#steps td,#steps th{padding:4px 8px}
+.prog td{padding:0 8px 10px;border-bottom:1px solid var(--line)}.bar{height:10px;background:var(--zone);border:1px solid var(--line);margin:2px 0 4px}
+.bar i{display:block;height:100%;background:var(--cob);transition:width 1s}.prog small b{color:var(--ink)}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
 @media(max-width:760px){.two{grid-template-columns:minmax(0,1fr)}thead{display:none}tr{display:grid;padding:8px 0;border-bottom:1px solid var(--line)}
 td{border:0;padding:2px 0}}
@@ -230,10 +281,14 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
       : d.busy ? "<div class=now><span class=dot></span>Busy</div>"
       : "<div class='now idle'>Idle: waiting for new videos, card changes or replies</div>";
     document.getElementById("beat").innerHTML = d.beat.map(b => `<li><b>${esc(b.what)}</b> ${ago(b.min)}</li>`).join("");
+    const pr = d.progress;  // the render in progress: a bar under its row
+    const bar = p => pr && pr.post && (p.id === pr.post || String(p.id).startsWith(pr.post + "#"))
+      ? `<tr class=prog><td colspan=4><div class=bar role=progressbar aria-valuenow=${pr.pct} aria-valuemin=0 aria-valuemax=100><i style="width:${pr.pct}%"></i></div>` +
+        `<small><b>${pr.pct}%</b> · ${esc(pr.label)}</small></td></tr>` : "";
     document.getElementById("posts").innerHTML = d.posts.map(p =>
       `<tr><td>${esc(p.title)}</td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span>` +
       (p.file ? `<div class=file>${esc(p.file)}</div>` : "") + `</td><td class=n>${esc(p.updated)}</td>` +
-      `<td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>`).join("") || "<tr><td colspan=4>No posts yet.</td></tr>";
+      `<td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>` + bar(p)).join("") || "<tr><td colspan=4>No posts yet.</td></tr>";
     const u = d.usage || {today: {calls: 0, cost_usd: 0, tokens: 0}, week: {calls: 0, cost_usd: 0, tokens: 0}, steps: {}};
     const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n);
     const usd = n => "$" + Number(n).toFixed(2);
@@ -247,7 +302,7 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
       : "";
     document.getElementById("vo").innerHTML = (d.voiceovers || []).map(p =>
       `<tr><td>${esc(p.title)}<div class=file>${esc(p.file)}</div></td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span></td>` +
-      `<td class=n>${esc(p.updated)}</td><td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>`).join("")
+      `<td class=n>${esc(p.updated)}</td><td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>` + bar(p)).join("")
       || "<tr><td colspan=4>No voiceovers yet.</td></tr>";
     document.getElementById("act").innerHTML = d.activity.map(a => `<li><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>Nothing yet.</li>";
     document.getElementById("ready").innerHTML = d.ready.map(r => `<li><span class=file>${esc(r.file)}</span> <small>${ago(r.min)}</small></li>`).join("") || "<li>Empty.</li>";
