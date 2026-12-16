@@ -288,8 +288,9 @@ def transcribe_file(path) -> str:
 
 def verify_export(out: Path, plan: dict, man: dict, caption_words: list) -> dict:
     """The finished file, checked at normal speed before it can reach Drive: what is heard (Whisper on the export)
-    must match the captions, and the last words must be heard in full. A full take must also be the whole source,
-    same length, with its audio untouched (loudness envelope matching the original window for window)."""
+    must match the captions, and the last words must be heard in full. A full take must also be the whole source
+    (from its start trim, for a minimal edit), same length, with its audio untouched (loudness envelope matching the
+    original window for window)."""
     norm = lambda x: re.sub(r"[^a-z0-9]", "", x.lower())  # noqa: E731
     heard = transcribe_file(out)
     caps = " ".join(w["w"] for w in caption_words)
@@ -311,12 +312,13 @@ def verify_export(out: Path, plan: dict, man: dict, caption_words: list) -> dict
     res["ending_match"] = round(got / max(1, len(t)), 3)
     if got / max(1, len(t)) < 0.85 or last not in h[-(len(last) + 12):]:
         res["problems"].append(f"the ending \"{res['ending_expected']}\" isn't heard in full at the end of the export")
-    if is_full(plan):
-        got, src_d = stream_seconds(out, "a"), float(man["duration_s"])
-        res["duration"] = {"export": got, "source": src_d}
+    if is_full(plan):  # the source from the start trim (0 unless a minimal edit) to its end, untouched
+        a0, end = full_start(plan), float(man["duration_s"])
+        got, src_d = stream_seconds(out, "a"), round(end - a0, 3)
+        res["duration"] = {"export": got, "source": src_d, "start_at": a0}
         if got is None or abs(got - src_d) > 0.15:
-            res["problems"].append(f"full take is {got} s but the source is {src_d} s")
-        got_alike = audio_alike(out, man["path"], 0.0, src_d)
+            res["problems"].append(f"full take is {got} s but the source from {a0:.2f} s is {src_d} s")
+        got_alike = audio_alike(out, man["path"], a0, end)
         if got_alike is not None:
             alike, shift = got_alike
             res["audio_match"], res["audio_offset_ms"] = round(alike, 4), shift
@@ -731,6 +733,12 @@ def is_full(plan: dict) -> bool:
     return plan.get("mode") == "full_take"
 
 
+def full_start(plan: dict) -> float:
+    """Where a full take starts in the source: 0 for the whole recording, later for a minimal edit (start trimmed,
+    the rest untouched)."""
+    return max(0.0, float(plan.get("start_at") or 0.0)) if is_full(plan) else 0.0
+
+
 def full_take_words(words: list) -> list:
     """Every word of the take, for the captions of a full take. Whisper sometimes writes a phrase twice where it was
     said once, marking the copy with a zero-length word ("warming warming up" at 2:03): an immediate repeat with a
@@ -761,7 +769,7 @@ def full_take_words(words: list) -> list:
 def plan_ranges(plan: dict, kw: list, dur: float, words: list) -> list:
     """The stretches of the take that play: the whole take for a full take, otherwise kept speech (keep_ranges)."""
     if is_full(plan):
-        return [[0.0, float(dur)]]
+        return [[full_start(plan), float(dur)]]
     return keep_ranges(kw, dur, all_words=words)
 
 
@@ -769,8 +777,8 @@ def kept_words(plan: dict, words: list) -> list:
     """The words render_plan keeps: kept scenes, minus words cut inside them (plan["cuts"]). A scene with an exact
     source start or end (plan["scene_times"]) marks its first or last kept word with hard_start / hard_end.
     A full take keeps every word (full_take_words)."""
-    if is_full(plan):
-        return full_take_words(words)
+    if is_full(plan):  # a minimal edit's trimmed start: only the words after it
+        return [w for w in full_take_words(words) if w["end"] > full_start(plan) + 0.02]
     dropped = set(plan.get("drop") or [])
     cut_out = {i for c in plan.get("cuts") or [] for i in range(c["words"][0], c["words"][1] + 1)}
     exact = {t["scene"]: t for t in plan.get("scene_times") or []}
