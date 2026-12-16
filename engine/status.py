@@ -156,7 +156,7 @@ def voiceovers(d: Path) -> list[dict]:
         label, tone = VO_STATUS.get(t["status"], (t["status"], "off"))
         if t["status"] == "rendered" and pubs.get(tid) in VO_PUBLISH:
             label, tone = VO_PUBLISH[pubs[tid]]
-        rows.append({"id": tid, "title": m.get("card_title") or "(no card)", "file": t["original"],
+        rows.append({"id": tid, "v": t.get("version"), "title": m.get("card_title") or "(no card)", "file": t["original"],
                      "status": label.format(v=t.get("version") or "", why=why, who=WHO["reviewer"]), "tone": tone,
                      "updated": local(t.get("rendered") or t.get("posted") or t.get("checked") or t.get("received")),
                      "card": m.get("card") or "", "_at": t.get("received") or ""})
@@ -190,11 +190,15 @@ def data(cfg: dict) -> dict:
             label, tone = plain(st, note, v, pubs.get(sid))
             if tone == "off" and (upd or "") < today:
                 continue  # banked or finished before today: off the board
-            out["posts"].append({"id": sid, "title": json.loads(plan_s or "{}").get("title") or sid, "status": label, "tone": tone,
+            out["posts"].append({"id": sid, "v": v, "title": json.loads(plan_s or "{}").get("title") or sid, "status": label, "tone": tone,
                                  "file": (outs.get(sid) or "").rsplit("/", 1)[-1] if st == "rendered" else "",
                                  "updated": local(upd), "card": (page or "").split("?")[0]})
         con.close()
     out["voiceovers"] = voiceovers(d)
+    pr = out["progress"]
+    for row in out["posts"] + out["voiceovers"] if pr and pr.get("post") else []:
+        if row["id"] == pr["post"] or str(row["id"]).startswith(pr["post"] + "#"):  # the post being rendered now
+            row.update(status="Rendering" + (f" v{row['v']}" if row.get("v") else ""), tone="wait")
     from common import usage_summary
     out["usage"] = usage_summary()
     od = d.parent / "out"
