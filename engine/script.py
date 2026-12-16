@@ -163,8 +163,10 @@ def ending_lines(plan: dict, man: dict | None, who: str = "He", cfg: dict | None
     last_sc = [sc for sc in plan["scenes"] if sc["n"] not in dropped][-1]
     end = (exact.get(last_sc["n"]) or {}).get("end_at") or words[idx[-1]]["end"]
     tail = " ".join(words[i]["w"] for i in idx[-14:])
-    from autoedit import full_take_words, is_full
+    from autoedit import full_start, full_take_words, is_full
+    start = full_start(plan)
     if is_full(plan):  # the whole source plays: it ends where the recording ends, captions show repeats once
+        idx = [i for i in idx if words[i]["end"] > start + 0.02] or idx  # a minimal edit: from its trimmed start
         end = float((man or {}).get("duration_s") or end)
         tail = " ".join(w["w"] for w in full_take_words([dict(w, i=i) for i, w in enumerate(words)])[-14:])
     first_sc = next(sc for sc in plan["scenes"] if sc["n"] not in dropped)
@@ -213,7 +215,11 @@ def ending_lines(plan: dict, man: dict | None, who: str = "He", cfg: dict | None
     return [f"- <b>First visual:</b> {first_vis}",
             f"- <b>Opening line:</b> \"{' '.join(line)}\" (source {mmss(words[idx[0]]['start'])})",
             f"- <b>Then:</b> {nxt}",
-            (f"- <b>Source used:</b> FULL TAKE 0:00.0–{mmss(end)}: the whole recording, no splices, every pause and the "
+            (f"- <b>Source used:</b> MINIMAL EDIT {mmss(start)}–{mmss(end)}: the start trimmed, then the rest of the "
+             "recording uncut: no splices, every pause and the original audio kept through the sign-off (one fixed "
+             "volume level, no other processing); not split, no length target, no ending trim"
+             if is_full(plan) and start > 0 else
+             f"- <b>Source used:</b> FULL TAKE 0:00.0–{mmss(end)}: the whole recording, no splices, every pause and the "
              "original audio kept through the sign-off (one fixed volume level, no other processing); not split, no "
              "length target, no ending trim" if is_full(plan) else
              f"- <b>Source used:</b> {mmss(words[idx[0]]['start'])}–{mmss(end)} of the take, {len(idx)} words kept"),
@@ -458,10 +464,13 @@ speed, checking joins for clipped words or stray audio. Never list things you ca
 notes_for_reviewer (anything the reviewer should check on this version, e.g. a caption that may be misheard),
 left_out_why {{"<scene number>": "why this useful line is left out"}} (for left-out scenes with a substantive example
 or point, not for repeats, false starts or filler),
-full_take true|false (true ONLY when the reviewer's current note asks for the whole take uncut: one continuous take,
-no splices, every pause kept, the original audio through the sign-off. Then drop, cut_words and scene_times are
-ignored: the whole source plays. B-roll then is a picture-only overlay over his untouched audio. false when the note
-asks for any trim or cleanup; omit to keep the current mode),
+full_take true|false (true when the reviewer's current note asks for the whole take uncut, or uncut after trimming the
+start (a "minimal edit"): one continuous take, no splices, every pause kept, the original audio through the sign-off.
+Then drop, cut_words and scene_times are ignored: the source plays from the start trim to its end. B-roll then is a
+picture-only overlay over his untouched audio. false when the note asks for cuts or cleanup inside the take; omit to
+keep the current mode),
+start_words (only with full_take true: the exact first words to start on if the note names where to start, e.g. "I'm
+trying to get leaner"; null to start at his first word),
 and payoff_lands: where the payoff promised by the (new) title/hook lands in the scenes you keep:
 {{"promise": "what the title/hook promises", "kind": "spoken|visual|none", "scene": n, "quote": "the speaker's exact
 words that deliver it", "clip": "B-roll file name if visual", "visual": "what is seen", "why": "if none: what's missing"}}.
@@ -830,9 +839,8 @@ def apply_changes(plan: dict, ch: dict, words: list, library: dict | None = None
     if sorted(p["drop"]) != sorted(plan.get("drop") or []):
         for k in ("quality", "hook_note", "context_note", "duration_s"):
             p.pop(k, None)  # written for the previous scenes
-    if ch.get("full_take") is True:  # the whole source, untouched: no splitting, length target, pause removal or trim
-        p["mode"], p["drop"], p["cuts"], p["scene_times"] = "full_take", [], [], []
-        p["flags"] = [f for f in p.get("flags") or [] if not re.match(r"(Runs \d|The take runs about)", str(f))]
+    if ch.get("full_take") is True:  # the take from its start trim, untouched: no splitting, length target or pauses
+        p["unsupported"] += make_minimal(p, words, ch.get("start_words"))
     elif ch.get("full_take") is False:
         p.pop("mode", None)
     if isinstance(ch.get("left_out_why"), dict):
@@ -849,7 +857,58 @@ def apply_changes(plan: dict, ch: dict, words: list, library: dict | None = None
         p["payoff_lands"] = ch["payoff_lands"]
     if p.get("lane") == "talking_head":  # a revision can't add B-roll, an opener or a data card to a talking head
         p.update(broll=[], opener=None, opener_wanted=False, data_card=None)
+    if p.get("mode") == "full_take":  # nothing is left out of a full take, whatever else the revision said
+        p["drop"], p["cuts"], p["scene_times"] = [], [], []
     return p
+
+
+# ---------- minimal edit: trim the start, then the whole take uncut ----------
+
+def minimal_edit_asked(cfg: dict | None, text: str | None) -> bool:
+    """The reviewer's note asks for a minimal edit: one of the profile's minimal_edit.phrases, not negated
+    ("not a minimal edit"). No phrases in the profile: never (off by default)."""
+    t = " ".join((text or "").lower().split())
+    for ph in ((cfg or {}).get("minimal_edit") or {}).get("phrases") or []:
+        ph = " ".join(str(ph).lower().split())
+        for m in re.finditer(re.escape(ph), t) if ph else []:
+            if not re.search(r"\b(not|no|don'?t|isn'?t|never)\b(\W+\w+){0,2}\W*$", t[:m.start()]):
+                return True
+    return False
+
+
+def named_start(note: str | None) -> str | None:
+    """The words the reviewer says to start on: start at/from/with "I'm trying…" (any quote marks)."""
+    m = re.search(r"start(?:s|ing)?\s+(?:it\s+)?(?:at|from|with|on)\s+(?:\"([^\"]{2,120})\"|“([^”]{2,120})”|"
+                  r"‘([^’]{2,120})’|'(.{2,120}?)'(?!\w))", note or "", re.I)
+    return next((g for g in m.groups() if g), None) if m else None
+
+
+def minimal_start(words: list, start_words: str | None = None, lead: float = 0.25) -> tuple[float, str | None]:
+    """(where the minimal edit starts in the source, why the named start couldn't be used or None): just before the
+    named words, else just before his first word, and never inside the word before (halfway into a short gap)."""
+    norm = lambda x: re.sub(r"[^a-z0-9']", "", x.lower().replace("’", "'"))  # noqa: E731
+    ws = [norm(w["w"]) for w in words]
+    i, why = 0, None
+    if start_words:
+        want = [x for x in (norm(t) for t in start_words.split()) if x]
+        i = next((k for k in range(len(ws)) if want and ws[k:k + len(want)] == want), None)
+        if i is None:
+            i, why = 0, f"start on \"{start_words}\": those exact words aren't in the take, so it starts at his first word"
+    if not words:
+        return 0.0, why
+    a = words[i]["start"] - lead
+    if i:
+        a = max(a, (words[i - 1]["end"] + words[i]["start"]) / 2)
+    return round(max(0.0, a), 3), why
+
+
+def make_minimal(plan: dict, words: list, start_words: str | None = None) -> list[str]:
+    """Make the plan a minimal edit: the start trimmed, the rest of the take untouched (a full take from start_at).
+    Returns what couldn't be done as asked."""
+    a, why = minimal_start(words, start_words)
+    plan.update(mode="full_take", start_at=a, drop=[], cuts=[], scene_times=[])
+    plan["flags"] = [f for f in plan.get("flags") or [] if not re.match(r"(Runs \d|The take runs about)", str(f))]
+    return [why] if why else []
 
 
 # ---------- stages ----------
@@ -910,6 +969,19 @@ def clean_take(cfg: dict, sid: str, man: dict) -> dict:
     return {"posts": [plan]}
 
 
+def card_text(cfg: dict, page: str | None) -> str:
+    """The card's text (every section), read directly; empty if there's no card or it can't be read now."""
+    if not page or not ((cfg or {}).get("minimal_edit") or {}).get("phrases"):
+        return ""
+    try:
+        import notion_api
+        return "\n".join(f"{x['heading']}\n" + "\n".join(p["text"] for p in x["paras"])
+                         for x in notion_api.sections(cfg, page))
+    except Exception as e:  # noqa: BLE001
+        print(f"  couldn't read the card for a minimal-edit note ({str(e)[-150:]})")
+        return ""
+
+
 def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
     rows = unscripted(con, only)
     posted = 0
@@ -938,6 +1010,11 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
                                 {"title": p["title"], "prompt": p.get("recording_prompt")} for p in held]})))
             for plan in [p for p in res["posts"] if not p.get("hold")]:  # each post: own card, versions, draft
                 key = f"{sid}#c{plan['cut']}"
+                card = card_text(cfg, (plan.get("brief") or {}).get("page_url"))
+                if minimal_edit_asked(cfg, card):
+                    words = (man.get("transcript") or {}).get("words") or []
+                    plan["flags"] = (plan.get("flags") or []) + [
+                        f"Minimal edit (the card asks for it): {x}" for x in make_minimal(plan, words, named_start(card))]
                 posted += bool(post_new_version(cfg, con, key, man, plan, 1, "first version"))
                 con.commit()
         except Exception as e:  # noqa: BLE001
@@ -961,7 +1038,10 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
     plan["version"] = version
     if "payoff_lands" in plan:  # standing rule: a script is only a finished clip if its promised payoff lands
         ok, why = payoff_verified(cfg, plan) if not plan.get("payoff_ok") else (True, "")
-        if not ok:
+        if not ok and plan.get("mode") == "full_take":  # the whole take plays, nothing is cut away: a note, not a hold
+            plan["flags"] = [f for f in plan.get("flags") or [] if not str(f).startswith("Check payoff:")] + \
+                [f"Check payoff: {why}"]
+        elif not ok:
             source_material(cfg, con, key, plan, why)
             return False
     plan["networks"] = plan.get("networks") or mc.get("networks", ["tiktok"])
@@ -1291,6 +1371,8 @@ def material_changes(before: dict, after: dict) -> list[str]:
         out.append("opener")
     if before.get("mode") != after.get("mode"):
         out.append(f"mode: {before.get('mode') or 'cut'} → {after.get('mode') or 'cut'}")
+    elif abs(float(before.get("start_at") or 0) - float(after.get("start_at") or 0)) > 0.02:
+        out.append(f"start trim: {float(before.get('start_at') or 0):.2f} → {float(after.get('start_at') or 0):.2f} s")
     return out
 
 
@@ -1556,6 +1638,9 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             # Only what this approval asks for can hold it. What an earlier revision couldn't do was already shown to
             # the reviewer as "Not possible from this take" on the version they approved.
             final = apply_changes(plan, ch, words, cfg=cfg) if ch.get("changed") else {**plan, "unsupported": []}
+            if minimal_edit_asked(cfg, r.get("notes")) and final.get("mode") != "full_take":
+                final["flags"] = (final.get("flags") or []) + [  # the mode changes, so this posts a new version
+                    f"Minimal edit: {x}" for x in make_minimal(final, words, named_start(r.get("notes")))]
             if final.get("unsupported"):
                 con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
                             ("approved with changes production can't make: " + "; ".join(final["unsupported"]), now(), sid))
@@ -1676,6 +1761,9 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             reason = (r.get("notes") or "").strip() or "the reviewer asked for changes without notes"
             ch = revise_call(plan, reason, version_history(cfg, sid), library, cfg=cfg)
             nxt = apply_changes(plan, ch, words, library, cfg=cfg)
+            if minimal_edit_asked(cfg, reason):  # the reviewer's words decide, not the revision's reading of them
+                nxt["unsupported"] = [x for x in nxt.get("unsupported") or [] if "start on" not in x] + \
+                    make_minimal(nxt, words, named_start(reason) or ch.get("start_words"))
             nxt.pop("held_sig", None)
             acted = record_acted(cfg, instr, f"revised to v{version + 1}") if instr else None
             nxt["acted_on"] = {k: instr.get(k) for k in ("post", "version", "source", "note", "note_at")} if instr else None
@@ -1839,6 +1927,9 @@ def cuts_from_takes(cfg: dict, con: sqlite3.Connection, only: str | None) -> int
             continue
         trouble_cleared(cfg, key, "planning the requested cut")
         nxt = apply_changes(plan, ch, words, library, cfg=cfg)
+        if minimal_edit_asked(cfg, item["request"]):
+            nxt["unsupported"] = [x for x in nxt.get("unsupported") or [] if "start on" not in x] + \
+                make_minimal(nxt, words, named_start(item["request"]) or ch.get("start_words"))
         cant = list(nxt.pop("unsupported", None) or [])
         nxt["flags"] = ["New post planned from the existing take on request"] + \
             [f"Not possible from this take: {x}" for x in cant][:5] + \
