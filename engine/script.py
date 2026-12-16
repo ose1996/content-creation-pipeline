@@ -1388,6 +1388,48 @@ def change_requested(cfg: dict, page: str, version: int, fallback: bool) -> bool
     return c["review"] == "Changes requested" and c["script_version"] == version
 
 
+def clear_rejected(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None) -> int:
+    """Renders that can't be released leave the ready folder: a talking-head post that is held or banked, or whose
+    render a change request superseded (a newer version is pending). Its video and "check before posting" note move to
+    <ready>/Not for release (nothing is deleted); a newer render of the post removes them there as usual. Metricool is
+    never touched here: a Production log note names the unpublished draft that still holds the old video."""
+    from autoedit import NOT_FOR_RELEASE
+    if not ready_dir or not ready_dir.is_dir():
+        return 0
+    has_pub = con.execute("select name from sqlite_master where name='publish'").fetchone()
+    rows = con.execute("select s.source_id, s.version, s.status, s.page_url, coalesce(s.note, ''), d.output, "
+                       "coalesce(json_extract(s.plan, '$.title'), d.title) "
+                       "from scripts s join drafts d on d.source_id = s.source_id "
+                       "where d.status = 'ready' and d.output is not null and s.status in ('held', 'pending')").fetchall()
+    moved = 0
+    for sid, version, status, page, note, output, title in rows:
+        pub = con.execute("select status from publish where source_id = ?", (sid,)).fetchone() if has_pub else None
+        if pub and pub[0] in ("scheduled", "published"):
+            continue  # already released: never moved from here
+        stem = Path(output).stem
+        here = [f for f in (ready_dir / f"{stem}.mp4", ready_dir / f"{stem} - check before posting.txt") if f.exists()]
+        if not here:
+            continue
+        dest = ready_dir / NOT_FOR_RELEASE
+        dest.mkdir(exist_ok=True)
+        for f in here:
+            f.rename(dest / f.name)
+        moved += 1
+        why = (f"held or banked ({note[:240]})" if status == "held" else
+               f"superseded: changes were requested and v{version} is the current version")
+        print(f"{sid}: {Path(output).name} moved to {ready_dir.name}/{NOT_FOR_RELEASE} ({status})")
+        emit(cfg, sid, "Note", f"Moved out of the ready folder: {title or sid}",
+             f"{Path(output).name} isn't for release: {why}. It was moved to {ready_dir.name}/{NOT_FOR_RELEASE} "
+             "(nothing deleted)."
+             + ((" Its unpublished Metricool draft still holds this video. Production doesn't change Metricool for "
+                 "this: delete that draft by hand if it isn't wanted.") if pub and pub[0] == "draft" and status == "held"
+                else (" Its unpublished Metricool draft keeps this video until the new version is approved and "
+                      "rendered; production swaps the new video into it then.") if pub and pub[0] == "draft" else ""),
+             card=page.split("?")[0] if page else None, for_="creator")
+    con.commit()
+    return moved
+
+
 def supersede(cfg: dict, con: sqlite3.Connection, sid: str, version: int) -> None:
     """A change request on a rendered version: that render can no longer be released, whatever sign-off it had. Its
     drafts stay unpublished with the old video until the new version is approved and rendered."""
@@ -1576,6 +1618,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
     rendered = revised = held = banked = 0
     recent = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat(timespec="seconds")
     retry_swaps(cfg, con, ready_dir, only)
+    if not only:
+        clear_rejected(cfg, con, ready_dir)
     revised += cuts_from_takes(cfg, con, only)
     library = broll_library(cfg)
     for sid, version, page, plan_s, since, mpath, status in rows:

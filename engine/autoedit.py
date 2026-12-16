@@ -702,7 +702,7 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         out.rename(bad)
         raise RuntimeError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})")
     # An update replaces the earlier version (only once the new render has succeeded).
-    replaced = remove_previous(tag, out.name, cfg["out"], ready_dir)
+    replaced = remove_previous(tag, out.name, cfg["out"], ready_dir, ready_dir / NOT_FOR_RELEASE if ready_dir else None)
     album = (cfg.get("photos") or {}).get("ready_album")
     imported = to_photos(out, album) if photos and album else False
 
@@ -867,6 +867,7 @@ def broll_clip(cfg: dict, name: str, a: float, b: float, out: Path, speed: float
     return round((b - a) / (1.0 if still else speed), 3)
 
 
+NOT_FOR_RELEASE = "Not for release"  # ready-folder subfolder for renders of banked, held or superseded posts
 OPENER_FADE = 0.5  # seconds (matches FADE = 15 frames in Short.tsx)
 END_HOLD_MAX = 2.5  # the video may run this long past the last word so the final set ends on its last rep
 
