@@ -58,6 +58,7 @@ SKIP_HEAD = re.compile(r"reference only|don.?t record|do not record|earlier draf
 # "Voiceover source and match", "Voiceover recording", "Voiceover plan v2", "Voiceover notes": about the read, not the read
 NOT_SCRIPT = re.compile(r"\b(source|match(?:ing)?|recordings?|notes?|plans?|review)\b", re.I)
 SHOT_HEAD = re.compile(r"\bshot|footage", re.I)
+PLAN_HEAD = re.compile(r"\s*Template:", re.I)  # production's own posted plan sections are never the card's shot notes
 WAITING = ("unmatched", "ambiguous")  # no clear card yet: matched again whenever the cards change, for as long as it takes
 MOVABLE = ("matched", "blocked", "posted", "planned")  # not rendered yet: may move to the card whose hook fits
 PLAN_RULES = "10"    # bump when the planning rules change: blocked takes are planned again
@@ -224,7 +225,8 @@ def card_script(cfg: dict, page: str) -> dict | None:
     read = next((s for s in secs if READ_HEAD.match(s["heading"]) and not SKIP_HEAD.search(s["heading"])
                  and not NOT_SCRIPT.search(s["heading"]) and s["paras"]), None)
     shots = [p["text"] for s in secs if s["heading"] == "" or (SHOT_HEAD.search(s["heading"])
-                                                                and not SKIP_HEAD.search(s["heading"]))
+                                                                and not SKIP_HEAD.search(s["heading"])
+                                                                and not PLAN_HEAD.match(s["heading"]))
              for p in s["paras"]]
     intro = "\n".join(p["text"] for p in secs[0]["paras"]) if secs else ""
     tm = re.search(r"\b([a-z]+(?:-[a-z]+)*-v\d+)\b", intro + "\n" + "\n".join(shots))
@@ -1318,7 +1320,7 @@ def to_markdown(plan: dict, version: int, cfg: dict | None = None) -> str:
          f"Take: {plan['take']['original']} ({plan['take']['kind']}), played as recorded.", "",
          f"### Template: {plan['template']['id'] or 'none'}" + (f" · {plan['template']['name']}"
                                                                  if plan['template']['name'] else "")
-         + (" (the whole read over moving physique footage, sign-off with a beat)"
+         + (" (the whole read over the physique, sign-off with a beat)"
             if any(b.get("over") == "physique" for b in plan["template"]["beats"]) else
             " (hook over the physique, the read over the workout, sign-off with a beat)" if plan["template"]["beats"]
             and plan["template"]["beats"][0].get("over") else " (the read over the workout)"),
@@ -1333,8 +1335,11 @@ def to_markdown(plan: dict, version: int, cfg: dict | None = None) -> str:
          "### Opener and cut", f"- Hook: \"{h['text']}\"" + (
              " (heard in full by ear)." if h["heard"] else
              f" (by ear its last word runs straight into the next one, so it never ends in silence; the voice isn't cut)."),
-         f"- Cut to the workout at {mmss(h['cut_at'])} output (source {mmss(v['from'] + h['cut_at'])}), "
-         + ("right after the hook's last word." if h["heard"] else "at the first pause after the hook's last word."),
+         (f"- The hook ends at {mmss(h['cut_at'])} output (source {mmss(v['from'] + h['cut_at'])}); the physique "
+          "footage continues (front, then back), no workout footage."
+          if any(b.get("over") == "physique" for b in plan["template"]["beats"]) else
+          f"- Cut to the workout at {mmss(h['cut_at'])} output (source {mmss(v['from'] + h['cut_at'])}), "
+          + ("right after the hook's last word." if h["heard"] else "at the first pause after the hook's last word.")),
          f"- On-screen title: \"{o['title']}\". Label: " + (f"\"{' / '.join(o['label'])}\" until {mmss(o['label_until'])}"
                                                            + (f", large ({o['stamp_px']} px; title 56 px)"
                                                               if o.get("stamp_px") else "")
