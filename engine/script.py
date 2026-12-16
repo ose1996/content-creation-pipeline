@@ -807,7 +807,7 @@ def apply_changes(plan: dict, ch: dict, words: list, library: dict | None = None
         p["copy"] = {n: v for n, v in new.items() if isinstance(v, dict)} or None
         if p["copy"] is None or len(p["copy"]) < len(plan.get("networks") or []):
             p.pop("copy")  # incomplete: the reviewer's copy is read from the card's "Approved post copy" instead
-    p["unsupported"] = list(ch.get("unsupported") or [])
+    p["unsupported"] = [str(x) for x in as_list(ch.get("unsupported")) if str(x).strip()]
     if "cut_words" in ch:  # the revision states the complete set of word cuts
         cuts = []
         for c in [x for x in as_list(ch.get("cut_words")) if isinstance(x, dict)]:
