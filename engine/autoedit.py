@@ -923,12 +923,16 @@ def broll_shots(cfg: dict, plan: dict, kw: list, dur: float, job: Path, rel: str
     for k, x in enumerate(runs):
         r, t0, t1 = x["r"], x["t0"], x["t1"]
         span, setlen = t1 - t0, r["seg_out"] - r["seg_in"]
+        pf = 0.0  # physique fade-out: FADE more footage from inside the checked pose, when it has room
         if r.get("shirtless"):  # physique talk: continue the shirtless footage after what the opener used
             a0 = max(r["seg_in"], used.get(r["clip"], r["seg_in"]))
             if r["seg_out"] - a0 < 1.0:
                 a0 = r["seg_in"]
             b0 = min(r["seg_out"], a0 + span)
-            L = round(b0 - a0, 3) if dry else broll_clip(cfg, r["clip"], a0, b0, job / f"broll{k}.mp4")
+            if plan.get("physique_fade") and b0 + OPENER_FADE <= r["seg_out"] + 0.01 and t0 + (b0 - a0) < dur - 0.05:
+                pf = OPENER_FADE  # set on new script versions only: approved older plans render as before
+            L = round(b0 - a0, 3) if dry else \
+                round(broll_clip(cfg, r["clip"], a0, b0 + pf, job / f"broll{k}.mp4") - pf, 3)
             windows.append({"from": round(t0, 2), "to": round(t0 + L, 2)})
             used[r["clip"]] = b0
         else:
@@ -945,6 +949,8 @@ def broll_shots(cfg: dict, plan: dict, kw: list, dur: float, job: Path, rel: str
             fx = {"fadeIn": True, "pad": round(pa, 3)}
             if back < dur - 0.05:
                 fx["fadeOut"] = True
+        elif pf:
+            fx = {"fadeOut": True}
         shots.append({"src": f"{rel}/broll{k}.mp4", "at": round(t0, 2), "startFrom": 0, "dur": L,
                       "from": (r["clip"], round(a0, 2), round(b0, 2)), **fx})
         nxt = runs[k + 1]["t0"] if k + 1 < len(runs) else None

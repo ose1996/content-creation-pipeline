@@ -1036,6 +1036,7 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
     if version != asked:  # a number already used on the card (e.g. a withdrawn version): this note names the real one
         plan["flags"] = [re.sub(rf"^v{asked} addresses:", f"v{version} addresses:", str(f)) for f in plan.get("flags") or []]
     plan["version"] = version
+    plan["physique_fade"] = True  # shirtless inserts fade out into the next shot (new versions; see broll_shots)
     if "payoff_lands" in plan:  # standing rule: a script is only a finished clip if its promised payoff lands
         ok, why = payoff_verified(cfg, plan) if not plan.get("payoff_ok") else (True, "")
         if not ok and plan.get("mode") == "full_take":  # the whole take plays, nothing is cut away: a note, not a hold
