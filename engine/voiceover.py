@@ -61,7 +61,7 @@ SHOT_HEAD = re.compile(r"\bshot|footage", re.I)
 PLAN_HEAD = re.compile(r"\s*Template:", re.I)  # production's own posted plan sections are never the card's shot notes
 WAITING = ("unmatched", "ambiguous")  # no clear card yet: matched again whenever the cards change, for as long as it takes
 MOVABLE = ("matched", "blocked", "posted", "planned")  # not rendered yet: may move to the card whose hook fits
-PLAN_RULES = "10"    # bump when the planning rules change: blocked takes are planned again
+PLAN_RULES = "11"    # bump when the planning rules change: blocked takes are planned again
 FADE_S = 0.5         # physique and opener shots cross-fade into the next shot (FADE = 15 frames in Short.tsx)
 END_BEAT = 1.0        # natural beat kept after the sign-off (never into further speech)
 LEAD_IN = 0.25        # breath before the first word
@@ -820,7 +820,8 @@ def fix_captions(caps: list[dict], fixes: list[dict]) -> tuple[list[dict], list[
     return caps, done, probs
 
 
-SHOT_KEYS = ("workout", "avoid", "opener", "cut_after")
+SHOT_KEYS = ("workout", "avoid", "opener", "cut_after", "physique", "ending")
+PHYSIQUE_KEYS = ("physique", "ending")  # check-in revisions only (progress-check templates)
 
 
 def clip_stem(name: str | None) -> str:
@@ -1092,7 +1093,7 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
     physique = physique_template(tid)
     if physique and (timeline or not PHYSIQUE_OPENER):
         timeline, gap = physique_cover(cfg, lib, timeline[0] if timeline else None, D,
-                                       float(cfg.get("min_clip_s") or 4.0), notes)
+                                       float(cfg.get("min_clip_s") or 4.0), notes, shots, shots_done, shots_not_done)
         if gap:
             blockers.append(f"physique footage runs out: {gap['seconds']} s of the read ({mmss(gap['from'])}–"
                             f"{mmss(gap['to'])}, through the sign-off) has no usable moving physique footage at normal "
@@ -1134,7 +1135,7 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
     for k, sp in enumerate(spans):
         sp["to"] = spans[k + 1]["from"] if k + 1 < len(spans) else D
     asked_work = []
-    if shots.get("workout") or shots.get("avoid"):
+    if not physique and (shots.get("workout") or shots.get("avoid")):
         lib, named, asked_work = requested_workout(lib, named, shots, shots_done, shots_not_done)
         byfile = {c["file"]: c for c in lib}
     named_work = [] if physique else \
@@ -1240,14 +1241,25 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
 
 
 def physique_cover(cfg: dict, lib: list[dict], op: dict | None, D: float, min_clip: float,
-                   notes: list) -> tuple[list[dict], dict | None]:
+                   notes: list, shots: dict | None = None, done: list | None = None,
+                   not_done: list | None = None) -> tuple[list[dict], dict | None]:
     """A check-in's picture: moving physique footage at normal speed under the whole read, through the sign-off.
     The newest usable front pose first (continuing on from the opener), then that clip's back pose, then the same
     day's other physique clips, fronts before backs, newest first. Every range is checked clear of other people;
     each shot but the last keeps FADE_S more footage for its fade into the next. Never slowed, looped or frozen.
+    A revision's requests ("physique": the shots after the opener, in order; "ending": the shot through the final
+    frame; "avoid") are checked against the tagged physique footage; only the ending may repeat an earlier shot.
     (timeline, the uncovered stretch or None)."""
+    shots = shots or {}
+    done, not_done = (done if done is not None else []), (not_done if not_done is not None else [])
     vids = [c for c in lib if c.get("shirtless") and c.get("segments") and Path(c["file"].split("#")[0]).suffix.lower()
             in VIDEO_EXT]
+    avoid = {clip_stem(x) for x in shots.get("avoid") or []}
+    if avoid:
+        keep = [c for c in vids if clip_stem(c["file"]) not in avoid or (op and c["file"] == op["clip"])]
+        for x in sorted(avoid):
+            done.append(f"physique: {x} left out, as the notes ask")
+        vids = keep
     newest = lambda c: c.get("captured") or ""  # noqa: E731
     if op:
         first = next((c for c in vids if c["file"] == op["clip"]), None)
@@ -1260,6 +1272,16 @@ def physique_cover(cfg: dict, lib: list[dict], op: dict | None, D: float, min_cl
     back = [c for c in same if c["file"] == first["file"] + "#back"]
     order = [first] + back + sorted((c for c in same if "#" not in c["file"]), key=newest, reverse=True) + \
         sorted((c for c in same if "#" in c["file"] and c not in back), key=newest, reverse=True)
+    asked = []  # the notes' shots after the opener, each checked against its tagged physique range
+    for r in shots.get("physique") or []:
+        got = physique_request(vids, r, "physique shot", not_done)
+        if got:
+            asked.append(got)
+    if asked:
+        order = ([first] if op else []) + [c for c, _, _ in asked]
+        rng = {id(c): (a, b) for c, a, b in asked}
+    else:
+        rng = {}
     tl, t, why = [], 0.0, []
     for k, c in enumerate(order):
         left = round(D - t, 3)
@@ -1267,6 +1289,12 @@ def physique_cover(cfg: dict, lib: list[dict], op: dict | None, D: float, min_cl
             break
         seg = c["segments"][0]
         s_in, s_out = (float(op["in"]) if (op and c is first) else float(seg["in"])), float(seg["out"])
+        if id(c) in rng:  # the range the notes ask for; never a stretch already shown
+            s_in, s_out = rng[id(c)]
+            if any(x["clip"] == c["file"] and x["in"] < s_out and s_in < x["out"] for x in tl):
+                not_done.append(f"physique shot {c['file']} {s_in:g}–{s_out:g} s: it repeats footage already shown "
+                                "earlier; only the ending may repeat an earlier shot")
+                continue
         room = s_out - s_in
         if room >= left:  # the last shot: runs to the end of the video, no fade after it
             length, fade = left, False
@@ -1288,11 +1316,20 @@ def physique_cover(cfg: dict, lib: list[dict], op: dict | None, D: float, min_cl
                 continue
             a = common.clear_start(cfg, c["file"], [(s_in, s_out)], length + (FADE_S if fade else 0), [], why)
             if a is None:
+                if id(c) in rng:
+                    not_done.append(f"physique shot {c['file']} {s_in:g}–{s_out:g} s: no stretch of it is clear of "
+                                    "other people")
                 continue
+            if id(c) in rng:
+                done.append(f"physique: {c['file']} {a:.1f}–{a + length:.1f} s at {mmss(t)}–{mmss(t + length)}, as the "
+                            "notes ask")
         view = "back" if "#back" in c["file"] or "back" in str(seg.get("kind") or "").lower() else "front"
         tl.append({"from": round(t, 3), "to": round(t + length, 3), "what": f"physique {view} (moving, normal speed)",
                    "clip": c["file"], "in": round(a, 2), "out": round(a + length, 2), **({"fade_out": True} if fade else {})})
         t = round(t + length, 3)
+    if shots.get("ending"):  # before the last fade is dropped: the shot before the ending keeps its checked fade
+        tl, t = physique_ending(cfg, vids, tl, t, D, min_clip, shots["ending"], done, not_done,
+                                float(op["to"]) if op else 0.0)
     if tl:
         tl[-1].pop("fade_out", None)  # nothing follows the last shot
     notes.append("Physique check-in: the whole read plays over moving physique footage at normal speed ("
@@ -1301,6 +1338,114 @@ def physique_cover(cfg: dict, lib: list[dict], op: dict | None, D: float, min_cl
     if D - t > 0.05:
         return tl, {"from": round(t, 2), "to": round(D, 2), "seconds": round(D - t, 1), "lines": "", "exercise": "physique"}
     return tl, None
+
+
+def physique_request(vids: list[dict], r, what: str, not_done: list) -> tuple[dict, float, float] | None:
+    """One requested physique shot ({"clip": "IMG_0293.MOV" or "IMG_0293.MOV#back", "view": "back", "in", "out"}) →
+    (its tagged physique clip, start, end), the range inside one tagged physique range; else None, with the reason."""
+    r = r if isinstance(r, dict) else {"clip": r}
+    name = str(r.get("clip") or "")
+    back = "#back" in name.lower() or str(r.get("view") or "").lower() == "back"
+    c = next((c for c in vids if clip_stem(c["file"]) == clip_stem(name) and ("#back" in c["file"]) == back), None)
+    if c is None:
+        tagged = ", ".join(c["file"] for c in vids) or "none"
+        not_done.append(f"{what} {name}{' (back)' if back and '#' not in name else ''}: not a tagged moving physique "
+                        f"clip (tagged: {tagged})")
+        return None
+    try:
+        a = float(r["in"]) if r.get("in") is not None else None
+        b = float(r["out"]) if r.get("out") is not None else None
+    except (TypeError, ValueError):
+        not_done.append(f"{what} {c['file']}: the requested times aren't numbers")
+        return None
+    segs = c["segments"]
+    seg = next((g for g in segs if (a is None or g["in"] - 0.5 <= a < g["out"]) and (b is None or g["in"] < b <= g["out"] + 0.5)
+                and (a is None or b is None or a < b)), None)
+    if not seg:
+        sets = ", ".join(f"{g['in']:g}–{g['out']:g} s" for g in segs)
+        not_done.append(f"{what} {c['file']} {a if a is not None else '…'}–{b if b is not None else '…'} s: outside its "
+                        f"tagged physique range ({sets}), so it isn't used")
+        return None
+    a = max(float(seg["in"]), a) if a is not None else float(seg["in"])
+    b = min(float(seg["out"]), b) if b is not None else float(seg["out"])
+    return c, round(a, 2), round(b, 2)
+
+
+def physique_ending(cfg: dict, vids: list[dict], tl: list[dict], t: float, D: float, min_clip: float, want,
+                    done: list, not_done: list, hook_end: float = 0.0) -> tuple[list[dict], float]:
+    """The notes' ending: one physique shot at normal speed through the final frame (sign-off and beat), which may
+    repeat a clip or range shown earlier. It starts at the requested output time ("from"), else where its requested
+    range ends on the final frame, else where the current last shot starts. Shots before it are trimmed to meet it
+    and fade into it. A range too short is never stretched: the ending stays as it was, with the reason."""
+    want = want if isinstance(want, dict) else {"clip": want}
+    got = physique_request(vids, want, "ending", not_done)
+    if not got or not tl:
+        return tl, t
+    c, a, b = got
+    try:
+        S = float(want["from"]) if want.get("from") is not None else (
+            D - (b - a) if want.get("out") is not None else tl[-1]["from"])
+    except (TypeError, ValueError):
+        not_done.append(f"ending {c['file']}: the requested output time isn't a number")
+        return tl, t
+    S, L = round(S, 3), round(D - S, 3)
+    if S < hook_end - 0.05:
+        not_done.append(f"ending {c['file']} from {mmss(S)}: that's inside the hook (to {mmss(hook_end)}), which stays "
+                        "on the opener")
+        return tl, t
+    if L < min_clip - 0.05 or S < min_clip - 0.05:
+        not_done.append(f"ending {c['file']} from {mmss(S)}: it would leave a shot under {min_clip:g} s")
+        return tl, t
+    if b - a < L - 0.05:
+        not_done.append(f"ending {c['file']} {a:g}–{b:g} s: {b - a:.1f} s of footage for the {L:.1f} s from {mmss(S)} "
+                        "through the final frame; footage isn't slowed, looped or frozen, so the ending stays as it was")
+        return tl, t
+    ok, where = common.people_clear(cfg, c["file"], a, round(a + L, 2))
+    if ok is not True:
+        not_done.append(f"ending {c['file']} {a:g}–{a + L:.2f} s: " + ("another person is in frame" if ok is False else
+                        "the people check couldn't run") + (f" ({where})" if where else ""))
+        return tl, t
+    keep = []
+    for x in tl:
+        if x["from"] >= S - 0.05:
+            continue
+        x = dict(x)
+        if x["to"] > S:  # trimmed: its people check already covered the footage after the new end
+            x["out"] = round(x["in"] + (S - x["from"]), 2)
+            x["to"] = S
+            x["trimmed"] = True
+        keep.append(x)
+    for x in keep[:-1]:
+        x.pop("trimmed", None)
+    if keep:  # the shot before the ending fades into it where its checked pose has the footage
+        x = keep[-1]
+        seg = next((v for v in vids if v["file"] == x["clip"]), {"segments": [{"out": x["out"]}]})["segments"][0]
+        if (x.pop("trimmed", False) or x.get("fade_out")) and x["out"] + FADE_S <= float(seg["out"]) + 0.01:
+            x["fade_out"] = True
+        else:
+            x.pop("fade_out", None)
+    earlier = [x for x in keep if x["clip"] == c["file"]]
+    view = "back" if "#back" in c["file"] else "front"
+    keep.append({"from": S, "to": round(D, 3), "what": f"physique {view} (moving, normal speed, through the sign-off)",
+                 "clip": c["file"], "in": a, "out": round(a + L, 2), "ending": True,
+                 **({"repeats": True} if earlier else {})})
+    done.append(f"ending: {c['file']} {a:.1f}–{a + L:.1f} s at {mmss(S)}–{mmss(D)}, normal speed, through the final frame"
+                + (f" (repeats the earlier shot of {c['file']} at {mmss(earlier[0]['from'])}–{mmss(earlier[0]['to'])})"
+                   if earlier else ""))
+    return keep, round(D, 3)
+
+
+def ending_change(old: dict, new: dict, ov: int, nv: int) -> str | None:
+    """The last shot's change between two plans, exactly: source clip and range, and its output range."""
+    if not old.get("timeline") or not new.get("timeline"):
+        return None
+    o, n = old["timeline"][-1], new["timeline"][-1]
+    key = lambda x: (x["clip"], round(x["in"], 2), round(x["out"], 2), round(x["from"], 2), round(x["to"], 2))  # noqa: E731
+    if key(o) == key(n):
+        return None
+    f = lambda x: (f"{x['clip']} {x['in']:.1f}–{x['out']:.1f} s (output {mmss(x['from'])}–{mmss(x['to'])})")  # noqa: E731
+    return (f"Ending: v{ov} {f(o)} → v{nv} {f(n)}, normal speed"
+            + (", repeats an earlier shot" if n.get("repeats") else ""))
 
 
 def plan_hash(plan: dict) -> str:
@@ -1478,19 +1623,35 @@ weight only, in large text in safe space, no date; """
 REVISE_OPENER = """
 - "opener": the front-pose clip that opens the video, and optionally its start in the source: {{"clip": "IMG_0285.MOV",
   "in": 0.0}}. It still has to last the whole spoken hook and be clear of other people; production checks that."""
+WORKOUT_RULE = """workout footage follows the lifts he names,
+a whole set or its uninterrupted ending through the final rep, one continuous set when one is long enough."""
+WORKOUT_FIELDS = """- "workout": the workout clips to use, in order, each optionally with an exact source range:
+  [{{"clip": "IMG_0279.MOV", "in": 15.6, "out": 44.0}}]. Only clips in the library below.
+- "avoid": clips the notes say not to use, e.g. ["IMG_0251.MOV"].{opener_field}
+- "cut_after": the spoken word after which the picture cuts from the opener to the workout, e.g. "pull-ups"."""
+WORKOUT_SHAPE = """{{"workout": [...] or null, "avoid": [...] or null, "opener": {{...}} or null, "cut_after": "..." or null}}"""
+# a check-in (progress-check templates): the whole read plays over physique footage, so its revisions choose physique
+# shots, checked against the tagged physique clips, never the workout B-roll
+PHYSIQUE_RULE = """this is a check-in: the whole read plays over moving physique
+footage at normal speed (the newest front pose, then its back pose), with no workout footage. Posting the new version
+for review as Pending, checking the export after it renders and leaving scheduling alone are also already production's
+workflow: list those in done_by_rules."""
+PHYSIQUE_FIELDS = """- "physique": the shots after the opener, in order, when the notes re-cut them: [{{"clip": "IMG_0293.MOV",
+  "view": "front" or "back", "in": 0.0, "out": 10.6}}]. Only clips in the library below, inside their tagged range.
+- "ending": the one shot that runs through the final frame (the sign-off and its beat), when the notes change it:
+  {{"clip": "IMG_0293.MOV", "view": "front", "in": 0.0, "out": 10.6 or null, "from": the output time it starts, in
+  seconds as the current plan gives it (27.25 for "0:27.2" when a shot there starts at 27.25), or null}}. It may repeat a clip or range shown earlier; it plays at normal speed, never slowed or looped.
+- "avoid": clips the notes say not to use, e.g. ["IMG_0294.MOV"].{opener_field}"""
+PHYSIQUE_SHAPE = """{{"physique": [...] or null, "ending": {{...}} or null, "avoid": [...] or null, "opener": {{...}} or null}}"""
 REVISE_PROMPT = """Production made a cut plan for a voiceover video. The reviewer marked it "Changes requested" and wrote
 the notes below. Production's standing rules ALREADY apply to the new version, so they are done, not requests to
-carry out: {physique_rules}the voice plays whole at its original speed, untouched; workout footage follows the lifts he names,
-a whole set or its uninterrupted ending through the final rep, one continuous set when one is long enough.
+carry out: {physique_rules}the voice plays whole at its original speed, untouched; {footage_rule}
 Besides those, production can make two kinds of change:
 1) caption SPELLING fixes (the audio is never changed);
 2) FOOTAGE and TIMING changes, rebuilt from this same recording and the footage library below. Fill "shots" ONLY with
 what the notes (or the card's current shot notes, where the notes point to them) actually ask for; leave the rest out.
 Times are seconds in the source clip (0:15.6 = 15.6).
-- "workout": the workout clips to use, in order, each optionally with an exact source range:
-  [{{"clip": "IMG_0279.MOV", "in": 15.6, "out": 44.0}}]. Only clips in the library below.
-- "avoid": clips the notes say not to use, e.g. ["IMG_0251.MOV"].{opener_field}
-- "cut_after": the spoken word after which the picture cuts from the opener to the workout, e.g. "pull-ups".
+{shot_fields}
 Slow motion, loops, other speeds, new recordings or words that weren't said can't be done: list them in not_done.
 Caption lines the notes are about (the rest are unchanged): {captions}
 Current plan's opener and footage: {timeline}
@@ -1498,13 +1659,21 @@ Card's current shot notes: {shot_notes}
 Footage library (file · lift · usable sets, seconds in the source): {library}
 Reviewer's notes: {notes}
 Reply with only JSON: {{"caption_fixes": [{{"heard": "words exactly as they appear in the captions", "correct": "..."}}],
-"shots": {{"workout": [...] or null, "avoid": [...] or null, "opener": {{...}} or null, "cut_after": "..." or null}},
+"shots": {shots_shape},
 "done_by_rules": ["each request the standing rules above already carry out, briefly"],
 "not_done": ["each other request this revision does not carry out, briefly, e.g. post copy, slow motion"]}}"""
 
 
 def library_text(lib: list[dict], card: dict | None) -> str:
-    """The clips a revision may pick from: the card's lifts and named clips, and front-pose clips for the opener."""
+    """The clips a revision may pick from: the card's lifts and named clips, and front-pose clips for the opener.
+    A check-in's: the tagged moving physique clips, front and back, with what each shows and the day it was filmed."""
+    if physique_template((card or {}).get("template")):
+        out = [f"{c['file'].split('#')[0]} · physique {'back' if '#back' in c['file'] else 'front'} · filmed "
+               f"{local_day(c.get('captured'))} · "
+               + ", ".join(f"{g['in']:g}–{g['out']:g} ({g.get('kind') or 'pose'})" for g in c["segments"])
+               for c in lib if c.get("shirtless") and c.get("segments")
+               and Path(c["file"].split("#")[0]).suffix.lower() in VIDEO_EXT]
+        return "\n".join(out[:40]) or "(no tagged physique clips)"
     want = set((card or {}).get("lifts") or [])
     named = set(named_clips((card or {}).get("shots") or ""))
     out = []
@@ -1547,8 +1716,13 @@ def revision_requests(cfg: dict, notes: str, plan: dict, card: dict | None = Non
     if not notes.strip():
         return {"caption_fixes": [], "shots": {}, "done_by_rules": [], "not_done": []}
     from publish import json_in, run_claude
-    tl = "; ".join(f"{x['what']} {x['clip']} {x['in']}–{x['out']} s" for x in plan["timeline"])
-    template = common.speak(cfg, REVISE_PROMPT.replace("{physique_rules}", REVISE_PHYSIQUE if PHYSIQUE_OPENER else "")
+    phys = physique_template((card or {}).get("template"))
+    tl = "; ".join(f"{x['what']} {x['clip']} {x['in']}–{x['out']} s"
+                   + (f" at output {x['from']}–{x['to']} s" if phys else "") for x in plan["timeline"])
+    template = common.speak(cfg, REVISE_PROMPT.replace("{footage_rule}", PHYSIQUE_RULE if phys else WORKOUT_RULE)
+                            .replace("{shot_fields}", PHYSIQUE_FIELDS if phys else WORKOUT_FIELDS)
+                            .replace("{shots_shape}", PHYSIQUE_SHAPE if phys else WORKOUT_SHAPE)
+                            .replace("{physique_rules}", REVISE_PHYSIQUE if PHYSIQUE_OPENER else "")
                             .replace("{opener_field}", REVISE_OPENER if PHYSIQUE_OPENER else ""))
     res = json_in(run_claude(template.format(captions=caption_lines_for(plan, notes), timeline=tl,
                                              shot_notes=((card or {}).get("shots") or "(none)")[:3000],
@@ -1556,6 +1730,8 @@ def revision_requests(cfg: dict, notes: str, plan: dict, card: dict | None = Non
     sh = res.get("shots") if isinstance(res.get("shots"), dict) else {}
     if not PHYSIQUE_OPENER:
         sh.pop("opener", None)
+    for k in (("workout", "cut_after") if phys else PHYSIQUE_KEYS):  # a check-in has no workout footage
+        sh.pop(k, None)
     return {"caption_fixes": [f for f in res.get("caption_fixes") or [] if isinstance(f, dict)],
             "shots": {k: v for k, v in sh.items() if k in SHOT_KEYS and v},
             "done_by_rules": [str(x)[:200] for x in res.get("done_by_rules") or []],
@@ -1621,6 +1797,9 @@ def revise_requested(cfg: dict, st: dict, cards: list[dict]) -> None:
                            "not_done": list(new.get("shots_not_done") or []) + req["not_done"],
                            "done": list(new.get("shots_done") or []) + req["done_by_rules"]
                            + [f"caption \"{f['heard']}\" → \"{f['correct']}\"" for f in new.get("caption_fixes") or []]}
+        ch = ending_change(plan, new, ver, ver + 1)
+        if ch:
+            new["revision"]["done"].append(ch)
         if new.get("shots"):  # kept with the take, so a later re-plan of this card keeps the requested shots
             t["shots"] = new["shots"]
         new["hash"] = plan_hash(new)
