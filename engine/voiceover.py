@@ -1668,6 +1668,7 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
                   "would render, so nothing rendered.", card=plan["card"]["url"], for_="reviewer",
                   unblock=f"put the current plan back on the card, or tell {common.creator(cfg)}.")
             continue
+        t["approved"] = ver  # seen approved by this check: the status page shows it waiting in the render queue
         if not rendering:
             print(f"{t['original']}: v{ver} approved; not rendered (--no-render)")
             continue

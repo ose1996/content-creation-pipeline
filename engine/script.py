@@ -1388,6 +1388,19 @@ def change_requested(cfg: dict, page: str, version: int, fallback: bool) -> bool
     return c["review"] == "Changes requested" and c["script_version"] == version
 
 
+RENDER_QUEUE = "render-queue.json"  # data/: post → the version this check saw approved (read by status.py)
+
+
+def mark_queued(cfg: dict, sid: str, version: int) -> None:
+    f = cfg["data"] / RENDER_QUEUE
+    try:
+        q = json.loads(f.read_text()) if f.exists() else {}
+    except ValueError:
+        q = {}
+    q[sid] = version
+    f.write_text(json.dumps(q))
+
+
 def clear_rejected(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None) -> int:
     """Renders that can't be released leave the ready folder: a talking-head post that is held or banked, or whose
     render a change request superseded (a newer version is pending). Its video and "check before posting" note move to
@@ -1674,6 +1687,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             if status == "held":
                 remember_held(con, sid, plan, plan.get("held_sig"))
             continue  # rendered or held: only a change request on this version matters
+        if review == "Approved" and same:  # seen approved by this check: the status page shows it in the render queue
+            mark_queued(cfg, sid, version)
         if review == "Approved" and same and no_render:
             print(f"{sid}: v{version} approved; not rendered in this test run")
             continue

@@ -104,36 +104,16 @@ def progress(root: Path) -> dict | None:
     return {"post": p.get("post") or "", "pct": max(1, min(99, round(pct * 100))), "label": label}
 
 
-CARD_TTL = 120  # seconds a card's review is cached for the status page (it refreshes every 30-60 s)
-
-
-def approved(cfg: dict, rows: list[dict]) -> set[str]:
-    """Ids of the rows waiting on review whose card already says Approved for that version: they wait in the render
-    queue. Read directly from Notion (no model), cached in data/.status-cards.json for CARD_TTL; a card that can't be
-    read keeps its usual label."""
-    import notion_api
-    f = cfg["data"] / ".status-cards.json"
+def approved(d: Path, rows: list[dict]) -> set[str]:
+    """Ids of rows still waiting on review that the watcher's own card check already saw Approved for that version
+    (data/render-queue.json for talking heads, the take's "approved" for voiceovers). No Notion reads here: an
+    approval shows once the watcher has checked the card."""
     try:
-        cache = json.loads(f.read_text()) if f.exists() else {}
+        q = json.loads((d / "render-queue.json").read_text()) if (d / "render-queue.json").exists() else {}
     except ValueError:
-        cache = {}
-    now, out, changed = time.time(), set(), False
-    for r in rows:
-        if not r.get("_waiting") or not r.get("card"):
-            continue
-        c = cache.get(r["card"])
-        if not c or now - c.get("at", 0) > CARD_TTL:
-            try:
-                k = notion_api.card(cfg, r["card"])
-                c = {"at": now, "review": k["review"], "version": k["script_version"]}
-            except Exception:  # noqa: BLE001  (offline, no token): the usual label
-                continue
-            cache[r["card"]], changed = c, True
-        if c.get("review") == "Approved" and c.get("version") == r.get("v"):
-            out.add(r["id"])
-    if changed:
-        f.write_text(json.dumps({k: v for k, v in cache.items() if now - v.get("at", 0) < 3600}))
-    return out
+        q = {}
+    return {r["id"] for r in rows if r.get("_waiting") and r.get("v") is not None
+            and (q.get(r["id"]) == r["v"] or r.get("_approved") == r["v"])}
 
 
 def plain(status: str, note: str | None, version: int, pub: str | None) -> tuple[str, str]:
@@ -188,7 +168,8 @@ def voiceovers(d: Path) -> list[dict]:
         label, tone = VO_STATUS.get(t["status"], (t["status"], "off"))
         if t["status"] == "rendered" and pubs.get(tid) in VO_PUBLISH:
             label, tone = VO_PUBLISH[pubs[tid]]
-        rows.append({"id": tid, "v": t.get("version"), "_waiting": t["status"] == "posted", "title": m.get("card_title") or "(no card)", "file": t["original"],
+        rows.append({"id": tid, "v": t.get("version"), "_waiting": t["status"] == "posted", "_approved": t.get("approved"),
+                     "title": m.get("card_title") or "(no card)", "file": t["original"],
                      "status": label.format(v=t.get("version") or "", why=why, who=WHO["reviewer"]), "tone": tone,
                      "updated": local(t.get("rendered") or t.get("posted") or t.get("checked") or t.get("received")),
                      "card": m.get("card") or "", "_at": t.get("received") or ""})
@@ -228,13 +209,13 @@ def data(cfg: dict) -> dict:
         con.close()
     out["voiceovers"] = voiceovers(d)
     pr, rows = out["progress"], out["posts"] + out["voiceovers"]
-    queued = approved(cfg, rows)
+    queued = approved(d, rows)
     for row in rows:
         if pr and pr.get("post") and (row["id"] == pr["post"] or str(row["id"]).startswith(pr["post"] + "#")):
             row.update(status="Rendering" + (f" v{row['v']}" if row.get("v") else ""), tone="wait")  # rendering now
         elif row["id"] in queued:  # approved, not rendering yet
             row.update(status="Waiting in Render Queue" + (f" (v{row['v']})" if row.get("v") else ""), tone="wait")
-        row.pop("_waiting", None)
+        row.pop("_waiting", None), row.pop("_approved", None)
     from common import usage_summary
     out["usage"] = usage_summary()
     od = d.parent / "out"
