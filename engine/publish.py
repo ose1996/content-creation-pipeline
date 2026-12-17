@@ -138,7 +138,11 @@ def drive_copy_problem(copy: Path, out: Path) -> str | None:
 # Failures production retries on its own (a few times, spaced out): the copy couldn't be read from Drive yet.
 # Anything else waits for a person (publish.py --only).
 DRIVE_UNREADABLE = "the Drive ready copy couldn't be read"
-RETRYABLE = (DRIVE_UNREADABLE, "QA failed before Metricool: missing picture", "Resource deadlock avoided")
+# A network outage (DNS, refused or reset connections, timeouts) is retried too: the Mac was offline, nothing else.
+NETWORK_DOWN = ("no such host", "dial tcp", "i/o timeout", "connection refused", "connection reset",
+                "network is unreachable", "TLS handshake timeout", "Temporary failure in name resolution",
+                "nodename nor servname provided")
+RETRYABLE = (DRIVE_UNREADABLE, "QA failed before Metricool: missing picture", "Resource deadlock avoided") + NETWORK_DOWN
 
 
 def card_copy_of(cfg: dict, card: str | None, networks: list[str]) -> tuple[dict | None, list[str]]:

@@ -1918,6 +1918,10 @@ def queue_for_metricool(cfg: dict, st: dict, ready_dir: Path) -> None:
         if not row or row[0] != str(out):
             con.execute("insert or replace into drafts values (?, 'ready', ?, ?, ?, ?)",
                         (tid, t["plan"]["title"], str(out), now(), json.dumps(draft_meta(t))))
+            # an older render's failed send that never reached Metricool doesn't hold this one: it gets a fresh send
+            old = con.execute("select meta from publish where source_id = ? and status = 'failed'", (tid,)).fetchone()
+            if old and not (json.loads(old[0] or "{}") or {}).get("metricool"):
+                con.execute("delete from publish where source_id = ? and status = 'failed'", (tid,))
             con.commit()
             print(f"{t['original']}: v{t['version']} queued for Metricool ({out.name})")
         pub = con.execute("select status, meta from publish where source_id = ?", (tid,)).fetchone()
