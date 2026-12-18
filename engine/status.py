@@ -29,7 +29,7 @@ STEPS = {"script.py": {"check": "Reading cards; rendering approved versions", "n
          "publish.py": "Sending drafts to Metricool", "ingest.py": "Transcribing a video"}
 KEEP = re.compile(r"posted script|rendered |approved|held|HELD|blocked|banked|Tagged|FAILED|Rendering|swap|"
                   r"asked for changes|banked \d|Got \d|received|transcribed|picked up|answered|passed to|Scheduled|published|"
-                  r"plan v\d+ posted|: (matched|unmatched|ambiguous|incomplete) ", re.I)
+                  r"plan v\d+ posted|^live |: (matched|unmatched|ambiguous|incomplete) ", re.I)
 
 
 def local(iso: str | None) -> str:
@@ -177,6 +177,44 @@ def voiceovers(d: Path) -> list[dict]:
     return rows
 
 
+LIVE_STAGE = {"received": "Transcribing", "transcribed": "Scanning the footage for lifts",
+              "scanned": "Checking each set frame by frame", "sets_checked": "Finding the moments",
+              "found": "Posting the batch"}
+
+
+def lives(d: Path) -> list[dict]:
+    """One row per livestream (data/live.json): where it is in finding moments, then the reviewer's decisions."""
+    p = d / "live.json"
+    if not p.exists():
+        return []
+    rows = []
+    for sid, lv in json.loads(p.read_text()).get("lives", {}).items():
+        name = re.sub(r"^drive_\d{4}-\d\d-\d\d_\d{6}_", "", lv.get("original") or "")
+        st = lv.get("status")
+        if st in LIVE_STAGE:
+            label, tone = LIVE_STAGE[st], "wait"
+            sc = lv.get("scan") or {}
+            if st == "transcribed" and sc.get("sheets"):
+                k = 4
+                label += f" ({min(sc['sheets'], len(sc.get('done') or {}) * k)} of {sc['sheets']} sheets)"
+        elif st == "failed":
+            label, tone = "Stopped: see the Production log", "bad"
+        else:
+            items = (lv.get("candidates") or []) + (lv.get("banked") or [])
+            decided = [c for c in items if c.get("handled")]
+            cards = sum(1 for c in items for h in (c.get("handled") or {}).values() if h.get("card"))
+            open_ = len(lv.get("candidates") or []) - sum(1 for c in lv.get("candidates") or [] if c.get("handled"))
+            label = (f"Waiting on {WHO['reviewer']}: {open_} of {len(lv.get('candidates') or [])} candidates"
+                     if open_ > 0 else f"Decided: {cards} kept as card(s)")
+            tone = "wait" if open_ > 0 else "ok"
+            if decided and open_ > 0:
+                label += f"; {cards} kept so far"
+        rows.append({"id": sid, "title": name, "status": label, "tone": tone,
+                     "updated": local(lv.get("batched") or lv.get("received")), "_at": lv.get("received") or ""})
+    rows.sort(key=lambda r: r.pop("_at"), reverse=True)
+    return rows[:6]
+
+
 WHO = {"reviewer": "the reviewer"}  # the profile's reviewer, set from the config in data()
 
 
@@ -208,6 +246,7 @@ def data(cfg: dict) -> dict:
                                  "updated": local(upd), "card": (page or "").split("?")[0]})
         con.close()
     out["voiceovers"] = voiceovers(d)
+    out["lives"] = lives(d)
     pr, rows = out["progress"], out["posts"] + out["voiceovers"]
     queued = approved(d, rows)
     for row in rows:
@@ -283,6 +322,8 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
 <small>From production's records. The reviewer's latest card change shows here after the next card check (every 10 min).</small></section>
 <section><h2>Voiceovers</h2><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=vo></tbody></table>
 <small>Recordings from the voiceover folder, matched to their cards.</small></section>
+<section><h2>Lives</h2><table><thead><tr><th>Livestream</th><th>Status</th><th>Updated</th></tr></thead><tbody id=lives></tbody></table>
+<small>Livestreams from the lives folder: moments found, then the reviewer's keep, rework or bank in Live candidates.</small></section>
 <div class=two><section><h2>Recent activity</h2><ul class=l id=act></ul></section>
 <div><section><h2>Ready folder</h2><ul class=l id=ready></ul></section>
 <section style="margin-top:22px"><h2>B-roll library, newest</h2><ul class=l id=broll></ul></section></div></div>
@@ -325,6 +366,9 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
       `<tr><td>${esc(p.title)}<div class=file>${esc(p.file)}</div></td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span></td>` +
       `<td class=n>${esc(p.updated)}</td><td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>` + bar(p)).join("")
       || "<tr><td colspan=4>No voiceovers yet.</td></tr>";
+    document.getElementById("lives").innerHTML = (d.lives || []).map(p =>
+      `<tr><td>${esc(p.title)}</td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span></td><td class=n>${esc(p.updated)}</td></tr>`).join("")
+      || "<tr><td colspan=3>No livestreams yet.</td></tr>";
     document.getElementById("act").innerHTML = d.activity.map(a => `<li><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>Nothing yet.</li>";
     document.getElementById("ready").innerHTML = d.ready.map(r => `<li><span class=file>${esc(r.file)}</span> <small>${ago(r.min)}</small></li>`).join("") || "<li>Empty.</li>";
     document.getElementById("broll").innerHTML = d.broll.map(c => `<li>${esc(c.file)}: ${esc(c.what)} <small>${c.usable} usable</small></li>`).join("") || "<li>Empty.</li>";

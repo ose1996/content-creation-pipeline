@@ -70,8 +70,12 @@ def complete(copy: Path, original: Path) -> bool:
         return False
 
 
-def receive(cfg: dict, drive_in: Path, fetch=None) -> int:
+def receive(cfg: dict, drive_in: Path, fetch=None, dest: Path | None = None) -> int:
+    """dest: where the copies go (default the pipeline inbox; live.py passes workspace/<name>/lives, which the
+    talking-head steps never read)."""
     st, n = load(cfg), 0
+    dest = dest or cfg["inbox"]
+    dest.mkdir(parents=True, exist_ok=True)
     processed = drive_in / "Processed"
     processed.mkdir(parents=True, exist_ok=True)
     fetch = fetch or (lambda src, dst: subprocess.run([sys.executable, str(ENGINE / "fetch.py"), str(src), str(dst)]).returncode == 0)
@@ -86,9 +90,9 @@ def receive(cfg: dict, drive_in: Path, fetch=None) -> int:
         from logbook import trouble_cleared
         trouble_cleared(cfg, f"file:{f.name}", f"picking up {f.name} from the Drive inbox")
         rec = st["drive"].get(did)
-        local = cfg["inbox"] / rec["local"] if rec else None
+        local = dest / rec["local"] if rec else None
         if not (local and local.exists() and complete(local, f)):  # not copied yet, or the copy is incomplete
-            local = cfg["inbox"] / f"drive_{datetime.now():%Y-%m-%d_%H%M%S}_{f.name}"
+            local = dest / f"drive_{datetime.now():%Y-%m-%d_%H%M%S}_{f.name}"
             if not fetch(f, local) or not complete(local, f):
                 local.unlink(missing_ok=True)
                 print(f"{f.name}: could not copy it completely yet; will retry")

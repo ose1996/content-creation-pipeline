@@ -54,6 +54,9 @@ def folders(cfg: dict) -> list[tuple[str, str, str, bool]]:
     if inbox:
         out += [(inbox, f"{name} Inbox", "Talking head", True),
                 (f"{inbox}/Processed", "Inbox / Processed", "Talking head", False)]
+    lives = (cfg.get("drive") or {}).get("lives") if cfg.get("live") else None
+    if lives:
+        out += [(lives, f"{name} Lives", "Live", True), (f"{lives}/Processed", "Lives / Processed", "Live", False)]
     if br:
         out += [(br, f"{name} B-roll", "Reference footage", False),
                 (f"{br}/Archive", "B-roll / Archive", "Reference footage", False)]
@@ -169,6 +172,30 @@ def talking_head_state(cfg: dict, f: dict, con: sqlite3.Connection | None, cards
     if not states:
         return "Processed", sorted(set(links)), "; ".join(notes) or "Transcribed; no post planned from it."
     return max(states, key=ORDER.index), sorted(set(links)), "; ".join(notes)
+
+
+LIVE_STAGE = {"received": "transcribing", "transcribed": "scanning the footage for lifts",
+              "scanned": "checking each set frame by frame", "sets_checked": "finding the moments",
+              "found": "posting the batch"}
+
+
+def live_state(f: dict, lives: dict) -> tuple[str, list[str], str]:
+    """(state, card links, note) for a livestream (live.json)."""
+    if f["top"]:
+        return "Available", [], "Waiting in the folder; production picks it up on its next run."
+    lv = next((x for x in lives.values() if x.get("drive_id") == f["id"]), None)
+    if not lv:
+        return "Processed", [], "In Processed, but production has no record of receiving it."
+    if lv["status"] in LIVE_STAGE:
+        return "Processed", [], f"Received {lv['received'][:10]}; {LIVE_STAGE[lv['status']]}."
+    if lv["status"] == "failed":
+        return "Held", [], f"Stopped: {quiet(lv.get('error') or 'see the Production log')}"
+    cands = lv.get("candidates") or []
+    cards = [h["card"] for c in cands + (lv.get("banked") or []) for h in (c.get("handled") or {}).values()
+             if h.get("card")]
+    return ("Plan pending" if cards else "Processed"), sorted(set(cards)), \
+        f"Live highlights: {len(cands)} candidate(s), {len(lv.get('banked') or [])} banked by production, " \
+        f"{len(cards)} kept as card(s); the rest wait on the reviewer in Live candidates."
 
 
 def reference_state(f: dict, lib: dict) -> tuple[str, list[str], str]:
@@ -307,9 +334,13 @@ def wanted(cfg: dict, files: list[dict]) -> dict:
     lib_all = json.loads(lp.read_text()).get("clips", []) if lp.exists() else []
     lib = {c["file"]: c for c in lib_all}
     cards = Cards(cfg)
+    lp2 = cfg["data"] / "live.json"
+    lives = json.loads(lp2.read_text()).get("lives", {}) if lp2.exists() else {}
     out = {}
     for f in files:
-        if f["lane"] == "Voiceover":
+        if f["lane"] == "Live":
+            st, links, note = live_state(f, lives)
+        elif f["lane"] == "Voiceover":
             st, links, note = voiceover_state(cfg, f, takes, cards)
         elif f["lane"] == "Talking head":
             st, links, note = talking_head_state(cfg, f, con, cards)

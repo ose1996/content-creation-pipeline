@@ -292,6 +292,9 @@ def verify_export(out: Path, plan: dict, man: dict, caption_words: list) -> dict
     (from its start trim, for a minimal edit), same length, with its audio untouched (loudness envelope matching the
     original window for window)."""
     norm = lambda x: re.sub(r"[^a-z0-9]", "", x.lower())  # noqa: E731
+    if not caption_words and is_full(plan):  # nothing said, so no captions to match: only the untouched source
+        res = {"file": out.name, "heard": "", "captions": "", "problems": [], "speech": "none"}
+        return full_take_check(out, plan, man, res)
     heard = transcribe_file(out)
     caps = " ".join(w["w"] for w in caption_words)
     res = {"file": out.name, "heard": heard, "captions": caps, "problems": []}
@@ -312,19 +315,23 @@ def verify_export(out: Path, plan: dict, man: dict, caption_words: list) -> dict
     res["ending_match"] = round(got / max(1, len(t)), 3)
     if got / max(1, len(t)) < 0.85 or last not in h[-(len(last) + 12):]:
         res["problems"].append(f"the ending \"{res['ending_expected']}\" isn't heard in full at the end of the export")
-    if is_full(plan):  # the source from the start trim (0 unless a minimal edit) to its end, untouched
-        a0, end = full_start(plan), float(man["duration_s"])
-        got, src_d = stream_seconds(out, "a"), round(end - a0, 3)
-        res["duration"] = {"export": got, "source": src_d, "start_at": a0}
-        if got is None or abs(got - src_d) > 0.15:
-            res["problems"].append(f"full take is {got} s but the source from {a0:.2f} s is {src_d} s")
-        got_alike = audio_alike(out, man["path"], a0, end)
-        if got_alike is not None:
-            alike, shift = got_alike
-            res["audio_match"], res["audio_offset_ms"] = round(alike, 4), shift
-            if alike < 0.97:
-                res["problems"].append(f"full take audio differs from the original ({alike:.3f} alike, window by "
-                                       f"window, at the best shift {shift} ms): something was cut, sped or filtered")
+    return full_take_check(out, plan, man, res) if is_full(plan) else res
+
+
+def full_take_check(out: Path, plan: dict, man: dict, res: dict) -> dict:
+    """A full take must be the whole source from its start trim, the same length, with its audio untouched."""
+    a0, end = full_start(plan), float(man["duration_s"])
+    got, src_d = stream_seconds(out, "a"), round(end - a0, 3)
+    res["duration"] = {"export": got, "source": src_d, "start_at": a0}
+    if got is None or abs(got - src_d) > 0.15:
+        res["problems"].append(f"full take is {got} s but the source from {a0:.2f} s is {src_d} s")
+    got_alike = audio_alike(out, man["path"], a0, end)
+    if got_alike is not None:
+        alike, shift = got_alike
+        res["audio_match"], res["audio_offset_ms"] = round(alike, 4), shift
+        if alike < 0.97:
+            res["problems"].append(f"full take audio differs from the original ({alike:.3f} alike, window by "
+                                   f"window, at the best shift {shift} ms): something was cut, sped or filtered")
     return res
 
 
@@ -649,7 +656,7 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     for f in plan.get("fixes") or []:
         words[f["i"]]["w"] = f["w"]
     kw = kept_words(plan, words)
-    if not kw:
+    if not kw and not is_full(plan):  # a full take with no speech (a live's lift) plays whole, without captions
         raise RuntimeError("the plan keeps no scenes")
     rel = f"jobs/{cfg['name']}/{sid}"
     job = RENDER / "public" / rel

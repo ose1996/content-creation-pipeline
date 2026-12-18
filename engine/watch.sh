@@ -135,6 +135,28 @@ voiceovers() {
   return 0
 }
 
+# Livestreams (engine/live.py): lives from the Drive lives folder are transcribed, their footage scanned for lifts, and one
+# batch of moments posted to Live candidates for the reviewer (nothing renders). Long steps stop after live.budget_min and
+# carry on next run. The reviewer's Keep / Rework / Bank decisions are read every SCRIPT_CHECK_MIN; Keep posts an exact
+# plan Pending on the content calendar, and from there the normal approval steps apply.
+live_due=0
+read -r live_work live_wait <<< "$(python3 "$ROOT/engine/live.py" "$NAME" pending 2>/dev/null | tail -1)"
+[[ "${live_work:-}" =~ ^[0-9]+$ ]] || live_work=0
+[[ "${live_wait:-}" =~ ^[0-9]+$ ]] || live_wait=0
+if [ "$live_work" -gt 0 ] || { [ "$live_wait" -gt 0 ] && [ -z "$(find "$P_DATA/.live-checked" -mmin -"$SCRIPT_CHECK_MIN" 2>/dev/null)" ]; }; then
+  live_due=1
+fi
+lives() {
+  [ "$live_due" -eq 1 ] || return 0
+  touch "$P_DATA/.live-checked"
+  lv_out=$(python3 "$ROOT/engine/live.py" "$NAME" run 2>&1); echo "$lv_out" >> "$LOG"
+  echo "$lv_out" | grep -q "^live received" && notify "Got a new livestream; finding its moments (an hour of video takes a while)." && inv_due=1
+  echo "$lv_out" | grep -q "batch posted" && notify "Live highlights posted in Notion (Live candidates) for $P_REVIEWER to keep, rework or bank." Glass && sync_due=1
+  echo "$lv_out" | grep -qE ": plan v1 posted|: idea card made" && notify "A kept live moment is on the content calendar for $P_REVIEWER's approval." && sync_due=1
+  echo "$lv_out" | grep -qE "step failed|not done yet|Traceback" && notify "The live highlights step hit a problem. See workspace/$NAME/data/watch.log" Basso && sync_due=1
+  return 0
+}
+
 # Planner updates: every REVISE_EVERY_MIN, re-read the Notion brief of each unpublished draft; if it changed,
 # re-render, delete the previous version and swap the video in the Metricool draft (engine/revise.py).
 REVISE_EVERY_MIN=${REVISE_EVERY_MIN:-30}
@@ -223,13 +245,14 @@ inventory() {
 if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
   [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || [ "$sync_due" -eq 1 ] \
     || [ "$transcribe_due" -gt 0 ] || [ "$script_due" -gt 0 ] || [ "$broll_due" -gt 0 ] || [ "$vo_due" -eq 1 ] \
-    || [ "$inv_due" -eq 1 ] || exit 0
+    || [ "$inv_due" -eq 1 ] || [ "$live_due" -eq 1 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
   transcribe_and_script
   publish
   check_scripts
   voiceovers
+  lives
   revise
   inventory
   sync_log
@@ -269,6 +292,7 @@ fi
 [ "$n" -gt 0 ] && notify "Got $n new video(s). Writing the edit script for $P_REVIEWER (~3 min each)."
 transcribe_and_script
 voiceovers
+lives
 inventory force
 sync_log
 exit 0

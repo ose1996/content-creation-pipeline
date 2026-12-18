@@ -215,7 +215,11 @@ def ending_lines(plan: dict, man: dict | None, who: str = "He", cfg: dict | None
     return [f"- <b>First visual:</b> {first_vis}",
             f"- <b>Opening line:</b> \"{' '.join(line)}\" (source {mmss(words[idx[0]]['start'])})",
             f"- <b>Then:</b> {nxt}",
-            (f"- <b>Source used:</b> MINIMAL EDIT {mmss(start)}–{mmss(end)}: the start trimmed, then the rest of the "
+            (f"- <b>Source used:</b> LIVE CLIP {plan['live'].get('range') or ''} of {plan['live'].get('file')}: cut from the "
+             "livestream at original speed with its original audio, played whole; "
+             + (f"removed inside it: {plan['live']['removed']}" if plan['live'].get('removed') else "nothing removed inside it")
+             + "; no length target" if plan.get("live") else
+             f"- <b>Source used:</b> MINIMAL EDIT {mmss(start)}–{mmss(end)}: the start trimmed, then the rest of the "
              "recording uncut: no splices, every pause and the original audio kept through the sign-off (one fixed "
              "volume level, no other processing); not split, no length target, no ending trim"
              if is_full(plan) and start > 0 else
@@ -945,8 +949,10 @@ def last_exercise(con: sqlite3.Connection) -> str | None:
 def unscripted(con: sqlite3.Connection, only: str | None = None) -> list:
     """Transcribed videos with no script yet (no drafts row: not posted, skipped, held or failed). This, not "transcribed
     in this run", is what the script step works from, so a run cut off between transcribing and scripting catches up."""
+    # a livestream and the clips cut from it (workspace/<name>/lives) are live.py's: never a talking-head take
     return con.execute("select id, manifest from sources where id not in (select (case when instr(source_id,'#') > 0 then "
-                       "substr(source_id, 1, instr(source_id,'#') - 1) else source_id end) from drafts)"
+                       "substr(source_id, 1, instr(source_id,'#') - 1) else source_id end) from drafts) "
+                       "and path not like '%/lives/%'"
                        + (" and id = ?" if only else ""), (only,) if only else ()).fetchall()
 
 

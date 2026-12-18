@@ -173,6 +173,7 @@ def pipeline(name: str) -> dict:
     cfg["env"] = {**load_env(ROOT / "local.env"), **load_env(pdir / "local.env")}
     ws = ROOT / "workspace" / name
     cfg["inbox"], cfg["data"], cfg["out"] = ws / "inbox", ws / "data", ws / "out"
+    cfg["lives"] = ws / "lives"  # livestreams (live.py): never the talking-head inbox; made when the first one arrives
     for p in (cfg["inbox"], cfg["data"], cfg["out"]):
         p.mkdir(parents=True, exist_ok=True)
     return cfg
@@ -276,6 +277,7 @@ def shell(name: str) -> str:
         "DRIVE_ROOT": root,
         "DRIVE_IN": f"{root}/{drive['inbox']}" if root and drive.get("inbox") else "",
         "DRIVE_OUT": f"{root}/{drive['ready']}" if root and drive.get("ready") else "",
+        "DRIVE_LIVES": f"{root}/{drive['lives']}" if root and drive.get("lives") and c.get("live") else "",
         "PHOTOS_ALBUM": (c.get("photos") or {}).get("album", "") if e.get("USE_PHOTOS", "0") == "1" else "",
         "NOTIFY_CMD": e.get("NOTIFY_CMD", ""),
         "P_CREATOR": creator(c),
