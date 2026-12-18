@@ -1665,7 +1665,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 continue
             card_same = str(plan.get("held_sig") or "").split(":", 1)[-1] == sig.split(":", 1)[-1]
             if (not plan.get("held_sig") or card_same) and not reply_f.exists() and not str(note_of(con, sid)).startswith(
-                    ("blocked", "source material")):  # a bank, or only the rules changed: just keep watching it
+                    ("blocked", "source material", "QA failed")):  # a bank, or only the rules changed: keep watching it
                 remember_held(con, sid, plan, sig)
                 continue
             plan["held_sig"] = sig
@@ -1779,8 +1779,11 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             except Exception as e:  # noqa: BLE001
                 print(f"{sid}: FAILED render {str(e)[-300:]}")
                 if "QA failed" in str(e):  # a broken video: hold it rather than re-render every check
-                    con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
-                                (str(e)[-500:], now(), sid))
+                    # the card as it stood at the failure: Changes requested after it counts as new (see the held read)
+                    plan["held_sig"] = card_sig(cfg, page) or plan.get("held_sig")
+                    plan["qa_failed"] = {"version": version, "at": now(), "why": str(e)[-300:]}
+                    con.execute("update scripts set status = 'held', note = ?, plan = ?, updated_at = ? where source_id = ?",
+                                (str(e)[-500:], json.dumps(plan), now(), sid))
                     con.commit()
                     blocked(cfg, sid, f"Render failed playback checks: {plan.get('title')} v{version}",
                             str(e)[-900:] + "\nNothing was sent to Drive or Metricool.", card=page.split("?")[0],
@@ -1834,18 +1837,33 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             if status == "rendered":
                 supersede(cfg, con, sid, version)
             reason = (r.get("notes") or "").strip() or "the reviewer asked for changes without notes"
-            ch = revise_call(plan, reason, version_history(cfg, sid), library, cfg=cfg)
+            recut, brief_ = [], ""
+            if (plan.get("live") or {}).get("source") and not (plan.get("live") or {}).get("lift"):
+                import live  # the clip may stop mid-sentence: its ends are checked against the live's own audio
+                try:
+                    got = live.recut_for_revision(cfg, sid, plan, man)
+                except Exception as e:  # noqa: BLE001  (the revision goes on; the card says the check didn't run)
+                    got = (None, None, [f"the clip's ends couldn't be checked against the live: {str(e)[-200:]}"])
+                if got:
+                    if got[0]:
+                        man, plan = got[0], got[1]
+                        words = (man.get("transcript") or {}).get("words") or []
+                        brief_ = plan.pop("_recut_brief", "")
+                    recut = got[2]
+            ch = revise_call(plan, reason + (f"\n\nPRODUCTION NOTE: {brief_ or ' '.join(recut)}" if recut else ""),
+                             version_history(cfg, sid), library, cfg=cfg)
             nxt = apply_changes(plan, ch, words, library, cfg=cfg)
             if minimal_edit_asked(cfg, reason):  # the reviewer's words decide, not the revision's reading of them
                 nxt["unsupported"] = [x for x in nxt.get("unsupported") or [] if "start on" not in x] + \
                     make_minimal(nxt, words, named_start(reason) or ch.get("start_words"))
             nxt.pop("held_sig", None)
+            nxt.pop("qa_failed", None)
             acted = record_acted(cfg, instr, f"revised to v{version + 1}") if instr else None
             nxt["acted_on"] = {k: instr.get(k) for k in ("post", "version", "source", "note", "note_at")} if instr else None
             # what can't be done doesn't stop the rest: the version is posted with it named on the card
             cant = list(nxt.get("unsupported") or [])
             nxt["flags"] = base_flags(plan.get("flags")) + [f"v{version + 1} addresses: {reason[:300]}"] + \
-                ([acted] if acted else []) + \
+                ([acted] if acted else []) + recut + \
                 [f"Not possible from this take: {x}" for x in cant][:5] + \
                 [f"Check: {x}" for x in as_list(ch.get("notes_for_reviewer")) if str(x).strip()][:5]
             nxt["unsupported"] = []
@@ -1872,8 +1890,9 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
     print(f"RENDERED={rendered}\nREVISED={revised}\nHELD={held}\nBANKED={banked}")
 
 
-HELD_WATCH_SQL = ("s.status = 'held' and s.page_url is not null and coalesce(s.note, '') not like '%QA failed%' "
-                  "and s.updated_at >= datetime('now', '-21 days')")
+# Held posts, read by code (card_sig) and in full only when the card changed. A version that failed playback QA is
+# watched too: it is never rendered again, but Changes requested on it makes one new Pending version.
+HELD_WATCH_SQL = ("s.status = 'held' and s.page_url is not null and s.updated_at >= datetime('now', '-21 days')")
 
 
 def note_of(con: sqlite3.Connection, sid: str) -> str:

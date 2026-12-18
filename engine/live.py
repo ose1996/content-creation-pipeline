@@ -1130,6 +1130,195 @@ def cut_clip(src: Path, rngs: list[tuple[float, float]], out: Path) -> None:
         raise RuntimeError("cutting the clip from the live failed: " + (r.stderr or "").strip()[-300:])
 
 
+# ---------- clip ends, checked against the live's own audio ----------
+
+def window_words(cfg: dict, src: Path, a: float, b: float) -> list[dict]:
+    """The words heard in the live from a to b, transcribed fresh (whisper.cpp on this stretch only), in live time.
+    The full live's transcript drifts over an hour (2 s early at 40 min in the Dec 18 live), so a clip end taken from
+    it can stop mid-sentence; a short stretch transcribed on its own doesn't drift."""
+    import os
+    from ingest import WHISPER, WHISPER_DIR, transcribe
+    model = WHISPER_DIR / "models" / "ggml-small.en.bin"
+    if not (WHISPER.exists() and model.exists()):
+        raise RuntimeError("whisper.cpp isn't built: the clip's ends can't be checked against the live's audio")
+    tmp = lives_dir(cfg) / "bounds"
+    tmp.mkdir(exist_ok=True)
+    base = tmp / f"{src.stem}_{a:.2f}-{b:.2f}"
+    wav = base.with_suffix(".wav")
+    r = subprocess.run([str(FFMPEG), "-v", "error", "-y", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", str(src), "-vn",
+                        "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(wav)], capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError("reading the live's audio failed: " + (r.stderr or "").strip()[-200:])
+    try:
+        t = transcribe(wav, base, model, max(1, (os.cpu_count() or 4) - 1))
+    finally:
+        wav.unlink(missing_ok=True)
+        Path(str(base) + ".json").unlink(missing_ok=True)
+    return [{**w, "start": round(w["start"] + a, 3), "end": round(w["end"] + a, 3)} for w in t["words"]]
+
+
+def check_ends(cfg: dict, src: Path, a: float, b: float, dur: float) -> tuple[float, float, list[str]]:
+    """A spoken clip's start and end, checked against fresh word times from the live's audio around each end.
+    The start moves earlier only if it cuts into the clip's own first words (a word running straight on into the
+    next); the end runs on to the end of the sentence
+    plus a breath (word_safe's rule) and never moves earlier. Returns (start, end, what changed)."""
+    breathe = float(rules(cfg)["breathe_s"])
+    notes = []
+    ws = window_words(cfg, src, max(0.0, a - 6), min(dur, a + 6))
+    inw = next((w for w in ws if w["start"] + 0.03 < a < w["end"] - 0.03), None)
+    nxt = ws[ws.index(inw) + 1] if inw and ws.index(inw) + 1 < len(ws) else None
+    if inw and nxt and nxt["start"] - inw["end"] < 0.3:  # the clip's own first word is cut: start before it
+        # (a word followed by a pause is the end of the thought before; the plan starts on the first kept word)
+        i = ws.index(inw)
+        prev = ws[i - 1]["end"] if i else max(0.0, a - 6)
+        new_a = round(max(inw["start"] - 0.25, (prev + inw["start"]) / 2, 0.0), 2)
+        notes.append(f"start moved from {hms(a)} to {hms(new_a)}: it fell inside \"{inw['w']}\" in the live's audio")
+        a = new_a
+    we = window_words(cfg, src, max(0.0, b - 8), min(dur, b + 12))
+    if [w for w in we if w["start"] < b]:
+        _, b2, _ = word_safe(we, max(0.0, b - 8), b, breathe)
+        b2 = round(min(b2, dur), 2)
+        if b2 > b + 0.05:
+            last = [w for w in we if w["end"] <= b2 + 0.01]
+            tail = " ".join(w["w"] for w in last if w["start"] >= b - 0.05)
+            notes.append(f"end moved from {hms(b)} to {hms(b2)}: in the live's audio the sentence runs on past the old end"
+                         + (f" (\"…{tail}\")" if tail else ""))
+            b = b2
+    return a, b, notes
+
+
+def clip_manifest(cfg: dict, path: Path, sid: str) -> dict:
+    """A re-cut clip transcribed and registered under the post's existing source id (the card, its versions and its
+    scripts row stay the same post). The manifest it replaces is kept next to it."""
+    import os
+    from ingest import WHISPER_DIR, contact_sheet, edit_density, probe, silence, transcribe
+    work = cfg["data"] / "sources" / sid
+    work.mkdir(parents=True, exist_ok=True)
+    mpath = work / "manifest.json"
+    if mpath.exists():
+        old = json.loads(mpath.read_text())
+        mpath.replace(work / f"manifest-{Path(old.get('filename') or 'before').stem}.json")
+    meta = probe(path)
+    man = {"source_id": sid, "path": str(path), "filename": path.name, **meta, "ingested_at": now(),
+           "edit": edit_density(path, meta["duration_s"])}
+    contact_sheet(path, meta["duration_s"], work / "contact.jpg")
+    man["contact_sheet"] = str(work / "contact.jpg")
+    wav = work / "audio.wav"
+    subprocess.run([str(FFMPEG), "-hide_banner", "-y", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-c:a",
+                    "pcm_s16le", str(wav)], capture_output=True)
+    man["audio"] = silence(wav, meta["duration_s"])
+    man["transcript"] = transcribe(wav, work / "transcript", WHISPER_DIR / "models" / "ggml-small.en.bin",
+                                   max(1, (os.cpu_count() or 4) - 1))
+    wav.unlink(missing_ok=True)
+    mpath.write_text(json.dumps(man, indent=2))
+    t = man["transcript"]
+    con = sqlite3.connect(cfg["data"] / "studio.db")
+    con.execute("update sources set path = ?, filename = ?, duration_s = ?, word_count = ?, transcript = ?, ingested_at = ?, "
+                "manifest = ? where id = ?", (str(path), path.name, meta["duration_s"], t.get("word_count", 0),
+                                              t.get("text", ""), man["ingested_at"], str(mpath), sid))
+    con.commit()
+    con.close()
+    return man
+
+
+def rebase_plan(plan: dict, man: dict) -> tuple[dict, list[str]]:
+    """The same edit on the re-cut clip: scenes from its fresh transcript; the reviewer's cuts, dropped scenes and
+    caption fixes found again by their words; out-points measured again (settle_ending). Returns (plan, lost)."""
+    from autoedit import split_scenes
+    from script import _w
+    words = (man.get("transcript") or {}).get("words") or []
+    toks = [(_w(w["w"]) or [""])[0] for w in words]
+
+    def span(text: str) -> tuple[int, int] | None:
+        want = _w(text)
+        for k in range(len(toks) - len(want) + 1) if want else []:
+            if toks[k:k + len(want)] == want:
+                return k, k + len(want) - 1
+        return None
+
+    scenes = []
+    for n, (a, b) in enumerate(split_scenes(words) if words else [], 1):
+        scenes.append({"n": n, "words": [a, b], "src_in": round(words[a]["start"], 2), "src_out": round(words[b]["end"], 2),
+                       "out_start": round(words[a]["start"], 2), "out_end": round(words[b]["end"], 2),
+                       "spoken": " ".join(w["w"] for w in words[a:b + 1])})
+
+    def scene_of(i: int) -> int | None:
+        return next((s["n"] for s in scenes if s["words"][0] <= i <= s["words"][1]), None)
+
+    lost, cuts, drop = [], [], set()
+    for c in plan.get("cuts") or []:
+        sp = span(c.get("text") or "")
+        if sp and scene_of(sp[0]) == scene_of(sp[1]):
+            cuts.append({**c, "scene": scene_of(sp[0]), "words": [sp[0], sp[1]]})
+        else:
+            lost.append(f"the cut \"{c.get('text')}\" isn't in the re-cut clip's words")
+    old = {s["n"]: s for s in plan.get("scenes") or []}
+    for n in plan.get("drop") or []:
+        sp = span((old.get(n) or {}).get("spoken") or "")
+        if not sp:
+            lost.append(f"dropped scene {n} (\"{(old.get(n) or {}).get('spoken')}\") isn't in the re-cut clip's words")
+            continue
+        drop |= {s["n"] for s in scenes if sp[0] <= s["words"][0] and s["words"][1] <= sp[1]}
+    for f in plan.get("fixes") or []:  # fixes name word numbers of the old transcript: the new one is read fresh
+        lost.append(f"caption fix \"{f.get('w')}\" wasn't carried over (the captions come from the new transcription)")
+    new = {**plan, "scenes": scenes, "cuts": cuts, "drop": sorted(drop), "fixes": [], "scene_times": [],
+           "source": {"filename": man["filename"], "duration_s": man["duration_s"], "created": man.get("created")},
+           "duration_s": man["duration_s"]}
+    pl = plan.get("payoff_lands")
+    if isinstance(pl, dict) and pl.get("quote"):
+        sp = span(pl["quote"])
+        new["payoff_lands"] = {**pl, "scene": scene_of(sp[0]) if sp else pl.get("scene")}
+    return new, lost
+
+
+def recut_for_revision(cfg: dict, key: str, plan: dict, man: dict) -> tuple[dict, dict, list[str]] | None:
+    """Before a live highlight's next version: its clip's ends checked against the live's own audio. If the clip
+    stops mid-sentence (or starts inside a word), it is cut again from the live and the plan is moved onto it.
+    Returns (manifest, plan, notes for the card); (None, None, notes) when the live can't be read; None when the clip
+    already holds the whole thought."""
+    lvi = plan.get("live") or {}
+    if not lvi.get("source") or lvi.get("lift"):
+        return None
+    lv = load(cfg)["lives"].get(lvi["source"])
+    src = Path((lv or {}).get("local") or "")
+    if not lv or not src.is_file():
+        return None, None, [f"the live {lvi.get('file')} isn't on the Mac any more, so the clip's ends weren't checked "
+                            "against its audio"]
+    a0, b0 = float(lvi["start"]), float(lvi["end"])
+    a, b, notes = check_ends(cfg, src, a0, b0, float(lv.get("duration_s") or 1e9))
+    if not notes:
+        return None
+    c = {"start": a, "end": b, "trims": lvi.get("trims") or []}
+    out = lives_dir(cfg) / "clips" / f"{lv['sid']}_{lvi.get('candidate')}_v{lvi.get('version') or 1}_{a:.2f}-{b:.2f}.mp4"
+    if not out.exists():
+        part = out.with_suffix(".part.mp4")
+        cut_clip(src, keep_ranges(c), part)
+        part.replace(out)
+    sid = key.split("#")[0]
+    new_man = clip_manifest(cfg, out, sid)
+    new, lost = rebase_plan(plan, new_man)
+    old_range = lvi.get("range") or f"{hms(a0)}–{hms(b0)}"
+    rng = f"{hms(a)}–{hms(b)}"
+    new["live"] = {**lvi, "start": a, "end": b, "range": rng}
+    said = (new_man.get("transcript") or {}).get("words") or []
+    last = " ".join(w["w"] for w in said[-8:])
+    # the clip's own range line is updated; the reviewer's quoted words after it ("kept by …: …") stay as written
+    new["flags"] = [(lambda h, sep, t: h.replace(old_range, rng) + sep + t)(*str(f).partition(", kept by "))
+                    if str(f).startswith("Live highlight:") else f for f in new.get("flags") or []]
+    card = [f"Re-cut from the live: {rng} (was {old_range}), checked against the live's own audio: " + "; ".join(notes)
+            + f". Captions are from a fresh transcription of the new clip; it ends \"…{last}\""] + \
+        [f"After the re-cut: {x}" for x in lost]
+    old_last = " ".join(w["w"] for w in ((man.get("transcript") or {}).get("words") or [])[-6:])
+    new["_recut_brief"] = (f"Already done by production (not the reviewer's words): the old clip ({old_range}) stopped "
+                           f"mid-sentence; its transcript's last words \"…{old_last}\" were a guess at a cut-off word. "
+                           f"The clip was cut again from the live ({rng}) so it holds the whole sentence, \"…{last}\", "
+                           "and the scenes and captions are from the new clip's own transcription. So the speech was "
+                           "extended, not left as it was. The card already says this: don't repeat it in your notes, "
+                           "and don't describe the old clip's sentence as intact.")
+    print(f"{key}: clip re-cut from the live {rng} (was {old_range}): " + "; ".join(notes))
+    return new_man, new, card
+
+
 def live_plan(cfg: dict, lv: dict, c: dict, sid: str, man: dict, why: str) -> dict:
     """The exact plan for a kept moment: the clip as cut plays whole (original speed and audio), a simple title,
     captions where there's speech. No B-roll, physique opener, data card, speed change or time cap."""
@@ -1235,8 +1424,13 @@ def keep(cfg: dict, st: dict, lv: dict, c: dict, why: str) -> str:
         if reason:
             raise Banked(reason)
         out = clips / f"{lv['sid']}_{c['id']}_v{c.get('version') or 1}_{c['start']:.2f}-{c['end']:.2f}.mp4"
-    else:
-        out = clips / f"{lv['sid']}_{c['id']}_v{c.get('version') or 1}.mp4"
+    else:  # the ends come from the full live's transcript, which drifts: checked against the live's own audio first
+        ends = []
+        if c.get("kind") != "Voiceover idea":
+            c["start"], c["end"], ends = check_ends(cfg, Path(lv["local"]), float(c["start"]), float(c["end"]),
+                                                    float(lv.get("duration_s") or 1e9))
+        tag = f"_{c['start']:.2f}-{c['end']:.2f}" if ends else ""
+        out = clips / f"{lv['sid']}_{c['id']}_v{c.get('version') or 1}{tag}.mp4"
     if not out.exists():
         part = out.with_suffix(".part.mp4")
         cut_clip(Path(lv["local"]), keep_ranges(c), part)
@@ -1252,6 +1446,8 @@ def keep(cfg: dict, st: dict, lv: dict, c: dict, why: str) -> str:
     row = con.execute("select page_url from scripts where source_id = ?", (key,)).fetchone()
     if not row:
         plan = live_plan(cfg, lv, c, sid, man, why)
+        if not lift and ends:
+            plan["flags"].append("Ends checked against the live's own audio: " + "; ".join(ends))
         script.post_new_version(cfg, con, key, man, plan, 1, f"kept from the live {short_name(lv)}")
         con.commit()
         row = con.execute("select page_url from scripts where source_id = ?", (key,)).fetchone()
