@@ -268,7 +268,7 @@ def step_transcribe(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
 
 # ---------- footage: contact sheets read by Claude ----------
 
-def sheets(src: Path, a: float, b: float, fps: float, out: Path, prefix: str) -> list[Path]:
+def sheets(src: Path, a: float, b: float, fps: float, out: Path, prefix: str, width: int = 240) -> list[Path]:
     """Frames of src from a to b at fps, 16 to a 4×4 contact sheet in reading order (made once, then reused)."""
     done = out / f".{prefix}.done"
     if done.exists():
@@ -276,7 +276,7 @@ def sheets(src: Path, a: float, b: float, fps: float, out: Path, prefix: str) ->
     for old in out.glob(f"{prefix}_*.jpg"):  # a run stopped half way: made again
         old.unlink()
     r = subprocess.run([str(FFMPEG), "-v", "error", "-y", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", str(src),
-                        "-vf", f"fps={fps},scale=240:-2,tile=4x4:padding=2:color=white", "-q:v", "5",
+                        "-vf", f"fps={fps},scale={width}:-2,tile=4x4:padding=2:color=white", "-q:v", "5",
                         str(out / f"{prefix}_%04d.jpg")], capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError(f"frames couldn't be read: {(r.stderr or '').strip()[-200:]}")
@@ -808,12 +808,23 @@ def decisions(cfg: dict, st: dict) -> int:
                 notion_api.write(cfg, f"pages/{pg['id']}", {"properties": {"Status": {"select": {"name": "Banked"}}}})
             elif dec == "Keep" and not c.get("reason"):
                 res = h.get(key) or {}
-                url = res.get("card") or keep(cfg, st, lv, c, why)
+                try:
+                    url = res.get("card") or keep(cfg, st, lv, c, why)
+                except Banked as b:
+                    bank_on_keep(cfg, lv, c, pg, why, str(b))
+                    h[key] = {"at": now(), "result": "banked by production", "reason": str(b)}
+                    done += 1
+                    save(cfg, st)
+                    continue
                 h[key] = {"at": now(), "result": "card", "card": url}
                 save(cfg, st)
-                notion_api.write(cfg, f"pages/{pg['id']}", {"properties": {
-                    "Status": {"select": {"name": "Idea card made" if c["kind"] == "Voiceover idea" else "Card made"}},
-                    "Card": {"url": url}}})
+                props = {"Status": {"select": {"name": "Idea card made" if c["kind"] == "Voiceover idea" else "Card made"}},
+                         "Card": {"url": url}}
+                if c.get("verified"):  # a lift's range as checked on its exact clip (the end may have moved)
+                    props.update(Start={"rich_text": notion_api.rt(hms(c["start"]))},
+                                 End={"rich_text": notion_api.rt(hms(c["end"]))},
+                                 Reps={"number": c["verified"]["reps"]})
+                notion_api.write(cfg, f"pages/{pg['id']}", {"properties": props})
             elif dec in ("Rework", "Keep"):  # Keep on a banked moment: re-proposed only if the rules allow it
                 rework(cfg, st, lv, c, pg, why, dec)
                 h[key] = {"at": now(), "result": f"v{c['version']}"}
@@ -825,6 +836,21 @@ def decisions(cfg: dict, st: dict) -> int:
                     for_="creator")
         save(cfg, st)
     return done
+
+
+def bank_on_keep(cfg: dict, lv: dict, c: dict, pg: dict, why: str, reason: str) -> None:
+    """Kept, but the clip can't pass the fixed checks: banked by production, the reason on the row, no card."""
+    import notion_api
+    c["reason"] = reason
+    c.setdefault("notes", []).append(f"kept, then banked on its exact clip: {reason}")
+    print(f"live {short_name(lv)} {c['id']}: kept, but banked: {reason}")
+    notion_api.append_text(cfg, pg["id"], f"Version {c.get('version') or 1} banked by production after Keep", [
+        f"{common.reviewer(cfg)} kept it" + (f": {why}" if why else "") + ".",
+        f"Checked frame by frame on the exact clip ({hms(c['start'])}–{hms(c['end'])}): {reason}.",
+        "No card was made. Rework with a why to try a different range, or leave it banked."])
+    notion_api.write(cfg, f"pages/{pg['id']}", {"properties": {
+        "Status": {"select": {"name": "Banked by production"}}, "Decision": {"select": None},
+        "Production's call": {"select": {"name": "Banked by production"}}}})
 
 
 REWORK_PROMPT = """{reviewer} reviewed a moment production proposed from {creator}'s gym livestream and asked for a rework.
@@ -894,6 +920,184 @@ def rework(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, why: str, dec: str)
 
 # ---------- Keep: the clip, then the normal card and approval flow ----------
 
+VERIFY_PROMPT = """Read these images with the Read tool, in order:
+{sheets}
+They are contact sheets of the exact clip production would post from {creator}'s gym livestream: 16 frames each in
+reading order (left to right, top to bottom), numbered continuously across the sheets as listed; frame n is at
+{t0} + (n − 1) × {step:g} s of the live, and the frames end at {t1}. """ + WHO + """ The clip should be one set of
+{exercise}. Judge only what these frames show, like a strict editor:
+- setup: the frame where he gets into position for the set (gripping, unracking, sitting down to it), or null if the
+  frames start after the set has begun
+- reps: one entry per rep he attempts. A rep is one full cycle (lowering and pressing back up, or lifting and lowering
+  back), counted once, at the frame where the weight is back at the start position; whether it was completed (full
+  range, not failed or helped by someone). Count carefully: frames are a quarter second apart, so one rep spans
+  several frames.
+- in_frame: are he and the lift fully in frame from the setup through the final rep? out_of_frame: frames where not
+- cut: the first frame of a different shot (a cut, a phone flip, a jump to other footage), or null if every frame is
+  one continuous shot. A camera drifting or turning while still showing him is not a cut.
+- others: is someone else the focus instead of him (he's spotting, coaching or filming them)? null if not
+- box: the part of the picture that holds him and the weight through the whole set, as fractions of a frame's width
+  and height [left, top, right, bottom], with a little room around them
+Reply with only JSON: {{"setup": 2, "reps": [{{"end": 9, "completed": true}}], "in_frame": true, "out_of_frame": [],
+"cut": null, "others": null, "box": [0.0, 0.3, 1.0, 0.75], "notes": "..."}}"""
+
+REPS_PROMPT = """Read these images with the Read tool, in order:
+{sheets}
+They are close-up contact sheets of {creator} doing one set of {exercise} in his gym livestream: 16 frames each in
+reading order, numbered continuously across the sheets as listed, a quarter second apart. Count his reps, carefully:
+a rep is one full cycle (lowering and pressing back up, or lifting and lowering back), counted once, when the weight
+returns to the start position. Follow the weight frame by frame; one rep spans several frames. A rep is completed if
+it goes through the full range without failing or being helped.
+Reply with only JSON: {{"reps": [{{"end": 9, "completed": true}}], "notes": "..."}}"""
+
+
+def count_reps(cfg: dict, lv: dict, c: dict, a: float, b: float, box: list | None) -> int | None:
+    """A third, close-up count of a lift's completed reps (from the setup to just after the last rep), when the set
+    check and the clip check disagree about the minimum."""
+    d = work_dir(cfg, lv["sid"]) / "verify"
+    x0, y0, x1, y1 = (box if isinstance(box, list) and len(box) == 4 and all(isinstance(v, (int, float)) for v in box)
+                      else [0, 0, 1, 1])
+    x0, y0, x1, y1 = max(0.0, x0), max(0.0, y0), min(1.0, x1), min(1.0, y1)
+    if x1 - x0 < 0.2 or y1 - y0 < 0.2:
+        x0, y0, x1, y1 = 0.0, 0.0, 1.0, 1.0
+    fps = min(4.0, 240 / max(1.0, b - a))
+    key = hashlib.sha1(f"reps-{a:.2f}-{b:.2f}-{x0:.2f}{y0:.2f}{x1:.2f}{y1:.2f}".encode()).hexdigest()[:8]
+    out = d / f"{c['id']}_{key}"
+    out.mkdir(parents=True, exist_ok=True)
+    done_flag = out / ".done"
+    if not done_flag.exists():
+        r = subprocess.run([str(FFMPEG), "-v", "error", "-y", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i",
+                            str(lv["local"]), "-vf", f"fps={fps},crop=iw*{x1 - x0:.3f}:ih*{y1 - y0:.3f}:iw*{x0:.3f}:"
+                            f"ih*{y0:.3f},scale=360:-2,tile=4x4:padding=2:color=white", "-q:v", "4",
+                            str(out / "r_%04d.jpg")], capture_output=True, text=True)
+        if r.returncode:
+            return None
+        done_flag.touch()
+    sh = sorted(out.glob("r_*.jpg"))
+    listing = "\n".join(f"- {p} (frames {i * PER_SHEET + 1}–{(i + 1) * PER_SHEET})" for i, p in enumerate(sh))
+    res = ask(common.speak(cfg, REPS_PROMPT).format(sheets=listing, creator=common.creator(cfg),
+                                                  exercise=c.get("exercise") or "a lift"), tools="Read", timeout=900)
+    reps = res.get("reps")
+    return sum(1 for r in reps if isinstance(r, dict) and r.get("completed")) if isinstance(reps, list) else None
+
+
+END_PROMPT = """Read these images with the Read tool, in order:
+{sheets}
+They are contact sheets of the end of a clip from {creator}'s gym livestream: 16 frames each in reading order (left to
+right, top to bottom), numbered continuously across the sheets as listed; frame n is at {t0} + (n − 1) × {step:g} s
+of the live. """ + WHO + """ He is finishing a set of {exercise}. Look closely at where the weight is in each frame.
+- settled: the first frame where the set is over: the weight is racked (on the hooks, safeties or the machine's rest),
+  set down (on the floor, bench or his lap), or let go, and he is no longer moving it. Holding it at lockout or at the
+  top of a rep, or pausing between reps, is NOT settled. null if no frame is.
+- weight_first / weight_last: where the weight is in the first and the last frame: "in_hands", "racked", "down",
+  "released" or "unclear"
+- cut: the first frame of a different shot (a cut or a jump to other footage, not a camera drift), or null
+Reply with only JSON: {{"settled": 9, "weight_first": "in_hands", "weight_last": "racked", "cut": null, "notes": "..."}}"""
+
+
+def ending(cfg: dict, lv: dict, c: dict, a: float, b: float) -> dict:
+    """A close look at the end of a lift's clip (bigger frames, 4 a second): where it comes to rest, and any cut."""
+    d = work_dir(cfg, lv["sid"]) / "verify"
+    d.mkdir(exist_ok=True)
+    step = 0.25
+    key = hashlib.sha1(f"end-{a:.2f}-{b:.2f}".encode()).hexdigest()[:8]
+    sh = sheets(Path(lv["local"]), a, b, 1 / step, d, f"{c['id']}_{key}", width=360)
+    listing = "\n".join(f"- {p} (frames {i * PER_SHEET + 1}–{(i + 1) * PER_SHEET})" for i, p in enumerate(sh))
+    res = ask(common.speak(cfg, END_PROMPT).format(sheets=listing, creator=common.creator(cfg), t0=hms(a), step=step,
+                                                 exercise=c.get("exercise") or "a lift"), tools="Read", timeout=600)
+    at = lambda n: round(a + (int(n) - 1) * step, 2) if isinstance(n, (int, float)) else None  # noqa: E731
+    return {"from": round(a, 2), "to": round(b, 2), "settled_at": at(res.get("settled")), "cut_at": at(res.get("cut")),
+            "weight_first": res.get("weight_first"), "weight_last": res.get("weight_last"),
+            "notes": str(res.get("notes") or "")[:300]}
+
+
+def verify_lift(cfg: dict, lv: dict, c: dict) -> tuple[dict, str | None]:
+    """The exact clip of a kept lift, checked before its plan is posted → (the verified range and counts, why it has
+    to be banked or None).
+    The ending: the clip must reach the set's end as the set check recorded it, and a close look at its last seconds
+    (and up to 4 s after the approved end) must find the weight racked or set down; the clip ends 1 s after that,
+    never earlier than the approved end, never past a cut. Then the whole final clip, frame by frame: one continuous
+    shot, the setup shown, the creator and the lift in frame through the final rep, nobody else the focus, and at
+    least min_reps completed reps (in this clip and in the set check; the card shows the lower count)."""
+    lr = rules(cfg)
+    dur, need = float(lv.get("duration_s") or 0), int(lr["min_reps"])
+    a, b0 = float(c["start"]), float(c["end"])
+    run_on = 4.0
+    s = (lv.get("sets") or {}).get(str(int(c["set"]) - 1)) if isinstance(c.get("set"), (int, float)) else None
+    set_end = (s or {}).get("end_at")
+    v = c["verified"] = {"approved": [round(a, 2), round(b0, 2)], "set_check_end": set_end, "checked": now()}
+    if set_end is not None and set_end > b0 + run_on:
+        return c, (f"the approved clip ends at {hms(b0)}, but the set check has the set ending at {hms(set_end)}, "
+                   f"{set_end - b0:.1f} s later")
+    lo, hi = max(a, b0 - 3.0), round(min(dur, b0 + run_on), 2)
+    e = v["ending"] = ending(cfg, lv, c, lo, hi)
+    settled, cut = e["settled_at"], e["cut_at"]
+    if settled is not None and cut is not None and cut <= settled:
+        settled = None
+    if settled is None:
+        if cut is not None:
+            return c, f"the shot changes at {hms(cut)}, before the set comes to rest: no settled ending"
+        held = {"in_hands": "still in his hands", "racked": "racked", "down": "set down", "released": "let go"}.get(
+            e.get("weight_last") or "", "not clearly at rest")
+        why = (f"the live ends {max(0.0, dur - b0):.1f} s after it" if dur - b0 < run_on else
+               f"the weight is {held} {run_on:g} s later")
+        return c, f"the set hasn't come to rest by the end of the clip ({hms(b0)}) and {why}: no settled ending"
+    end = max(b0, settled + 1.0, set_end or 0)
+    if cut is not None:
+        end = min(end, cut - 0.05)
+    end = round(min(end, hi), 2)
+    if end < settled + 0.4:
+        return c, f"the shot changes at {hms(cut)}, right as the set comes to rest: no settled ending"
+    fps = min(4.0, 240 / max(1.0, end - a))  # about 4 frames a second, at most ~15 sheets
+    step = 1 / fps
+    d = work_dir(cfg, lv["sid"]) / "verify"
+    key = hashlib.sha1(f"{a:.2f}-{end:.2f}-{fps:.3f}".encode()).hexdigest()[:8]
+    sh = sheets(Path(lv["local"]), a, end, fps, d, f"{c['id']}_{key}")
+    listing = "\n".join(f"- {p} (frames {i * PER_SHEET + 1}–{(i + 1) * PER_SHEET})" for i, p in enumerate(sh))
+    res = ask(common.speak(cfg, VERIFY_PROMPT).format(sheets=listing, creator=common.creator(cfg), t0=hms(a),
+                                                    t1=hms(end), step=step, exercise=c.get("exercise") or "a lift"),
+              tools="Read", timeout=900)
+    at = lambda n: round(a + (int(n) - 1) * step, 2) if isinstance(n, (int, float)) else None  # noqa: E731
+    reps = [(at(r.get("end")), bool(r.get("completed"))) for r in res.get("reps") or [] if isinstance(r, dict)]
+    done = [t for t, ok in reps if ok and t is not None]
+    last = max(done, default=None)
+    setup, cut2 = at(res.get("setup")), at(res.get("cut"))
+    oof = [t for t in (at(n) for n in res.get("out_of_frame") or [] if isinstance(n, (int, float)))
+           if t is not None and (last is None or t <= last + 0.5)]
+    scan_reps = c.get("reps") if isinstance(c.get("reps"), int) else None  # the set check the row showed
+    v.update(range=[round(a, 2), end], fps=round(fps, 2), attempted=len(reps), clip_reps=len(done),
+             reps_set_check=scan_reps, setup_at=setup, last_rep_at=last, settled_at=settled, cut_at=cut2,
+             out_of_frame=oof, others=res.get("others") or None, notes=str(res.get("notes") or "")[:400])
+    if v["others"]:
+        return c, f"someone else is the focus in the clip ({v['others']})"
+    if cut2 is not None:
+        return c, f"the shot changes at {hms(cut2)}: not one continuous shot from the setup to the end of the set"
+    if setup is None:
+        return c, f"the setup isn't in the clip ({hms(a)}–{hms(end)}): it starts after the set has begun"
+    if oof or res.get("in_frame") is False:
+        return c, "he or the lift goes out of frame between the setup and the final rep" + \
+            (f" (from {hms(min(oof))})" if oof else "")
+    # Rep counts from frames can miss or double a fast rep: two counts (the set check, this clip), and a third
+    # close-up count when they disagree about the minimum; two of three decide. The card shows the lowest passing count.
+    counts = [x for x in (scan_reps, len(done)) if x is not None]
+    if len({x >= need for x in counts}) > 1:
+        third = count_reps(cfg, lv, c, setup, min(end, (last or end) + 1.5), res.get("box"))
+        v["reps_close_up"] = third
+        if third is not None:
+            counts.append(third)
+    v["counts"] = counts
+    passing = [x for x in counts if x >= need]
+    if len(passing) * 2 <= len(counts):
+        said = ", ".join(str(x) for x in counts)
+        return c, f"not enough completed reps: counted {said} ({hms(a)}–{hms(end)}); at least {need} are needed"
+    v["reps"] = min(passing)
+    c["start"], c["end"] = round(a, 2), end
+    return c, None
+
+
+class Banked(Exception):
+    """A kept moment the fixed checks can't post: banked by production with this reason."""
+
 def keep_ranges(c: dict) -> list[tuple[float, float]]:
     a, b = float(c["start"]), float(c["end"])
     out, t = [], a
@@ -944,8 +1148,16 @@ def live_plan(cfg: dict, lv: dict, c: dict, sid: str, man: dict, why: str) -> di
                                             if tr else "nothing (dead time trimmed at the start and end only)"),
              f"Payoff: {c.get('payoff') or '—'}", f"How {common.creator(cfg)} is shown: {c.get('shown') or '—'}"]
     if c["kind"] == "Lift":
-        flags.append(f"Lift: {c.get('reps')} completed reps, the whole set from setup through the final rep in one "
-                     "continuous shot; no captions (speech-to-text mistakes gym noise for words over a set)")
+        v = c.get("verified") or {}
+        flags[1] = ("Lift only: one continuous shot straight from the live, original speed and gym audio; no captions, "
+                    "no B-roll, nothing removed inside it")
+        flags.append(f"Lift checked on this exact clip: at least {v.get('reps', c.get('reps'))} completed reps"
+                     + (f" (counted {', '.join(str(x) for x in v['counts'])} in separate checks; the lowest count "
+                        "of at least the minimum is shown)" if len(set(v.get("counts") or [])) > 1 else "")
+                     + (f"; {common.creator(cfg)} in frame from the setup ({hms(v['setup_at'])}) through the final rep "
+                        f"({hms(v['last_rep_at'])})" if v.get("setup_at") is not None and v.get("last_rep_at") else "")
+                     + (f"; the set comes to rest (weight racked or set down) at {hms(v['settled_at'])} and the clip "
+                        f"ends {c['end'] - v['settled_at']:.1f} s later" if v.get("settled_at") is not None else ""))
     mc = cfg.get("metricool") or {}
     return {"sid": sid, "title": c["title"], "subtitle": None, "data_card": None, "fixes": [], "scenes": scenes,
             "drop": [], "takeaway": c.get("payoff"), "flags": flags, "tags": {"topic": c["kind"].lower(), "cta": "none"},
@@ -958,7 +1170,33 @@ def live_plan(cfg: dict, lv: dict, c: dict, sid: str, man: dict, why: str) -> di
             "duration_s": man["duration_s"],
             "live": {"source": lv["sid"], "file": short_name(lv), "candidate": c["id"], "version": c.get("version") or 1,
                      "start": c["start"], "end": c["end"], "trims": tr, "range": f"{hms(c['start'])}–{hms(c['end'])}",
+                     "lift": c["kind"] == "Lift",
                      "removed": "; ".join(f"{hms(t['from'])}–{hms(t['to'])} ({t['why']})" for t in tr)}}
+
+
+def lift_manifest(cfg: dict, path: Path, sid: str) -> dict:
+    """A lift's clip registered without transcription: probed and recorded like any source, with an empty transcript
+    (captions off). Works whether or not anything is said; gym noise never becomes captions."""
+    from ingest import contact_sheet, probe
+    meta = probe(path)
+    work = cfg["data"] / "sources" / sid
+    work.mkdir(parents=True, exist_ok=True)
+    contact_sheet(path, meta["duration_s"], work / "contact.jpg")
+    man = {"source_id": sid, "path": str(path), "filename": path.name, **meta, "ingested_at": now(),
+           "contact_sheet": str(work / "contact.jpg"), "audio": None, "lift_only": True,
+           "transcript": {"model": None, "segments": [], "words": [], "text": "", "word_count": 0,
+                          "captions": "off for a lift"}}
+    (work / "manifest.json").write_text(json.dumps(man, indent=2))
+    con = sqlite3.connect(cfg["data"] / "studio.db")
+    con.execute("""create table if not exists sources (id text primary key, path text, filename text, duration_s real,
+        width int, height int, orientation text, has_audio int, created text, cuts_per_min real, sound_ratio real,
+        word_count int, transcript text, ingested_at text, manifest text)""")
+    con.execute("insert or replace into sources values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+        sid, str(path), path.name, meta["duration_s"], meta["width"], meta["height"], meta["orientation"],
+        int(meta["has_audio"]), meta["created"], None, None, 0, "", man["ingested_at"], str(work / "manifest.json")))
+    con.commit()
+    con.close()
+    return man
 
 
 def no_captions(cfg: dict, sid: str, man: dict) -> dict:
@@ -990,15 +1228,24 @@ def keep(cfg: dict, st: dict, lv: dict, c: dict, why: str) -> str:
     import script
     clips = lives_dir(cfg) / "clips"
     clips.mkdir(exist_ok=True)
-    out = clips / f"{lv['sid']}_{c['id']}_v{c.get('version') or 1}.mp4"
+    lift = c["kind"] == "Lift"
+    if lift:  # lift only: one continuous scene from the live, seen and checked on its exact range first
+        c["trims"] = []
+        c, reason = verify_lift(cfg, lv, c)
+        if reason:
+            raise Banked(reason)
+        out = clips / f"{lv['sid']}_{c['id']}_v{c.get('version') or 1}_{c['start']:.2f}-{c['end']:.2f}.mp4"
+    else:
+        out = clips / f"{lv['sid']}_{c['id']}_v{c.get('version') or 1}.mp4"
     if not out.exists():
         part = out.with_suffix(".part.mp4")
         cut_clip(Path(lv["local"]), keep_ranges(c), part)
         part.replace(out)
     sid = source_id(out)
-    man = manifest(cfg, sid) or ingest_file(cfg, out, sid)
-    if c["kind"] == "Lift" and (man.get("transcript") or {}).get("words"):
-        man = no_captions(cfg, sid, man)
+    if lift:
+        man = manifest(cfg, sid) or lift_manifest(cfg, out, sid)
+    else:
+        man = manifest(cfg, sid) or ingest_file(cfg, out, sid)
     key = f"{sid}#c1"
     con = sqlite3.connect(cfg["data"] / "studio.db")
     script.table(con)

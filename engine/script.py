@@ -243,6 +243,7 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
     broll_of = {n: r for r in plan.get("broll") or [] for n in r["scenes"]}
     tl = visual_timeline(cfg, plan, man) if man else []
     total = round(tl[-1]["to"] if tl else max((e for _, e in times.values()), default=plan["duration_s"]), 1)
+    lift = bool((plan.get("live") or {}).get("lift"))  # a lift-only live clip: no speech, the set as filmed
 
     def shot_desc(w) -> str:
         if isinstance(w, (list, tuple)):
@@ -250,6 +251,8 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
             what = (f"SHIRTLESS {c.get('view') or ''} view".replace("  ", " ") if c.get("shirtless")
                     else (c.get("exercise") or "B-roll"))
             return f"{what} · {w[0].split('#')[0]} source {mmss(w[1])}–{mmss(w[2])}"
+        if lift:
+            return f"{speaker(cfg)} lifting: the set, one continuous shot from the live"
         return "talking head picture (NOT USED: voice only)" if th.get("voice_only") else f"{speaker(cfg)} on camera (talking head)"
     first = kept[0]["spoken"] if kept else ""
 
@@ -276,16 +279,20 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
          f"- <b>Networks:</b> {', '.join(NET_NAMES.get(n, n) for n in nets)} (one edit for all)",
          f"- <b>Opening:</b> " + (f"{op_len} s opener clip(s) with {speaker(cfg)}'s voice over them, then " if op else "")
          + f"title \"{plan['title']}\"" + (f" / subtitle \"{plan['subtitle']}\"" if plan.get('subtitle') else "")
-         + f", first words \"{first[:140]}\"",
+         + (f", over {speaker(cfg)} setting up for the set (no speech, no captions)" if lift
+            else f", first words \"{first[:140]}\""),
          *ending_lines(plan, man, speaker(cfg), cfg),
          *([f"- <b>Context for a new viewer:</b> {plan['context_note']}"] if plan.get("context_note") and current else []),
          *([f"- <b>Payoff lands:</b> {payoff_check(plan)[1]}"] if plan.get("payoff_lands") else []),
          f"- <b>Takeaway:</b> {plan.get('takeaway') or '—'}",
-         f"- <b>Expected duration:</b> about {total} s (talking head {src['duration_s']} s; "
-         + (f"{len(kept)} of {len(plan['scenes'])} spoken scenes kept; " if dropped else "")
-         + "natural pauses kept; only silences over ~1.7 s shortened)",
-         f"- <b>Talking head:</b> {src['filename']}, recorded {local_date(src.get('created')) or 'date unknown'}"
-         + (f", {speaker(cfg)} wearing {th['outfit']}" if th.get("outfit") else ""),
+         (f"- <b>Expected duration:</b> about {total} s (the set as filmed: original speed and gym audio, nothing "
+          "shortened)" if lift else
+          f"- <b>Expected duration:</b> about {total} s (talking head {src['duration_s']} s; "
+          + (f"{len(kept)} of {len(plan['scenes'])} spoken scenes kept; " if dropped else "")
+          + "natural pauses kept; only silences over ~1.7 s shortened)"),
+         (f"- <b>Footage:</b> {src['filename']}, the set cut from the live" if lift else
+          f"- <b>Talking head:</b> {src['filename']}, recorded {local_date(src.get('created')) or 'date unknown'}"
+          + (f", {speaker(cfg)} wearing {th['outfit']}" if th.get("outfit") else "")),
          f"- <b>Other footage:</b> " + ("; ".join(clip_desc(n) for n in dict.fromkeys(
              [c["clip"] for c in op.get("clips") or []] + [r["clip"] for r in plan.get("broll") or []])) or "none"),
          "- <b>Check before approving:</b>" + ("" if plan.get("flags") else " nothing flagged"),
@@ -296,8 +303,10 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
         L += [f"<b>Why production thinks this cut works:</b> {plan['quality']}", ""]
     if man:
         L += ["### Visual timeline (exact, no overlaps)",
-              "What is on screen at each moment of the finished video. The voice runs continuously underneath; the "
-              "scenes below say which words are heard when.", ""]
+              ("What is on screen at each moment of the finished video. The gym audio runs underneath as recorded; "
+               "nothing is said that needs captions." if lift else
+               "What is on screen at each moment of the finished video. The voice runs continuously underneath; the "
+               "scenes below say which words are heard when."), ""]
         for x in tl:
             L.append(f"- {mmss(x['from'])}–{mmss(x['to'])} · {shot_desc(x['what'])}"
                      + (" · label on screen, captions low" if x.get("label") else ""))

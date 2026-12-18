@@ -270,6 +270,8 @@ def lives(d: Path, cfg: dict | None = None) -> list[dict]:
                     dec, card = f"Waiting on {WHO['reviewer']}", ""
                 elif last.get("result") == "banked":
                     dec, card = "Banked", ""
+                elif last.get("result") == "banked by production":
+                    dec, card = f"Kept, then banked by production: {last.get('reason') or ''}"[:160], ""
                 elif last.get("result") == "card":
                     dec, card = "Kept: card made", last.get("card") or ""
                 else:
