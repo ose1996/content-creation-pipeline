@@ -30,6 +30,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -40,7 +41,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import pipeline  # noqa: E402
-from ingest import FFMPEG, source_id  # noqa: E402
+from ingest import FFMPEG, VIDEO_EXT, source_id  # noqa: E402
 
 ENGINE = Path(__file__).resolve().parent
 DEFAULTS = {  # pipeline.json "live" overrides these; with no "live" block the step is off
@@ -73,6 +74,75 @@ def drive_lives(cfg: dict) -> Path | None:
     return Path(root) / name if root and name else None
 
 
+def remote(cfg: dict, name: str = "") -> str | None:
+    """rclone path of the Drive lives folder (or a file in it). The watcher runs under launchd, where macOS refuses its
+    Python a listing of Drive folders on the Mac (Operation not permitted), so every Drive folder is read through
+    rclone (CLAUDE.md, "Drive folders"). The local folder is used only when no RCLONE_REMOTE is set."""
+    r, name_ = cfg["env"].get("RCLONE_REMOTE"), (cfg.get("drive") or {}).get("lives")
+    return f"{r}:{name_}" + (f"/{name}" if name else "") if r and name_ else None
+
+
+def rc(*args: str, timeout: int = 180) -> subprocess.CompletedProcess:
+    from broll import rclone
+    return subprocess.run([rclone(), *args], capture_output=True, text=True, timeout=timeout)
+
+
+def drive_listing(cfg: dict, sub: str = "") -> list[dict]:
+    """[{name, size, id}] of the videos at the top of the Drive lives folder (or its subfolder `sub`), via rclone."""
+    import intake
+    rp = remote(cfg)
+    if not rp:
+        d = drive_lives(cfg)
+        d = d / sub if d and sub else d
+        return [{"name": f.name, "size": f.stat().st_size, "id": None} for f in intake.videos(d)] \
+            if d and d.is_dir() else []
+    r = rc("lsjson", rp + (f"/{sub}" if sub else ""), "--files-only", "--no-mimetype", "--no-modtime")
+    if r.returncode:
+        if "directory not found" in (r.stderr or "").lower():
+            return []
+        raise RuntimeError("rclone couldn't list the Drive lives folder: " + (r.stderr or r.stdout).strip()[-300:])
+    return sorted(({"name": x["Name"], "size": int(x["Size"]), "id": x.get("ID")} for x in json.loads(r.stdout or "[]")
+                   if not x["Name"].startswith(".") and Path(x["Name"]).suffix.lower() in VIDEO_EXT),
+                  key=lambda x: x["name"])
+
+
+def fetch_drive(cfg: dict, st: dict, f: dict) -> None:
+    """Copy one live from Drive into workspace/<name>/lives (size checked), then move the untouched original to the
+    folder's Processed subfolder. Recorded in live.json before the move, so a restart reuses the copy."""
+    key = f["id"] or f["name"]
+    rec = st["drive"].setdefault(key, {"name": f["name"], "size": f["size"]})
+    local = lives_dir(cfg) / (rec.get("local") or f["name"])
+    if local.exists() and local.stat().st_size != f["size"] and not rec.get("local"):
+        local = local.with_name(f"{local.stem}_{key[-8:]}{local.suffix}")
+    rec["local"] = local.name
+    if not (local.exists() and local.stat().st_size == f["size"]):
+        part = local.with_name(local.name + ".part")
+        part.unlink(missing_ok=True)
+        if remote(cfg):
+            r = rc("copyto", remote(cfg, f["name"]), str(part), timeout=4 * 3600)
+            ok = r.returncode == 0
+            err = (r.stderr or r.stdout).strip()[-300:]
+        else:
+            ok = subprocess.run([sys.executable, str(ENGINE / "fetch.py"), str(drive_lives(cfg) / f["name"]),
+                                 str(part)]).returncode == 0
+            err = "fetch.py failed"
+        if not ok or not part.exists() or part.stat().st_size != f["size"]:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"couldn't copy {f['name']} from Drive ({f['size']} bytes): {err}")
+        part.replace(local)
+        rec["fetched"] = now()
+    taken = {x["name"] for x in drive_listing(cfg, "Processed")}
+    dest = f["name"] if f["name"] not in taken else f"{Path(f['name']).stem}_{key[-8:]}{Path(f['name']).suffix}"
+    if remote(cfg):
+        r = rc("moveto", remote(cfg, f["name"]), remote(cfg, f"Processed/{dest}"), timeout=600)
+        if r.returncode:
+            raise RuntimeError(f"copied {f['name']}, but couldn't move it to Processed: {(r.stderr or r.stdout).strip()[-200:]}")
+    else:
+        (drive_lives(cfg) / "Processed").mkdir(exist_ok=True)
+        shutil.move(str(drive_lives(cfg) / f["name"]), str(drive_lives(cfg) / "Processed" / dest))
+    rec["moved"] = now()
+
+
 def enabled(cfg: dict) -> bool:
     return bool(cfg.get("live")) and bool((cfg.get("drive") or {}).get("lives"))
 
@@ -94,6 +164,7 @@ def load(cfg: dict) -> dict:
     st = json.loads(p.read_text()) if p.exists() else {}
     st.setdefault("lives", {})
     st.setdefault("names", {})  # local file name → source id (so files aren't hashed again every run)
+    st.setdefault("drive", {})  # Drive file ID → {name, size, local, fetched, moved}
     return st
 
 
@@ -138,14 +209,18 @@ def ask(prompt: str, tools: str = "", timeout: int = 600) -> dict:
 def receive(cfg: dict, st: dict) -> list[str]:
     """New lives from the Drive lives folder, then every copy in workspace/<name>/lives registered once."""
     import intake
-    src, got = drive_lives(cfg), []
-    if src and src.is_dir():
-        if intake.videos(src):
-            intake.receive(cfg, src, dest=lives_dir(cfg))
-    elif src:
-        print(f"live: the Drive lives folder isn't on this Mac ({src})")
-    ist = intake.load(cfg)
-    by_local = {r.get("local"): (did, r) for did, r in ist["drive"].items()}
+    got = []
+    for f in drive_listing(cfg):
+        try:
+            fetch_drive(cfg, st, f)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            print(f"live: {f['name']}: not received yet: {e}")
+        save(cfg, st)
+    by_local = {r.get("local"): (did if r.get("name") != did else None, {"original": r["name"]})
+                for did, r in st["drive"].items()}
+    ist = intake.load(cfg)  # lives received before the rclone switch went through intake.receive
+    for did, r in ist["drive"].items():
+        by_local.setdefault(r.get("local"), (did, r))
     for f in intake.videos(lives_dir(cfg)):
         if f.name in st["names"]:
             continue
@@ -974,8 +1049,11 @@ def pending(cfg: dict) -> tuple[int, int]:
     """(lives with work to do now, batches waiting on the reviewer)."""
     import intake
     st = load(cfg)
-    src = drive_lives(cfg)
-    new = len(intake.videos(src)) if src and src.is_dir() else 0
+    try:
+        new = len(drive_listing(cfg))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:  # the watcher writes stderr to .live-pending.err
+        print(f"live pending: {e}", file=sys.stderr)
+        new = 0
     new += sum(1 for f in intake.videos(cfg["lives"]) if f.name not in st["names"]) if cfg["lives"].is_dir() else 0
     work = sum(1 for lv in st["lives"].values() if lv["status"] in STEPS)
     wait = sum(1 for lv in st["lives"].values() if lv["status"] == "batched")

@@ -12,6 +12,11 @@
 # (publish.py); changes requested: next script version. Every 30 min, brief updates post a new script version (revise.py).
 # (and the Photos ready album when the video came from Photos). Status messages go to a macOS notification
 # and, if set, NOTIFY_CMD (e.g. Hermes → Telegram).
+#
+# Drive folders: this runs under launchd, where macOS refuses the watcher's Python a listing of Drive folders on the
+# Mac (Operation not permitted). Every Drive folder the engine reads (voiceover, B-roll, lives, inventory) is listed,
+# downloaded and moved through rclone (RCLONE_REMOTE in local.env). A new folder must do the same; a check's stderr
+# goes to a file in $P_DATA, never to /dev/null, so a refused read shows. install-watcher.sh checks every folder.
 set -u
 NAME="${1:?usage: watch.sh <pipeline>}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -140,7 +145,7 @@ voiceovers() {
 # carry on next run. The reviewer's Keep / Rework / Bank decisions are read every SCRIPT_CHECK_MIN; Keep posts an exact
 # plan Pending on the content calendar, and from there the normal approval steps apply.
 live_due=0
-read -r live_work live_wait <<< "$(python3 "$ROOT/engine/live.py" "$NAME" pending 2>/dev/null | tail -1)"
+read -r live_work live_wait <<< "$(python3 "$ROOT/engine/live.py" "$NAME" pending 2>"$P_DATA/.live-pending.err" | tail -1)"
 [[ "${live_work:-}" =~ ^[0-9]+$ ]] || live_work=0
 [[ "${live_wait:-}" =~ ^[0-9]+$ ]] || live_wait=0
 if [ "$live_work" -gt 0 ] || { [ "$live_wait" -gt 0 ] && [ -z "$(find "$P_DATA/.live-checked" -mmin -"$SCRIPT_CHECK_MIN" 2>/dev/null)" ]; }; then
