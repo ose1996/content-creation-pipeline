@@ -16,7 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,7 +26,8 @@ from common import pipeline  # noqa: E402
 STEPS = {"script.py": {"check": "Reading cards; rendering approved versions", "new": "Writing scripts for new videos"},
          "sync.py": "Syncing the Production log and Metricool", "revise.py": "Checking cards for brief changes",
          "broll.py": "Tagging new B-roll", "intake.py": "Receiving or transcribing videos",
-         "publish.py": "Sending drafts to Metricool", "ingest.py": "Transcribing a video"}
+         "publish.py": "Sending drafts to Metricool", "ingest.py": "Transcribing a video",
+         "live.py": {"run": "Working on a livestream (see Lives)", "pending": "Checking for new livestreams"}}
 KEEP = re.compile(r"posted script|rendered |approved|held|HELD|blocked|banked|Tagged|FAILED|Rendering|swap|"
                   r"asked for changes|banked \d|Got \d|received|transcribed|picked up|answered|passed to|Scheduled|published|"
                   r"plan v\d+ posted|^live |: (matched|unmatched|ambiguous|incomplete) ", re.I)
@@ -182,37 +183,123 @@ LIVE_STAGE = {"received": "Transcribing", "transcribed": "Scanning the footage f
               "found": "Posting the batch"}
 
 
-def lives(d: Path) -> list[dict]:
-    """One row per livestream (data/live.json): where it is in finding moments, then the reviewer's decisions."""
+TRANSCRIBE_RATE = 0.57  # seconds of transcribing per second of live (an 82-min live took ~46 min); past lives refine it
+LIVE_STEPS = {"received": (0.05, 0.55), "transcribed": (0.55, 0.75), "scanned": (0.75, 0.95), "sets_checked": (0.95, 0.99),
+              "found": (0.99, 1.0)}  # each step's share of the bar, roughly by how long it takes
+
+
+def secs_since(iso: str | None) -> float:
+    try:
+        return max(0.0, datetime.now(timezone.utc).timestamp() - datetime.fromisoformat(iso).timestamp())
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def mins_left(s: float) -> str:
+    return f"about {max(1, round(s / 60))} min left" if s > 0 else "taking longer than usual"
+
+
+def live_progress(lv: dict, all_lives: list[dict], per_call: int) -> dict:
+    """{"pct", "label"} for a live still being worked through: from what live.py records as it goes (no extra calls)."""
+    st = lv.get("status")
+    a, b = LIVE_STEPS[st]
+    n = list(LIVE_STEPS).index(st) + 2  # step 1 is the download
+    frac, label = 0.0, LIVE_STAGE[st]
+    if st == "received":
+        t = lv.get("transcribing") or {}
+        rates = [x["transcribe_s"] / x["duration_s"] for x in all_lives if x.get("transcribe_s") and x.get("duration_s")]
+        est = float(t.get("video_s") or 0) * (sorted(rates)[len(rates) // 2] if rates else TRANSCRIBE_RATE)
+        took = secs_since(t.get("started"))
+        if t and est:
+            frac = min(0.97, took / est)
+            label += f" {round(float(t['video_s']) / 60)} min of video · {mins_left(est - took)}"
+        else:
+            label += " · starting"
+    elif st == "transcribed":
+        sc = lv.get("scan") or {}
+        calls = -(-int(sc.get("sheets") or 0) // per_call)
+        done = len(sc.get("done") or {})
+        frac = done / calls if calls else 0.0
+        label += f" · {min(done * per_call, sc.get('sheets') or 0)} of {sc['sheets']} sheets" if calls else " · reading the frames"
+    elif st == "scanned":
+        total, done = len(lv.get("stretches") or []), len(lv.get("sets") or {})
+        frac = done / total if total else 0.0
+        label = f"Checking set {min(done + 1, total)} of {total} frame by frame" if total else label
+    elif st == "sets_checked":
+        took = secs_since(lv.get("finding_started"))
+        frac = min(0.9, took / 300) if lv.get("finding_started") else 0.0
+        label += " from the transcript and the checked sets"
+    pct = round(100 * (a + (b - a) * frac))
+    return {"pct": pct, "label": f"Step {n} of 6 · {label}"}
+
+
+def lives(d: Path, cfg: dict | None = None) -> list[dict]:
+    """One row per livestream (data/live.json): a bar while its moments are being found, then each candidate with the
+    reviewer's decision. Everything comes from live.json and the profile's config: no Notion reads."""
     p = d / "live.json"
     if not p.exists():
         return []
+    live_cfg = (cfg or {}).get("live") or {}
+    view, per_call = live_cfg.get("view") or "", int(live_cfg.get("sheets_per_call") or 4)
+    data = json.loads(p.read_text())
+    all_lives = list(data.get("lives", {}).values())
     rows = []
-    for sid, lv in json.loads(p.read_text()).get("lives", {}).items():
+    for key, r in (data.get("drive") or {}).items():  # downloading from Drive: step 1
+        if r.get("fetched") or not r.get("started"):
+            continue
+        part = sum(f.stat().st_size for f in (d.parent / "lives").glob(f"{r.get('local') or r['name']}.part*"))
+        rows.append({"id": key, "title": r["name"], "status": "Downloading from Drive", "tone": "wait", "updated": "",
+                     "review": "", "candidates": [], "banked": 0, "_at": r["started"],
+                     "progress": {"pct": round(5 * part / max(1, r.get("size") or 1)),
+                                  "label": f"Step 1 of 6 · Downloading from Drive · {part / 1e9:.2f} of "
+                                           f"{(r.get('size') or 0) / 1e9:.2f} GB"}})
+    for sid, lv in data.get("lives", {}).items():
         name = re.sub(r"^drive_\d{4}-\d\d-\d\d_\d{6}_", "", lv.get("original") or "")
-        st = lv.get("status")
+        st, prog, cands = lv.get("status"), None, []
         if st in LIVE_STAGE:
             label, tone = LIVE_STAGE[st], "wait"
-            sc = lv.get("scan") or {}
-            if st == "transcribed" and sc.get("sheets"):
-                k = 4
-                label += f" ({min(sc['sheets'], len(sc.get('done') or {}) * k)} of {sc['sheets']} sheets)"
+            prog = live_progress(lv, all_lives, per_call)
         elif st == "failed":
             label, tone = "Stopped: see the Production log", "bad"
         else:
-            items = (lv.get("candidates") or []) + (lv.get("banked") or [])
-            decided = [c for c in items if c.get("handled")]
-            cards = sum(1 for c in items for h in (c.get("handled") or {}).values() if h.get("card"))
-            open_ = len(lv.get("candidates") or []) - sum(1 for c in lv.get("candidates") or [] if c.get("handled"))
-            label = (f"Waiting on {WHO['reviewer']}: {open_} of {len(lv.get('candidates') or [])} candidates"
-                     if open_ > 0 else f"Decided: {cards} kept as card(s)")
+            rid = lv.get("rows") or {}
+            for c in (lv.get("candidates") or []) + [x for x in lv.get("banked") or [] if x.get("handled")]:
+                h = c.get("handled") or {}
+                last = h[max(h, key=lambda k: h[k].get("at") or "")] if h else None
+                if not last:
+                    dec, card = f"Waiting on {WHO['reviewer']}", ""
+                elif last.get("result") == "banked":
+                    dec, card = "Banked", ""
+                elif last.get("result") == "card":
+                    dec, card = "Kept: card made", last.get("card") or ""
+                else:
+                    dec, card = f"Reworked as {last.get('result')}: waiting on {WHO['reviewer']}", ""
+                span = (f"{hms(c.get('start'))}–{hms(c.get('end'))}" if c.get("start") is not None else "")
+                bits = [c.get("kind") or "", span, f"{c['reps']} reps" if c.get("reps") else ""]
+                cands.append({"id": c["id"], "title": c.get("title") or "", "meta": " · ".join(x for x in bits if x),
+                              "decision": dec, "open": not last or last.get("result", "").startswith("v"),
+                              "card": card, "row": "https://www.notion.so/" + rid[c["id"]].replace("-", "") if rid.get(c["id"]) else ""})
+            open_ = sum(1 for c in cands if c["open"])
+            kept = sum(1 for c in cands if c["card"])
+            label = (f"Waiting on {WHO['reviewer']}: {open_} of {len(cands)} candidates" if open_ > 0
+                     else f"Decided: {kept} kept as card(s)")
             tone = "wait" if open_ > 0 else "ok"
-            if decided and open_ > 0:
-                label += f"; {cards} kept so far"
-        rows.append({"id": sid, "title": name, "status": label, "tone": tone,
+            if kept and open_ > 0:
+                label += f"; {kept} kept so far"
+        rows.append({"id": sid, "title": name, "status": label, "tone": tone, "progress": prog, "candidates": cands,
+                     "banked": sum(1 for x in lv.get("banked") or [] if not x.get("handled")),
+                     "review": view if st not in LIVE_STAGE and st != "failed" else "",
                      "updated": local(lv.get("batched") or lv.get("received")), "_at": lv.get("received") or ""})
     rows.sort(key=lambda r: r.pop("_at"), reverse=True)
     return rows[:6]
+
+
+def hms(t) -> str:
+    try:
+        t = max(0.0, float(t))
+    except (TypeError, ValueError):
+        return "?"
+    return f"{int(t // 3600)}:{int(t % 3600 // 60):02d}:{int(t % 60):02d}"
 
 
 WHO = {"reviewer": "the reviewer"}  # the profile's reviewer, set from the config in data()
@@ -246,7 +333,7 @@ def data(cfg: dict) -> dict:
                                  "updated": local(upd), "card": (page or "").split("?")[0]})
         con.close()
     out["voiceovers"] = voiceovers(d)
-    out["lives"] = lives(d)
+    out["lives"] = lives(d, cfg)
     pr, rows = out["progress"], out["posts"] + out["voiceovers"]
     queued = approved(d, rows)
     for row in rows:
@@ -308,6 +395,7 @@ ul.l{margin:0;padding-left:18px}ul.l li{margin-bottom:4px}small{color:var(--mute
 .use span{color:var(--mute);font-size:14px}#steps td,#steps th{padding:4px 8px}
 .prog td{padding:0 8px 10px;border-bottom:1px solid var(--line)}.bar{height:10px;background:var(--zone);border:1px solid var(--line);margin:2px 0 4px}
 .bar i{display:block;height:100%;background:var(--cob);transition:width 1s}.prog small b{color:var(--ink)}
+.cand td{font-size:14px;padding-top:4px;padding-bottom:4px}.cand td:first-child{padding-left:22px}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
 @media(max-width:760px){.two{grid-template-columns:minmax(0,1fr)}thead{display:none}tr{display:grid;padding:8px 0;border-bottom:1px solid var(--line)}
 td{border:0;padding:2px 0}}
@@ -322,7 +410,7 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
 <small>From production's records. The reviewer's latest card change shows here after the next card check (every 10 min).</small></section>
 <section><h2>Voiceovers</h2><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=vo></tbody></table>
 <small>Recordings from the voiceover folder, matched to their cards.</small></section>
-<section><h2>Lives</h2><table><thead><tr><th>Livestream</th><th>Status</th><th>Updated</th></tr></thead><tbody id=lives></tbody></table>
+<section><h2>Lives</h2><table><thead><tr><th>Livestream</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=lives></tbody></table>
 <small>Livestreams from the lives folder: moments found, then the reviewer's keep, rework or bank in Live candidates.</small></section>
 <div class=two><section><h2>Recent activity</h2><ul class=l id=act></ul></section>
 <div><section><h2>Ready folder</h2><ul class=l id=ready></ul></section>
@@ -367,8 +455,16 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
       `<td class=n>${esc(p.updated)}</td><td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>` + bar(p)).join("")
       || "<tr><td colspan=4>No voiceovers yet.</td></tr>";
     document.getElementById("lives").innerHTML = (d.lives || []).map(p =>
-      `<tr><td>${esc(p.title)}</td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span></td><td class=n>${esc(p.updated)}</td></tr>`).join("")
-      || "<tr><td colspan=3>No livestreams yet.</td></tr>";
+      `<tr><td>${esc(p.title)}</td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span></td><td class=n>${esc(p.updated)}</td>` +
+      `<td>${p.review ? `<a href="${esc(p.review)}">review</a>` : ""}</td></tr>` +
+      (p.progress ? `<tr class=prog><td colspan=4><div class=bar role=progressbar aria-valuenow=${p.progress.pct} aria-valuemin=0 aria-valuemax=100>` +
+        `<i style="width:${p.progress.pct}%"></i></div><small><b>${p.progress.pct}%</b> · ${esc(p.progress.label)}</small></td></tr>` : "") +
+      (p.candidates || []).map(c =>
+        `<tr class=cand><td><b>${esc(c.id)}</b> ${esc(c.title)}<div class=file>${esc(c.meta)}</div></td>` +
+        `<td><span class="st ${c.open ? "wait" : "ok"}">${esc(c.decision)}</span></td><td></td>` +
+        `<td>${c.card ? `<a href="${esc(c.card)}">card</a>` : c.row ? `<a href="${esc(c.row)}">row</a>` : ""}</td></tr>`).join("") +
+      (p.banked ? `<tr class=cand><td colspan=4><small>${p.banked} more moment(s) banked by production, with reasons in Live candidates</small></td></tr>` : "")
+    ).join("") || "<tr><td colspan=4>No livestreams yet.</td></tr>";
     document.getElementById("act").innerHTML = d.activity.map(a => `<li><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>Nothing yet.</li>";
     document.getElementById("ready").innerHTML = d.ready.map(r => `<li><span class=file>${esc(r.file)}</span> <small>${ago(r.min)}</small></li>`).join("") || "<li>Empty.</li>";
     document.getElementById("broll").innerHTML = d.broll.map(c => `<li>${esc(c.file)}: ${esc(c.what)} <small>${c.usable} usable</small></li>`).join("") || "<li>Empty.</li>";

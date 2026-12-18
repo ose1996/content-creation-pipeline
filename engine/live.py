@@ -118,6 +118,8 @@ def fetch_drive(cfg: dict, st: dict, f: dict) -> None:
     if not (local.exists() and local.stat().st_size == f["size"]):
         part = local.with_name(local.name + ".part")
         part.unlink(missing_ok=True)
+        rec["started"] = now()  # the status page shows the download's progress from the .part file's size
+        save(cfg, st)
         if remote(cfg):
             r = rc("copyto", remote(cfg, f["name"]), str(part), timeout=4 * 3600)
             ok = r.returncode == 0
@@ -253,7 +255,12 @@ def ingest_file(cfg: dict, path: Path, sid: str) -> dict:
 
 def step_transcribe(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
     print(f"live {short_name(lv)}: transcribing (an hour of video takes a while)", flush=True)
+    from ingest import probe
+    t0 = time.time()
+    lv["transcribing"] = {"started": now(), "video_s": probe(Path(lv["local"])).get("duration_s")}
+    save(cfg, st)  # the status page estimates the time left from the video's length and past lives' speed
     man = ingest_file(cfg, Path(lv["local"]), lv["sid"])
+    lv["transcribe_s"] = round(time.time() - t0)
     if man.get("orientation") != "vertical":
         print(f"live {short_name(lv)}: not vertical ({man.get('width')}x{man.get('height')}); clips are center-cropped")
     lv.update(status="transcribed", duration_s=man["duration_s"], words=len((man.get("transcript") or {}).get("words") or []))
@@ -594,6 +601,8 @@ def overlap(x: dict, y: dict) -> float:
 
 def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
     lr = rules(cfg)
+    lv["finding_started"] = now()
+    save(cfg, st)
     man = manifest(cfg, lv["sid"]) or {}
     words = (man.get("transcript") or {}).get("words") or []
     res = ask(common.speak(cfg, FIND_PROMPT).format(
