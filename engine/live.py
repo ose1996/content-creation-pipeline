@@ -233,14 +233,48 @@ def ask(prompt: str, tools: str = "", timeout: int = 600, cfg: dict | None = Non
 CHECKS_V = "1"  # the footage and audio checks' version: bump it when what they ask or measure changes
 
 
-def media_key(path: Path) -> str:
-    """Which exact recording this is: its source id (size, first and last 4 MB) plus its modification time, so an
-    edit in place is a different recording."""
-    memo = _MEDIA.get(str(path))
-    s = path.stat()
-    if not memo or memo[0] != (s.st_size, s.st_mtime_ns):
-        _MEDIA[str(path)] = memo = ((s.st_size, s.st_mtime_ns), f"{source_id(path)}:{s.st_size}:{s.st_mtime_ns}")
-    return memo[1]
+MEDIA_KEYS, MEDIA_KEPT = "media-keys.json", 200  # data/: file → its content digest and the stat it was read under
+
+
+def media_key(path: Path, cfg: dict | None = None) -> str:
+    """Which exact recording this is: the SHA-256 of all of its bytes, so the same bytes are the same recording whatever
+    their file times, and any changed byte is another one. Reading a live is slow, so the digest is remembered (with
+    cfg, across runs in data/media-keys.json) against the file's identity on disk: device, inode, size, modification
+    and status-change times. Every write to the file, a replaced file and a modification time put back by hand all
+    change that identity (the status-change time can't be set back), so the file is then read again; nothing is
+    reused on the size or the modification time alone."""
+    p, s = str(Path(path).resolve()), path.stat()
+    ident = [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
+    memo = _MEDIA.get(p)
+    if memo and memo[0] == ident:
+        return memo[1]
+    store = cfg["data"] / MEDIA_KEYS if cfg and common.one_pass(cfg) else None
+    hit = common.read_json(store, {}).get(p) if store else None
+    if isinstance(hit, dict) and hit.get("stat") == ident and isinstance(hit.get("key"), str):
+        _MEDIA[p] = (ident, hit["key"])
+        return hit["key"]
+    key = f"sha256:{file_digest(path)}"
+    after = path.stat()
+    if [after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns] != ident:
+        return key  # changed while it was read: not remembered, read again next time
+    _MEDIA[p] = (ident, key)
+    if store:
+        j = common.read_json(store, {})
+        j[p] = {"stat": ident, "key": key, "at": time.time()}
+        for old in sorted(j, key=lambda k: (j[k] or {}).get("at") or 0)[:max(0, len(j) - MEDIA_KEPT)]:
+            del j[old]
+        common.write_json(store, j)
+    return key
+
+
+def file_digest(path: Path) -> str:
+    """SHA-256 of a file's bytes, read in 8 MB pieces."""
+    common.tally("media hashes")
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 _MEDIA: dict = {}
@@ -251,7 +285,7 @@ def seen(cfg: dict, src: Path, kind: str, template: str, parts: list, make, keep
     which answers may be remembered (a failed check is asked again, never replayed)."""
     if not common.one_pass(cfg):
         return make()
-    return common.cached(cfg, kind, CHECKS_V, [media_key(src), common.digest(template, 16), common.creator(cfg), *parts], make,
+    return common.cached(cfg, kind, CHECKS_V, [media_key(src, cfg), common.digest(template, 16), common.creator(cfg), *parts], make,
                          keep)
 
 
@@ -551,7 +585,7 @@ def centred(cfg: dict, lv: dict, c: dict, a: float, b: float) -> str | None:
     the focus), or None. A look is reused only when it PASSED on exactly this range of exactly this recording: a
     failed look, another range (an end moved by the audio check) or a replaced recording is looked at again."""
     src = Path(lv["local"])
-    s, mk = c.get("seen") or {}, media_key(src)
+    s, mk = c.get("seen") or {}, media_key(src, cfg)
     if s.get("ok") is True and s.get("range") == [a, b] and s.get("media") == mk:
         common.tally("checks reused")
         return None
@@ -728,7 +762,7 @@ def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
         v = look(cfg, lv, c["start"], c["end"], c.get("shown") or "talking", "c")
         c["shown"] = v.get("shown") or c.get("shown")
         if one:  # what this look found, on exactly this range of exactly this recording; a failure is never a pass
-            c["seen"] = {"range": [c["start"], c["end"]], "media": media_key(Path(lv["local"])), "ok": look_passed(v)}
+            c["seen"] = {"range": [c["start"], c["end"]], "media": media_key(Path(lv["local"]), cfg), "ok": look_passed(v)}
         if v.get("private_chat"):
             banked.append(dict(c, reason="private chat is readable on screen"))
         elif not v.get("on_camera") or v.get("focus") == "other":
@@ -849,9 +883,10 @@ def row_body(cfg: dict, lv: dict, c: dict) -> list[str]:
             L.append(f"Production can't make it as it is: {ev['why']}. Keep won't post a plan until that changes.")
         if c.get("reason"):
             L.append(f"Not proposed by production: {c['reason']}.")
-        L.append(f"{rev}: set Decision to Keep, Rework or Bank, and say why in Why; only {rev} banks. To use an approved "
-                 "format write \"format: <name> v<N>\" in Why. Keep posts one exact plan (v1 Pending) or one list of "
-                 "what's in the way.")
+        L.append(f"{rev}: set Decision to Keep, Rework or Bank, and say why in Why. Only {rev} banks: with Decision Bank, "
+                 f"write \"Bank v{int(c.get('version') or 1)}\" on this row (a comment or a line) from your own Notion "
+                 "account. To use an approved format write \"format: <name> v<N>\" in Why. Keep posts one exact plan (v1 "
+                 "Pending) or one list of what's in the way.")
     elif c.get("reason"):
         L.append("Banked by production: " + c["reason"] + f". {common.reviewer(cfg)} can still set Keep or Rework with a "
                  "Why; production re-proposes it if the rules allow.")
@@ -1745,7 +1780,7 @@ def resolve(cfg: dict, lv: dict, c: dict) -> str | None:
     dur, most = float(lv.get("duration_s") or 0), float(common.review_rules(cfg)["max_clip_s"])
     a, b = c.setdefault("asked_range", [float(c["start"]), float(c["end"])])
     lift = c["kind"] == "Lift"
-    key = common.digest([CHECKS_V, media_key(src), a, b, [] if lift else c.get("trims") or [], c["kind"], c.get("set"),
+    key = common.digest([CHECKS_V, media_key(src, cfg), a, b, [] if lift else c.get("trims") or [], c["kind"], c.get("set"),
                          c.get("exercise"), int(lr["min_reps"]), lr["breathe_s"], most], 24)
     ev = c.get("evidence") or {}
     if ev.get("key") == key:
@@ -1800,7 +1835,7 @@ def instruction(cfg: dict, lv: dict, c: dict, pg: dict, fresh: bool = False, rng
            "log": [{"url": r["url"], "Entry": r.get("Entry") or "", "Details": r.get("Details") or ""}
                    for r in open_requests(cfg, fresh) if same_clip(lv, probe, r)]}
     key, _ = asked_format(said_in(ins) + [t for t, answer in ins["replies"] if answer])
-    ins["digest"] = common.digest([c.get("version") or 1, ins, media_key(src) if src.is_file() else None,
+    ins["digest"] = common.digest([c.get("version") or 1, ins, media_key(src, cfg) if src.is_file() else None,
                                    format_problem(cfg, key) if key not in (None, "one-off") else None], 24)
     ins["range"] = rng
     return ins
@@ -1875,9 +1910,22 @@ def decide(cfg: dict, st: dict) -> int:
                     done += 1
                 continue
             ins = instruction(cfg, lv, c, pg)
-            if act.get("digest") == ins["digest"] and act.get("result") == "blocked":
-                continue  # already answered, and nothing it depends on changed
+            if act.get("digest") == ins["digest"] and act.get("result") == "blocked" \
+                    and act.get("edited", pg.get("last_edited_time")) == pg.get("last_edited_time"):
+                continue  # already answered, and nothing it depends on changed (a bank: nor the row's own lines)
             if dec == "Bank":
+                why = candidate_bank(cfg, pg, c)
+                if why:  # the Decision alone, or anyone else's words, never bank
+                    line = f"Bank v{int(c.get('version') or 1)}"
+                    blocked(cfg, ref, f"Bank not applied: {c['title']}", f"Decision is Bank, but {why}. Nothing was "
+                            "banked or changed.", key=f"bank {ins['digest']}", unblock=f"{common.reviewer(cfg)} writes "
+                            f"\"{line}\" on this row (a comment or a line) from their own Notion account.")
+                    c["acted"] = {"digest": ins["digest"], "result": "blocked", "why": [why],
+                                  "edited": pg.get("last_edited_time")}
+                    common.clip_stage(ref, "bank", "blocked: " + why, t0)
+                    done += 1
+                    save(cfg, st)
+                    continue
                 notion_api.write(cfg, f"pages/{pg['id']}", {"properties": {"Status": {"select": {"name": "Banked"}}}})
                 h[hkey] = {"at": now(), "result": "banked"}
                 c["acted"] = {"digest": ins["digest"], "result": "banked"}
@@ -1922,6 +1970,24 @@ def decide(cfg: dict, st: dict) -> int:
     return done
 
 
+def candidate_bank(cfg: dict, pg: dict, c: dict) -> str | None:
+    """None when the reviewer's own Notion account wrote exactly "Bank v<N>" for the row's current version on the row,
+    as a line or a comment, after that version was put there (v1: the row; a rework: its "Version N" heading);
+    otherwise why not. The Decision property alone never banks: Notion can't say who set it."""
+    import notion_api
+    v = int(c.get("version") or 1)
+    blocks = notion_api.page_blocks(cfg, pg["id"])
+    if v == 1:
+        after = pg.get("created_time")
+    else:
+        heads = [b.get("created_time") for b in blocks if b.get("type") in notion_api.HEADINGS
+                 and notion_api.block_text(b).startswith(f"Version {v} (")]
+        after = heads[-1] if heads else None
+    why = notion_api.command_by(cfg, pg["id"], re.compile(rf"\s*bank\s+v{v}\s*[.!]?\s*", re.I),
+                                common.identity(cfg, "reviewer"), after, blocks)
+    return why and notion_api.command_why(why, common.reviewer(cfg), f"Bank v{v}", f"a bank of v{v}")
+
+
 def keep_one(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, ins: dict) -> str:
     """Keep, in one pass: the instruction, the range, the evidence and the constraints are all settled first; then one
     card with one exact plan. Raises InTheWay with everything that isn't settled."""
@@ -1957,7 +2023,7 @@ def keep_one(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, ins: dict) -> str
     if problems:
         raise InTheWay(problems)
     # this exact stretch of this exact recording: a file replaced under the same source ID is another clip
-    cid = common.digest([lv["sid"], c["kind"] == "Lift", keep_ranges(c), media_key(src)], 12)
+    cid = common.digest([lv["sid"], c["kind"] == "Lift", keep_ranges(c), media_key(src, cfg)], 12)
     reg = st.setdefault("clips", {})
     if (reg.get(cid) or {}).get("card") and reg[cid]["row"] != ref:
         print(f"live {short_name(lv)} {c['id']}: the same clip as {reg[cid]['row']}; its card stands for both")
@@ -2123,11 +2189,18 @@ def format_text(cfg: dict, name: str, f: dict) -> str:
         else:
             flat.append(f"- {k}: {json.dumps(v, ensure_ascii=False)}")
     walk("", f["def"])
-    return "\n".join([f"## Reusable format {name}", f"For {rev}: Approved here approves this format once, for every later clip "
-                      "that fits it. Each clip's exact plan is still approved on its own card, and the finished render is "
-                      "signed off separately. This version never changes: an edit here isn't picked up, ask for a new "
-                      "version instead. Any other review value, or archiving this card, retires it.",
+    return "\n".join([f"## Reusable format {name}", f"For {rev}: one line approves this format once, for every later clip "
+                      f"that fits it: write \"{format_line(name, f)}\" on this card (a comment, or a line at the end) from "
+                      "your own Notion account; Pre-edit review alone doesn't approve it. Each clip's exact plan is still "
+                      "approved on its own card, and the finished render is signed off separately. This version never "
+                      "changes: an edit here isn't picked up, ask for a new version instead. Removing the line, setting "
+                      "Pre-edit review to Changes requested, or archiving this card retires it.",
                       f"To use it: \"format: {name}\" in a candidate's Why.", f"Digest: {f['digest']}", "### Canonical rules", *flat])
+
+
+def format_line(key: str, f: dict) -> str:
+    """The reviewer's one approval of a format version, naming exactly its rules."""
+    return f"Approve format {key} · {f['digest'][:12]}"
 
 
 def propose_format(cfg: dict, con: sqlite3.Connection, r: dict) -> str | None:
@@ -2211,15 +2284,23 @@ def format_problem(cfg: dict, key: str, fresh: bool = False) -> str | None:
         return f"more than one card claims to be format {key}" if cards else \
             f"format {key} is retired (its card is archived or gone)"
     review = notion_api.prop(cards[0], "Pre-edit review")
-    if review != "Approved":
-        return f"format {key} is " + (f"retired (its card says {review or 'nothing'})" if f.get("approved") else
+    if review not in (None, "", "Pending", "Approved"):  # the card says no: retired, or never approved
+        return f"format {key} is " + (f"retired (its card says {review})" if f.get("approved") else
                                       f"not approved yet ({f['card']})")
     if f"format:{key}" not in memo:
-        memo[f"format:{key}"] = [t for b in notion_api.page_blocks(cfg, cards[0]["id"]) if (t := notion_api.block_text(b))]
+        memo[f"format:{key}"] = (notion_api.page_blocks(cfg, cards[0]["id"]), notion_api.human_comments(cfg, cards[0]["id"]))
+    blocks, comments = memo[f"format:{key}"]
     want = [notion_api.sent_text(b) for b in notion_api.md_blocks(format_text(cfg, key, f))]
-    if memo[f"format:{key}"][:len(want)] != want:
+    if [t for b in blocks if (t := notion_api.block_text(b))][:len(want)] != want:
         return (f"the card of format {key} was edited: what was approved isn't what production wrote down. Ask for a new "
                 "version with the change")
+    d = f["def"]  # one line from the reviewer's own account approves it: never the property, never anyone else's words
+    why = notion_api.command_by(cfg, cards[0]["id"], re.compile(
+        rf"\s*approve\s+format\s+{re.escape(d['name'])}\s+v{int(d['version'])}\s*[·:\-–—]?\s*{f['digest'][:12]}\s*[.!]?\s*",
+        re.I), common.identity(cfg, "reviewer"), cards[0].get("created_time"), blocks, comments)
+    if why:
+        said = notion_api.command_why(why, common.reviewer(cfg), format_line(key, f), f"an approval of format {key}")
+        return f"format {key} is " + (f"retired ({said})" if f.get("approved") else f"not approved yet: {said} ({f['card']})")
     if not f.get("approved"):
         f["approved"] = now()
         common.write_json(cfg["data"] / FORMATS, known)
