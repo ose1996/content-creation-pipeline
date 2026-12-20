@@ -28,8 +28,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import creator, pipeline, reviewer  # noqa: E402
-from logbook import blocked, card_for, emit, status_props, trouble, trouble_cleared  # noqa: E402
-from release import read_planner, release, set_schedule, spacing_hours  # noqa: E402
+from logbook import (blocked, blocking, card_for, emit, is_blocked, packaged, status_props, trouble,  # noqa: E402
+                     trouble_cleared, unblocked)
+from release import (local_time, read_planner, release, release_package, set_schedule,  # noqa: E402
+                     spacing_hours)
 from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
 
 NOTION_W = "mcp__claude_ai_Notion__notion-create-pages,mcp__claude_ai_Notion__notion-update-page"
@@ -324,11 +326,17 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     if not (cfg.get("approval") or {}).get("render_signoff"):
         print(f"{ref}: release checks need \"approval\": {{\"render_signoff\": true}} in pipeline.json; not scheduled")
         return
-    align_copy(cfg, con, ref, card, meta)
-    r = release(cfg, con, ref, card, d, meta)
+    own = packaged(cfg, con, ref)  # a live highlight in one pass: exactly its signed-off package, by code only
+    if own:
+        r = release_package(cfg, con, ref, card, meta)
+        common.clip_stage(ref, "release", r["state"])
+    else:
+        align_copy(cfg, con, ref, card, meta)
+        r = release(cfg, con, ref, card, d, meta)
+    earlier = sorted({n for x in (meta.get("release") or {}).values() for n, s in (x.get("nets") or {}).items() if s == "queued"})
     when = r["when"]
     for n, st in r["nets"].items():
-        u = str(((meta.get("metricool") or {}).get(n) if meta.get("per_network") else meta.get("metricool") or {})
+        u = str((((meta.get("metricool") or {}).get(n) if meta.get("per_network") else meta.get("metricool")) or {})
                 .get("uuid"))
         if st == "queued" and when:
             snap.get(u, {}).update({"date": f"{when:%Y-%m-%dT%H:%M:%S}", "draft": False})
@@ -345,7 +353,12 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     if meta.get("release_reported") == sig:
         return
     meta["release_reported"] = sig
-    if r["state"] == "expired":
+    if r["state"] == "dependency":
+        blocked(cfg, ref, f"Signed off, but production can't schedule it: {d.get('Name')}",
+                f"Every check on the card passed for package {meta['package']['digest'][:12]}. Not scheduled: "
+                + "; ".join(r["problems"]) + ". Nothing was shared or written to Metricool.", card=card, for_="creator",
+                unblock="schedule it by hand from the package on the card, or give production direct planner access.")
+    elif r["state"] == "expired":
         emit(cfg, ref, "Question", f"Need a new Publish time: {d.get('Name')}",
              "Not scheduled: " + "; ".join(r["problems"]) + ". Production never moves a slot on its own. Set a new "
              f"Publish time on the card once {creator(cfg)} has approved it.", card=card, status="Open", for_="reviewer")
@@ -366,9 +379,51 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     else:
         size_q = any(p.startswith("SIZE CONFLICT") for p in r["problems"])  # only the creator can say which weight is right
         emit(cfg, ref, "Held", f"Not scheduled, release checks failed: {d.get('Name')}",
-             "Nothing was written to Metricool. What failed:\n- " + "\n- ".join(r["problems"]) + "\nProduction checks "
+             ("Nothing was written to Metricool" + (f" now; queued earlier and left as they are: {', '.join(earlier)}"
+                                                    if own and earlier else "") + ". What failed:\n- ")
+             + "\n- ".join(r["problems"]) + "\nProduction checks "
              "again every sync and schedules once all of these pass.", card=card, status="Open",
              for_="creator" if size_q else "reviewer")
+
+
+def package_decision(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, row: tuple | None, meta: dict,
+                     key: str, snap: dict) -> None:
+    """A live highlight's Publish decision under the production review. Schedule releases its signed-off package; Hold and
+    Bank only stop what hasn't gone to the planner yet: production never takes a queued post out by itself."""
+    decision, name = d.get("Publish decision"), d.get("Name")
+    pk = meta.get("package")
+    if not pk:  # no package yet: a Schedule and its time are read when it is made (publish.py)
+        if decision == "Bank" and con.execute(
+                "update scripts set status = 'held', note = 'banked via Publish decision' where source_id = ? and status = "
+                "'pending'", (ref,)).rowcount:
+            emit(cfg, ref, "Banked", f"Banked: {name}", "Publish decision = Bank; nothing renders.", card=card,
+                 prod_status="Banked")
+            con.commit()
+        return
+    rel = list((meta.get("release") or {}).values())
+    queued = sorted({n for x in rel for n, s in (x.get("nets") or {}).items() if s == "queued"})
+    same_time = local_time(cfg, d.get("date:Publish time:start")) == datetime.fromisoformat(pk["slot"])
+    if decision == "Schedule" and (row[0] or "") != "scheduled":
+        schedule_post(cfg, con, ref, card, d, meta, key, snap)
+    elif decision == "Schedule" and same_time:  # the card says what is queued (again)
+        if is_blocked(cfg, ref):
+            rp = blocking(cfg)["reason_property"]
+            queue_update(cfg, card, {"Production status": "Scheduled", **({rp: ""} if rp else {})})
+            unblocked(cfg, ref)
+        meta["decision_applied"] = key
+    elif decision == "Schedule" or queued:  # something is in the planner's queue, and the card now says otherwise
+        at = pk["slot"].replace("T", " ")
+        blocked(cfg, ref, f"Changed after it was queued: {name}",
+                f"The card now says {decision} {d.get('date:Publish time:start') or ''}".rstrip() + f", but {', '.join(queued)} is "
+                f"already queued in Metricool for {at} ({pk['timezone']}). Production left it as it is.", card=card,
+                unblock="change or remove it in Metricool by hand, or put the card back.", key=key)
+        meta["decision_applied"] = key
+    else:
+        emit(cfg, ref, "Banked" if decision == "Bank" else "Held", f"{decision}: {name}", "Nothing was scheduled.", card=card,
+             prod_status="Banked" if decision == "Bank" else "Held")
+        meta["decision_applied"] = key
+    con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
+    con.commit()
 
 
 def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> None:
@@ -380,6 +435,9 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
         if meta.get("decision_applied") == key:
             continue
         card = d["url"].split("?")[0]
+        if packaged(cfg, con, ref):
+            package_decision(cfg, con, ref, card, d, row, meta, key, snap)
+            continue
         if not row:  # not rendered / not in Metricool yet
             if decision == "Bank":
                 con.execute("update scripts set status = 'held', note = 'banked via Publish decision' where source_id = ? "
@@ -534,6 +592,19 @@ def read_views(cfg: dict) -> dict:
     return {"log": log, "decisions": decisions}
 
 
+def spacing_cleared(cfg: dict, con: sqlite3.Connection, r: dict) -> str | None:
+    """"Spacing OK" on the spacing question of a release package: cleared for exactly the posts and time it named."""
+    ref = (r.get("Ref") or "").strip()
+    if not (r["Entry"].startswith("Check spacing") and re.search(r"\bspacing ok\b", r["Reply"], re.I)
+            and not re.search(r"\b(don'?t|do not|not)\b", r["Reply"], re.I) and packaged(cfg, con, ref)):
+        return None
+    meta = json.loads((con.execute("select meta from publish where source_id = ?", (ref,)).fetchone() or ["{}"])[0] or "{}")
+    meta["spacing_ok"] = meta.get("spacing_asked")
+    con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
+    con.commit()
+    return "Cleared: production releases at this time on this sync if every other check still passes."
+
+
 def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
     try:
         res = read_views(cfg)
@@ -563,7 +634,7 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
         st, left = live.load(cfg), []
         for r in rows:
             if r.get("Who") == "Production":
-                note = live.take_answer(cfg, st, r)
+                note = live.take_answer(cfg, st, r) or spacing_cleared(cfg, con, r)
                 props = {"Status": "Done", "Reply": f"{r['Reply']}\n— production: {note}"} if note else None
             else:
                 try:
@@ -758,7 +829,8 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                 emit(cfg, ref or "unknown", "Changed outside pipeline", f"Metricool entry deleted: {old.get('title')}",
                      f"It was {'a draft' if old.get('draft') else 'scheduled'} for {old.get('date')}. uuid {u}.",
                      card=card_for(con, ref) if ref else None)
-    roll_placeholders(cfg, posts, owner)
+    # a package's entries are never moved by production, not even a draft's placeholder date
+    roll_placeholders(cfg, posts, {u: r for u, r in owner.items() if not packaged(cfg, con, r)})
     clear_posted(cfg, con, posts, snap)
     con.commit()
     return {u: {k: p.get(k) for k in ("date", "draft", "networks", "media", "title", "text")} for u, p in posts.items()}
@@ -804,6 +876,8 @@ def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) ->
     if not rdir:
         return
     for ref, meta_s in con.execute("select source_id, meta from publish where status = 'published'").fetchall():
+        if packaged(cfg, con, ref):
+            continue  # a release package's file stays where its card says it is
         meta = json.loads(meta_s or "{}")
         uuids = [str(e["uuid"]) for e in entries(meta).values() if e.get("uuid")]
         if meta.get("ready_cleared") or not uuids or not all(went_out(u, posts, snap) for u in uuids):

@@ -13,6 +13,8 @@ engine/voiceover.py, whose card, version and transcript are in the draft's meta)
      never several networks on one entry, never a shared caption; each entry is checked to carry only its network
   4. record the Metricool result + proposed captions + experiment tags in the drafts table and review notes
   5. link the Metricool draft on the brief's Notion calendar row (and set it to "In review")
+Live highlights under the production review (pipeline.json production_review) take none of these steps: package_post()
+puts one release package on the card for sign-off, and release.py releases exactly that package.
 swap_media() replaces just the video of an existing Metricool draft (used by revise.py after a re-render).
 
 Config (pipelines/<name>/pipeline.json):
@@ -36,9 +38,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
 from common import creator, pipeline, release_rules, tz_name  # noqa: E402
 from brief import as_prompt  # noqa: E402
-from logbook import blocked, card_for, emit, link_preview  # noqa: E402
+from logbook import (batch_done, blocked, card_for, emit, link_preview, packaged, trouble,  # noqa: E402
+                     trouble_cleared)
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
 DRIVE_ID_ATTR = "com.google.drivefs.item-id#S"
@@ -162,6 +166,97 @@ def card_copy_of(cfg: dict, card: str | None, networks: list[str]) -> tuple[dict
     return (None, gaps) if gaps else ({n: c[n] for n in networks}, [])
 
 
+def package_copy(cfg: dict, plan: dict, card: str | None, networks: list[str]) -> tuple[dict | None, list[str]]:
+    """(copy, what's in the way) for a release package: the copy approved in the plan or on the card, as typed. Two
+    different approved texts are the reviewer's to settle, never production's."""
+    planned = {n: (plan.get("copy") or {}).get(n) for n in networks}
+    on_card, gaps = card_copy_of(cfg, card, networks)
+    if networks and all(planned.values()):
+        if on_card and on_card != planned:
+            return None, ["the copy approved in the plan and the card's own copy section differ for "
+                          + ", ".join(n for n in networks if on_card[n] != planned[n]) + ": make them the same"]
+        if any("couldn't read" in g for g in gaps):
+            return None, gaps
+        on_card, gaps = planned, []
+    gaps = gaps or copy_problems(cfg, on_card or {})
+    return (None, gaps) if gaps else (on_card, [])
+
+
+def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: Path, copy: Path, link: str, now: str) -> bool:
+    """One finished live highlight → its release package on the card (release.py), or one request that names everything
+    missing. The same content is never posted twice; other copy or another time is a new package. Nothing is shared by
+    link and nothing goes to Metricool here. Returns whether a package was posted."""
+    import notion_api
+    from logbook import blocking, changed, drive_id_of, export_check, fingerprint, is_blocked, playback, queue_update, unblocked
+    from release import make_package, package_blocks, slot_problem, local_time
+    row = con.execute("select version, status, plan, page_url from scripts where source_id = ?", (sid,)).fetchone()
+    if not row or row[1] != "rendered":
+        return False  # a newer version is being reviewed or the cut is held: that comes first
+    version, plan, card = row[0], json.loads(row[2] or "{}"), (row[3] or "").split("?")[0]
+    nets = list(plan.get("networks") or [])
+    meta = json.loads((con.execute("select meta from publish where source_id = ?", (sid,)).fetchone() or ["{}"])[0] or "{}")
+
+    def keep(**kw) -> None:
+        meta.update(kw, at=now)
+        con.execute("insert or replace into publish values (?, 'package', ?, ?)", (sid, now, json.dumps(meta)))
+        con.commit()
+
+    def inputs() -> tuple[dict, dict | None, list[str]]:
+        """The card, and the copy and time on it as they are now."""
+        c = notion_api.card(cfg, card)
+        caps, probs = package_copy(cfg, plan, card, nets)
+        sp = slot_problem(cfg, c["publish_time"])
+        return c, caps, (probs or []) + ([sp] if sp else [])
+    c, caps, probs = inputs()
+    if c["archived"] or c["decision"] == "Bank" or c["script_version"] != version or c["review"] != "Approved":
+        keep()  # the card's own state says to wait; the script check deals with it
+        return False
+    prev = meta.get("package") or {}
+    same_file = (prev.get("version"), prev.get("file"), prev.get("link")) == (version, out.name, link)
+    probs += [] if nets else ["the plan names no platform"]
+    if not same_file or not out.is_file():
+        bad = drive_copy_problem(copy, out) if out.is_file() else f"the finished file {out.name} isn't on this Mac"
+        if bad and DRIVE_UNREADABLE in bad:
+            raise RuntimeError(bad)
+        chk = export_check(cfg, sid, version) or {}
+        if not bad and (chk.get("problems") or chk.get("sha256") != fingerprint(out)["sha256"]):
+            bad = f"there is no passed playback check for exactly this file (render v{version})"
+        probs += [bad] if bad else []
+    if probs:
+        if blocked(cfg, sid, f"No release package yet: {title or sid}", "The render is finished. Before it can be signed "
+                   "off:\n- " + "\n- ".join(probs), card=card, key="package " + "|".join(probs),
+                   unblock="put all of it on the card; production reads it again every "
+                           f"{release_rules(cfg)['copy_recheck_min']:g} minutes."):
+            print(f"{sid}: no package yet: {'; '.join(probs)[:300]}")
+        keep()
+        return False
+    render = {k: prev[k] for k in ("version", "file", "drive_id", "sha256", "md5", "link")} if same_file else {
+        "version": version, "file": out.name, "drive_id": drive_id_of(link), "link": link, **fingerprint(copy)}
+
+    def build(c, caps) -> dict:
+        return make_package(cfg, sid, render, nets, caps, f"{local_time(cfg, c['publish_time']):%Y-%m-%dT%H:%M}")
+    pk = build(c, caps)
+    if pk["digest"] == prev.get("digest"):
+        keep()
+        return False
+    c, caps, probs = inputs()  # again, right before it is written down
+    if probs or build(c, caps)["digest"] != pk["digest"]:
+        print(f"{sid}: the card changed while its package was being made; read again on the next check")
+        return False
+    notion_api.put_blocks(cfg, f"package:{sid}:{pk['digest'][:24]}", card, package_blocks(
+        cfg, pk, playback(export_check(cfg, sid, version)), (prev.get("digest") or "")[:12] or None))
+    for k in ("decision_applied", "release_reported"):
+        meta.pop(k, None)
+    keep(package=pk, render=render, networks=nets, per_network=True, video=render["link"], captions=caps, brief=card)
+    if is_blocked(cfg, sid):  # the card said Blocked: it isn't any more
+        rp = blocking(cfg)["reason_property"]
+        queue_update(cfg, card, {"Production status": "Rendered", **({rp: ""} if rp else {})})
+        unblocked(cfg, sid)
+    changed(cfg, f"{title or sid} v{version} · package {pk['digest'][:12]}: {card}")
+    print(f"{sid}: release package {pk['digest'][:12]} posted")
+    return True
+
+
 def copy_due(meta: dict, now: datetime | None = None, cfg: dict | None = None) -> bool:
     """A post waiting for approved copy whose card is due another read."""
     last = meta.get("at")
@@ -210,7 +305,7 @@ def pending(con: sqlite3.Connection, cfg: dict | None = None) -> int:
     for sid, st, meta in con.execute("select d.source_id, p.status, p.meta from drafts d left join publish p "
                                      "on p.source_id = d.source_id where d.status = 'ready'"):
         m = json.loads(meta or "{}")
-        n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st == "copy" and copy_due(m, cfg=cfg))
+        n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st in ("copy", "package") and copy_due(m, cfg=cfg))
     return n
 
 
@@ -400,6 +495,16 @@ def main() -> None:
     if not mc.get("brand_id"):
         print("PUBLISHED=0 (no metricool.brand_id in pipeline.json)")
         return
+    with common.single_writer(cfg) as mine:
+        if not mine:
+            print("PUBLISHED=0 (another production run is writing; this one leaves it to that run)")
+            return
+        with common.ledger(cfg, "publish"):
+            run(cfg, a)
+
+
+def run(cfg: dict, a: argparse.Namespace) -> None:
+    mc = cfg.get("metricool") or {}
     con = sqlite3.connect(cfg["data"] / "studio.db")
     con.execute("create table if not exists publish (source_id text primary key, status text, created_at text, meta text)")
     q = ("select d.source_id, d.title, d.output, s.manifest from drafts d left join sources s on s.id = (case when instr(d.source_id,'#') > 0 then substr(d.source_id, 1, instr(d.source_id,'#') - 1) else d.source_id end) "
@@ -408,13 +513,13 @@ def main() -> None:
     handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'scheduled', 'failed', 'gone', 'published')")}
     failed = {sid: json.loads(m or "{}") for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")}
     handled -= {sid for sid, m in failed.items() if retry_due(m, cfg=cfg)}
-    handled |= {sid for sid, m in con.execute("select source_id, meta from publish where status = 'copy'")
+    handled |= {sid for sid, m in con.execute("select source_id, meta from publish where status in ('copy', 'package')")
                 if not copy_due(json.loads(m or "{}"), cfg=cfg)}  # waiting for the reviewer's copy, card read recently
     # Other failures are not retried automatically (avoids repeat attempts every minute); redo with --only.
     rows = [r for r in rows if r[0] == a.only] if a.only else [r for r in rows if r[0] not in handled]
     tz = tz_name(cfg)
     networks = mc.get("networks", ["tiktok"])
-    done = 0
+    done = packages = 0
     for sid, title, output, mpath in rows:
         out = Path(output or "")
         copy = a.ready_dir / out.name
@@ -423,6 +528,20 @@ def main() -> None:
         link = drive_link(copy, a.wait)
         if not link:
             print(f"{sid}: waiting for Drive upload")
+            continue
+        if packaged(cfg, con, sid):  # a live highlight in one pass: its package, for sign-off; no draft, nothing shared
+            what, t0 = "making the release package", time.time()
+            try:
+                made = package_post(cfg, con, sid, title or "", out, copy, link,
+                                    datetime.now(timezone.utc).isoformat(timespec="seconds"))
+                packages += made
+                trouble_cleared(cfg, sid, what)
+                if made:
+                    common.clip_stage(sid, "package", "posted", t0)
+            except Exception as e:  # noqa: BLE001  (this post only)
+                print(f"{sid}: FAILED package {str(e)[-300:]}; will retry")
+                trouble(cfg, sid, what, str(e)[-400:], card=card_for(con, sid))
+                common.clip_stage(sid, "package", "retry: " + str(e)[-120:], t0)
             continue
         dmeta = json.loads((con.execute("select meta from drafts where source_id = ?", (sid,)).fetchone() or ["{}"])[0]
                            or "{}")
@@ -534,6 +653,9 @@ def main() -> None:
                         str(e)[-900:], card=card_for(con, sid), for_="reviewer",
                         unblock=f"tell {creator(cfg)}: the render or its checks need a fix.")
         con.commit()
+    if common.one_pass(cfg):
+        batch_done(cfg, for_="creator", what="{n} release package(s) ready for your sign-off")
+        print(f"PACKAGED={packages}")
     print(f"PUBLISHED={done}")
 
 

@@ -1,0 +1,504 @@
+"""Release packages for live highlights: one per finished render, signed off as exactly that package, released only through
+a deterministic planner adapter with every authority read again before each write. The adapter here is an in-memory
+contract; no real one is installed, and without one nothing goes out. Offline fixtures only."""
+import copy
+import hashlib
+import json
+import sqlite3
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_production_cost as tpc  # noqa: E402
+import common  # noqa: E402
+import logbook  # noqa: E402
+import notion_api  # noqa: E402
+import publish  # noqa: E402
+import release  # noqa: E402
+import sync  # noqa: E402
+
+SLOT, TITLE = "2099-01-02T18:00:00.000-05:00", "How I Keep Going"
+COPY = ["TikTok", "Title: Just Show Up", "Caption: The first set is the whole trick.", "Second line, kept.",
+        "YouTube Shorts", "Title: How To Keep Going", "Description: Show up and do the first set.", "Tags: gym, habit"]
+
+
+class Planner:
+    """The adapter contract, in memory."""
+    deterministic = True
+
+    def __init__(self):
+        self.posts, self.ops, self.calls, self.shas = {}, {}, [], {}
+        self.after_schedule = self.on_read = None
+        self.lose, self.sticks, self.down = set(), True, False
+
+    def add(self, uuid, net, sha, text="", title=None, draft=True, date="2099-02-01T12:00:00", status="PENDING"):
+        url = f"https://static.metricool.com/{uuid}.mp4"
+        self.shas[url] = sha
+        self.posts[uuid] = {"uuid": uuid, "networks": {net: {"status": status}}, "media": url, "media_all": [url], "draft": draft,
+                            "autoPublish": not draft, "date": date, "full_text": text, "title": title, "titles": {net: title}}
+
+    def read(self, cfg):
+        if self.on_read:
+            self.on_read()
+        return None if self.down else copy.deepcopy(self.posts)
+
+    def create(self, cfg, op, info, file):
+        self.calls.append(("create", info["providers"][0]["network"]))
+        if op not in self.ops:
+            net = info["providers"][0]["network"]
+            assert info["draft"] and not info["autoPublish"]
+            self.ops[op] = f"u-{net}-{len(self.ops)}"
+            self.add(self.ops[op], net, hashlib.sha256(Path(file).read_bytes()).hexdigest(), info["text"],
+                     (info.get("tiktokData") or info.get("youtubeData") or {}).get("title"))
+        if "create" in self.lose:
+            self.lose.remove("create")
+            raise TimeoutError("no answer")
+        return self.ops[op]
+
+    def schedule(self, cfg, uuid, when):
+        self.calls.append(("schedule", next(iter(self.posts[uuid]["networks"]))))
+        assert self.posts[uuid]["draft"]
+        if self.sticks:
+            self.posts[uuid].update(draft=False, autoPublish=True, date=f"{when:%Y-%m-%dT%H:%M:%S}")
+        if self.after_schedule:
+            self.after_schedule()
+
+
+class Post(unittest.TestCase):
+    def setUp(self):
+        self.w = w = tpc.World()
+        root = w.d / "drive"
+        self.ready = root / "Ready"
+        self.ready.mkdir(parents=True)
+        w.cfg["env"].update(DRIVE_ROOT=str(root), RCLONE_REMOTE="remote")
+        w.cfg["drive"]["ready"] = "Ready"
+        w.cfg["metricool"]["networks"] = ["tiktok", "youtube"]
+        w.cfg["release"]["copy_recheck_min"] = 0
+        self.shell, self.ids, self.md5 = [], {}, {}
+        self.planner = Planner()
+        ctx = w.on()
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+        for p in (mock.patch("publish.pipeline", lambda n: w.cfg), mock.patch("subprocess.run", self.sh),
+                  mock.patch("sync.metricool", lambda cfg, con, snap: snap), mock.patch.object(release, "PLANNER", self.planner),
+                  mock.patch.object(release, "media_sha256", lambda url, cache: self.planner.shas.get(url))):
+            p.start()
+            self.addCleanup(p.stop)
+        w.run_live()
+        w.notion.set(w.row("L1"), "Decision", "Keep")
+        self.turn(w.watch)
+        self.pid = w.card(TITLE)
+        w.notion.set(self.pid, "Pre-edit review", "Approved")
+        self.turn(lambda: w.run_check(self.ready))
+        self.key = w.plans()[0]["key"]
+
+    def sh(self, cmd, **kw):
+        """Drive's file ID and checksum commands."""
+        self.shell.append(cmd)
+        out = ""
+        if cmd[0] == "xattr":
+            out = self.ids.get(Path(cmd[-1]).name, "D" * 30)
+        elif cmd[1] == "md5sum":
+            f = self.ready / Path(cmd[-1]).name
+            out = self.md5.get(f.name) or hashlib.md5(f.read_bytes()).hexdigest()
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    def turn(self, *steps):
+        self.w.reset()
+        self.w.notion.tick()
+        for s in steps:
+            s()
+
+    def publish(self):
+        with mock.patch("sys.argv", ["publish.py", "t", "--ready-dir", str(self.ready)]):
+            publish.main()
+
+    def sync(self):
+        with mock.patch("sys.argv", ["sync.py", "t", "--force"]):
+            sync.main()
+
+    def row(self) -> tuple:
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        r = con.execute("select status, meta from publish where source_id = ?", (self.key,)).fetchone()
+        con.close()
+        return (r[0], json.loads(r[1])) if r else (None, {})
+
+    def put_meta(self, **kw):
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        m = {**self.row()[1], **kw}
+        con.execute("update publish set meta = ? where source_id = ?", (json.dumps(m), self.key))
+        con.commit()
+        con.close()
+
+    def fill(self):
+        self.w.notion.write_under(self.pid, "Approved post copy", COPY)
+        self.w.notion.set(self.pid, "Publish time", SLOT)
+
+    def packaged(self) -> dict:
+        self.fill()
+        self.turn(self.publish)
+        return self.row()[1]["package"]
+
+    def sign(self, pk=None, user=tpc.OSE):
+        self.w.notion.write_under(self.pid, "Founder sign-off", [release.package_line(self.w.cfg, pk or self.row()[1]["package"])],
+                                  user)
+
+    def signed(self) -> dict:
+        pk = self.packaged()
+        self.sign(pk)
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        return pk
+
+    def log(self, kind) -> list:
+        return [r for r in self.w.outbox() if r.get("type") == kind]
+
+    def heads(self) -> list:
+        return [x for x in self.w.notion.lines(self.pid) if x.startswith("Release package")]
+
+
+class Package(Post):
+    def test_missing_copy_and_time_are_one_request_then_one_package(self):
+        self.turn(self.publish)
+        b = self.log("Blocked")
+        self.assertEqual(len(b), 1)
+        self.assertIn("Approved post copy", b[0]["details"])
+        self.assertIn("no Publish time", b[0]["details"])
+        self.turn(self.publish)
+        self.assertEqual(len(self.log("Blocked")), 1)
+        self.fill()
+        self.turn(self.publish)
+        pk = self.row()[1]["package"]
+        self.assertEqual(self.heads(), [f"Release package v1 · {pk['digest'][:12]}"])
+        self.assertEqual(pk["copy"]["tiktok"], {"title": "Just Show Up", "text": "The first set is the whole trick.\n"
+                                                                                "Second line, kept."})
+        lines = "\n".join(self.w.notion.lines(self.pid))
+        for x in (pk["link"], pk["sha256"], pk["drive_id"], "Fri Jan 02 2099, 06:00 PM EST", release.package_line(self.w.cfg, pk)):
+            self.assertIn(x, lines)
+        self.assertEqual(self.w.model.calls, [])
+        self.assertFalse([c for c in self.shell if "link" in c], "a private preview is never shared by link")
+        self.assertEqual(self.planner.calls, [])
+        self.assertEqual(len([r for r in self.log("Note") if "sign-off" in r["entry"]]), 1)
+        self.assertEqual(next(r for r in self.log("Note") if "sign-off" in r["entry"])["for"], "Ose")
+
+    def test_an_unchanged_package_costs_reads_only(self):
+        self.packaged()
+        self.turn(self.publish, self.sync)
+        self.turn(lambda: self.w.run_check(self.ready), self.publish, self.sync)
+        self.assertEqual((self.w.notion.writes(), self.w.model.calls, self.w.local, self.planner.calls), ([], [], [], []))
+
+    def test_productions_own_text_is_never_the_sign_off_or_the_copy(self):
+        pk = self.packaged()
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.assertIn("Founder sign-off", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk))
+        self.w.notion.append(self.pid, [{"type": "heading_1", "heading_1": {"rich_text": tpc.rich("Founder sign-off")}}], tpc.OSE)
+        self.turn(self.publish)
+        self.assertIn("no line", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk))
+        self.sign(pk, user=tpc.BOT)
+        self.assertIn("not by a person", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk))
+
+    def test_other_copy_is_another_package_with_its_own_sign_off(self):
+        old = self.signed()
+        self.w.notion.edit_line(self.pid, "The first set is the whole trick.", "Do the first set.", last=False)
+        self.turn(self.sync)  # before the new package is made: the old one can't go out either
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("approved copy changed", self.log("Held")[-1]["details"])
+        self.turn(self.publish)
+        new = self.row()[1]["package"]
+        self.assertNotEqual(new["digest"], old["digest"])
+        self.assertIn(f"Replaces package {old['digest'][:12]}", "\n".join(self.w.notion.lines(self.pid)))
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("doesn't name this package", self.log("Held")[-1]["details"])
+        self.sign(new)
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+
+    def test_a_broken_off_write_leaves_one_package(self):
+        self.fill()
+        for when in ("after", "before"):
+            self.w.notion.faults.append((when, lambda m, p, b: m == "PATCH" and p.endswith("/children"), TimeoutError("lost")))
+        for _ in range(3):
+            self.turn(self.publish)
+        self.assertEqual(len(self.heads()), 1)
+        self.assertEqual(self.w.notion.lines(self.pid).count("To sign off"), 1)
+
+    def test_a_drive_copy_with_other_bytes_is_not_packaged(self):
+        self.fill()
+        f = next(self.ready.glob("*.mp4"))
+        f.write_bytes(b"something else")
+        self.turn(self.publish)
+        self.assertEqual(self.heads(), [])
+        self.assertIn("doesn't have the render's bytes", self.log("Blocked")[0]["details"])
+
+    def test_two_different_approved_texts_are_for_the_reviewer(self):
+        plan = {"copy": {"tiktok": {"title": "A", "text": "B"}}}
+        with mock.patch("publish.card_copy_of", lambda *a: ({"tiktok": {"title": "A", "text": "C"}}, [])):
+            got, why = publish.package_copy(self.w.cfg, plan, "x", ["tiktok"])
+        self.assertIsNone(got)
+        self.assertIn("differ for tiktok", why[0])
+
+    def test_a_post_already_in_metricool_keeps_its_own_steps(self):
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        con.execute("insert into publish values (?, 'draft', 'x', ?)", (self.key, json.dumps({"metricool": {"tiktok": {"uuid": "u"}}})))
+        self.assertFalse(logbook.packaged(self.w.cfg, con, self.key))
+        con.execute("delete from publish")
+        self.assertTrue(logbook.packaged(self.w.cfg, con, self.key))
+        self.w.cfg.pop("production_review")
+        self.assertFalse(logbook.packaged(self.w.cfg, con, self.key))
+        con.close()
+
+
+class Release(Post):
+    def test_a_signed_package_is_released_once(self):
+        self.signed()
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok"), ("create", "youtube"),
+                                              ("schedule", "youtube")])
+        self.assertEqual({(p["date"], p["draft"]) for p in self.planner.posts.values()}, {("2099-01-02T18:00:00", False)})
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.w.model.calls, [])
+        self.planner.calls.clear()
+        self.turn(self.publish, self.sync)
+        self.turn(self.publish, self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls, self.w.notion.writes()), ([], [], []))
+
+    def test_without_an_adapter_it_stops_with_the_reason_and_writes_nothing(self):
+        self.signed()
+        for adapter in (None, mock.Mock(deterministic=False), mock.Mock()):  # a model relay or a vague one isn't enough
+            with mock.patch.object(release, "PLANNER", adapter):
+                self.turn(self.sync)
+            if adapter:
+                self.assertEqual(adapter.method_calls, [])
+        b = [r for r in self.log("Blocked") if "can't schedule it" in r["entry"]]
+        self.assertEqual(len(b), 1)
+        self.assertIn("no code-only access", b[0]["details"])
+        self.assertEqual((self.w.model.calls, self.planner.calls, self.row()[0]), ([], [], "package"))
+
+    def refused(self, want, **kw):
+        """A check that fails before the first write: no planner write, no model, the reason on record."""
+        self.planner.calls.clear()
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [])
+        self.assertEqual(self.w.model.calls, [])
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.assertIn(want, "\n".join(r["details"] for r in self.w.outbox() if r.get("details")))
+
+    def test_missing_authority(self):
+        pk = self.packaged()
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.refused("no \"Founder sign-off\" section")
+        self.sign({**pk, "version": 7})
+        self.refused("doesn't match it exactly")
+
+    def test_a_review_taken_back(self):
+        self.signed()
+        self.w.notion.set(self.pid, "Pre-edit review", "Pending")
+        self.refused("is Pending, not Approved")
+
+    def test_another_version_on_the_card(self):
+        self.signed()
+        self.w.notion.set(self.pid, "Script version", "v2 · x")
+        self.refused("the card is on script v2")
+
+    def test_a_superseded_render(self):
+        self.signed()
+        self.put_meta(render={**self.row()[1]["render"], "superseded": "now"})
+        self.refused("superseded")
+
+    def test_another_time_on_the_card(self):
+        self.signed()
+        self.w.notion.set(self.pid, "Publish time", "2099-01-03T18:00:00.000-05:00")
+        self.refused("but the package says 2099-01-02 18:00")
+
+    def test_the_wrong_file(self):
+        pk = self.signed()
+        self.md5[pk["file"]] = "0" * 32
+        self.refused("different bytes")
+        self.md5.clear()
+        self.ids[pk["file"]] = "E" * 30
+        self.refused("Drive ID is EEE")
+        self.ids.clear()
+        out = self.w.cfg["out"] / pk["file"]
+        out.write_bytes(b"edited afterwards")
+        self.refused("isn't the package's")
+
+    def test_a_tampered_record(self):
+        pk = self.signed()
+        self.put_meta(package={**pk, "slot": "2099-01-02T19:00"})
+        self.refused("no intact package")
+
+    def test_an_unreadable_planner(self):
+        self.signed()
+        self.planner.down = True
+        self.refused("couldn't read the Metricool planner")
+
+    def existing(self, **kw):
+        pk = self.signed()
+        want = release.expected(self.w.cfg, "tiktok", pk["copy"]["tiktok"])
+        self.planner.add("u1", "tiktok", **{"sha": pk["sha256"], "text": want["text"], "title": want["title"], **kw})
+        self.put_meta(per_network=True, metricool={"tiktok": {"uuid": "u1"}})
+
+    def test_a_draft_that_is_already_published(self):
+        self.existing(status="PUBLISHED")
+        self.refused("already published")
+
+    def test_a_draft_with_another_video(self):
+        self.existing(sha="f" * 64)
+        self.refused("not byte-identical")
+
+    def test_a_draft_with_other_copy(self):
+        self.existing(text="old words")
+        self.refused("text differs")
+
+    def test_a_draft_someone_scheduled_for_another_time(self):
+        self.existing(draft=False, date="2099-01-05T09:00:00")
+        self.refused("not the approved time")
+
+    def test_an_entry_that_is_gone(self):
+        self.existing()
+        self.planner.posts.clear()
+        self.refused("not in the Metricool planner")
+
+    def test_approval_taken_back_halfway_stops_the_rest_and_reverses_nothing(self):
+        self.signed()
+
+        def change():
+            self.planner.after_schedule = None
+            self.w.notion.set(self.pid, "Pre-edit review", "Changes requested")
+        self.planner.after_schedule = change
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        self.assertEqual([p["draft"] for p in self.planner.posts.values()], [False])
+        held = self.log("Held")[-1]
+        self.assertIn("Partly scheduled", held["entry"])
+        self.assertIn("tiktok", held["details"])
+        self.assertIn("not Approved", held["details"])
+        self.assertEqual(self.row()[0], "package")
+        self.planner.calls.clear()
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("queued earlier and left as they are: tiktok", self.log("Held")[-1]["details"])
+        self.w.notion.set(self.pid, "Pre-edit review", "Approved")
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "youtube"), ("schedule", "youtube")])  # only what was missing
+        self.assertEqual(self.row()[0], "scheduled")
+
+    def test_a_create_whose_answer_was_lost_makes_one_entry(self):
+        self.signed()
+        self.planner.lose.add("create")
+        self.turn(self.sync)
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.assertIn("no answer", self.log("Held")[-1]["details"])
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(len(self.planner.posts), 2)
+
+    def test_a_schedule_that_doesnt_stick_is_reported_as_it_is(self):
+        self.signed()
+        self.planner.sticks = False
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        self.assertIn("doesn't read back as queued", self.log("Held")[-1]["details"])
+        self.assertEqual(self.row()[0], "package")
+
+    def test_a_planner_that_goes_away_after_a_write(self):
+        self.signed()
+        self.planner.after_schedule = lambda: setattr(self.planner, "down", True)
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        self.assertIn("tiktok: not verified", self.log("Held")[-1]["details"])
+
+    def test_spacing_rules_still_hold(self):
+        self.signed()
+        self.planner.add("other", "tiktok", "a" * 64, text="Show up", draft=False, date="2099-01-02T08:00:00")
+        self.w.model.say["topics"] = lambda p: {"verdict": "similar", "why": "the same question"}
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], ["topics"]))
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))  # judged once
+        q = [p for p in self.w.notion.rows(tpc.LOG_DB) if notion_api.prop(p, "Entry").startswith("Check spacing")]
+        self.assertEqual(len(q), 1)
+        self.w.notion.set(q[0]["id"], "Reply", "Spacing OK")
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+
+    def test_a_time_that_passed(self):
+        self.fill()
+        self.w.notion.set(self.pid, "Publish time", "2020-01-02T18:00:00.000-05:00")
+        self.turn(self.publish)
+        self.sign()
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.refused("has passed")
+        self.assertTrue(self.log("Question")[-1]["entry"].startswith("Need a new Publish time"))
+
+    def test_hold_after_it_was_queued_changes_nothing_by_itself(self):
+        self.signed()
+        self.turn(self.sync)
+        self.planner.calls.clear()
+        before = copy.deepcopy(self.planner.posts)
+        self.w.notion.set(self.pid, "Publish decision", "Hold")
+        self.turn(self.sync)
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls, self.planner.posts), ([], [], before))
+        self.assertEqual(len([r for r in self.log("Blocked") if "after it was queued" in r["entry"]]), 1)
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.turn(self.sync)
+        self.assertEqual(len([r for r in self.log("Blocked") if "after it was queued" in r["entry"]]), 1)
+
+    def test_hold_before_it_was_queued(self):
+        self.packaged()
+        self.w.notion.set(self.pid, "Publish decision", "Hold")
+        self.turn(self.sync)
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+        self.assertEqual(len([r for r in self.log("Held") if r["entry"].startswith("Hold:")]), 1)
+
+    def test_revise_and_cleanup_leave_packages_alone(self):
+        import revise
+        self.signed()
+        self.turn(self.sync)
+        files = sorted(self.ready.iterdir())
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        con.execute("update publish set status = 'published'")
+        con.commit()
+        with mock.patch("sync.went_out", lambda *a: True):
+            for _ in range(2):
+                sync.clear_posted(self.w.cfg, con, {}, {})
+        con.execute("update publish set status = 'draft'")
+        con.commit()
+        con.close()
+        self.w.reset()
+        with mock.patch("revise.pipeline", lambda n: self.w.cfg), \
+                mock.patch("sys.argv", ["revise.py", "t", "--ready-dir", str(self.ready)]):
+            revise.main()
+        self.assertEqual((sorted(self.ready.iterdir()), self.w.notion.calls), (files, []))
+
+
+class Slots(unittest.TestCase):
+    CFG = {"metricool": {"timezone": "America/New_York"}}
+
+    def why(self, raw):
+        return release.slot_problem(self.CFG, raw)
+
+    def test_one_exact_moment(self):
+        self.assertIsNone(self.why(SLOT))
+        self.assertIsNone(self.why("2099-07-02T18:00:00"))
+        self.assertIn("no Publish time", self.why(None))
+        self.assertIn("no time of day", self.why("2099-01-02"))
+
+    def test_the_hour_that_is_skipped(self):
+        self.assertIn("doesn't exist", self.why("2026-03-08T02:30:00"))
+        self.assertIsNone(self.why("2026-03-08T07:30:00.000Z"))  # 3:30 AM EDT, a real moment
+        self.assertIsNone(self.why("2026-03-08T03:00:00"))
+
+    def test_the_hour_that_comes_twice(self):
+        for raw in ("2026-11-01T01:30:00", "2026-11-01T05:30:00.000Z", "2026-11-01T06:30:00.000Z"):
+            self.assertIn("happens twice", self.why(raw))
+        self.assertIsNone(self.why("2026-11-01T02:00:00"))
+
+
+if __name__ == "__main__":
+    unittest.main()

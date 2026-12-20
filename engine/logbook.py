@@ -49,12 +49,28 @@ def changed(cfg: dict, line: str) -> None:
     cfg.setdefault("_changes", []).append(line)
 
 
-def batch_done(cfg: dict) -> None:
+def batch_done(cfg: dict, for_: str = "reviewer", what: str = "Live highlights: {n} change(s)") -> None:
     """One log row for everything a run changed; none when nothing did."""
     lines = cfg.pop("_changes", None) or []
     if lines:
-        emit(cfg, "live-batch", "Note", f"Live highlights: {len(lines)} change(s)", "- " + "\n- ".join(lines),
-             for_="reviewer")
+        emit(cfg, "live-batch", "Note", what.replace("{n}", str(len(lines))), "- " + "\n- ".join(lines), for_=for_)
+
+
+def packaged(cfg: dict, con: sqlite3.Connection, ref: str) -> bool:
+    """A live highlight under the production review goes out as one signed-off release package (release.py). A post
+    that was already in Metricool before the review was switched on keeps the steps it started with."""
+    import common
+    if not common.one_pass(cfg):
+        return False
+    try:
+        r = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
+        p = con.execute("select status, meta from publish where source_id = ?", (ref,)).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if not r or not common.one_pass(cfg, json.loads(r[0] or "{}")):
+        return False
+    m = json.loads(p[1] or "{}") if p else {}
+    return not p or bool(m.get("package")) or not (p[0] in ("draft", "scheduled", "published", "gone") or m.get("metricool"))
 
 
 def now_iso() -> str:

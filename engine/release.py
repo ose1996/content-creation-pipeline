@@ -165,11 +165,12 @@ LINE = re.compile(r"^\s*(?P<who>.+?)\s+approved render v(?P<v>\d+)\s*·\s*(?P<fi
                   r"(?P<id>[A-Za-z0-9_-]{20,})\s*(?:·.*)?$")
 
 
-def signoff_problem(cfg: dict, card_url: str, render: dict) -> str | None:
+def signoff_problem(cfg: dict, card_url: str, render: dict, lines: list[str] | None = None) -> str | None:
     """None if the card's Founder sign-off section holds the creator's exact line for this render and nothing that
-    contradicts it. Older renders' lines are history and ignored; anything else about this render fails closed."""
+    contradicts it. Older renders' lines are history and ignored; anything else about this render fails closed.
+    lines: the section, when it's at hand already."""
     who = cfg.get("speaker") or "the creator"
-    lines = notion_api.section_lines(cfg, card_url, "Founder sign-off")
+    lines = notion_api.section_lines(cfg, card_url, "Founder sign-off") if lines is None else lines
     if lines is None:
         return "the card has no \"Founder sign-off\" section"
     v, f, i = str(render.get("version")), render.get("file"), render.get("drive_id")
@@ -574,4 +575,266 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
     res["state"] = "scheduled" if all(s == "queued" for s in res["nets"].values()) else "partial"
     if res["state"] == "partial":
         problems += [f"{n}: {s}" for n, s in res["nets"].items() if s != "queued"]
+    return res
+
+
+# ---------- release packages: live highlights with the production review (pipeline.json production_review) ----------
+#
+# One package per finished render: the exact file (Drive ID, SHA-256), each platform's copy as typed, and the time. Its
+# digest covers all of that, and the creator's sign-off names the digest: anything that changes afterwards is another
+# package and needs its own sign-off. Nothing is shared by link and nothing goes to the planner before that.
+#
+# The planner is used through a deterministic adapter only, never through a model. An adapter has `deterministic = True`
+# and three calls:
+#   read(cfg) → {uuid: entry, as condense() gives them}, or None when it can't be read
+#   create(cfg, op, info, file) → the uuid of an unpublished draft (auto-publish off) with build_info()'s fields and this
+#       file as its video; the same `op` always answers with the same entry, so a broken-off try never makes a second one
+#   schedule(cfg, uuid, when) → queues an unpublished draft at this planner-local time; refuses anything else
+# None is installed: Metricool is only reachable through a model connection here. Until there is one, a signed-off package
+# stops with that reason and nothing is written.
+PLANNER = None
+NO_PLANNER = ("production has no code-only access to the Metricool planner, so it can't verify or schedule this package; a "
+              "model-run connection isn't used for it")
+
+
+def slot_problem(cfg: dict, raw: str | None) -> str | None:
+    """Why a card's Publish time isn't one exact moment in the planner's timezone, or None."""
+    if not raw:
+        return "the card has no Publish time"
+    if "T" not in raw:
+        return f"the card's Publish time ({raw}) has no time of day"
+    tz, wall = ZoneInfo(tz_of(cfg)), local_time(cfg, raw)
+    if wall.replace(tzinfo=tz).astimezone(timezone.utc).astimezone(tz).replace(tzinfo=None) != wall:
+        return f"{wall:%a %b %d %I:%M %p} doesn't exist in {tz_of(cfg)}: the clocks go forward over it. Pick another time"
+    if wall.replace(tzinfo=tz, fold=0).utcoffset() != wall.replace(tzinfo=tz, fold=1).utcoffset():
+        return (f"{wall:%a %b %d %I:%M %p} happens twice in {tz_of(cfg)} (the clocks go back) and the planner can't tell which "
+                "one is meant. Pick another time")
+    return None
+
+
+def make_package(cfg: dict, ref: str, render: dict, nets: list[str], copy: dict, slot: str) -> dict:
+    """render: {"version", "file", "drive_id", "sha256", "md5", "link"}; slot: planner-local, to the minute."""
+    pk = {"ref": ref, **{k: render.get(k) for k in ("version", "file", "drive_id", "sha256", "md5", "link")},
+          "networks": sorted(nets), "copy": {n: copy[n] for n in sorted(nets)}, "slot": slot, "timezone": tz_of(cfg)}
+    return {**pk, "digest": common.digest(pk)}
+
+
+def package_line(cfg: dict, pk: dict) -> str:
+    return (f"{cfg.get('speaker') or 'the creator'} approved render v{pk['version']} · {pk['file']} · Drive file ID "
+            f"{pk['drive_id']} · package {pk['digest'][:12]}")
+
+
+def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> list[dict]:
+    """The package as it stands on the card. The copy and the sign-off line are quotes under a top-level heading, so
+    nothing production writes here is ever read as approved copy or as a sign-off."""
+    from publish import NET_LABEL
+    when = datetime.fromisoformat(pk["slot"]).replace(tzinfo=ZoneInfo(pk["timezone"]))
+
+    def b(t, text):
+        return {"object": "block", "type": t, t: {"rich_text": notion_api.rt(text)}}
+    out = [b("heading_1", f"Release package v{pk['version']} · {pk['digest'][:12]}"),
+           b("paragraph", f"For {common.creator(cfg)}: this is exactly what would go out. If the video, any copy or the time "
+                          "changes, a new package is made and needs a new sign-off."
+                          + (f" Replaces package {replaces}." if replaces else "")),
+           b("bulleted_list_item", f"Private preview (not shared by link): {pk['link']}"),
+           b("bulleted_list_item", f"File: {pk['file']} · Drive file ID {pk['drive_id']} · SHA-256 {pk['sha256']}"),
+           b("bulleted_list_item", f"Render v{pk['version']} · {checks}"),
+           b("bulleted_list_item", f"Goes out: {when:%a %b %d %Y, %I:%M %p %Z} ({pk['timezone']}) on "
+                                   + ", ".join(NET_LABEL.get(n, n) for n in pk["networks"]))]
+    for n in pk["networks"]:
+        c = pk["copy"][n]
+        out.append(b("heading_2", f"Copy for {NET_LABEL.get(n, n)}, as approved"))
+        out += [b("quote", f"{k.capitalize()}: {', '.join(v) if isinstance(v, list) else v}")
+                for k in ("title", "text", "description", "tags") if (v := c.get(k))]
+    return out + [b("heading_2", "To sign off"),
+                  b("paragraph", "Type this line under the heading \"Founder sign-off\" on this card, then the Publish decision "
+                                 "Schedule releases it:"), b("quote", package_line(cfg, pk))]
+
+
+def package_signoff(cfg: dict, card_url: str, pk: dict) -> str | None:
+    """None if the creator's exact line for this very package stands in the sign-off section, typed by a person."""
+    lines = notion_api.section_lines(cfg, card_url, "Founder sign-off")
+    if lines is None:
+        return "the card has no \"Founder sign-off\" section"
+    bad = signoff_problem(cfg, card_url, pk, lines)
+    if bad:
+        return bad
+    want, have = package_line(cfg, pk), [norm(x) for x in lines]
+    if want not in have:
+        return f"the sign-off doesn't name this package. The line is: {want}"
+    bot = notion_api.bot_id(cfg)
+    if any(notion_api.block_text(b) == want and notion_api.ours(b, bot) and b.get("type") != "quote"
+           for b in notion_api.page_blocks(cfg, card_url)):
+        return "the sign-off line on the card was written by production's own connection, not by a person"
+    return None
+
+
+def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict) -> list[str]:
+    """Everything that says this package may go out, read again now: the decision, the version and its approval, the
+    time, the copy and the sign-off. Run before the first write and again right before every one."""
+    from publish import package_copy
+    pk, out = meta["package"], []
+    row = con.execute("select version, status, plan from scripts where source_id = ?", (ref,)).fetchone()
+    if not row or row[0] != pk["version"] or row[1] != "rendered":
+        return [f"production's script record is {('v' + str(row[0]) + ' ' + row[1]) if row else 'missing'}, not the rendered "
+                f"v{pk['version']}"]
+    if (meta.get("render") or {}).get("superseded"):
+        out.append(f"render v{pk['version']} was superseded by a change request")
+    try:
+        c, plan = notion_api.card(cfg, card_url), json.loads(row[2] or "{}")
+        if c["archived"]:
+            out.append("the card is archived")
+        if c["decision"] != "Schedule":
+            out.append(f"the card's Publish decision is {c['decision'] or 'empty'}, not Schedule")
+        if c["script_version"] != pk["version"]:
+            out.append(f"the card is on script {c['script_version_text'] or 'no version'}, but the package is v{pk['version']}")
+        elif c["review"] != "Approved":
+            out.append(f"Pre-edit review of v{pk['version']} is {c['review'] or 'empty'}, not Approved")
+        sp = slot_problem(cfg, c["publish_time"])
+        slot = None if sp else f"{local_time(cfg, c['publish_time']):%Y-%m-%dT%H:%M}"
+        if sp:
+            out.append(sp)
+        elif slot != pk["slot"]:
+            out.append(f"the card's Publish time is {slot.replace('T', ' ')}, but the package says {pk['slot'].replace('T', ' ')}")
+        if sorted(plan.get("networks") or []) != pk["networks"]:
+            out.append("the plan's platforms aren't the package's")
+        copy, gaps = package_copy(cfg, plan, card_url, pk["networks"])
+        if gaps:
+            out += gaps
+        elif {n: copy[n] for n in pk["networks"]} != pk["copy"]:
+            out.append("the approved copy changed after this package was made: "
+                       + ", ".join(n for n in pk["networks"] if copy[n] != pk["copy"][n]))
+        zp = size_problem(plan, c, common.creator(cfg))
+        out += [zp] if zp else []
+        so = package_signoff(cfg, card_url, pk)
+        out += [so] if so else []
+    except notion_api.NotionError as e:
+        out.append(f"couldn't read the card directly from Notion ({str(e)[:200]})")
+    lead, when = common.release_rules(cfg)["min_lead_min"], datetime.fromisoformat(pk["slot"])
+    if when <= datetime.now(ZoneInfo(tz_of(cfg))).replace(tzinfo=None) + timedelta(minutes=lead):
+        out.append(f"{EXPIRED} {when:%a %b %d %I:%M %p} has passed or is under {lead:g} minutes away")
+    return out
+
+
+EXPIRED = "the approved time"
+
+
+def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, adapter=None,
+                    compare=compare_topics) -> dict:
+    """Release one signed-off package through the planner adapter. Same result as release(), plus the state "dependency"
+    (no adapter). Everything is checked before the first write; the card and the entry are read again right before each
+    write and after it. The first thing that doesn't hold stops the rest, and what was already done is reported as it
+    is: nothing is taken back, moved or cleaned up."""
+    adapter = adapter or PLANNER
+    pk = meta.get("package")
+    res: dict = {"state": "blocked", "problems": [], "nets": {}, "when": datetime.fromisoformat(pk["slot"]) if pk else None}
+    problems = res["problems"]
+    if not pk or common.digest({k: v for k, v in pk.items() if k != "digest"}) != pk.get("digest"):
+        problems.append("production has no intact package for this post")
+        return res
+    problems += package_problems(cfg, con, ref, card_url, meta)
+    if problems:
+        res["state"] = "expired" if problems[-1].startswith(EXPIRED) and len(problems) == 1 else "blocked"
+        return res
+    if getattr(adapter, "deterministic", False) is not True:
+        problems.append(NO_PLANNER)
+        res["state"] = "dependency"
+        return res
+    out = Path((con.execute("select output from drafts where source_id = ?", (ref,)).fetchone() or [""])[0] or "")
+    from autoedit import file_sha256
+    if out.name != pk["file"] or not out.is_file() or file_sha256(out) != pk["sha256"]:
+        problems.append(f"the finished file on this Mac isn't the package's {pk['file']} (SHA-256 {pk['sha256'][:12]}…)")
+    else:
+        dp = drive_check(cfg, pk)
+        problems += [dp] if dp else []
+    if problems:
+        return res
+    nets, when, ents = pk["networks"], res["when"], meta.setdefault("metricool", {})
+    meta.update(per_network=True, networks=nets)
+
+    def uid(n):
+        return str((ents.get(n) or {}).get("uuid") or "")
+
+    def entries_now() -> dict | None:
+        try:
+            return adapter.read(cfg)
+        except Exception as e:  # noqa: BLE001  (unreadable is never read as "nothing there")
+            print(f"{ref}: the planner couldn't be read ({str(e)[-150:]})")
+            return None
+
+    def keep() -> None:
+        con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
+        con.commit()
+
+    def look(n, posts, cache) -> tuple[str, str | None]:
+        return entry_problem(cfg, n, ents[n], posts.get(uid(n)), pk, pk["copy"], when, cache) if uid(n) else ("new", None)
+
+    def near(posts) -> dict:
+        return spacing_check(cfg, con, ref, {n: {"uuid": uid(n) or f"new {n}"} for n in nets}, posts, when, meta, compare)
+    posts = entries_now()
+    if posts is None:
+        problems.append("couldn't read the Metricool planner")
+        return res
+    cache: dict = {}
+    now_ = {n: look(n, posts, cache) for n in nets}
+    problems += [f"{n}: {why}" for n, (state, why) in now_.items() if state == "bad"]
+    if problems:  # nothing is written unless every entry passes
+        return res
+    sp = near(posts)
+    if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:
+        res.update(state="spacing", spacing=sp)
+        problems += [f"{SPACING_PREFIX}: {m['net']}: \"{m['title']}\" is {m['gap_h']} h away ({m['date']}), "
+                     f"topic {m['verdict']}: {m['why']}" for m in sp["matches"]]
+        return res
+    wrote, stop = False, []
+    for n in nets:
+        if now_[n][0] == "done":
+            continue
+        try:
+            stop = package_problems(cfg, con, ref, card_url, meta)
+            if stop:
+                break
+            if not uid(n):
+                op = common.digest([pk["digest"], n], 24)
+                ents[n] = {"op": op}
+                keep()  # on disk before the request: a broken-off try asks for the same entry again
+                wrote = True
+                info = build_info(cfg, {n: pk["copy"][n]}, pk["link"], placeholder(cfg), tz_of(cfg))
+                ents[n] = {"op": op, "uuid": str(adapter.create(cfg, op, info, out))}
+                keep()
+                stop = package_problems(cfg, con, ref, card_url, meta)
+                if stop:
+                    break
+            fresh = entries_now()
+            if fresh is None:
+                stop = ["couldn't read the Metricool planner right before scheduling"]
+                break
+            state, why = look(n, fresh, {})
+            if state == "bad":
+                stop = [f"{n}: {why}"]
+                break
+            if near(fresh)["sig"] != sp["sig"]:
+                stop = ["the posts around this time changed while production was releasing it"]
+                break
+            if state == "todo":
+                wrote = True
+                adapter.schedule(cfg, uid(n), when)
+                state, why = look(n, entries_now() or {}, {})
+            if state != "done":
+                stop = [f"{n}: it doesn't read back as queued at the approved time" + (f" ({why})" if why else "")]
+                break
+        except Exception as e:  # noqa: BLE001
+            stop = [f"{n}: {str(e)[-200:] or type(e).__name__}"]
+            break
+    after = entries_now() or {}
+    for n in nets:  # read back: queued at the approved time, same video, same copy
+        p = after.get(uid(n))
+        state, _ = look(n, after, cache) if p else ("", None)
+        res["nets"][n] = "queued" if state == "done" else ("draft" if p and p.get("draft") else "not created" if not uid(n)
+                                                           else "not verified")
+    if all(s == "queued" for s in res["nets"].values()):
+        res["state"] = "scheduled"
+        return res
+    problems += stop + [f"{n}: {s}" for n, s in res["nets"].items() if s != "queued"]
+    res["state"] = "partial" if wrote or "queued" in res["nets"].values() else "blocked"
     return res

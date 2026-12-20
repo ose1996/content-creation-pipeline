@@ -188,6 +188,10 @@ def main() -> None:
         rows = [r for r in rows if r[0] == a.only]
     revised = 0
     for sid, dmeta, mpath in rows:
+        if common.one_pass(cfg):  # a live highlight in one pass has no recording brief: its card is read by script.py
+            p = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
+            if p and common.one_pass(cfg, json.loads(p[0] or "{}")):
+                continue
         man = json.loads(Path(mpath).read_text())
         rec = (json.loads(dmeta or "{}").get("meta") or {}).get("brief") or {}
         cached = cfg["data"] / "drafts" / sid.split("#")[0] / "brief.json"
