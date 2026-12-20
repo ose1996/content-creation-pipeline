@@ -1300,6 +1300,75 @@ class Refresh(Post):
         self.assertEqual(self.planner.calls, [])
         self.assertIn("different bytes", self.log("Held")[-1]["details"])
 
+    def snapshot_at(self, n, make):
+        """Read n answers make(what the planner holds) instead, once; the planner itself is left as it is."""
+        real = self.planner.read
+
+        def read(cfg):
+            self.reads += 1
+            got = real(cfg)
+            return make(got) if self.reads == n else got
+        self.planner.read = read
+
+    def own(self, net) -> str:
+        return next(u for u, p in self.planner.posts.items() if u != "near" and next(iter(p["networks"])) == net)
+
+    def test_an_empty_planner_before_the_second_create_stops_it(self):
+        self.snapshot_at(5, lambda got: {})  # read 5: right before youtube's create, after tiktok was queued
+        self.turn(self.sync)
+        self.stopped_after_tiktok("youtube: in the planner read right before creating its draft, tiktok's entry "
+                                  f"{self.own('tiktok')}, verified as queued at the approved time, no longer holds (not in "
+                                  "the Metricool planner)")
+        self.assertEqual(list(self.planner.ops), [release.common.digest([self.row()[1]["package"]["digest"], "tiktok"], 24)])
+        self.assertEqual(self.w.model.calls, [])
+
+    def test_an_earlier_entry_altered_before_the_second_create_stops_it(self):
+        self.at_read(5, lambda: self.planner.posts[self.own("tiktok")].update(text_exact="Edited in the planner"))
+        self.turn(self.sync)
+        self.stopped_after_tiktok("tiktok's entry")
+        self.assertIn("its text isn't exactly the approved copy", self.log("Held")[-1]["details"])
+        self.assertEqual(self.planner.posts[self.own("tiktok")]["text_exact"], "Edited in the planner")  # left as it is
+
+    def test_an_earlier_entry_taken_back_to_a_draft_before_the_second_create_stops_it(self):
+        self.at_read(5, lambda: self.planner.posts[self.own("tiktok")].update(
+            draft=True, autoPublish=False, flags={"draft": True, "autoPublish": False}))
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        self.assertIn("tiktok's entry", self.log("Held")[-1]["details"])
+        self.assertIn("verified as queued at the approved time, has changed", self.log("Held")[-1]["details"])
+        self.assertEqual(self.row()[0], "package")
+
+    def test_an_earlier_entry_missing_before_the_second_schedule_stops_it(self):
+        self.snapshot_at(6, lambda got: {u: p for u, p in got.items() if not u.startswith("u-tiktok")})  # youtube's readback
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok"), ("create", "youtube")])
+        held = self.log("Held")[-1]
+        self.assertIn("Partly scheduled", held["entry"])
+        self.assertIn("youtube: in the planner read right before scheduling it, tiktok's entry", held["details"])
+        self.assertEqual(sorted((next(iter(p["networks"])), p["draft"]) for p in self.planner.posts.values()),
+                         [("tiktok", False), ("youtube", True)])  # nothing taken back
+
+    def test_an_empty_planner_before_the_second_create_on_a_retry_stops_it(self):
+        self.at_read(5, lambda: setattr(self.planner, "down", True))
+        self.turn(self.sync)
+        self.planner.down, self.planner.on_read = False, None
+        self.planner.calls.clear()
+        self.reads = 0
+        self.snapshot_at(2, lambda got: {})  # the retry: tiktok verified queued at read 1, then gone at read 2
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("youtube: in the planner read right before creating its draft, tiktok's entry",
+                      self.log("Held")[-1]["details"])
+        self.assertEqual(self.row()[0], "package")
+
+    def test_an_empty_first_planner_is_still_released(self):
+        self.assertEqual(self.planner.posts, {})
+        self.at_read(0, lambda: None)
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok"), ("create", "youtube"),
+                                              ("schedule", "youtube")])
+
     def test_after_a_stop_the_next_run_finishes_only_what_is_missing(self):
         self.at_read(5, lambda: setattr(self.planner, "down", True))
         self.turn(self.sync)
