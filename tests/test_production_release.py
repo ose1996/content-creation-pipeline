@@ -160,6 +160,10 @@ class Post(unittest.TestCase):
         self.w.notion.set(self.pid, "Publish decision", "Schedule")
         return pk
 
+    def view(self) -> dict | None:
+        """How the package was shown on the card, as the publish record keeps it."""
+        return self.row()[1].get("package_view")
+
     def log(self, kind) -> list:
         return [r for r in self.w.outbox() if r.get("type") == kind]
 
@@ -203,9 +207,10 @@ class Package(Post):
         self.assertIn("Founder sign-off", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk))
         self.w.notion.append(self.pid, [{"type": "heading_1", "heading_1": {"rich_text": tpc.rich("Founder sign-off")}}], tpc.OSE)
         self.turn(self.publish)
-        self.assertIn("no line", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk))
+        self.assertIn("no line", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk, self.view()))
         self.sign(pk, user=tpc.BOT)
-        self.assertIn("wasn't written by Ose's own Notion account", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk))
+        self.assertIn("wasn't written by Ose's own Notion account", release.package_signoff(self.w.cfg, f"https://x/{self.pid}",
+                                                                                             pk, self.view()))
 
     def test_other_copy_is_another_package_with_its_own_sign_off(self):
         old = self.signed()
@@ -590,7 +595,7 @@ class Authority(Post):
     """Whose words release a package (review finding 2) and when they are read (finding 3)."""
 
     def signoff(self, pk):
-        return release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk)
+        return release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk, self.view())
 
     def test_only_the_creators_own_account_signs_off_and_authorizes(self):
         pk = self.packaged()
@@ -652,8 +657,9 @@ class Authority(Post):
 
     def test_drive_drift_during_the_read_before_scheduling_stops_the_schedule(self):
         pk = self.signed()
-        # reads: 1 preflight, 2 after creating tiktok (read back), then the gate before scheduling it
-        self.reads_then(2, lambda: self.md5.__setitem__(pk["file"], "0" * 32))
+        # reads: 1 preflight, 2 right before creating tiktok, 3 after creating it (read back), then the gate before
+        # scheduling it
+        self.reads_then(3, lambda: self.md5.__setitem__(pk["file"], "0" * 32))
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [("create", "tiktok")])  # created, never scheduled
         self.assertTrue(all(p["draft"] for p in self.planner.posts.values()))
@@ -662,8 +668,8 @@ class Authority(Post):
 
     def test_authority_taken_back_during_a_read_stops_the_next_create(self):
         self.signed()
-        # read 3 is the read-back after scheduling tiktok: the card changes then, before youtube is created
-        self.reads_then(3, lambda: self.w.notion.set(self.pid, "Publish decision", "Hold"))
+        # read 4 is the read-back after scheduling tiktok: the card changes then, before youtube is created
+        self.reads_then(4, lambda: self.w.notion.set(self.pid, "Publish decision", "Hold"))
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
         self.assertIn("Publish decision is Hold", self.log("Held")[-1]["details"])
@@ -671,7 +677,7 @@ class Authority(Post):
     def test_the_local_file_changed_during_a_read_stops_the_write(self):
         pk = self.signed()
         out = self.w.cfg["out"] / pk["file"]
-        self.reads_then(2, lambda: out.write_bytes(b"re-exported"))
+        self.reads_then(3, lambda: out.write_bytes(b"re-exported"))
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [("create", "tiktok")])
         self.assertIn("isn't the package's", self.log("Held")[-1]["details"])

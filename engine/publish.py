@@ -205,7 +205,7 @@ def package_copy(cfg: dict, plan: dict, card: str | None, networks: list[str]) -
         on_card, gaps = card_copy_of(cfg, card, networks, exact=True)
         if not gaps and supplied:  # what the plan does say must be exactly what the card says
             gaps = copy_disagrees(copy_heading(cfg), on_card, supplied, networks, whole=False)
-        gaps = gaps or copy_problems(cfg, on_card or {})
+        gaps = gaps or copy_problems(cfg, on_card or {}) or title_problems(on_card or {})
         return (None, gaps) if gaps else (on_card, [])
     if not card:
         return None, ["no card is linked to this post"]
@@ -218,8 +218,25 @@ def package_copy(cfg: dict, plan: dict, card: str | None, networks: list[str]) -
         if out:
             return None, out
     probs = [x.replace(f"the card's \"{copy_heading(cfg)}\"", "the plan's copy") for x in copy_missing(planned, networks)] \
-        or copy_problems(cfg, planned)
+        or copy_problems(cfg, planned) or title_problems(planned)
     return (None, probs) if probs else (planned, [])
+
+
+# The longest title each platform takes. build_info() cuts a longer one for the older steps, as it always has; a release
+# package never goes out with a title cut short, so for a package a longer title is the reviewer's to shorten.
+TITLE_MAX = {"tiktok": 90, "youtube": 100}
+
+
+def title_problems(caps: dict) -> list[str]:
+    """Each platform title of a release package that is longer than the platform takes (counted in characters, exactly
+    as approved, spaces included). Production never shortens approved copy."""
+    out = []
+    for net, most in TITLE_MAX.items():
+        t = (caps.get(net) or {}).get("title") if isinstance(caps.get(net), dict) else None
+        if isinstance(t, str) and len(t) > most:
+            out.append(f"the {NET_LABEL.get(net, net)} title is {len(t)} characters, but {NET_LABEL.get(net, net)} takes "
+                       f"at most {most}: shorten it in the approved copy (production never cuts approved copy)")
+    return out
 
 
 def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: Path, copy: Path, link: str, now: str) -> bool:
@@ -285,11 +302,13 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     if probs or build(c, caps)["digest"] != pk["digest"]:
         print(f"{sid}: the card changed while its package was being made; read again on the next check")
         return False
-    notion_api.put_blocks(cfg, f"package:{sid}:{pk['digest'][:24]}", card, package_blocks(
-        cfg, pk, playback(export_check(cfg, sid, version)), (prev.get("digest") or "")[:12] or None))
+    # how the package is shown on the card, kept so the release compares the card with exactly these blocks
+    view = {"checks": playback(export_check(cfg, sid, version)), "replaces": (prev.get("digest") or "")[:12] or None}
+    notion_api.put_blocks(cfg, f"package:{sid}:{pk['digest'][:24]}", card, package_blocks(cfg, pk, view["checks"],
+                                                                                         view["replaces"]))
     for k in ("decision_applied", "release_reported"):
         meta.pop(k, None)
-    keep(package=pk, render=render, networks=nets, per_network=True, video=render["link"], captions=caps, brief=card)
+    keep(package=pk, package_view=view, render=render, networks=nets, per_network=True, video=render["link"], captions=caps, brief=card)
     if is_blocked(cfg, sid):  # the card said Blocked: it isn't any more
         rp = blocking(cfg)["reason_property"]
         queue_update(cfg, card, {"Production status": "Rendered", **({rp: ""} if rp else {})})
@@ -408,8 +427,11 @@ def copy_problems(cfg: dict, caps: dict) -> list[str]:
     return out
 
 
-def build_info(cfg: dict, caps: dict, video_url: str, when: datetime, tz: str) -> dict:
+def build_info(cfg: dict, caps: dict, video_url: str, when: datetime, tz: str, exact: bool = False) -> dict:
+    """exact (a release package): a title longer than the platform takes is refused (ValueError), never cut short."""
     nets = list(caps)
+    if exact and title_problems(caps):
+        raise ValueError("; ".join(title_problems(caps)))
     tt, yt, ig = caps.get("tiktok", {}), caps.get("youtube", {}), caps.get("instagram", {})
     text = tt.get("text") or ig.get("text") or yt.get("description") or ""
     info = {
@@ -419,12 +441,12 @@ def build_info(cfg: dict, caps: dict, video_url: str, when: datetime, tz: str) -
         "shortener": False, "smartLinkData": {"ids": []}, "text": text,
     }
     if "tiktok" in nets:
-        info["tiktokData"] = {"title": tt.get("title", "")[:90], "privacyOption": "PUBLIC_TO_EVERYONE",
+        info["tiktokData"] = {"title": tt.get("title", "")[:TITLE_MAX["tiktok"]], "privacyOption": "PUBLIC_TO_EVERYONE",
                               "disableComment": False, "disableDuet": False, "disableStitch": False,
                               "commercialContentThirdParty": False, "commercialContentOwnBrand": False,
                               "autoAddMusic": False, "isAigc": False}
     if "youtube" in nets:
-        info["youtubeData"] = {"title": yt.get("title", "")[:100], "type": "short", "privacy": "public",
+        info["youtubeData"] = {"title": yt.get("title", "")[:TITLE_MAX["youtube"]], "type": "short", "privacy": "public",
                                "tags": yt.get("tags", []), "madeForKids": False, "isAiGeneratedContent": False}
     if "instagram" in nets:
         info["instagramData"] = {"type": "REEL", "showReelOnFeed": True, "isAiGenerated": False}

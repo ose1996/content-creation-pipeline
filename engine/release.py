@@ -716,11 +716,78 @@ def _when(t: str | None) -> datetime | None:
         return None
 
 
-def package_signoff(cfg: dict, card_url: str, pk: dict) -> str | None:
-    """None if the creator's exact sign-off line for this very package and the line authorizing its release both stand
-    in the sign-off section, each written (and last edited) by the creator's own Notion account (production_review.
-    identities.creator) after this package was put on the card. Another author, an unknown one, an older line or no
-    configured account: not signed off."""
+def _raw(b: dict) -> str:
+    """A block's text exactly as it stands: spaces and line breaks kept (block_text folds them)."""
+    return "".join(x.get("plain_text") if isinstance(x.get("plain_text"), str) else (x.get("text") or {}).get("content", "")
+                   for x in (b.get(b.get("type")) or {}).get("rich_text") or [])
+
+
+def _link_problem(b: dict, preview: str | None) -> str | None:
+    """Production writes the package as plain text, without links. The only link allowed is the private preview's own
+    address linked to itself (Notion may do that); a mention, or a link that goes anywhere else, isn't what was signed."""
+    for x in (b.get(b.get("type")) or {}).get("rich_text") or []:
+        if x.get("type") not in (None, "text"):
+            return f"it holds a {x.get('type')} that production didn't write"
+        targets = {t for t in (x.get("href"), ((x.get("text") or {}).get("link") or {}).get("url")) if t}
+        shown = x.get("plain_text") if isinstance(x.get("plain_text"), str) else (x.get("text") or {}).get("content")
+        if targets and not (preview and targets == {preview} and shown == preview):
+            return "it links to " + ", ".join(sorted(targets))[:200]
+    return None
+
+
+def package_display_problem(cfg: dict, top: list[dict], pk: dict, view: dict | None) -> tuple[str | None, dict | None]:
+    """(why not, its heading): the package must stand on the card exactly as production put it there (package_blocks(),
+    from the package and how it was shown), so what the creator signs is what goes out: its preview and where every link
+    goes, the file's identity, each platform's copy and the time. Its heading appears once; every block of it follows in
+    order, with the same type and text, no link elsewhere and nothing nested inside. Up to the next top-level heading only
+    other sections may follow (each under a heading of its own); none of them repeats a part of the package. Sections
+    elsewhere on the card, older packages included, are left alone."""
+    if not isinstance(view, dict) or "checks" not in view:
+        return "how this package was shown on the card isn't on record, so the card can't be compared with it", None
+    want = package_blocks(cfg, pk, view["checks"], view.get("replaces"))
+    head = notion_api.sent_text(want[0])
+    at = [i for i, b in enumerate(top) if str(b.get("type", "")).startswith("heading") and notion_api.block_text(b) == head]
+    if not at:
+        return "this package isn't on the card (its heading is missing), so a sign-off can't be matched to it", None
+    if len(at) > 1:
+        return f"the package heading \"{head}\" is on the card {len(at)} times: it must be there once", None
+    i = at[0]
+    sent = [(w["type"], "".join(x["text"]["content"] for x in w[w["type"]]["rich_text"])) for w in want]
+    for k, (t, text) in enumerate(sent):
+        b = top[i + k] if i + k < len(top) else None
+        what = f"part {k + 1} of the package (\"{text[:60]}\")"
+        if b is None:
+            return f"{what} has been removed from the card", None
+        if (b.get("type"), _raw(b)) != (t, text):
+            got = _raw(b)
+            return (f"{what} has been changed or removed on the card (it now reads \"{got[:60]}\")"
+                    if b.get("type") == t or not got else f"{what} has been changed or removed on the card"), None
+        if b.get("has_children"):
+            return f"{what} has something added inside it on the card", None
+        lp = _link_problem(b, pk.get("link"))
+        if lp:
+            return f"{what} has been changed on the card: {lp}", None
+    rest = []
+    for b in top[i + len(sent):]:
+        if b.get("type") == "heading_1":
+            break
+        rest.append(b)
+    if rest and not str(rest[0].get("type", "")).startswith("heading"):
+        return "something was added at the end of the package on the card: \"" + (_raw(rest[0]) or rest[0].get("type", ""))[:60] + "\"", None
+    heads = {text for t, text in sent if t.startswith("heading")}
+    for b in rest:  # a repeated part, or one of its headings at any level, would show two versions of the package
+        t, text = str(b.get("type", "")), _raw(b)
+        if (t, text) in set(sent) or (t.startswith("heading") and text in heads):
+            return f"part of the package (\"{text[:60]}\") is on the card twice, right after it", None
+    return None, top[i]
+
+
+def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None) -> str | None:
+    """None if the package stands on the card exactly as it was put there (package_display_problem), and the creator's
+    exact sign-off line for this very package and the line authorizing its release both stand in the sign-off section,
+    each written (and last edited) by the creator's own Notion account (production_review.identities.creator) after
+    this package was put on the card. A changed package, another author, an unknown one, an older line or no
+    configured account: not signed off. view: how the package was shown (the publish record's package_view)."""
     who, uid = common.creator(cfg), common.identity(cfg, "creator")
     top = notion_api.children(cfg, notion_api.page_id(card_url))
     blocks = notion_api.section_blocks(cfg, card_url, "Founder sign-off", top)
@@ -732,11 +799,12 @@ def package_signoff(cfg: dict, card_url: str, pk: dict) -> str | None:
     if not uid:
         return (f"no Notion account is set for {who} (production_review.identities.creator), so no sign-off can be "
                 f"verified as {who}'s")
-    head = f"Release package v{pk['version']} · {pk['digest'][:12]}"
-    posted = [_when(b.get("created_time")) for b in top
-              if b.get("type") == "heading_1" and notion_api.block_text(b) == head]
-    if not posted or posted[-1] is None:
-        return "this package isn't on the card (its heading is missing), so a sign-off can't be matched to it"
+    shown, heading = package_display_problem(cfg, top, pk, view)
+    if shown:
+        return shown + ". No sign-off counts while the card shows anything other than the package production posted"
+    posted = [_when(heading.get("created_time"))]
+    if posted[-1] is None:
+        return "the card doesn't say when this package was put on it, so a sign-off can't be matched to it"
     for want, what in ((package_line(cfg, pk), "sign-off"), (release_line(cfg, pk), "release authorization")):
         lines = [b for b in blocks if norm(notion_api.block_text(b)) == want]
         if not lines:
@@ -790,7 +858,7 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
                        + ", ".join(n for n in pk["networks"] if copy[n] != pk["copy"][n]))
         zp = size_problem(plan, c, common.creator(cfg))
         out += [zp] if zp else []
-        so = package_signoff(cfg, card_url, pk)
+        so = package_signoff(cfg, card_url, pk, meta.get("package_view"))
         out += [so] if so else []
     except notion_api.NotionError as e:
         out.append(f"couldn't read the card directly from Notion ({str(e)[:200]})")
@@ -853,11 +921,12 @@ def package_entry(cfg: dict, net: str, p: dict | None, pk: dict, when: datetime,
 
 
 def package_spacing(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, own: set, posts: dict, when: datetime,
-                    meta: dict, compare=compare_topics) -> dict:
+                    meta: dict, compare=compare_topics, judge: bool = True) -> dict:
     """spacing_check for a release package. `sig` binds the question to this package and to each neighbour exactly as
     it stands (its time, title, text and video) and as it is compared (its topic: production's own approved plan when
     production made it), so an answer or a verdict about other posts, another time, another package or a neighbour
-    that has changed since is never reused. A verdict is kept per package and pair, as the two topics read now."""
+    that has changed since is never reused. A verdict is kept per package and pair, as the two topics read now.
+    judge=False: only `sig` (matches None), to see whether the posts around the time changed; no topic is compared."""
     pairs = [(n, p, gap) for n in pk["networks"] for p, gap in neighbours(cfg, posts, n, when, own)]
     topics = [topic_of(con, str(p["uuid"]), p) for _, p, _ in pairs]
     mine = topic_of(con, "", ref=ref)
@@ -865,6 +934,8 @@ def package_spacing(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, own:
             for (n, p, _), t in zip(pairs, topics)]
     sig = common.digest({"package": pk["digest"], "slot": pk["slot"], "mine": common.digest(mine, 24),
                          "neighbours": sorted(seen)}, 24)
+    if not judge:
+        return {"sig": sig, "matches": None}
     cache = meta.setdefault("spacing_verdicts", {})
     matches = []
     for (n, p, gap), s, theirs in zip(pairs, seen, topics):
@@ -896,6 +967,10 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     problems = res["problems"]
     if not pk or common.digest({k: v for k, v in pk.items() if k != "digest"}) != pk.get("digest"):
         problems.append("production has no intact package for this post")
+        return res
+    from publish import title_problems
+    problems += title_problems(pk["copy"])  # never cut short: a title too long for its platform is the reviewer's
+    if problems:
         return res
     problems += package_problems(cfg, con, ref, card_url, meta)
     if problems:
@@ -950,8 +1025,11 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     def look(n, posts, cache) -> tuple[str, str | None]:
         return package_entry(cfg, n, posts.get(uid(n)), pk, when, cache) if uid(n) else ("new", None)
 
-    def near(posts) -> dict:
-        return package_spacing(cfg, con, ref, pk, {uid(n) for n in nets if uid(n)}, posts, when, meta, compare)
+    def near(posts, judge=True) -> dict:
+        return package_spacing(cfg, con, ref, pk, {uid(n) for n in nets if uid(n)}, posts, when, meta, compare, judge)
+
+    def moved(posts) -> bool:  # the posts around this time aren't the ones spacing was judged (or cleared) on
+        return near(posts, judge=False)["sig"] != sp["sig"]
     posts = entries_now()
     if posts is None:
         problems.append("couldn't read the Metricool planner")
@@ -973,14 +1051,24 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         try:
             fresh = None
             if not uid(n):
+                # right before each create, the second platform's too: the planner read again, the posts around the
+                # time still the ones spacing was judged on, then (after that read) the card and the file again
+                ahead = entries_now()
+                if ahead is None:
+                    stop = [f"{n}: couldn't read the Metricool planner right before creating its draft"]
+                    break
+                if moved(ahead):
+                    stop = [f"{n}: the posts around this time changed while production was releasing it, so its draft "
+                            "isn't created"]
+                    break
                 stop = gate()
                 if stop:
                     break
+                info = build_info(cfg, {n: pk["copy"][n]}, pk["link"], placeholder(cfg), tz_of(cfg), exact=True)
                 op = common.digest([pk["digest"], n], 24)
                 ents[n] = {"op": op}
                 keep()  # on disk before the request: a broken-off try asks for the same entry again
                 wrote = True
-                info = build_info(cfg, {n: pk["copy"][n]}, pk["link"], placeholder(cfg), tz_of(cfg))
                 common.tally("planner creates")
                 ents[n] = {"op": op, "uuid": str(adapter.create(cfg, op, info, out))}
                 keep()
@@ -1004,8 +1092,9 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
             if state == "bad":
                 stop = [f"{n}: {why}"]
                 break
-            if near(fresh)["sig"] != sp["sig"]:
-                stop = ["the posts around this time changed while production was releasing it"]
+            if moved(fresh):
+                stop = [f"{n}: the posts around this time changed while production was releasing it, so it isn't "
+                        "scheduled"]
                 break
             if state == "todo":
                 stop = gate()  # after the planner and media reads above, right before the write
