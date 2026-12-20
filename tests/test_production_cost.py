@@ -622,6 +622,28 @@ def scenario(one_pass=True) -> dict:
     return out
 
 
+# What the engine at f5026d5 did on this story, counted before any change: (model calls, Notion reads, Notion writes) a stage.
+BASELINE = [(2, 1, 2), (5, 9, 8), (2, 11, 0), (0, 9, 0), (4, 16, 2), (4, 17, 2), (0, 8, 0)]
+
+
+class Cost(unittest.TestCase):
+    def test_without_the_review_nothing_costs_anything_else_than_before(self):
+        got = scenario(False)
+        self.assertEqual([(s["model_calls"], s["notion_reads"], s["notion_writes"]) for s in got.values()], BASELINE)
+
+    def test_the_acceptance_story(self):
+        s = list(scenario().values())
+        keep, first, same, edit, approve, after = s[1:]
+        self.assertEqual((keep["model_calls"], keep["new_cards"], keep["plan_versions"]), (0, 2, 2))
+        self.assertEqual(keep["local"], {"clip transcription": 1, "cut": 2})  # nothing checked before the batch is checked again
+        for x in (first, same, after):  # freshness reads only
+            self.assertEqual((x["model_calls"], x["notion_writes"], x["local"], x["plan_versions"]), (0, 0, {}, 0))
+        self.assertEqual((edit["model_calls"], edit["plan_versions"], edit["local"]), (0, 1, {}))
+        self.assertEqual((approve["model_calls"], approve["local"]), (0, {"picture check": 1, "playback check": 1, "render": 1}))
+        self.assertLess(sum(x["model_calls"] for x in s), sum(b[0] for b in BASELINE))
+        self.assertLessEqual(sum(x["notion_reads"] for x in s), sum(b[1] for b in BASELINE))
+
+
 if __name__ == "__main__" and len(sys.argv) > 1 and Path(sys.argv[1]).is_dir():
     if str(ENGINE) != str(Path(sys.argv[1]).resolve()):  # import that engine, not this checkout's
         sys.exit(subprocess.run([sys.executable, "-B", __file__, str(Path(sys.argv[1]).resolve()), *sys.argv[2:]],

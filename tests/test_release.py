@@ -6,6 +6,7 @@ import sqlite3
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 import notion_api  # noqa: E402
@@ -71,9 +72,11 @@ class Fixture:
 class ReleaseTest(unittest.TestCase):
     def setUp(self):
         self.f = Fixture()
-        notion_api.get = self.f.get
-        release.media_sha256 = lambda url, cache: self.f.shas.get(url)
-        release.drive_check = lambda cfg, render: None
+        for p in (mock.patch.object(notion_api, "get", lambda *a: self.f.get(*a)),  # put back after each test
+                  mock.patch.object(release, "media_sha256", lambda url, cache: self.f.shas.get(url)),
+                  mock.patch.object(release, "drive_check", lambda cfg, render: None)):
+            p.start()
+            self.addCleanup(p.stop)
         self.con = sqlite3.connect(":memory:")
         self.con.execute("create table scripts (source_id text, version int, status text, plan text)")
         self.con.execute("insert into scripts values ('ref', 2, 'rendered', ?)", (json.dumps({"copy": COPY}),))
