@@ -974,6 +974,342 @@ class IdlePlanner(Post):
         self.assertTrue((self.w.cfg["data"] / ".sync-metricool").exists())  # stamped: the watcher doesn't retry every minute
 
 
+class Titles(Post):
+    """A title longer than its platform takes is never cut short: no package with it, nothing created or scheduled."""
+
+    def fill_titles(self, tiktok, youtube):
+        self.w.notion.write_under(self.pid, "Approved post copy", [
+            "TikTok", f"Title: {tiktok}", "Caption: The first set is the whole trick.",
+            "YouTube Shorts", f"Title: {youtube}", "Description: Show up and do the first set.", "Tags: gym, habit"])
+        self.w.notion.set(self.pid, "Publish time", SLOT)
+
+    def test_titles_at_the_limit_go_out_whole(self):
+        tt, yt = "T" * 89 + "!", "Y" * 99 + "?"  # exactly 90 and 100 characters
+        self.fill_titles(tt, yt)
+        self.turn(self.publish)
+        pk = self.row()[1]["package"]
+        self.assertEqual((pk["copy"]["tiktok"]["title"], pk["copy"]["youtube"]["title"]), (tt, yt))
+        self.sign(pk)
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(sorted(p["titles"][next(iter(p["networks"]))] for p in self.planner.posts.values()), [tt, yt])
+
+    def test_a_title_one_over_makes_no_package_and_asks_once(self):
+        for tt, yt, want in (("T" * 91, "Y" * 100, "TikTok title is 91 characters, but TikTok takes at most 90"),
+                             ("T" * 90, "Y" * 101, "YouTube Shorts title is 101 characters, but YouTube Shorts takes at "
+                                                   "most 100")):
+            with self.subTest(want=want):
+                self.w.notion.blocks[self.pid] = [b for b in self.w.notion.blocks[self.pid]
+                                                  if self.w.notion.text(b) != "Approved post copy"
+                                                  and not self.w.notion.text(b).startswith(("TikTok", "YouTube", "Title:",
+                                                                                            "Caption:", "Description:",
+                                                                                            "Tags:"))]
+                self.fill_titles(tt, yt)
+                self.turn(self.publish)
+                self.assertEqual(self.heads(), [])
+                self.assertIn(want, self.log("Blocked")[-1]["details"])
+                self.assertIn("never cuts approved copy", self.log("Blocked")[-1]["details"])
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+
+    def test_a_package_with_a_long_title_already_made_writes_nothing(self):
+        pk = self.signed()
+        long = {**pk["copy"], "tiktok": {**pk["copy"]["tiktok"], "title": "T" * 91}}
+        bad = release.make_package(self.w.cfg, pk["ref"], pk, pk["networks"], long, pk["slot"])  # intact, made before
+        self.put_meta(package=bad)
+        self.planner.calls.clear()
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+        self.assertIn("TikTok title is 91 characters", self.log("Held")[-1]["details"])
+        self.assertNotEqual(self.row()[0], "scheduled")
+
+    def test_the_card_copy_shortened_by_the_reviewer_is_another_package(self):
+        self.fill_titles("T" * 91, "Y" * 10)
+        self.turn(self.publish)
+        self.assertEqual(self.heads(), [])
+        self.w.notion.edit_line(self.pid, "Title: " + "T" * 91, "Title: " + "T" * 90)
+        self.turn(self.publish)
+        self.assertEqual(len(self.heads()), 1)
+        self.assertEqual(self.row()[1]["package"]["copy"]["tiktok"]["title"], "T" * 90)
+
+    def test_build_info_refuses_for_a_package_and_cuts_as_before_otherwise(self):
+        caps = {"tiktok": {"title": "T" * 95, "text": "x"}}
+        when = __import__("datetime").datetime(2099, 1, 2, 12)
+        self.assertEqual(publish.build_info({}, caps, "", when, "UTC")["tiktokData"]["title"], "T" * 90)  # older steps
+        self.assertEqual(publish.build_info({}, {"youtube": {"title": "Y" * 120}}, "", when, "UTC")["youtubeData"]["title"],
+                         "Y" * 100)
+        with self.assertRaisesRegex(ValueError, "TikTok title is 95 characters"):
+            publish.build_info({}, caps, "", when, "UTC", exact=True)
+        self.assertEqual(publish.build_info({}, {"tiktok": {"title": "T" * 90}}, "", when, "UTC", exact=True)["tiktokData"]
+                         ["title"], "T" * 90)
+        self.assertEqual(publish.title_problems({"tiktok": {"title": "T" * 89 + " "}, "youtube": {"title": " " * 100},
+                                                 "instagram": {"title": "I" * 500}}), [])  # spaces count, as typed
+        self.assertEqual(publish.copy_problems({}, {"tiktok": {"title": "T" * 200, "text": "x"}}), [])  # unchanged rules
+
+
+class Display(Post):
+    """The package on the card must be exactly what production posted before any sign-off counts (package finding 2)."""
+
+    def setUp(self):
+        super().setUp()
+        self.pk = self.signed()
+        self.bl = self.w.notion.blocks[self.pid]
+
+    def block(self, start, kind=None) -> dict:
+        return next(b for b in self.bl if self.w.notion.text(b).startswith(start) and (kind is None or b["type"] == kind))
+
+    def put(self, at_block, kids, after=True):
+        """Blocks a person adds right before or after one already on the card."""
+        new = self.w.notion.append(self.pid, kids, tpc.DOT)
+        del self.bl[-len(new):]
+        i = self.bl.index(at_block) + (1 if after else 0)
+        self.bl[i:i] = new
+        return new
+
+    def refused(self, want):
+        self.planner.calls.clear()
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.assertIn(want, self.log("Held")[-1]["details"])
+        self.assertIn("No sign-off counts while the card shows anything other than the package production posted",
+                      self.log("Held")[-1]["details"])
+
+    def set_rich(self, b, items):
+        b[b["type"]]["rich_text"] = items
+
+    def test_the_package_as_posted_releases(self):
+        self.assertIsNone(release.package_signoff(self.w.cfg, f"https://x/{self.pid}", self.pk, self.view()))
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+
+    def test_altered_copy(self):
+        b = self.block("Text: The first set is the whole trick.", "quote")
+        self.set_rich(b, tpc.rich(self.w.notion.text(b).replace("whole trick", "hole trick")))
+        self.refused("has been changed or removed on the card")
+
+    def test_a_space_added_to_the_copy_is_a_change(self):
+        b = self.block("Title: How To Keep Going", "quote")
+        self.set_rich(b, tpc.rich(self.w.notion.text(b) + " "))
+        self.refused("has been changed or removed on the card")
+
+    def test_a_preview_that_links_elsewhere(self):
+        b = self.block("Private preview")
+        t = self.w.notion.text(b)
+        self.set_rich(b, [{"type": "text", "plain_text": t, "href": "https://example.com/other",
+                           "text": {"content": t, "link": {"url": "https://example.com/other"}}}])
+        self.refused("it links to https://example.com/other")
+
+    def test_the_preview_linked_to_itself_is_still_the_package(self):
+        b = self.block("Private preview")
+        head, link = self.w.notion.text(b).split(self.pk["link"])[0], self.pk["link"]
+        self.set_rich(b, tpc.rich(head) + [{"type": "text", "plain_text": link, "href": link,
+                                            "text": {"content": link, "link": {"url": link}}}])
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+
+    def test_the_preview_text_linked_to_its_own_address_but_shown_as_other_words(self):
+        b = self.block("Private preview")
+        link = self.pk["link"]
+        self.set_rich(b, [{"type": "text", "plain_text": self.w.notion.text(b), "href": link,
+                           "text": {"content": self.w.notion.text(b), "link": {"url": link}}}])
+        self.refused("it links to")
+
+    def test_a_mention_in_a_package_block(self):
+        b = self.block("File:")
+        self.set_rich(b, b[b["type"]]["rich_text"] + [{"type": "mention", "plain_text": "",
+                                                       "mention": {"type": "page", "page": {"id": "x"}}}])
+        self.refused("it holds a mention")
+
+    def test_another_file_identity(self):
+        b = self.block("File:")
+        self.set_rich(b, tpc.rich(self.w.notion.text(b).replace(self.pk["sha256"], "0" * 64)))
+        self.refused("has been changed or removed on the card")
+
+    def test_another_time_shown(self):
+        b = self.block("Goes out:")
+        self.set_rich(b, tpc.rich(self.w.notion.text(b).replace("06:00 PM", "07:00 PM")))
+        self.refused("has been changed or removed on the card")
+
+    def test_a_removed_block(self):
+        self.bl.remove(self.block("Tags: gym, habit", "quote"))
+        self.refused("has been changed or removed on the card")
+
+    def test_removed_heading(self):
+        self.bl.remove(self.block("Release package v1", "heading_1"))
+        self.refused("its heading is missing")
+
+    def test_a_duplicate_heading_anywhere(self):
+        self.w.notion.append(self.pid, [{"type": "heading_3", "heading_3": {"rich_text": tpc.rich(
+            f"Release package v1 · {self.pk['digest'][:12]}")}}], tpc.DOT)
+        self.refused("is on the card 2 times")
+
+    def test_a_block_put_inside_the_package(self):
+        self.put(self.block("Title: Just Show Up", "quote"),
+                 [{"type": "quote", "quote": {"rich_text": tpc.rich("Text: buy my program")}}])
+        self.refused("has been changed or removed on the card")
+
+    def test_a_block_put_at_the_end_of_the_package(self):
+        self.put(self.block(release.release_line(self.w.cfg, self.pk), "quote"),
+                 [{"type": "paragraph", "paragraph": {"rich_text": tpc.rich("Also tag the brand")}}])
+        self.refused("something was added at the end of the package")
+
+    def test_something_nested_inside_a_package_block(self):
+        b = self.block("Text: The first set is the whole trick.", "quote")
+        self.w.notion.append(b["id"], [{"type": "paragraph", "paragraph": {"rich_text": tpc.rich("hidden")}}], tpc.DOT)
+        b["has_children"] = True
+        self.refused("has something added inside it")
+
+    def test_a_copy_section_repeated_after_the_package(self):
+        self.w.notion.append(self.pid, [{"type": "heading_3", "heading_3": {"rich_text": tpc.rich("Copy for TikTok, as approved")}},
+                                        {"type": "quote", "quote": {"rich_text": tpc.rich("Title: Something Else")}}], tpc.DOT)
+        self.refused("is on the card twice, right after it")
+        self.bl[:] = self.bl[:-2]
+        self.w.notion.append(self.pid, [{"type": "heading_2", "heading_2": {"rich_text": tpc.rich("Notes")}},
+                                        {"type": "quote", "quote": {"rich_text": tpc.rich(
+                                            "Title: " + self.pk["copy"]["tiktok"]["title"])}}], tpc.DOT)
+        self.refused("is on the card twice, right after it")
+
+    def test_unrelated_sections_and_older_packages_are_left_alone(self):
+        self.w.notion.append(self.pid, [
+            {"type": "heading_2", "heading_2": {"rich_text": tpc.rich("Notes")}},
+            {"type": "paragraph", "paragraph": {"rich_text": tpc.rich("Lighting was fine. https://example.com")}},
+            {"type": "heading_1", "heading_1": {"rich_text": tpc.rich("Release package v0 · 0123456789ab")}},
+            {"type": "quote", "quote": {"rich_text": tpc.rich("Title: Just Show Up")}},
+            {"type": "heading_1", "heading_1": {"rich_text": tpc.rich("Anything else")}},
+            {"type": "quote", "quote": {"rich_text": tpc.rich("Text: The first set is the whole trick.")}}], tpc.DOT)
+        self.put(self.block("Approved post copy"), [{"type": "paragraph", "paragraph": {"rich_text": tpc.rich("Draft idea")}}],
+                 after=False)
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+
+    def test_no_view_on_record(self):
+        m = self.row()[1]
+        m.pop("package_view")
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        con.execute("update publish set meta = ? where source_id = ?", (json.dumps(m), self.key))
+        con.commit()
+        con.close()
+        self.refused("how this package was shown on the card isn't on record")
+
+    def test_a_change_to_the_package_mid_release_stops_the_rest(self):
+        real = self.planner.schedule
+
+        def schedule(cfg, uuid, when):
+            real(cfg, uuid, when)
+            b = self.block("Description: Show up and do the first set.", "quote")  # youtube's, before its create
+            self.set_rich(b, tpc.rich("Description: Something else."))
+        self.planner.schedule = schedule
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        held = self.log("Held")[-1]
+        self.assertIn("Partly scheduled", held["entry"])
+        self.assertIn("tiktok: after queueing it, this no longer holds", held["details"])
+        self.assertIn("has been changed or removed on the card", held["details"])
+        self.assertEqual([p["draft"] for p in self.planner.posts.values()], [False])  # nothing taken back
+
+
+class Refresh(Post):
+    """The planner is read again and spacing compared right before each create, the second platform's too (package
+    finding 3). Reads: 1 preflight; per platform 1 before its create, 1 after it, 1 after its schedule; 1 at the end."""
+
+    def setUp(self):
+        super().setUp()
+        self.signed()
+        self.reads = 0
+
+    def at_read(self, n, change):
+        def on_read():
+            self.reads += 1
+            if self.reads == n:
+                change()
+        self.planner.on_read = on_read
+
+    def near(self, net, date="2099-01-02T17:00:00", uuid="near"):
+        self.planner.add(uuid, net, "a" * 64, text="Show up", title="Show up", draft=False, date=date)
+
+    def stopped_after_tiktok(self, want):
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        held = self.log("Held")[-1]
+        self.assertIn("Partly scheduled", held["entry"])
+        self.assertIn(want, held["details"])
+        self.assertEqual(self.row()[0], "package")
+        own = [p for p in self.planner.posts.values() if p["uuid"] != "near"]
+        self.assertEqual([(next(iter(p["networks"])), p["draft"]) for p in own], [("tiktok", False)])  # left as it is
+
+    def test_a_clean_release_reads_the_planner_before_each_create(self):
+        self.at_read(0, lambda: None)
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual((self.reads, self.w.model.calls), (8, []))
+
+    def test_a_neighbour_that_appears_before_the_second_create_stops_it(self):
+        self.at_read(5, lambda: self.near("youtube"))  # read 5: right before youtube's create
+        self.turn(self.sync)
+        self.stopped_after_tiktok("youtube: the posts around this time changed while production was releasing it, so "
+                                  "its draft isn't created")
+        self.assertEqual(self.w.model.calls, [])  # a change is a stop, not a new verdict in the middle of a release
+
+    def test_a_neighbour_that_appears_before_the_first_create_stops_everything(self):
+        self.at_read(2, lambda: self.near("tiktok"))
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+        self.assertIn("tiktok: the posts around this time changed", self.log("Held")[-1]["details"])
+        self.assertEqual(self.planner.ops, {})
+
+    def test_a_cleared_neighbour_that_moves_before_the_second_create_stops_it(self):
+        self.near("youtube", date="2099-01-02T16:00:00")
+        self.w.model.say["topics"] = lambda p: {"verdict": "similar", "why": "the same question"}
+        self.turn(self.sync)
+        q = [p for p in self.w.notion.rows(tpc.LOG_DB) if notion_api.prop(p, "Entry").startswith("Check spacing")]
+        self.w.notion.comment(q[0]["id"], sync.spacing_line(release.SPACING_MARK.search(notion_api.prop(q[0], "Details"))[1]))
+        self.reads = 0
+        self.at_read(5, lambda: self.planner.posts["near"].update(date="2099-01-02T17:30:00"))
+        self.turn(self.sync)
+        self.stopped_after_tiktok("youtube: the posts around this time changed")
+        self.assertEqual(self.w.model.calls, [])
+
+    def test_an_unreadable_planner_before_the_second_create_stops_it(self):
+        self.at_read(5, lambda: setattr(self.planner, "down", True))
+        self.turn(self.sync)
+        self.assertIn("youtube: couldn't read the Metricool planner right before creating its draft",
+                      self.log("Held")[-1]["details"])
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+
+    def test_a_planner_that_answers_nonsense_is_unreadable(self):
+        real = self.planner.read
+
+        def read(cfg):
+            self.reads += 1
+            return ["not", "a", "planner"] if self.reads == 5 else real(cfg)
+        self.planner.read = read
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        self.assertIn("youtube: couldn't read the Metricool planner right before creating its draft",
+                      self.log("Held")[-1]["details"])
+
+    def test_authority_taken_back_during_the_read_before_the_second_create(self):
+        self.at_read(5, lambda: self.w.notion.set(self.pid, "Publish decision", "Hold"))  # a slow read; the gate follows it
+        self.turn(self.sync)
+        self.stopped_after_tiktok("Publish decision is Hold")
+
+    def test_drive_drift_during_the_read_before_the_first_create_creates_nothing(self):
+        pk = self.row()[1]["package"]
+        self.at_read(2, lambda: self.md5.__setitem__(pk["file"], "0" * 32))
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("different bytes", self.log("Held")[-1]["details"])
+
+    def test_after_a_stop_the_next_run_finishes_only_what_is_missing(self):
+        self.at_read(5, lambda: setattr(self.planner, "down", True))
+        self.turn(self.sync)
+        self.planner.down, self.planner.on_read = False, None
+        self.planner.calls.clear()
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "youtube"), ("schedule", "youtube")])
+        self.assertEqual(self.row()[0], "scheduled")
+
+
 class CopyExact(unittest.TestCase):
     """A release package's copy is read exactly as typed; the older parser stays as it was."""
 
