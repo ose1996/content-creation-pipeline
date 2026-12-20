@@ -13,8 +13,10 @@ orchestrator: codex
 - Read it from the canonical checkout (the first entry of `git worktree list`), not from a worker's copy, and compare it
   with the active role, lead session and handoff ID in the vault checkpoint (Start Here mirrors the role; it never
   decides it). Check both at session start and again before every dispatch, edit and worker acceptance.
-- A missing, duplicate, invalid or conflicting selector, checkpoint or handoff ID pauses dispatch and edits: tell Ose
-  and wait. Never guess or fall back to a default. This is a cooperative protocol, not a lock.
+- A missing, duplicate, invalid or conflicting selector, checkpoint or handoff ID pauses dispatch, edits and accepting
+  work: tell Ose and wait. Never guess or fall back to a default. This is a cooperative protocol, not a lock.
+- During that pause or a lead change, the only writes allowed are the selector and checkpoint writes Ose authorized for
+  that switch or recovery. All other work stays paused until the lead has reconciled the state (see "Changing the lead").
 
 ## Roles
 - **Lead**: the one interactive session Ose chose for the selected role. It alone owns communication with Ose, the
@@ -27,7 +29,8 @@ orchestrator: codex
 
 ## Plans and approval
 1. The plan reviewer reviews every new plan and material expansion before it is shown to Ose or listed. Recheck the
-   route just before that. Record the actual model and version, the draft revision and the review evidence.
+   route before first showing it and again before listing it; if the route changed, repeat the review on the new one
+   first. Record the actual model and version, the draft revision and the review evidence.
 2. If that reviewer is unavailable, or its model can't be verified or doesn't match the route, keep the draft private and
    tell Ose about the blocker at once. Never substitute another reviewer silently.
 3. Ose approves scope and start once. Don't ask again for work or fixes inside that scope; an approved plan in a
@@ -50,11 +53,13 @@ orchestrator: codex
    pending reviews and each worker's last SHA.
 2. The selector changes, and the checkpoint records a new unique handoff ID and the incoming lead session.
 3. The incoming lead reconciles all of that against the actual worktrees and commits, then acknowledges sole ownership.
-   Nothing is dispatched or accepted before that.
-4. Pending plan reviews are repeated on the new route. Plans already listed and unchanged keep their review history.
+   Nothing is dispatched, edited or accepted before that, except the authorized selector and checkpoint writes.
+4. Every plan not yet listed is reviewed again on the new route, even if its review was pending or already complete.
+   Plans already listed and unchanged keep their review history.
 
 If the lead crashed, Ose must explicitly confirm the takeover after the outstanding workers and their last SHAs are
-reconciled. Reject work and messages under an old handoff ID. A newer timestamp never overrides Ose.
+reconciled; only then are the step 2 writes made. Reject work and messages under an old handoff ID. A newer timestamp
+never overrides Ose.
 
 ## Git
 - Never add a `Co-Authored-By: Claude …` trailer (or any Claude/AI attribution line) to commit messages or pull request descriptions.
