@@ -238,10 +238,14 @@ class UnscriptedTest(unittest.TestCase):
     def test_only_sources_without_any_drafts_row(self):
         import sqlite3
         con = sqlite3.connect(":memory:")
-        con.execute("create table sources (id text, manifest text)")
+        con.execute("create table sources (id text, manifest text, path text)")
         con.execute("create table drafts (source_id text, status text, title text, output text, created_at text, meta text)")
-        con.executemany("insert into sources values (?, ?)", [(s, f"{s}.json") for s in ("src_a", "src_b", "src_c", "src_d")])
+        con.executemany("insert into sources values (?, ?, ?)", [(s, f"{s}.json", f"/ws/inbox/{s}.mov")
+                                                                 for s in ("src_a", "src_b", "src_c", "src_d")])
+        # a livestream is never scripted as a take: its moments go through the live step
+        con.execute("insert into sources values ('src_live', 'src_live.json', '/ws/lives/gym.mp4')")
         con.executemany("insert into drafts (source_id, status) values (?, ?)",
                         [("src_a#c1", "ready"), ("src_b", "skipped"), ("src_c#held", "held")])
         self.assertEqual(script.unscripted(con), [("src_d", "src_d.json")])
         self.assertEqual(script.unscripted(con, "src_a"), [])
+        self.assertEqual(script.unscripted(con, "src_live"), [])
