@@ -84,9 +84,35 @@ class UsageIsRecorded(unittest.TestCase):
                                                 "input": n, "cache_write": 0, "cache_read": 0, "output": 0}) + "\n"
                                     for t, s, c, n in rows) + "not json\n")
         u = common.usage_summary(now.timestamp())
-        self.assertEqual(u["today"], {"calls": 3, "cost_usd": 1.75, "tokens": 4500})
-        self.assertEqual(u["week"], {"calls": 4, "cost_usd": 3.75, "tokens": 13500})
-        self.assertEqual(u["steps"]["publish"], {"calls": 2, "cost_usd": 0.75, "tokens": 1500})
+        whole = {"cost_unknown": 0, "tokens_unknown": 0, "complete": True}
+        self.assertEqual(u["today"], {"calls": 3, "cost_usd": 1.75, "tokens": 4500, **whole})
+        self.assertEqual(u["week"], {"calls": 4, "cost_usd": 3.75, "tokens": 13500, **whole})
+        self.assertEqual(u["steps"]["publish"], {"calls": 2, "cost_usd": 0.75, "tokens": 1500, **whole})
+
+    def test_an_unknown_cost_or_token_count_is_never_added_as_free(self):
+        from datetime import datetime
+        now = datetime(2026, 12, 11, 20, 0)
+        at = now.strftime("%Y-%m-%dT%H:%M:%S")
+        rows = [{"at": at, "step": "live", "cost_usd": 0.5, "input": 10, "cache_write": 0, "cache_read": 0, "output": 5},
+                {"at": at, "step": "live", "cost_usd": None, "input": 7, "cache_write": None, "cache_read": 0, "output": 1},
+                {"at": at, "step": "sync"}]  # a call that reported nothing at all
+        self.log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        u = common.usage_summary(now.timestamp())
+        self.assertEqual(u["today"], {"calls": 3, "cost_usd": 0.5, "tokens": 23, "cost_unknown": 2, "tokens_unknown": 2,
+                                      "complete": False})
+        self.assertEqual((u["steps"]["sync"]["cost_unknown"], u["steps"]["sync"]["complete"]), (1, False))
+
+    def test_a_failed_or_timed_out_call_is_still_recorded_as_a_call(self):
+        common.RUN.update(counts={}, model=[], clips=[], rates={})
+        self.addCleanup(common.RUN.clear)
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("claude", 1)):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                common.claude_cli(["claude", "-p"], "hi", 1)
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, stdout="boom", stderr="e")):
+            common.claude_cli(["claude", "-p"], "hi", 30)
+        u = common.model_use(common.RUN["model"], {})
+        self.assertEqual((u["calls"], u["calls_failed"], u["tokens_status"], u["cost_usd_estimate"]),
+                         (2, 2, "unavailable", None))
 
 
 class CallsAreTrimmed(unittest.TestCase):

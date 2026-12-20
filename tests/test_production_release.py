@@ -34,11 +34,13 @@ class Planner:
         self.after_schedule = self.on_read = None
         self.lose, self.sticks, self.down = set(), True, False
 
-    def add(self, uuid, net, sha, text="", title=None, draft=True, date="2099-02-01T12:00:00", status="PENDING"):
+    def add(self, uuid, net, sha, text="", title=None, draft=True, date="2099-02-01T12:00:00", status="PENDING", tags=None):
+        """An entry as condense() gives it, text and tags exactly as the planner holds them."""
         url = f"https://static.metricool.com/{uuid}.mp4"
         self.shas[url] = sha
         self.posts[uuid] = {"uuid": uuid, "networks": {net: {"status": status}}, "media": url, "media_all": [url], "draft": draft,
-                            "autoPublish": not draft, "date": date, "full_text": text, "title": title, "titles": {net: title}}
+                            "autoPublish": not draft, "date": date, "full_text": text, "text_exact": text, "title": title,
+                            "titles": {net: title}, "tags": {"youtube": tags if net == "youtube" else None}}
 
     def read(self, cfg):
         if self.on_read:
@@ -52,7 +54,8 @@ class Planner:
             assert info["draft"] and not info["autoPublish"]
             self.ops[op] = f"u-{net}-{len(self.ops)}"
             self.add(self.ops[op], net, hashlib.sha256(Path(file).read_bytes()).hexdigest(), info["text"],
-                     (info.get("tiktokData") or info.get("youtubeData") or {}).get("title"))
+                     (info.get("tiktokData") or info.get("youtubeData") or {}).get("title"),
+                     tags=(info.get("youtubeData") or {}).get("tags"))
         if "create" in self.lose:
             self.lose.remove("create")
             raise TimeoutError("no answer")
@@ -77,6 +80,7 @@ class Post(unittest.TestCase):
         w.cfg["drive"]["ready"] = "Ready"
         w.cfg["metricool"]["networks"] = ["tiktok", "youtube"]
         w.cfg["release"]["copy_recheck_min"] = 0
+        w.cfg["production_review"]["identities"] = {"creator": tpc.OSE, "reviewer": tpc.DOT}  # synthetic Notion users
         self.shell, self.ids, self.md5 = [], {}, {}
         self.planner = Planner()
         ctx = w.on()
@@ -142,9 +146,11 @@ class Post(unittest.TestCase):
         self.turn(self.publish)
         return self.row()[1]["package"]
 
-    def sign(self, pk=None, user=tpc.OSE):
-        self.w.notion.write_under(self.pid, "Founder sign-off", [release.package_line(self.w.cfg, pk or self.row()[1]["package"])],
-                                  user)
+    def sign(self, pk=None, user=tpc.OSE, release_too=True):
+        """The creator's sign-off of the package and, on its own line, the release authorization."""
+        pk = pk or self.row()[1]["package"]
+        self.w.notion.write_under(self.pid, "Founder sign-off", [release.package_line(self.w.cfg, pk)]
+                                  + ([release.release_line(self.w.cfg, pk)] if release_too else []), user)
 
     def signed(self) -> dict:
         pk = self.packaged()
@@ -197,7 +203,7 @@ class Package(Post):
         self.turn(self.publish)
         self.assertIn("no line", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk))
         self.sign(pk, user=tpc.BOT)
-        self.assertIn("not by a person", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk))
+        self.assertIn("wasn't written by Ose's own Notion account", release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk))
 
     def test_other_copy_is_another_package_with_its_own_sign_off(self):
         old = self.signed()
@@ -211,7 +217,7 @@ class Package(Post):
         self.assertIn(f"Replaces package {old['digest'][:12]}", "\n".join(self.w.notion.lines(self.pid)))
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [])
-        self.assertIn("doesn't name this package", self.log("Held")[-1]["details"])
+        self.assertIn("no sign-off for this package", self.log("Held")[-1]["details"])
         self.sign(new)
         self.turn(self.sync)
         self.assertEqual(self.row()[0], "scheduled")
@@ -223,7 +229,7 @@ class Package(Post):
         for _ in range(3):
             self.turn(self.publish)
         self.assertEqual(len(self.heads()), 1)
-        self.assertEqual(self.w.notion.lines(self.pid).count("To sign off"), 1)
+        self.assertEqual(self.w.notion.lines(self.pid).count("To sign off and release"), 1)
 
     def test_a_drive_copy_with_other_bytes_is_not_packaged(self):
         self.fill()
@@ -233,21 +239,44 @@ class Package(Post):
         self.assertEqual(self.heads(), [])
         self.assertIn("doesn't have the render's bytes", self.log("Blocked")[0]["details"])
 
+    def copy_with(self, card_lines, nets=("tiktok",)):
+        plan = {"copy": {"tiktok": {"title": "A", "text": "B"}, "youtube": {"title": "Y", "description": "D", "tags": ["a"]}}}
+        with mock.patch("notion_api.section_lines", lambda *a: card_lines):
+            return publish.package_copy(self.w.cfg, plan, "x", list(nets))
+
     def test_two_different_approved_texts_are_for_the_reviewer(self):
-        plan = {"copy": {"tiktok": {"title": "A", "text": "B"}}}
-        with mock.patch("publish.card_copy_of", lambda *a: ({"tiktok": {"title": "A", "text": "C"}}, [])):
+        got, why = self.copy_with(["TikTok", "Title: A", "Caption: C"])
+        self.assertIsNone(got)
+        self.assertIn("differs from the plan's copy in text", why[0])
+
+    def test_a_partial_or_emptied_card_copy_never_falls_back_to_the_plan(self):
+        both = ("tiktok", "youtube")
+        self.assertEqual(self.copy_with(None, both)[0]["youtube"]["tags"], ["a"])  # no section on the card: the plan's copy
+        self.assertEqual(self.copy_with(["TikTok", "Title: A", "Caption: B", "YouTube Shorts", "Title: Y",
+                                         "Description: D", "Tags: a"], both)[1], [])
+        for lines, want in ((["TikTok", "Title: A", "Caption: B"], "no youtube block"),  # one platform left out
+                            (["TikTok", "Title: A", "Caption: B", "YouTube Shorts", "Title: Y", "Description: D"],
+                             "for youtube leaves out tags"),  # a field removed
+                            ([], "no tiktok block"),  # the section emptied
+                            (["TikTok", "Title: A", "Caption: B", "Instagram", "Caption: x"], "copy for instagram")):
+            got, why = self.copy_with(lines, both if "Instagram" not in lines else ("tiktok",))
+            self.assertIsNone(got, lines)
+            self.assertIn(want, " ".join(why))
+        plan = {"copy": {"tiktok": {"title": "A"}}}  # the plan's own copy incomplete: never filled in from anywhere
+        with mock.patch("notion_api.section_lines", lambda *a: None):
             got, why = publish.package_copy(self.w.cfg, plan, "x", ["tiktok"])
         self.assertIsNone(got)
-        self.assertIn("differ for tiktok", why[0])
+        self.assertIn("tiktok text", why[0])
 
-    def test_a_post_already_in_metricool_keeps_its_own_steps(self):
+    def test_a_live_highlight_already_in_metricool_is_held_not_released_on_the_old_steps(self):
         con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
         con.execute("insert into publish values (?, 'draft', 'x', ?)", (self.key, json.dumps({"metricool": {"tiktok": {"uuid": "u"}}})))
-        self.assertFalse(logbook.packaged(self.w.cfg, con, self.key))
+        self.assertEqual((logbook.packaged(self.w.cfg, con, self.key), logbook.legacy_live(self.w.cfg, con, self.key)),
+                         (False, True))
         con.execute("delete from publish")
         self.assertTrue(logbook.packaged(self.w.cfg, con, self.key))
         self.w.cfg.pop("production_review")
-        self.assertFalse(logbook.packaged(self.w.cfg, con, self.key))
+        self.assertEqual(logbook.live_route(self.w.cfg, con, self.key), None)  # without the review: its own steps, as before
         con.close()
 
 
@@ -351,11 +380,11 @@ class Release(Post):
 
     def test_a_draft_with_other_copy(self):
         self.existing(text="old words")
-        self.refused("text differs")
+        self.refused("text isn't exactly the approved copy")
 
     def test_a_draft_someone_scheduled_for_another_time(self):
         self.existing(draft=False, date="2099-01-05T09:00:00")
-        self.refused("not the approved time")
+        self.refused("nor queued at the approved time")
 
     def test_an_entry_that_is_gone(self):
         self.existing()
@@ -475,6 +504,298 @@ class Release(Post):
                 mock.patch("sys.argv", ["revise.py", "t", "--ready-dir", str(self.ready)]):
             revise.main()
         self.assertEqual((sorted(self.ready.iterdir()), self.w.notion.calls), (files, []))
+
+
+class Authority(Post):
+    """Whose words release a package (review finding 2) and when they are read (finding 3)."""
+
+    def signoff(self, pk):
+        return release.package_signoff(self.w.cfg, f"https://x/{self.pid}", pk)
+
+    def test_only_the_creators_own_account_signs_off_and_authorizes(self):
+        pk = self.packaged()
+        self.sign(pk, user=tpc.DOT)  # the reviewer typing the creator's line
+        self.assertIn("wasn't written by Ose's own Notion account", self.signoff(pk))
+        self.w.notion.hide_authors = True  # Notion doesn't say who wrote it
+        self.sign(pk)
+        self.assertIn("wasn't written by Ose's own Notion account", self.signoff(pk))
+
+    def test_a_line_edited_by_someone_else_no_longer_counts(self):
+        pk = self.packaged()
+        self.sign(pk)
+        self.assertIsNone(self.signoff(pk))
+        line = release.release_line(self.w.cfg, pk)
+        self.w.notion.edit_line(self.pid, line, line, user=tpc.DOT)
+        self.assertIn("release authorization line for this package wasn't written by Ose", self.signoff(pk))
+
+    def test_no_configured_identity_never_signs_off(self):
+        pk = self.packaged()
+        self.sign(pk)
+        self.w.cfg["production_review"]["identities"] = {"reviewer": tpc.DOT}
+        self.assertIn("no Notion account is set for Ose", self.signoff(pk))
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.refused_all("no Notion account is set for Ose")
+
+    def test_a_sign_off_without_its_own_release_authorization_releases_nothing(self):
+        pk = self.packaged()
+        self.sign(pk, release_too=False)
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.assertIn("no release authorization for this package", self.signoff(pk))
+        self.refused_all("no release authorization")
+
+    def test_lines_typed_before_the_package_was_posted_are_not_fresh(self):
+        pk = self.packaged()
+        self.sign(pk)
+        head = next(b for b in self.w.notion.blocks[self.pid] if self.w.notion.text(b).startswith("Release package"))
+        for b in self.w.notion.blocks[self.pid]:
+            if self.w.notion.text(b) in (release.package_line(self.w.cfg, pk), release.release_line(self.w.cfg, pk)):
+                b["created_time"] = "2026-01-01T00:00:00.000Z"
+        self.assertLess("2026-01-01", head["created_time"])
+        self.assertIn("written before this package was put on the card", self.signoff(pk))
+
+    def refused_all(self, want):
+        self.planner.calls.clear()
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+        self.assertIn(want, self.log("Held")[-1]["details"])
+
+    def reads_then(self, after_n_reads, change):
+        """Change something while the planner is being read (a slow read): the n-th read sees the old state, the
+        write right after it must see the change."""
+        n = [0]
+
+        def on_read():
+            n[0] += 1
+            if n[0] == after_n_reads:
+                change()
+        self.planner.on_read = on_read
+
+    def test_drive_drift_during_the_read_before_scheduling_stops_the_schedule(self):
+        pk = self.signed()
+        # reads: 1 preflight, 2 after creating tiktok (read back), then the gate before scheduling it
+        self.reads_then(2, lambda: self.md5.__setitem__(pk["file"], "0" * 32))
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])  # created, never scheduled
+        self.assertTrue(all(p["draft"] for p in self.planner.posts.values()))
+        self.assertIn("different bytes", self.log("Held")[-1]["details"])
+        self.assertEqual(len(self.planner.posts), 1)  # nothing taken back either
+
+    def test_authority_taken_back_during_a_read_stops_the_next_create(self):
+        self.signed()
+        # read 3 is the read-back after scheduling tiktok: the card changes then, before youtube is created
+        self.reads_then(3, lambda: self.w.notion.set(self.pid, "Publish decision", "Hold"))
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        self.assertIn("Publish decision is Hold", self.log("Held")[-1]["details"])
+
+    def test_the_local_file_changed_during_a_read_stops_the_write(self):
+        pk = self.signed()
+        out = self.w.cfg["out"] / pk["file"]
+        self.reads_then(2, lambda: out.write_bytes(b"re-exported"))
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertIn("isn't the package's", self.log("Held")[-1]["details"])
+
+
+class Evidence(Post):
+    """What the planner must affirmatively show before and after a write (finding 4)."""
+
+    def entry(self, net="tiktok", **kw):
+        pk = self.signed()
+        c = pk["copy"][net]
+        base = {"sha": pk["sha256"], "text": c.get("text") if net == "tiktok" else c.get("description"),
+                "title": c.get("title"), "tags": c.get("tags")}
+        self.planner.add(f"u-{net}", net, **{**base, **kw})
+        self.put_meta(per_network=True, metricool={net: {"uuid": f"u-{net}"}})
+
+    def refused(self, want):
+        self.planner.calls.clear()
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+        self.assertIn(want, self.log("Held")[-1]["details"])
+
+    def test_no_provider_status_or_an_unknown_one_is_not_unpublished(self):
+        for status, want in (("", "provider status missing"), ("AWAITING_CONFIRMATION", "AWAITING_CONFIRMATION")):
+            with self.subTest(status=status):
+                self.entry(status=status)
+                self.refused(want)
+
+    def test_a_trailing_space_in_the_text_is_a_difference(self):
+        pk = self.signed()
+        self.planner.add("u-t", "tiktok", pk["sha256"], text=pk["copy"]["tiktok"]["text"] + " ",
+                         title=pk["copy"]["tiktok"]["title"])
+        self.put_meta(per_network=True, metricool={"tiktok": {"uuid": "u-t"}})
+        self.refused("text isn't exactly the approved copy")
+
+    def test_a_missing_title_or_text_is_unknown_not_equal(self):
+        self.entry(title=None)
+        self.refused("the planner doesn't show its title")
+        self.planner.posts["u-tiktok"]["titles"]["tiktok"] = self.row()[1]["package"]["copy"]["tiktok"]["title"]
+        self.planner.posts["u-tiktok"]["text_exact"] = None
+        self.refused("the planner doesn't show its text")
+
+    def test_youtube_tags_must_be_exactly_the_approved_ones(self):
+        self.entry("youtube", tags=["gym"])
+        self.refused("its tags aren't exactly the approved ones")
+        self.planner.posts["u-youtube"]["tags"]["youtube"] = None
+        self.refused("the planner doesn't show its tags")
+
+    def test_a_draft_with_auto_publish_on_is_not_an_unpublished_draft(self):
+        self.entry()
+        self.planner.posts["u-tiktok"]["autoPublish"] = True
+        self.refused("neither an unpublished draft with auto-publish off")
+
+    def test_a_create_that_reads_back_different_stops_before_scheduling(self):
+        self.signed()
+        real = self.planner.create
+
+        def sloppy(cfg, op, info, file):
+            u = real(cfg, op, info, file)
+            self.planner.posts[u]["text_exact"] = info["text"].strip() + "!"
+            return u
+        self.planner.create = sloppy
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertIn("doesn't read back as an unpublished draft", self.log("Held")[-1]["details"])
+
+
+class Spacing(Post):
+    """A spacing answer counts for exactly the question it answers (finding 5)."""
+
+    def setUp(self):
+        super().setUp()
+        self.signed()
+        self.planner.add("other", "tiktok", "a" * 64, text="Show up", draft=False, date="2099-01-02T08:00:00")
+        self.w.model.say["topics"] = lambda p: {"verdict": "similar", "why": "the same question"}
+        self.turn(self.sync)
+
+    def questions(self):
+        return [p for p in self.w.notion.rows(tpc.LOG_DB) if notion_api.prop(p, "Entry").startswith("Check spacing")]
+
+    def test_the_question_names_its_exact_package_and_neighbours(self):
+        q = self.questions()
+        self.assertEqual(len(q), 1)
+        self.assertRegex(notion_api.prop(q[0], "Details"), r"\[spacing [0-9a-f]{24}\]")
+
+    def test_an_answer_from_someone_else_clears_nothing(self):
+        self.w.notion.set(self.questions()[0]["id"], "Reply", "Spacing OK", user=tpc.OSE)
+        self.turn(self.sync)
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("wasn't written by Dot's own Notion account", notion_api.prop(self.questions()[0], "Reply"))
+
+    def test_an_answer_to_a_question_whose_neighbour_changed_is_stale(self):
+        q = self.questions()[0]
+        self.planner.posts["other"]["full_text"] = "Show up, a different post now"  # changed before the answer is used
+        self.w.notion.set(q["id"], "Reply", "Spacing OK")
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [])
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.w.model.calls.count("topics"), 1)  # a changed neighbour is judged again, not reused
+        new = [x for x in self.questions() if x["id"] != q["id"]]
+        self.assertEqual(len(new), 1)  # and asked again, on its own row, with its own mark
+        self.assertNotEqual(release.SPACING_MARK.search(notion_api.prop(new[0], "Details"))[1],
+                            release.SPACING_MARK.search(notion_api.prop(q, "Details"))[1])
+        self.w.notion.set(q["id"], "Reply", "Spacing OK again")  # the old row answered again: still the old question
+        self.w.notion.set(q["id"], "Status", "Open")
+        self.turn(self.sync)
+        self.assertIn("answers an earlier spacing question", notion_api.prop(q, "Reply"))
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.w.notion.set(new[0]["id"], "Reply", "Spacing OK")
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+
+    def test_a_moved_neighbour_is_a_new_question(self):
+        q = self.questions()[0]
+        self.planner.posts["other"]["date"] = "2099-01-02T09:00:00"  # still close, but not the post that was asked about
+        self.w.notion.set(q["id"], "Reply", "Spacing OK")
+        self.turn(self.sync)
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.assertEqual(len(self.questions()), 2)
+
+    def test_the_reviewers_answer_to_this_question_releases_it(self):
+        self.w.notion.set(self.questions()[0]["id"], "Reply", "Spacing OK")
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+
+
+class Legacy(Post):
+    """A live highlight already in Metricool from the old steps when the review was switched on (finding 1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.fill()
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        con.execute("insert or replace into publish values (?, 'draft', 'x', ?)", (self.key, json.dumps(
+            {"metricool": {"tiktok": {"uuid": "old-t"}}, "per_network": True, "networks": ["tiktok"],
+             "swap_pending": {"output": "x.mp4"}})))
+        con.commit()
+        con.close()
+        self.planner.add("old-t", "tiktok", "b" * 64, text="old", draft=True)
+
+    def held(self):
+        return [r for r in self.log("Blocked") if r["entry"].startswith("Live highlight held")]
+
+    def test_it_is_held_with_one_blocker_and_nothing_on_the_old_steps_runs(self):
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        with mock.patch("revise.swap_into_metricool") as swap, mock.patch("release.release") as old_release, \
+                mock.patch("sync.align_copy") as align, mock.patch("sync.set_schedule") as move:
+            for _ in range(2):
+                self.turn(self.publish, lambda: self.w.run_check(self.ready), self.sync)
+            self.assertEqual((swap.call_count, old_release.call_count, align.call_count, move.call_count), (0, 0, 0, 0))
+        self.assertEqual(len(self.held()), 1)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+        self.assertFalse([c for c in self.shell if "link" in c], "nothing is shared by link")
+        status, meta = self.row()
+        self.assertEqual((status, meta.get("package")), ("draft", None))  # no package made over it
+
+    def test_its_drafts_are_never_moved_or_cleaned_up(self):
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        posts = {"old-t": {"uuid": "old-t", "draft": True, "date": "2000-01-01T12:00:00", "networks": {"tiktok": {}}}}
+        with mock.patch("sync.set_schedule") as move:
+            sync.roll_placeholders(self.w.cfg, posts, {u: r for u, r in {"old-t": self.key}.items()
+                                                       if logbook.live_route(self.w.cfg, con, r) is None})
+        self.assertEqual(move.call_count, 0)
+        con.execute("update publish set status = 'published'")
+        con.commit()
+        files = sorted(self.ready.iterdir())
+        with mock.patch("sync.went_out", lambda *a: True):
+            for _ in range(2):
+                sync.clear_posted(self.w.cfg, con, {}, {})
+        self.assertEqual(sorted(self.ready.iterdir()), files)
+        con.close()
+
+    def test_an_unrelated_profile_keeps_its_old_steps(self):
+        self.w.cfg.pop("production_review")
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.assertIsNone(logbook.live_route(self.w.cfg, con, self.key))
+        self.assertTrue(sync.planner_needed(self.w.cfg, con))
+        con.close()
+
+
+class IdlePlanner(Post):
+    """The periodic planner read is a model call: an idle opted-in profile doesn't make it (finding 7)."""
+
+    def test_no_planner_read_without_work_on_the_old_steps(self):
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.assertFalse(sync.planner_needed(self.w.cfg, con))  # a package reads the planner itself, by code, at release
+        self.signed()
+        self.assertFalse(sync.planner_needed(self.w.cfg, con))
+        con.execute("insert into publish values ('src_other#c1', 'draft', 'x', ?)",
+                    (json.dumps({"metricool": {"uuid": "u9"}}),))  # an ordinary post on the old steps
+        self.assertTrue(sync.planner_needed(self.w.cfg, con))
+        con.execute("update publish set status = 'published', meta = ? where source_id = 'src_other#c1'",
+                    (json.dumps({"metricool": {"uuid": "u9"}, "ready_cleared": "x"}),))
+        self.assertFalse(sync.planner_needed(self.w.cfg, con))
+        con.close()
+
+    def test_an_idle_sync_makes_no_model_call(self):
+        reads = []
+        with mock.patch("sync.metricool", side_effect=lambda cfg, con, snap: reads.append(1) or snap):
+            with mock.patch("sys.argv", ["sync.py", "t", "--force"]):
+                self.turn(sync.main)
+        self.assertEqual((reads, self.w.model.calls), ([], []))
+        self.assertTrue((self.w.cfg["data"] / ".sync-metricool").exists())  # stamped: the watcher doesn't retry every minute
 
 
 class Slots(unittest.TestCase):

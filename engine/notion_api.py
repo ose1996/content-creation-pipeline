@@ -58,11 +58,15 @@ def _send(cfg: dict, req, kind: str) -> dict:
                 common.tally("notion throttled")
                 time.sleep(min(30.0, max(0.0, wait)))
                 continue
+            if on:
+                common.tally(f"notion {kind} failed")
             err = NotionError(f"Notion API {e.code} on {req.full_url.removeprefix(API).split('?')[0]}: "
                               f"{e.read().decode(errors='replace')[:300]}")
             err.uncertain = kind == "writes" and e.code >= 500
             raise err from e
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            if on:
+                common.tally(f"notion {kind} failed")
             err = NotionError(f"Notion API unreachable: {e}")
             err.uncertain = kind == "writes"
             raise err from e
@@ -181,7 +185,35 @@ def section_lines(cfg: dict, page: str, title: str) -> list[str] | None:
     return lines if found else None
 
 
-PLACEHOLDER = re.compile(r"^\(?\s*write changes requested here\s*\)?$", re.I)
+def section_blocks(cfg: dict, page: str, title: str, top: list | None = None) -> list[dict] | None:
+    """section_lines, as the blocks themselves (with who wrote and last edited each, and when). None if no such heading.
+    top: the page's own blocks when they're at hand already."""
+    want = re.sub(r"\s+", " ", title).strip().lower()
+    found, out, level = False, [], None
+    for b in children(cfg, page_id(page)) if top is None else top:
+        t = b.get("type")
+        if t in HEADINGS:
+            name = re.sub(r"\s+", " ", plain((b.get(t) or {}).get("rich_text"))).strip().lower().rstrip(":")
+            if level is not None and HEADINGS[t] <= level:
+                level = None
+            if name == want:
+                found, level = True, HEADINGS[t]
+                if b.get("has_children"):
+                    out += [c for c in children(cfg, b["id"]) if c.get("type") in TEXT_BLOCKS]
+            continue
+        if level is not None and t in TEXT_BLOCKS:
+            out.append(b)
+    return out if found else None
+
+
+def by_person(item: dict, user: str | None) -> bool:
+    """Written by exactly this Notion user and not edited by anyone else since. No user or no author: False."""
+    made = (item.get("created_by") or {}).get("id")
+    edited = (item.get("last_edited_by") or {}).get("id")
+    return bool(user) and made == user and (edited == user or (edited is None and item.get("object") == "comment"))
+
+
+PLACEHOLDER =re.compile(r"^\(?\s*write changes requested here\s*\)?$", re.I)
 
 
 def version_notes(cfg: dict, page: str, version: int, top: list | None = None) -> dict | None:
@@ -318,7 +350,8 @@ def human_comments(cfg: dict, page: str) -> list[dict]:
             break
         cursor = r.get("next_cursor")
     bot = bot_id(cfg) if out else None
-    return [{"id": c.get("id"), "at": c.get("last_edited_time") or c.get("created_time"), "text": plain(c.get("rich_text"))}
+    return [{"id": c.get("id"), "at": c.get("last_edited_time") or c.get("created_time"), "text": plain(c.get("rich_text")),
+             "by": (c.get("created_by") or {}).get("id"), "created": c.get("created_time")}
             for c in out if not ours({**c, "object": "comment"}, bot)]
 
 

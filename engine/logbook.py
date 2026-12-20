@@ -56,21 +56,54 @@ def batch_done(cfg: dict, for_: str = "reviewer", what: str = "Live highlights: 
         emit(cfg, "live-batch", "Note", what.replace("{n}", str(len(lines))), "- " + "\n- ".join(lines), for_=for_)
 
 
-def packaged(cfg: dict, con: sqlite3.Connection, ref: str) -> bool:
-    """A live highlight under the production review goes out as one signed-off release package (release.py). A post
-    that was already in Metricool before the review was switched on keeps the steps it started with."""
+def live_route(cfg: dict, con: sqlite3.Connection, ref: str) -> str | None:
+    """How a post goes out under the production review: "package" (a live highlight: one signed-off release package,
+    release.py), "legacy" (a live highlight that already had Metricool drafts or a Metricool state before the review was
+    switched on and no package: held for reconciliation, never shared, swapped, cleaned up, moved, scheduled or
+    released by the old steps), or None (not a live highlight in one pass: every other post keeps its own steps)."""
     import common
     if not common.one_pass(cfg):
-        return False
+        return None
     try:
         r = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
         p = con.execute("select status, meta from publish where source_id = ?", (ref,)).fetchone()
     except sqlite3.OperationalError:
-        return False
-    if not r or not common.one_pass(cfg, json.loads(r[0] or "{}")):
-        return False
+        return None
+    try:
+        plan = json.loads((r or [None])[0] or "{}")
+    except ValueError:
+        plan = {}
+    if not r or not common.one_pass(cfg, plan):
+        return None
     m = json.loads(p[1] or "{}") if p else {}
-    return not p or bool(m.get("package")) or not (p[0] in ("draft", "scheduled", "published", "gone") or m.get("metricool"))
+    if not p or m.get("package"):
+        return "package"
+    legacy = p[0] in ("draft", "scheduled", "published", "gone") or bool(m.get("metricool")) or bool(m.get("swap_pending"))
+    return "legacy" if legacy else "package"
+
+
+def packaged(cfg: dict, con: sqlite3.Connection, ref: str) -> bool:
+    """A live highlight under the production review that goes out as one signed-off release package (release.py)."""
+    return live_route(cfg, con, ref) == "package"
+
+
+def legacy_live(cfg: dict, con: sqlite3.Connection, ref: str) -> bool:
+    """A live highlight that was already in Metricool before the production review: held, see live_route()."""
+    return live_route(cfg, con, ref) == "legacy"
+
+
+def hold_legacy(cfg: dict, con: sqlite3.Connection, ref: str, what: str) -> None:
+    """One reconciliation blocker for a held legacy live highlight (the same one is never posted twice)."""
+    import common
+    st = con.execute("select status from publish where source_id = ?", (ref,)).fetchone()
+    if blocked(cfg, ref, "Live highlight held: it was in Metricool before the one-pass review",
+            f"This live highlight already has Metricool drafts or a Metricool state from the old steps (publish state "
+            f"{(st or ['none'])[0]}) and no release package. Production doesn't share, swap, clean up, move, schedule or "
+            f"release it on the old steps, and doesn't make a package over it by itself. Nothing was changed.",
+            card=card_for(con, ref), for_="reviewer", key="legacy-reconcile",
+            unblock=f"{common.reviewer(cfg)} and {common.creator(cfg)} finish or remove it in Metricool by hand; "
+                    "production leaves it exactly as it is."):
+        print(f"{ref}: held for reconciliation (it was in Metricool before the production review); not {what}")
 
 
 def now_iso() -> str:

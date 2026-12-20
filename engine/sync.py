@@ -28,8 +28,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import creator, pipeline, reviewer  # noqa: E402
-from logbook import (blocked, blocking, card_for, emit, is_blocked, packaged, status_props, trouble,  # noqa: E402
-                     trouble_cleared, unblocked)
+from logbook import (blocked, blocking, card_for, emit, hold_legacy, is_blocked, legacy_live, live_route,  # noqa: E402
+                     packaged, status_props, trouble, trouble_cleared, unblocked)
 from release import (local_time, read_planner, release, release_package, set_schedule,  # noqa: E402
                      spacing_hours)
 from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
@@ -86,6 +86,28 @@ def metricool_every(cfg: dict, snap: dict, now_local: datetime | None = None) ->
         if now_l - METRICOOL_NEAR[0] <= at <= now_l + METRICOOL_NEAR[1]:
             return METRICOOL_EVERY_MIN
     return METRICOOL_QUIET_MIN
+
+
+def planner_needed(cfg: dict, con: sqlite3.Connection) -> bool:
+    """Whether the periodic planner read (a model-run Metricool call) has any work. Without the production review:
+    always, as before. With it, only while a post on the old steps has Metricool entries that aren't finished (gone,
+    or live everywhere and cleared from the ready folder); a release package reads the planner itself, through code,
+    when it is released. An idle opted-in profile makes no planner call (its check time is still stamped, so the
+    watcher doesn't start a sync for it every minute)."""
+    if not common.one_pass(cfg):
+        return True
+    try:
+        rows = con.execute("select source_id, status, meta from publish").fetchall()
+    except sqlite3.OperationalError:
+        return False
+    for ref, status, meta_s in rows:
+        meta = json.loads(meta_s or "{}")
+        if not any(e.get("uuid") for e in entries(meta).values()) or live_route(cfg, con, ref) == "package":
+            continue
+        if status == "gone" or (status == "published" and meta.get("ready_cleared")):
+            continue
+        return True
+    return False
 
 
 def due(cfg: dict, name: str, minutes: int, force: bool) -> bool:
@@ -364,13 +386,14 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
              f"Publish time on the card once {creator(cfg)} has approved it.", card=card, status="Open", for_="reviewer")
     elif r["state"] == "spacing":  # an editorial call for the reviewer, not a failure: the reviewer clears it or picks another time
         meta["spacing_asked"] = r["spacing"]["sig"]
+        mark = f"\n[spacing {r['spacing']['sig']}]" if own else ""  # the answer counts for exactly this question
         emit(cfg, ref, "Question", f"Check spacing: {d.get('Name')}",
              f"Every release check passed, but on the same platform a closely related post is under {spacing_hours(cfg):g} hours "
              f"from {when:%a %b %d %I:%M %p}, with no other post between them:\n- "
              + "\n- ".join(f"{m['net']}: \"{m['title']}\" at {m['date']} ({m['gap_h']} h away). Topic {m['verdict']}: "
                            f"{m['why']}" for m in r["spacing"]["matches"])
              + "\nNothing was written to Metricool. Reply \"Spacing OK\" here to release at this time, or set a new "
-               "Publish time on the card.", card=card, status="Open", for_="reviewer")
+               "Publish time on the card." + mark, card=card, status="Open", for_="reviewer")
     elif r["state"] == "partial":
         emit(cfg, ref, "Held", f"Partly scheduled: {d.get('Name')}",
              f"Queued at {when:%a %b %d %I:%M %p}: {', '.join(n for n, s in r['nets'].items() if s == 'queued') or 'none'}. "
@@ -393,11 +416,19 @@ def package_decision(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d:
     decision, name = d.get("Publish decision"), d.get("Name")
     pk = meta.get("package")
     if not pk:  # no package yet: a Schedule and its time are read when it is made (publish.py)
-        if decision == "Bank" and con.execute(
-                "update scripts set status = 'held', note = 'banked via Publish decision' where source_id = ? and status = "
-                "'pending'", (ref,)).rowcount:
-            emit(cfg, ref, "Banked", f"Banked: {name}", "Publish decision = Bank; nothing renders.", card=card,
-                 prod_status="Banked")
+        row_s = con.execute("select version, status from scripts where source_id = ?", (ref,)).fetchone()
+        if decision == "Bank" and row_s and row_s[1] == "pending":
+            from script import bank_command  # only the reviewer banks, and Notion must say the reviewer wrote it
+            why = bank_command(cfg, card, row_s[0])
+            if why:
+                blocked(cfg, ref, f"Bank not applied: {name}", f"The card's Publish decision is Bank, but {why}. Nothing "
+                        "was banked or changed.", card=card, key=f"bank {key}",
+                        unblock=f"{reviewer(cfg)} writes \"Bank v{row_s[0]}\" on the card (a line or a comment) from their "
+                                "own Notion account.")
+            elif con.execute("update scripts set status = 'held', note = 'banked via Publish decision' where source_id = ? "
+                             "and status = 'pending'", (ref,)).rowcount:
+                emit(cfg, ref, "Banked", f"Banked: {name}", "Publish decision = Bank, confirmed by "
+                     f"{reviewer(cfg)} on the card; nothing renders.", card=card, prod_status="Banked")
             con.commit()
         return
     rel = list((meta.get("release") or {}).values())
@@ -419,8 +450,13 @@ def package_decision(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d:
                 unblock="change or remove it in Metricool by hand, or put the card back.", key=key)
         meta["decision_applied"] = key
     else:
-        emit(cfg, ref, "Banked" if decision == "Bank" else "Held", f"{decision}: {name}", "Nothing was scheduled.", card=card,
-             prod_status="Banked" if decision == "Bank" else "Held")
+        bank = False
+        if decision == "Bank":  # only the reviewer banks; otherwise it is a hold, which stops just as much
+            from script import bank_command
+            bank = bank_command(cfg, card, pk["version"]) is None
+        emit(cfg, ref, "Banked" if bank else "Held", f"{decision}: {name}", "Nothing was scheduled." + (
+            "" if bank or decision != "Bank" else f" Held, not banked: banking needs \"Bank v{pk['version']}\" on the card "
+            f"from {reviewer(cfg)}'s own Notion account."), card=card, prod_status="Banked" if bank else "Held")
         meta["decision_applied"] = key
     con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
     con.commit()
@@ -435,8 +471,15 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
         if meta.get("decision_applied") == key:
             continue
         card = d["url"].split("?")[0]
-        if packaged(cfg, con, ref):
+        route = live_route(cfg, con, ref)
+        if route == "package":
             package_decision(cfg, con, ref, card, d, row, meta, key, snap)
+            continue
+        if route == "legacy":  # nothing on the old steps: no release, no unscheduling, no copy swap
+            hold_legacy(cfg, con, ref, f"acted on (Publish decision {decision})")
+            meta["decision_applied"] = key
+            con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
+            con.commit()
             continue
         if not row:  # not rendered / not in Metricool yet
             if decision == "Bank":
@@ -562,6 +605,9 @@ def log_rows(cfg: dict) -> list[dict]:
         r["Card"] = ["https://app.notion.com/p/" + x["id"].replace("-", "")
                      for x in notion_api.prop(p, "Card") or []]
         r["url"] = "https://app.notion.com/p/" + p["id"].replace("-", "")
+        if common.one_pass(cfg):  # who wrote the row and who last edited it (a reply is an edit): Notion's own record
+            r["created_by"] = (p.get("created_by") or {}).get("id")
+            r["edited_by"] = (p.get("last_edited_by") or {}).get("id")
         log.append(r)
     return log
 
@@ -593,16 +639,37 @@ def read_views(cfg: dict) -> dict:
 
 
 def spacing_cleared(cfg: dict, con: sqlite3.Connection, r: dict) -> str | None:
-    """"Spacing OK" on the spacing question of a release package: cleared for exactly the posts and time it named."""
+    """An answer on the spacing question of a release package. "Spacing OK" clears exactly the question it answers:
+    the row's own mark names the package and every neighbour as they were when it was asked, and it must be the
+    question production is waiting on now. The reply must be the reviewer's own (Notion's last editor of the row).
+    Anything else clears nothing; the row is closed with why, and the question is asked afresh on the next release
+    attempt. Returns the note for the row, or None when the row isn't such an answer."""
+    from release import SPACING_MARK
     ref = (r.get("Ref") or "").strip()
-    if not (r["Entry"].startswith("Check spacing") and re.search(r"\bspacing ok\b", r["Reply"], re.I)
-            and not re.search(r"\b(don'?t|do not|not)\b", r["Reply"], re.I) and packaged(cfg, con, ref)):
+    if not (r["Entry"].startswith("Check spacing") and packaged(cfg, con, ref)):
         return None
     meta = json.loads((con.execute("select meta from publish where source_id = ?", (ref,)).fetchone() or ["{}"])[0] or "{}")
-    meta["spacing_ok"] = meta.get("spacing_asked")
+    mark = SPACING_MARK.search(r.get("Details") or "")
+    rev, uid = reviewer(cfg), common.identity(cfg, "reviewer")
+    ok = re.search(r"\bspacing ok\b", r["Reply"], re.I) and not re.search(r"\b(don'?t|do not|not)\b", r["Reply"], re.I)
+    if not ok:
+        why = "the reply doesn't say \"Spacing OK\""
+    elif not uid:
+        why = f"no Notion account is set for {rev} (production_review.identities.reviewer), so the answer can't be verified"
+    elif r.get("edited_by") != uid:
+        why = f"the reply wasn't written by {rev}'s own Notion account"
+    elif not mark or mark[1] != meta.get("spacing_asked"):
+        why = "it answers an earlier spacing question; the package, the time or the posts around it have changed since"
+    else:
+        meta["spacing_ok"] = mark[1]
+        con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
+        con.commit()
+        return ("Cleared for exactly the package, time and nearby posts this question named: production releases on this "
+                "sync if every other check still passes, and asks again if any of them has changed.")
+    meta.pop("release_reported", None)  # the next release attempt asks again, on a new row
     con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
     con.commit()
-    return "Cleared: production releases at this time on this sync if every other check still passes."
+    return f"Not cleared: {why}. Production asks again on the next release attempt if the spacing still applies."
 
 
 def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
@@ -829,8 +896,8 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                 emit(cfg, ref or "unknown", "Changed outside pipeline", f"Metricool entry deleted: {old.get('title')}",
                      f"It was {'a draft' if old.get('draft') else 'scheduled'} for {old.get('date')}. uuid {u}.",
                      card=card_for(con, ref) if ref else None)
-    # a package's entries are never moved by production, not even a draft's placeholder date
-    roll_placeholders(cfg, posts, {u: r for u, r in owner.items() if not packaged(cfg, con, r)})
+    # a package's entries, and a held live highlight's, are never moved by production, not even a draft's placeholder
+    roll_placeholders(cfg, posts, {u: r for u, r in owner.items() if live_route(cfg, con, r) is None})
     clear_posted(cfg, con, posts, snap)
     con.commit()
     return {u: {k: p.get(k) for k in ("date", "draft", "networks", "media", "title", "text")} for u, p in posts.items()}
@@ -876,8 +943,8 @@ def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) ->
     if not rdir:
         return
     for ref, meta_s in con.execute("select source_id, meta from publish where status = 'published'").fetchall():
-        if packaged(cfg, con, ref):
-            continue  # a release package's file stays where its card says it is
+        if live_route(cfg, con, ref):
+            continue  # a release package's file stays where its card says it is; a held one is left as it is
         meta = json.loads(meta_s or "{}")
         uuids = [str(e["uuid"]) for e in entries(meta).values() if e.get("uuid")]
         if meta.get("ready_cleared") or not uuids or not all(went_out(u, posts, snap) for u in uuids):
@@ -933,7 +1000,7 @@ def run(cfg: dict, force: bool) -> None:
     snap = json.loads(snap_p.read_text()) if snap_p.exists() else {}
     try:
         if (cfg.get("metricool") or {}).get("brand_id") and not NO_METRICOOL \
-                and due(cfg, "metricool", metricool_every(cfg, snap), force):
+                and due(cfg, "metricool", metricool_every(cfg, snap), force) and planner_needed(cfg, con):
             snap = metricool(cfg, con, snap)  # first, so decisions act on Metricool as it is now
         if due(cfg, "inbox", INBOX_EVERY_MIN, force):
             inbox(cfg, con, snap)

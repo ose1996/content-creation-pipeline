@@ -63,19 +63,24 @@ def condense(raw: list) -> list:
                     "media": (p.get("media") or [None])[0], "media_all": p.get("media") or [],
                     "title": tt.get("title") or yt.get("title"),
                     "text": (p.get("text") or "")[:80], "full_text": p.get("text") or "",
-                    "titles": {"tiktok": tt.get("title"), "youtube": yt.get("title")}})
+                    "titles": {"tiktok": tt.get("title"), "youtube": yt.get("title")},
+                    # as the planner holds them, None when it doesn't say (a release package compares these exactly)
+                    "text_exact": p.get("text") if isinstance(p.get("text"), str) else None,
+                    "tags": {"youtube": yt.get("tags") if isinstance(yt.get("tags"), list) else None}})
     return out
 
 
 def read_planner(cfg: dict, days_ahead: int = 91) -> dict | None:
     """Every Metricool entry from PLANNER_LOOKBACK_DAYS back to days_ahead ahead, by uuid; None if unreadable."""
     mc = cfg["metricool"]
+    common.tally("planner reads (model)")
     out = run_claude(LIST_PROMPT.format(brand=mc["brand_id"], tz=common.tz_name(cfg),
                                         start=planner_day(-PLANNER_LOOKBACK_DAYS), end=planner_day(days_ahead)),
                      tools=MC_READ, timeout=600)
     try:
         raw = json.loads(out[out.index("{"):out.rindex("}") + 1])["data"]
     except (ValueError, KeyError):
+        common.tally("planner reads failed")
         return None
     return {p["uuid"]: p for p in condense(raw) if p.get("uuid")}
 
@@ -112,6 +117,7 @@ def set_schedule(cfg: dict, uuid: str, when: datetime | None, only_if_draft: boo
                   + f'publicationDate {{"dateTime": "{placeholder(cfg):%Y-%m-%dT%H:%M:%S}", "timezone": "{tz}"}}')
     if only_if_draft:
         change += ". But if the post is not a draft (draft is not true), call no other tool and reply NOT_FOUND"
+    common.tally("planner writes (model)")
     out = run_claude(SCHEDULE_PROMPT.format(brand=mc["brand_id"], tz=tz, uuid=uuid, change=change,
                                             start=planner_day(-PLANNER_LOOKBACK_DAYS), end=planner_day(91)),
                      tools=MC_WRITE, timeout=600)
@@ -125,6 +131,7 @@ def set_schedule(cfg: dict, uuid: str, when: datetime | None, only_if_draft: boo
 
 def media_sha256(url: str, cache: dict) -> str | None:
     if url not in cache:
+        common.tally("media downloads")
         try:
             h = hashlib.sha256()
             with urllib.request.urlopen(url, timeout=300) as r:
@@ -132,6 +139,7 @@ def media_sha256(url: str, cache: dict) -> str | None:
                     h.update(chunk)
             cache[url] = h.hexdigest()
         except Exception:  # noqa: BLE001
+            common.tally("media downloads failed")
             cache[url] = None
     return cache[url]
 
@@ -139,6 +147,14 @@ def media_sha256(url: str, cache: dict) -> str | None:
 # ---------- Drive ----------
 def drive_check(cfg: dict, render: dict) -> str | None:
     """None if the Drive file with the render's ID is the ready-folder file and Drive reports the render's bytes."""
+    common.tally("drive checks")
+    why = _drive_check(cfg, render)
+    if why:
+        common.tally("drive checks failed")
+    return why
+
+
+def _drive_check(cfg: dict, render: dict) -> str | None:
     from common import ready_dir
     rdir = ready_dir(cfg)
     f = rdir / render["file"] if rdir and render.get("file") else None
@@ -646,26 +662,54 @@ def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> li
         out.append(b("heading_2", f"Copy for {NET_LABEL.get(n, n)}, as approved"))
         out += [b("quote", f"{k.capitalize()}: {', '.join(v) if isinstance(v, list) else v}")
                 for k in ("title", "text", "description", "tags") if (v := c.get(k))]
-    return out + [b("heading_2", "To sign off"),
-                  b("paragraph", "Type this line under the heading \"Founder sign-off\" on this card, then the Publish decision "
-                                 "Schedule releases it:"), b("quote", package_line(cfg, pk))]
+    return out + [b("heading_2", "To sign off and release"),
+                  b("paragraph", f"{common.creator(cfg)} types both lines under the heading \"Founder sign-off\" on this card, "
+                                 "from their own Notion account: the first signs off this exact package, the second "
+                                 "authorizes its release. Then the Publish decision Schedule releases it:"),
+                  b("quote", package_line(cfg, pk)), b("quote", release_line(cfg, pk))]
+
+
+def release_line(cfg: dict, pk: dict) -> str:
+    return f"{cfg.get('speaker') or 'the creator'} authorizes release of package {pk['digest'][:12]}"
+
+
+def _when(t: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(str(t).replace("Z", "+00:00")) if t else None
+    except ValueError:
+        return None
 
 
 def package_signoff(cfg: dict, card_url: str, pk: dict) -> str | None:
-    """None if the creator's exact line for this very package stands in the sign-off section, typed by a person."""
-    lines = notion_api.section_lines(cfg, card_url, "Founder sign-off")
-    if lines is None:
+    """None if the creator's exact sign-off line for this very package and the line authorizing its release both stand
+    in the sign-off section, each written (and last edited) by the creator's own Notion account (production_review.
+    identities.creator) after this package was put on the card. Another author, an unknown one, an older line or no
+    configured account: not signed off."""
+    who, uid = common.creator(cfg), common.identity(cfg, "creator")
+    top = notion_api.children(cfg, notion_api.page_id(card_url))
+    blocks = notion_api.section_blocks(cfg, card_url, "Founder sign-off", top)
+    if blocks is None:
         return "the card has no \"Founder sign-off\" section"
-    bad = signoff_problem(cfg, card_url, pk, lines)
+    bad = signoff_problem(cfg, card_url, pk, [notion_api.block_text(b) for b in blocks])
     if bad:
         return bad
-    want, have = package_line(cfg, pk), [norm(x) for x in lines]
-    if want not in have:
-        return f"the sign-off doesn't name this package. The line is: {want}"
-    bot = notion_api.bot_id(cfg)
-    if any(notion_api.block_text(b) == want and notion_api.ours(b, bot) and b.get("type") != "quote"
-           for b in notion_api.page_blocks(cfg, card_url)):
-        return "the sign-off line on the card was written by production's own connection, not by a person"
+    if not uid:
+        return (f"no Notion account is set for {who} (production_review.identities.creator), so no sign-off can be "
+                f"verified as {who}'s")
+    head = f"Release package v{pk['version']} · {pk['digest'][:12]}"
+    posted = [_when(b.get("created_time")) for b in top
+              if b.get("type") == "heading_1" and notion_api.block_text(b) == head]
+    if not posted or posted[-1] is None:
+        return "this package isn't on the card (its heading is missing), so a sign-off can't be matched to it"
+    for want, what in ((package_line(cfg, pk), "sign-off"), (release_line(cfg, pk), "release authorization")):
+        lines = [b for b in blocks if norm(notion_api.block_text(b)) == want]
+        if not lines:
+            return f"no {what} for this package. The line is: {want}"
+        if any(not notion_api.by_person(b, uid) for b in lines):
+            return (f"the {what} line for this package wasn't written by {who}'s own Notion account (another or an "
+                    "unknown author wrote or edited it)")
+        if all((_when(b.get("created_time")) or posted[-1].replace(year=1)) < posted[-1] for b in lines):
+            return f"the {what} line was written before this package was put on the card: it has to be typed again"
     return None
 
 
@@ -717,14 +761,84 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
 
 
 EXPIRED = "the approved time"
+UNPUBLISHED = ("PENDING",)  # provider states that say, in so many words, "not published yet"; any other state is unknown
+
+
+def package_entry(cfg: dict, net: str, p: dict | None, pk: dict, when: datetime, cache: dict) -> tuple[str, str | None]:
+    """('todo'|'done'|'bad', problem) for one platform entry of a release package as the planner holds it now. Only
+    affirmative evidence passes: the provider must say the post is unpublished, the video must hash to the package's,
+    and the text, title and tags must be exactly the approved ones, whitespace included. Anything missing or unknown
+    is a problem, never a pass."""
+    if not p:
+        return "bad", "not in the Metricool planner"
+    provs = p.get("networks") if isinstance(p.get("networks"), dict) else {}
+    if set(provs) != {net}:
+        return "bad", f"the entry is for {', '.join(sorted(provs)) or 'no platform'}, expected only {net}"
+    status = str((provs.get(net) or {}).get("status") or "").upper()
+    if status == "PUBLISHED":
+        return "bad", "already published"
+    if status not in UNPUBLISHED:
+        return "bad", f"the planner doesn't say it is unpublished (provider status {status or 'missing'})"
+    if len(p.get("media_all") or []) != 1 or not p.get("media"):
+        return "bad", "it doesn't carry exactly one video"
+    got = media_sha256(p["media"], cache)
+    if got is None:
+        return "bad", "its video couldn't be read, so it can't be compared with the package"
+    if got != pk.get("sha256"):
+        return "bad", "its video is not byte-identical to the approved render"
+    want = pk["copy"].get(net) or {}
+    text = want.get("description") if net == "youtube" else want.get("text")
+    if p.get("text_exact") is None:
+        return "bad", "the planner doesn't show its text, so it can't be compared with the approved copy"
+    if p["text_exact"] != (text or ""):
+        return "bad", "its text isn't exactly the approved copy"
+    title = (p.get("titles") or {}).get(net)
+    if net in ("tiktok", "youtube") and title != (want.get("title") or ""):
+        return "bad", "its title isn't exactly the approved copy" if title is not None else "the planner doesn't show its title"
+    tags = (p.get("tags") or {}).get("youtube")
+    if net == "youtube" and tags != list(want.get("tags") or []):
+        return "bad", "its tags aren't exactly the approved ones" if tags is not None else "the planner doesn't show its tags"
+    if p.get("draft") is True and p.get("autoPublish") is False:
+        return "todo", None
+    if p.get("draft") is False and p.get("autoPublish") is True and local_time(cfg, p.get("date")) == when:
+        return "done", None  # queued at exactly the approved time already (a retry)
+    return "bad", (f"it is neither an unpublished draft with auto-publish off nor queued at the approved time (draft "
+                   f"{p.get('draft')}, auto-publish {p.get('autoPublish')}, {p.get('date')})")
+
+
+def package_spacing(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, own: set, posts: dict, when: datetime,
+                    meta: dict, compare=compare_topics) -> dict:
+    """spacing_check for a release package. `sig` binds the question to this package and to each neighbour exactly as
+    it stands (its time, title, text and video), so an answer or a verdict about other posts, another time, another
+    package or a neighbour that has changed since is never reused."""
+    pairs = [(n, p, gap) for n in pk["networks"] for p, gap in neighbours(cfg, posts, n, when, own)]
+    seen = [[n, str(p["uuid"]), p.get("date"), p.get("title"), p.get("full_text"), p.get("media")] for n, p, _ in pairs]
+    sig = common.digest({"package": pk["digest"], "slot": pk["slot"], "neighbours": sorted(seen)}, 24)
+    cache = meta.setdefault("spacing_verdicts", {})
+    mine = topic_of(con, "", ref=ref)
+    matches = []
+    for (n, p, gap), s in zip(pairs, seen):
+        k = common.digest([s, mine], 24)  # the verdict is about these two posts as they are now
+        if k not in cache:
+            cache[k] = compare(cfg, n, mine, topic_of(con, str(p["uuid"]), p))
+        v = cache[k]
+        if v.get("verdict") != "distinct":
+            matches.append({"net": n, "uuid": p["uuid"], "title": p.get("title") or (p.get("full_text") or "")[:60],
+                            "date": p.get("date"), "gap_h": round(gap, 1), "verdict": v.get("verdict"), "why": v.get("why")})
+    return {"sig": sig, "matches": matches}
+
+
+SPACING_MARK = re.compile(r"\[spacing ([0-9a-f]{24})\]")
 
 
 def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, adapter=None,
                     compare=compare_topics) -> dict:
     """Release one signed-off package through the planner adapter. Same result as release(), plus the state "dependency"
-    (no adapter). Everything is checked before the first write; the card and the entry are read again right before each
-    write and after it. The first thing that doesn't hold stops the rest, and what was already done is reported as it
-    is: nothing is taken back, moved or cleaned up."""
+    (no adapter). Everything is checked before the first write. Right before EACH create and EACH schedule, after any
+    slow planner or media read, the card's authority (decision, version, approval, time, copy, sign-off and release
+    authorization), the local file's bytes and the Drive file are all checked again; after each write the entry is
+    read back. The first thing that doesn't hold stops the rest, and what was already done is reported as it is:
+    nothing is taken back, moved or cleaned up."""
     adapter = adapter or PLANNER
     pk = meta.get("package")
     res: dict = {"state": "blocked", "problems": [], "nets": {}, "when": datetime.fromisoformat(pk["slot"]) if pk else None}
@@ -742,11 +856,17 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         return res
     out = Path((con.execute("select output from drafts where source_id = ?", (ref,)).fetchone() or [""])[0] or "")
     from autoedit import file_sha256
-    if out.name != pk["file"] or not out.is_file() or file_sha256(out) != pk["sha256"]:
-        problems.append(f"the finished file on this Mac isn't the package's {pk['file']} (SHA-256 {pk['sha256'][:12]}…)")
-    else:
+
+    def asset() -> list[str]:
+        common.tally("media hashes")
+        if out.name != pk["file"] or not out.is_file() or file_sha256(out) != pk["sha256"]:
+            return [f"the finished file on this Mac isn't the package's {pk['file']} (SHA-256 {pk['sha256'][:12]}…)"]
         dp = drive_check(cfg, pk)
-        problems += [dp] if dp else []
+        return [dp] if dp else []
+
+    def gate() -> list[str]:  # right before a write: authority first, then the bytes here and on Drive
+        return package_problems(cfg, con, ref, card_url, meta) or asset()
+    problems += asset()
     if problems:
         return res
     nets, when, ents = pk["networks"], res["when"], meta.setdefault("metricool", {})
@@ -756,27 +876,32 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         return str((ents.get(n) or {}).get("uuid") or "")
 
     def entries_now() -> dict | None:
+        common.tally("planner reads")
         try:
-            return adapter.read(cfg)
+            got = adapter.read(cfg)
         except Exception as e:  # noqa: BLE001  (unreadable is never read as "nothing there")
+            common.tally("planner reads failed")
             print(f"{ref}: the planner couldn't be read ({str(e)[-150:]})")
             return None
+        if not isinstance(got, dict):
+            common.tally("planner reads failed")
+            return None
+        return got
 
     def keep() -> None:
         con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
         con.commit()
 
     def look(n, posts, cache) -> tuple[str, str | None]:
-        return entry_problem(cfg, n, ents[n], posts.get(uid(n)), pk, pk["copy"], when, cache) if uid(n) else ("new", None)
+        return package_entry(cfg, n, posts.get(uid(n)), pk, when, cache) if uid(n) else ("new", None)
 
     def near(posts) -> dict:
-        return spacing_check(cfg, con, ref, {n: {"uuid": uid(n) or f"new {n}"} for n in nets}, posts, when, meta, compare)
+        return package_spacing(cfg, con, ref, pk, {uid(n) for n in nets if uid(n)}, posts, when, meta, compare)
     posts = entries_now()
     if posts is None:
         problems.append("couldn't read the Metricool planner")
         return res
-    cache: dict = {}
-    now_ = {n: look(n, posts, cache) for n in nets}
+    now_ = {n: look(n, posts, {}) for n in nets}
     problems += [f"{n}: {why}" for n, (state, why) in now_.items() if state == "bad"]
     if problems:  # nothing is written unless every entry passes
         return res
@@ -791,21 +916,29 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         if now_[n][0] == "done":
             continue
         try:
-            stop = package_problems(cfg, con, ref, card_url, meta)
-            if stop:
-                break
+            fresh = None
             if not uid(n):
+                stop = gate()
+                if stop:
+                    break
                 op = common.digest([pk["digest"], n], 24)
                 ents[n] = {"op": op}
                 keep()  # on disk before the request: a broken-off try asks for the same entry again
                 wrote = True
                 info = build_info(cfg, {n: pk["copy"][n]}, pk["link"], placeholder(cfg), tz_of(cfg))
+                common.tally("planner creates")
                 ents[n] = {"op": op, "uuid": str(adapter.create(cfg, op, info, out))}
                 keep()
-                stop = package_problems(cfg, con, ref, card_url, meta)
-                if stop:
+                fresh = entries_now()  # read back: the unpublished draft with exactly the package's video and copy
+                if fresh is None:
+                    stop = [f"{n}: the new entry couldn't be read back"]
                     break
-            fresh = entries_now()
+                state, why = look(n, fresh, {})
+                if state != "todo":
+                    stop = [f"{n}: the new entry doesn't read back as an unpublished draft with the approved video and copy"
+                            + (f" ({why})" if why else "")]
+                    break
+            fresh = fresh or entries_now()
             if fresh is None:
                 stop = ["couldn't read the Metricool planner right before scheduling"]
                 break
@@ -817,19 +950,25 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                 stop = ["the posts around this time changed while production was releasing it"]
                 break
             if state == "todo":
+                stop = gate()  # after the planner and media reads above, right before the write
+                if stop:
+                    break
                 wrote = True
+                common.tally("planner schedules")
                 adapter.schedule(cfg, uid(n), when)
-                state, why = look(n, entries_now() or {}, {})
+                back = entries_now()
+                state, why = look(n, back, {}) if back is not None else ("bad", "couldn't be read back")
             if state != "done":
                 stop = [f"{n}: it doesn't read back as queued at the approved time" + (f" ({why})" if why else "")]
                 break
         except Exception as e:  # noqa: BLE001
+            common.tally("planner writes failed")
             stop = [f"{n}: {str(e)[-200:] or type(e).__name__}"]
             break
     after = entries_now() or {}
     for n in nets:  # read back: queued at the approved time, same video, same copy
         p = after.get(uid(n))
-        state, _ = look(n, after, cache) if p else ("", None)
+        state, _ = look(n, after, {}) if p else ("", None)
         res["nets"][n] = "queued" if state == "done" else ("draft" if p and p.get("draft") else "not created" if not uid(n)
                                                            else "not verified")
     if all(s == "queued" for s in res["nets"].values()):

@@ -41,8 +41,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import creator, pipeline, release_rules, tz_name  # noqa: E402
 from brief import as_prompt  # noqa: E402
-from logbook import (batch_done, blocked, card_for, emit, link_preview, packaged, trouble,  # noqa: E402
-                     trouble_cleared)
+from logbook import (batch_done, blocked, card_for, emit, hold_legacy, link_preview, live_route,  # noqa: E402
+                     trouble, trouble_cleared)
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
 DRIVE_ID_ATTR = "com.google.drivefs.item-id#S"
@@ -168,18 +168,44 @@ def card_copy_of(cfg: dict, card: str | None, networks: list[str]) -> tuple[dict
 
 def package_copy(cfg: dict, plan: dict, card: str | None, networks: list[str]) -> tuple[dict | None, list[str]]:
     """(copy, what's in the way) for a release package: the copy approved in the plan or on the card, as typed. Two
-    different approved texts are the reviewer's to settle, never production's."""
+    different approved texts are the reviewer's to settle, never production's. When the card has its own copy section,
+    it must agree with the plan's copy completely: a platform missing from it, a field removed from it or any field
+    that differs is in the way. Production never fills a gap on the card from the plan, or the other way round."""
+    import notion_api
+    from release import card_copy, copy_heading, copy_missing
     planned = {n: (plan.get("copy") or {}).get(n) for n in networks}
-    on_card, gaps = card_copy_of(cfg, card, networks)
-    if networks and all(planned.values()):
-        if on_card and on_card != planned:
-            return None, ["the copy approved in the plan and the card's own copy section differ for "
-                          + ", ".join(n for n in networks if on_card[n] != planned[n]) + ": make them the same"]
-        if any("couldn't read" in g for g in gaps):
-            return None, gaps
-        on_card, gaps = planned, []
-    gaps = gaps or copy_problems(cfg, on_card or {})
-    return (None, gaps) if gaps else (on_card, [])
+    if not (networks and all(planned.values())):  # no complete copy in the plan: the card's own, complete, is the copy
+        on_card, gaps = card_copy_of(cfg, card, networks)
+        gaps = gaps or copy_problems(cfg, on_card or {})
+        return (None, gaps) if gaps else (on_card, [])
+    if not card:
+        return None, ["no card is linked to this post"]
+    try:
+        lines = notion_api.section_lines(cfg, card, copy_heading(cfg))
+    except notion_api.NotionError as e:
+        return None, [f"couldn't read the card ({str(e)[:120]})"]
+    if lines is not None:  # the card has its own copy section: every field of every platform must match the plan
+        head, have = copy_heading(cfg), card_copy(lines)
+        out = []
+        for n in networks:
+            c, p = have.get(n), planned[n]
+            if not c:
+                out.append(f"the card's \"{head}\" has no {n} block while the plan has {n} copy")
+                continue
+            gone = [k for k in p if p.get(k) and not c.get(k)]
+            diff = [k for k in sorted(set(p) | set(c)) if c.get(k) and c.get(k) != p.get(k)]
+            if gone:
+                out.append(f"the card's \"{head}\" for {n} leaves out {', '.join(gone)}, which the plan's copy has")
+            if diff:
+                out.append(f"the card's \"{head}\" for {n} differs from the plan's copy in {', '.join(diff)}")
+        extra = sorted(set(have) - set(networks))
+        if extra:
+            out.append(f"the card's \"{head}\" has copy for {', '.join(extra)}, which the plan doesn't post to")
+        if out:
+            return None, [x + ": make the card and the plan say the same" for x in out]
+    probs = [x.replace(f"the card's \"{copy_heading(cfg)}\"", "the plan's copy") for x in copy_missing(planned, networks)] \
+        or copy_problems(cfg, planned)
+    return (None, probs) if probs else (planned, [])
 
 
 def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: Path, copy: Path, link: str, now: str) -> bool:
@@ -510,6 +536,11 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
     q = ("select d.source_id, d.title, d.output, s.manifest from drafts d left join sources s on s.id = (case when instr(d.source_id,'#') > 0 then substr(d.source_id, 1, instr(d.source_id,'#') - 1) else d.source_id end) "
          "where d.status = 'ready'")
     rows = con.execute(q).fetchall()
+    if common.one_pass(cfg):  # live highlights already in Metricool from the old steps: one reconciliation blocker each
+        legacy = {r[0] for r in rows if live_route(cfg, con, r[0]) == "legacy"}
+        for sid in sorted(legacy):
+            hold_legacy(cfg, con, sid, "shared, sent to Metricool, swapped or packaged")
+        rows = [r for r in rows if r[0] not in legacy]
     handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'scheduled', 'failed', 'gone', 'published')")}
     failed = {sid: json.loads(m or "{}") for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")}
     handled -= {sid for sid, m in failed.items() if retry_due(m, cfg=cfg)}
@@ -525,11 +556,12 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
         copy = a.ready_dir / out.name
         if not copy.exists():
             continue
+        route = live_route(cfg, con, sid)
         link = drive_link(copy, a.wait)
         if not link:
             print(f"{sid}: waiting for Drive upload")
             continue
-        if packaged(cfg, con, sid):  # a live highlight in one pass: its package, for sign-off; no draft, nothing shared
+        if route == "package":  # a live highlight in one pass: its package, for sign-off; no draft, nothing shared
             what, t0 = "making the release package", time.time()
             try:
                 made = package_post(cfg, con, sid, title or "", out, copy, link,

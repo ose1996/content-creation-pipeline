@@ -95,9 +95,12 @@ def claude_cli(cmd: list, prompt: str, timeout: int):
     try:
         r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        count_model({})  # it ran, and what it used isn't known
+        count_model({"error": True})  # it ran, and what it used isn't known
         raise
-    text, rec = r.stdout, {}
+    except OSError:
+        count_model({"error": True})
+        raise
+    text, rec = r.stdout, {"error": bool(r.returncode)}
     try:
         d = json.loads(r.stdout)
         text = d.get("result") or ""
@@ -106,7 +109,7 @@ def claude_cli(cmd: list, prompt: str, timeout: int):
                "cost_usd": d.get("total_cost_usd"), "input": u.get("input_tokens"),
                "cache_write": u.get("cache_creation_input_tokens"),
                "cache_read": u.get("cache_read_input_tokens"), "output": u.get("output_tokens"),
-               "seconds": round(time.time() - t0, 1), "error": bool(d.get("is_error")), "billing": billing(),
+               "seconds": round(time.time() - t0, 1), "error": bool(d.get("is_error") or r.returncode), "billing": billing(),
                "models": d.get("modelUsage") if isinstance(d.get("modelUsage"), dict) else None}
         known = [rec[k] is not None for k in TOKEN_KEYS]  # a field the reply left out stays null, never 0
         rec["usage"] = "reported" if all(known) else "partial" if any(known) else "unavailable"
@@ -120,34 +123,42 @@ def claude_cli(cmd: list, prompt: str, timeout: int):
 
 
 def usage_summary(now: float | None = None) -> dict:
-    """Claude use recorded by the watcher: today (local), the last 7 days, and today's split by step."""
+    """Claude use recorded by the watcher: today (local), the last 7 days, and today's split by step. cost_usd and
+    tokens add up only what calls reported; a call that reported no cost (or not every token count) is counted in
+    cost_unknown (tokens_unknown) instead of being added as 0, and complete says whether the totals are whole."""
     import time
     from datetime import datetime, timedelta
     now_dt = datetime.fromtimestamp(now) if now else datetime.now()
     today, week = now_dt.strftime("%Y-%m-%d"), (now_dt - timedelta(days=6)).strftime("%Y-%m-%d")
-    blank = lambda: {"calls": 0, "cost_usd": 0.0, "tokens": 0}  # noqa: E731
+    blank = lambda: {"calls": 0, "cost_usd": 0.0, "tokens": 0, "cost_unknown": 0, "tokens_unknown": 0}  # noqa: E731
     out = {"today": blank(), "week": blank(), "steps": {}}
-    if not USAGE_LOG.exists():
-        return out
-    for ln in USAGE_LOG.read_text().splitlines():
-        try:
-            r = json.loads(ln)
-        except ValueError:
-            continue
-        day = (r.get("at") or "")[:10]
-        tok = sum(r.get(k) or 0 for k in ("input", "cache_write", "cache_read", "output"))
-        for key, ok in (("week", day >= week), ("today", day == today)):
-            if ok:
-                out[key]["calls"] += 1
-                out[key]["cost_usd"] += r.get("cost_usd") or 0.0
-                out[key]["tokens"] += tok
-        if day == today:
-            s = out["steps"].setdefault(r.get("step") or "?", blank())
-            s["calls"] += 1
-            s["cost_usd"] += r.get("cost_usd") or 0.0
-            s["tokens"] += tok
+
+    def add(v: dict, r: dict) -> None:
+        cost, toks = r.get("cost_usd"), [r.get(k) for k in TOKEN_KEYS]
+        v["calls"] += 1
+        if isinstance(cost, (int, float)):
+            v["cost_usd"] += cost
+        else:
+            v["cost_unknown"] += 1
+        v["tokens"] += sum(x for x in toks if isinstance(x, (int, float)))
+        v["tokens_unknown"] += not all(isinstance(x, (int, float)) for x in toks)
+    if USAGE_LOG.exists():
+        for ln in USAGE_LOG.read_text().splitlines():
+            try:
+                r = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(r, dict):
+                continue
+            day = (r.get("at") or "")[:10]
+            for key, ok in (("week", day >= week), ("today", day == today)):
+                if ok:
+                    add(out[key], r)
+            if day == today:
+                add(out["steps"].setdefault(r.get("step") or "?", blank()), r)
     for v in [out["today"], out["week"], *out["steps"].values()]:
         v["cost_usd"] = round(v["cost_usd"], 2)
+        v["complete"] = not (v["cost_unknown"] or v["tokens_unknown"])
     return out
 
 
@@ -225,11 +236,20 @@ REVIEW_DEFAULTS = {  # off unless a profile sets "enabled": true; it changes liv
     "cache_entries": 400,    # derived results kept (data/derived-cache.json); the least recently made are dropped first
     "max_clip_s": 180,       # a live clip longer than this is a blocker, not a plan
     "rates": {},             # API prices per million tokens: {"<model>": {"input", "output", "cache_read", "cache_write"}}
+    "identities": {},        # Notion user ids: {"creator": "<id>", "reviewer": "<id>"}. A decision only that person
+                             # makes (the creator's sign-off and release, the reviewer's bank, spacing and format calls)
+                             # counts only when Notion says that user wrote it; without an id it is never assumed.
 }
 
 
 def review_rules(cfg: dict | None) -> dict:
     return {**REVIEW_DEFAULTS, **((cfg or {}).get("production_review") or {})}
+
+
+def identity(cfg: dict | None, role: str) -> str | None:
+    """The Notion user id of the profile's creator or reviewer (production_review.identities), or None."""
+    v = (review_rules(cfg).get("identities") or {}).get(role)
+    return v.strip() if isinstance(v, str) and v.strip() else None
 
 
 def one_pass(cfg: dict | None, plan: dict | None = None) -> bool:
@@ -322,6 +342,18 @@ def single_writer(cfg: dict):
 TOKEN_KEYS = ("input", "cache_write", "cache_read", "output")
 RUN: dict = {}
 RUNS_FILE, RUNS_KEPT = "production-runs.jsonl", 2000
+PURPOSE = ["other"]  # what the model calls made now are for (purpose()); discovery is reported apart
+
+
+@contextlib.contextmanager
+def purpose(what: str):
+    """Model calls made inside are counted as `what`, e.g. "discovery" (finding moments in an unread recording: the
+    one place a model is asked before anyone decided anything) apart from checks and review answers."""
+    PURPOSE.append(what)
+    try:
+        yield
+    finally:
+        PURPOSE.pop()
 
 
 def tally(what: str, n: int = 1) -> None:
@@ -330,9 +362,14 @@ def tally(what: str, n: int = 1) -> None:
 
 
 def clip_stage(clip: str, stage: str, outcome: str, since: float | None = None) -> None:
+    """One clip's stage: outcome, elapsed and, when its start is known, the model calls made in it with what they
+    reported (unknown tokens and cost stay null with their status, never 0)."""
     if RUN:
-        RUN["clips"].append({"clip": clip, "stage": stage, "outcome": outcome[:200],
-                             "elapsed_s": None if since is None else round(time.time() - since, 2)})
+        rec = {"clip": clip, "stage": stage, "outcome": outcome[:200],
+               "elapsed_s": None if since is None else round(time.time() - since, 2)}
+        if since is not None:
+            rec["model"] = model_use([c for c in RUN["model"] if c.get("t", 0) >= since], RUN.get("rates") or {})
+        RUN["clips"].append(rec)
 
 
 def billing() -> str:
@@ -342,9 +379,10 @@ def billing() -> str:
 
 
 def count_model(rec: dict) -> None:
-    """One model call, with what its reply reported ({}: nothing known)."""
+    """One model call, with what its reply reported ({}: nothing known). A failed call counts as a call too."""
     if RUN:
-        RUN["model"].append({**{k: rec.get(k) for k in (*TOKEN_KEYS, "models")}, "billing": billing()})
+        RUN["model"].append({**{k: rec.get(k) for k in (*TOKEN_KEYS, "models")}, "billing": billing(),
+                             "purpose": PURPOSE[-1], "error": bool(rec.get("error")), "t": time.time()})
 
 
 def api_cost(call: dict, rates: dict) -> float | None:
@@ -372,13 +410,18 @@ def model_use(calls: list[dict], rates: dict) -> dict:
     costs = [api_cost(c, rates) if c.get("billing") == "api" else None for c in calls
              if c.get("billing") != "subscription"]
     unknown = sum(1 for x in costs if x is None)
+    by = {}
+    for c in calls:
+        by[c.get("purpose") or "other"] = by.get(c.get("purpose") or "other", 0) + 1
     return {"calls": len(calls), "tokens": tokens if calls else None,
             "tokens_status": ("none" if not calls else "reported" if all(v is not None for v in tokens.values()) else
                               "partial" if some else "unavailable"),
             "cost_usd_estimate": round(sum(costs), 4) if costs and not unknown else None,
             "cost_status": ("none" if not calls else "unavailable" if unknown else "estimated" if costs else
                             "covered by subscription"),
-            "calls_covered_by_subscription": covered, "calls_cost_unavailable": unknown}
+            "calls_covered_by_subscription": covered, "calls_cost_unavailable": unknown,
+            "calls_failed": sum(1 for c in calls if c.get("error")), "by_purpose": by,
+            "discovery_calls": by.get("discovery", 0)}
 
 
 @contextlib.contextmanager
@@ -389,7 +432,7 @@ def ledger(cfg: dict, step: str):
         yield
         return
     t0, outcome = time.time(), "done"
-    RUN.update(counts={}, model=[], clips=[])
+    RUN.update(counts={}, model=[], clips=[], rates=review_rules(cfg)["rates"])
     cfg.pop("_memo", None)  # what was read once for the run before
     try:
         yield

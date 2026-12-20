@@ -1557,6 +1557,10 @@ def retry_swaps(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only
                                    "json_extract(meta, '$.swap_pending.output') is not null").fetchall():
         if only and psid != only:
             continue
+        from logbook import hold_legacy, live_route
+        if live_route(cfg, con, psid):  # a live highlight under the production review is never swapped in Metricool
+            hold_legacy(cfg, con, psid, "swapped in Metricool")
+            continue
         pm = json.loads(pmeta)
         if (json.loads((con.execute("select meta from drafts where source_id = ?", (psid,)).fetchone() or ["{}"])[0]
                        or "{}") or {}).get("mode") == "voiceover":
@@ -1784,9 +1788,14 @@ def direct_changes(plan: dict, ed: dict, nets: list[str]) -> tuple[dict, list]:
         out["title"] = titles.pop()
     elif titles:
         left.append([f'Title: "{t0}"', "two different new titles: " + " / ".join(sorted(titles))])
-    if ed["copy"] != ed["copy_was"]:
+    if ed["copy"] != ed["copy_was"]:  # the edited copy is taken whole, or not at all: never patched from the old copy
         got = card_copy(ed["copy"])
-        if nets and not copy_missing(got, nets):
+        gaps = copy_missing(got, nets, "Post copy") if nets else ["the plan names no platform"]
+        extra = sorted(set(got) - set(nets))
+        if gaps or extra:
+            out["copy_problem"] = "; ".join(gaps + ([f"the post copy has a block for {', '.join(extra)}, which the plan "
+                                                     "doesn't post to"] if extra else []))
+        else:
             out["copy"] = {n: got[n] for n in nets}
     return out, left
 
@@ -1816,7 +1825,28 @@ def ask_once(cfg: dict, kind: str, prompt: str) -> dict:
     return common.cached(cfg, kind, "1", [common.digest(prompt)], lambda: live.ask(prompt, cfg=cfg), keep=bool)
 
 
-BANK_WORDS = re.compile(r"\b(bank\w*|drop|skip|scrap|shelve|kill|abandon|stop|cancel|don'?t (?:make|post|do|use)|no longer)\b", re.I)
+BANK_WORDS = re.compile(r"\b(bank\w*|shelve\w*|scrap\w*|kill\w*|abandon\w*|don'?t (?:make|post|use) (?:it|this)|"
+                        r"no longer)\b", re.I)  # sounds like a bank: never inferred, never revised either
+
+
+def bank_command(cfg: dict, page: str, version: int) -> str | None:
+    """None when the reviewer's own Notion account (production_review.identities.reviewer) wrote exactly "Bank v<version>"
+    on the card, as a line or a comment, and nobody else edited it; otherwise why not. Banking is the reviewer's
+    decision alone and is never read into other words, by code or by a model."""
+    import notion_api
+    uid, rev = common.identity(cfg, "reviewer"), common.reviewer(cfg)
+    if not uid:
+        return (f"no Notion account is set for {rev} (production_review.identities.reviewer), so a bank can't be "
+                f"verified as {rev}'s")
+    want = re.compile(rf"^\s*bank\s+v{int(version)}\s*[.!]?\s*$", re.I)
+    pid = notion_api.page_id(page)
+    lines = [b for b in notion_api.page_blocks(cfg, pid) if want.match(notion_api.block_text(b))]
+    said = [c for c in notion_api.human_comments(cfg, pid) if want.match(c.get("text") or "")]
+    if any(notion_api.by_person(b, uid) for b in lines) or any(c.get("by") == uid for c in said):
+        return None
+    if lines or said:
+        return f"\"Bank v{version}\" on the card wasn't written by {rev}'s own Notion account"
+    return f"the card has no \"Bank v{version}\" from {rev}'s own Notion account"
 
 
 def check_live(cfg: dict, con: sqlite3.Connection, rows: list, ready_dir: Path | None, no_render: bool) -> dict:
@@ -1931,6 +1961,13 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     notes = ed["notes"] + [t for _, t in now_["comments"]] + [t for t in now_["replies"] if t]
     text = "\n".join(notes)
     cards_title = f"{plan.get('title')} v{version}"
+    if ch.get("copy_problem"):  # an incomplete edit of the post copy: never filled in from the copy it replaces
+        blocked(cfg, key, f"Post copy incomplete: {cards_title}", "The post copy on the card was edited, but "
+                f"{ch['copy_problem']}. Production takes edited copy whole, as typed, and doesn't fill gaps from the "
+                "earlier copy, so nothing was rendered or revised.", card=url, key=f"copy {now_['sig']}",
+                unblock="complete every platform's copy under \"Post copy\" on the card (or put the earlier copy back).")
+        finished()
+        return "held"
     import live
     fmt, fmt_why = live.asked_format([text])  # "format: …" is an instruction code follows; the rest of the note stands
     text = re.sub(r"\n\s*\n+", "\n", live.ASKED.sub("", text)).strip(" \n.;")
@@ -1941,9 +1978,17 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
         finished()
         return "held"
     bank = False
-    if review == "Changes requested" and BANK_WORDS.search(text):
-        prompt = BANK_PROMPT.format(version=version, notes=text[-6000:])
-        bank = str(ask_once(cfg, "bank or revise", prompt).get("decision", "")).strip().lower() == "bank"
+    if review == "Changes requested" and BANK_WORDS.search(text):  # only an explicit, verified "Bank vN" banks
+        why_not = bank_command(cfg, url, version)
+        if why_not:
+            blocked(cfg, key, f"Bank or change? {cards_title}", f"The note sounds like a request to bank v{version}, but "
+                    f"{why_not}. Production never reads a bank into other words, so nothing was banked or revised.",
+                    card=url, key=f"bank? {now_['sig']}",
+                    unblock=f"to bank it, {common.reviewer(cfg)} writes \"Bank v{version}\" on the card from their own "
+                            "Notion account; to change it instead, reword the note without asking to bank.")
+            finished()
+            return "held"
+        bank = True
     if bank:
         con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
                     (f"banked by the reviewer {BANK_MARK}: {text[:400]}", now(), key))
