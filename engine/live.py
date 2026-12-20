@@ -201,17 +201,33 @@ def drive_link(lv: dict) -> str | None:
     return f"https://drive.google.com/file/d/{lv['drive_id']}/view" if lv.get("drive_id") else None
 
 
-def ask(prompt: str, tools: str = "", timeout: int = 600, cfg: dict | None = None) -> dict:
+def ask(prompt: str, tools: str = "", timeout: int = 600, cfg: dict | None = None, accept=lambda v: True) -> dict:
+    """A model's JSON answer. With the production review a reply that can't be read is kept (by the prompt's digest),
+    so it is never paid for again with the whole context: only the answer goes back to be put right, once. A readable
+    answer is the caller's to remember (its own cache decides). An answer accept() refuses (a failed check) leaves
+    nothing behind, so the question is asked afresh next time."""
     from publish import json_in, run_claude
-    out = run_claude(prompt, tools=tools, timeout=timeout)
-    try:
+    if not common.one_pass(cfg):
+        return json_in(run_claude(prompt, tools=tools, timeout=timeout))
+
+    def readable(v) -> bool:
+        try:
+            json_in(str(v))
+            return True
+        except (RuntimeError, ValueError):
+            return False
+    raw = [common.digest([prompt, tools])]
+    out = common.cached(cfg, "raw reply", "2", raw, lambda: run_claude(prompt, tools=tools, timeout=timeout),
+                        keep=lambda v: bool(str(v).strip()) and not readable(v))
+    if readable(out) or not str(out).strip():
         return json_in(out)
-    except (RuntimeError, ValueError):
-        if not common.one_pass(cfg) or not out.strip():
-            raise
-        # the answer is there but isn't valid JSON: only the answer goes back, never the whole context again
-        return json_in(run_claude("Return this answer as one valid JSON object, changing nothing else. Reply with only "
-                                  "the JSON.\n" + out[-20000:], timeout=300))
+    common.tally("model answers put right")
+    fix = "Return this answer as one valid JSON object, changing nothing else. Reply with only the JSON.\n" + out[-20000:]
+    got = json_in(common.cached(cfg, "raw reply", "2", [common.digest([fix])], lambda: run_claude(fix, timeout=300),
+                                keep=lambda v: readable(v) and accept(json_in(str(v)))))
+    if not accept(got):
+        common.forget(cfg, "raw reply", raw)
+    return got
 
 
 CHECKS_V = "1"  # the footage and audio checks' version: bump it when what they ask or measure changes
@@ -230,11 +246,18 @@ def media_key(path: Path) -> str:
 _MEDIA: dict = {}
 
 
-def seen(cfg: dict, src: Path, kind: str, template: str, parts: list, make):
-    """A look at the footage (or a listen to its audio), done once per recording, range, question and rules."""
+def seen(cfg: dict, src: Path, kind: str, template: str, parts: list, make, keep=lambda v: True):
+    """A look at the footage (or a listen to its audio), done once per recording, range, question and rules. keep:
+    which answers may be remembered (a failed check is asked again, never replayed)."""
     if not common.one_pass(cfg):
         return make()
-    return common.cached(cfg, kind, CHECKS_V, [media_key(src), common.digest(template, 16), common.creator(cfg), *parts], make)
+    return common.cached(cfg, kind, CHECKS_V, [media_key(src), common.digest(template, 16), common.creator(cfg), *parts], make,
+                         keep)
+
+
+def look_passed(v: dict) -> bool:
+    """A look that found the creator on camera, the focus, and no private chat on screen."""
+    return bool(v.get("on_camera")) and v.get("focus") != "other" and not v.get("private_chat")
 
 
 # ---------- receive and transcribe ----------
@@ -523,6 +546,23 @@ Answer like a strict editor:
 Reply with only JSON: {{"on_camera": true, "focus": "him", "private_chat": false, "shown": "..."}}"""
 
 
+def centred(cfg: dict, lv: dict, c: dict, a: float, b: float) -> str | None:
+    """Why the creator isn't shown right on exactly a–b of this recording (private chat on screen, not on camera or not
+    the focus), or None. A look is reused only when it PASSED on exactly this range of exactly this recording: a
+    failed look, another range (an end moved by the audio check) or a replaced recording is looked at again."""
+    src = Path(lv["local"])
+    s, mk = c.get("seen") or {}, media_key(src)
+    if s.get("ok") is True and s.get("range") == [a, b] and s.get("media") == mk:
+        common.tally("checks reused")
+        return None
+    v = look(cfg, lv, a, b, c.get("shown") or "talking", "k")
+    why = "private chat is readable on screen" if v.get("private_chat") else \
+        common.speak(cfg, NOT_CENTRAL) if not v.get("on_camera") or v.get("focus") == "other" else None
+    c["seen"] = {"range": [a, b], "media": mk, "ok": why is None}
+    c["shown"] = v.get("shown") or c.get("shown")
+    return why
+
+
 def look(cfg: dict, lv: dict, a: float, b: float, what: str, tag: str) -> dict:
     """The footage of a spoken moment, seen: is the creator on camera and the focus (or visibly part of the exchange),
     and is no private chat on screen. Up to two contact sheets across the range."""
@@ -534,7 +574,8 @@ def look(cfg: dict, lv: dict, a: float, b: float, what: str, tag: str) -> dict:
     listing = "\n".join(f"- {p}" for p in sh)
     return seen(cfg, Path(lv["local"]), "look", SHOWN_PROMPT, [a, b, what], lambda: ask(
         common.speak(cfg, SHOWN_PROMPT).format(sheets=listing, creator=common.creator(cfg), step=step,
-                                               t0=hms(a), t1=hms(b), what=what), tools="Read"))
+                                               t0=hms(a), t1=hms(b), what=what), tools="Read", cfg=cfg,
+        accept=look_passed), keep=look_passed)
 
 
 def word_safe(words: list, a: float, b: float, breathe: float) -> tuple[float, float, list[str]]:
@@ -633,6 +674,16 @@ def check_candidate(cfg: dict, lv: dict, c: dict, words: list) -> tuple[dict, st
     return c, None
 
 
+def lifts_by_code(lv: dict, min_reps: int) -> dict:
+    """The find step's answer when nothing is said in the live: every checked set that qualifies, most reps first, as a
+    lift (its range comes from the check), so no transcript goes to a model. The rest are accounted for by the caller."""
+    ok = sorted((s for s in (lv.get("sets") or {}).values() if not set_verdict(s, min_reps)),
+                key=lambda s: (-s["reps"], s["n"]))
+    return {"candidates": [{"kind": "Lift", "title": f"{s['exercise']}: {s['reps']} reps".capitalize(), "set": s["n"],
+                            "opening": "the setup", "closing": "the final rep", "payoff": f"{s['reps']} completed reps",
+                            "shown": f"lifting: {s['exercise']}, {s['reps']} completed reps"} for s in ok], "banked": []}
+
+
 def overlap(x: dict, y: dict) -> float:
     return max(0.0, min(x["end"], y["end"]) - max(x["start"], y["start"]))
 
@@ -644,11 +695,15 @@ def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
     man = manifest(cfg, lv["sid"]) or {}
     words = (man.get("transcript") or {}).get("words") or []
     one = common.one_pass(cfg)
-    prompt = common.speak(cfg, FIND_PROMPT).format(
-        creator=common.creator(cfg), file=short_name(lv), dur=hms(lv["duration_s"]), rules=lr["rules"] or "(none)",
-        transcript=transcript_text(words)[:180000], sets=sets_text(lv, int(lr["min_reps"])),
-        max=int(lr["max_candidates"])) + (TALK_RULE if one else "")
-    res = seen(cfg, Path(lv["local"]), "moments", "", [common.digest(prompt)], lambda: ask(prompt, timeout=1200, cfg=cfg))
+    if one and not words:  # nothing said: the moments are the checked sets that qualify, chosen by code, no model call
+        res = lifts_by_code(lv, int(lr["min_reps"]))
+        common.tally("moments found by code", len(res["candidates"]))
+    else:
+        prompt = common.speak(cfg, FIND_PROMPT).format(
+            creator=common.creator(cfg), file=short_name(lv), dur=hms(lv["duration_s"]), rules=lr["rules"] or "(none)",
+            transcript=transcript_text(words)[:180000], sets=sets_text(lv, int(lr["min_reps"])),
+            max=int(lr["max_candidates"])) + (TALK_RULE if one else "")
+        res = seen(cfg, Path(lv["local"]), "moments", "", [common.digest(prompt)], lambda: ask(prompt, timeout=1200, cfg=cfg))
     kept, banked = [], []
     for c in res.get("candidates") or []:
         if not isinstance(c, dict):
@@ -672,8 +727,8 @@ def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
             continue
         v = look(cfg, lv, c["start"], c["end"], c.get("shown") or "talking", "c")
         c["shown"] = v.get("shown") or c.get("shown")
-        if one:
-            c["seen_at"] = [c["start"], c["end"]]
+        if one:  # what this look found, on exactly this range of exactly this recording; a failure is never a pass
+            c["seen"] = {"range": [c["start"], c["end"]], "media": media_key(Path(lv["local"])), "ok": look_passed(v)}
         if v.get("private_chat"):
             banked.append(dict(c, reason="private chat is readable on screen"))
         elif not v.get("on_camera") or v.get("focus") == "other":
@@ -709,11 +764,15 @@ def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
                 continue
             t0 = time.time()
             try:
-                why = resolve(cfg, lv, c)
+                with common.purpose("evidence"):
+                    why = resolve(cfg, lv, c)
+                common.tally("moments resolved")
+                outcome = why or "resolved"
             except Exception as e:  # noqa: BLE001  (one moment's check failing holds up no other; checked again on Keep)
-                why = None
+                why, outcome = None, f"unresolved: {str(e)[-200:]}"  # reported apart: never counted as checked
+                common.tally("moments unresolved")
                 print(f"live {short_name(lv)} {c['id']}: not checked yet ({str(e)[-200:]})")
-            common.clip_stage(f"{lv['sid']}#{c['id']}", "evidence", why or "resolved", t0)
+            common.clip_stage(f"{lv['sid']}#{c['id']}", "evidence", outcome, t0)
             save(cfg, st)
     print(f"live {short_name(lv)}: {len(final)} candidate(s), {len(banked)} " + ("not proposed" if one else "banked"))
 
@@ -974,14 +1033,15 @@ def rework(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, why: str, dec: str)
     if not problem and isinstance(res.get("candidate"), dict):
         new, problem = check_candidate(cfg, lv, res["candidate"], words)
         if not problem and new["kind"] not in ("Lift", "Voiceover idea"):
-            v = look(cfg, lv, new["start"], new["end"], new.get("shown") or "talking", "r")
-            new["shown"] = v.get("shown") or new.get("shown")
             if one:
-                new["seen_at"] = [new["start"], new["end"]]
-            if v.get("private_chat"):
-                problem = "private chat is readable on screen"
-            elif not v.get("on_camera") or v.get("focus") == "other":
-                problem = "he isn't the focus on camera there"
+                problem = centred(cfg, lv, new, new["start"], new["end"])
+            else:
+                v = look(cfg, lv, new["start"], new["end"], new.get("shown") or "talking", "r")
+                new["shown"] = v.get("shown") or new.get("shown")
+                if v.get("private_chat"):
+                    problem = "private chat is readable on screen"
+                elif not v.get("on_camera") or v.get("focus") == "other":
+                    problem = "he isn't the focus on camera there"
     ver = int(c.get("version") or 1)
     if problem or not new:
         note(f"Rework of version {ver} not made", [
@@ -1637,7 +1697,7 @@ def settle_range(cfg: dict, lv: dict, c: dict, said: list[str], answers: list[st
             c.update(set=n, reps=s["reps"], exercise=s["exercise"])
             r = set_range(s, float(lv["duration_s"]))
         c.update(start=r[0], end=r[1], asked_range=[r[0], r[1]])
-        c.pop("evidence", None), c.pop("verified", None), c.pop("seen_at", None)
+        c.pop("evidence", None), c.pop("verified", None), c.pop("seen", None)
         return None
 
     decided = [r for t in answers for r in stated_ranges(t)]
@@ -1701,13 +1761,12 @@ def resolve(cfg: dict, lv: dict, c: dict) -> str | None:
         t, why = verify_lift(cfg, lv, t)
         if not why:
             notes = words_at_ends(cfg, src, t["start"], t["end"], dur)
-    else:
-        if c.get("seen_at") != [a, b]:
-            v = look(cfg, lv, a, b, c.get("shown") or "talking", "k")
-            why = "private chat is readable on screen" if v.get("private_chat") else \
-                common.speak(cfg, NOT_CENTRAL) if not v.get("on_camera") or v.get("focus") == "other" else None
+    else:  # the look passes on the asked range, the ends are checked by ear, and the final range is looked at too
+        why = centred(cfg, lv, c, a, b)
         if not why:
             t["start"], t["end"], ends = check_ends(cfg, src, a, b, dur)
+            if [t["start"], t["end"]] != [a, b]:
+                why = centred(cfg, lv, c, t["start"], t["end"])
     length = sum(y - x for x, y in keep_ranges(t)) if not why else 0
     if length > most:
         why = f"the clip runs {length:.0f} s; production makes live clips up to {most:g} s"
@@ -1726,18 +1785,30 @@ def resolve(cfg: dict, lv: dict, c: dict) -> str | None:
     return why
 
 
-def instruction(cfg: dict, lv: dict, c: dict, pg: dict) -> dict:
-    """What people said about one row: its Decision and Why, their comments (an edited comment is a new one) and their
-    answers to production's questions. `digest` changes when any of it, the row's version or the recording does."""
+def instruction(cfg: dict, lv: dict, c: dict, pg: dict, fresh: bool = False, rng: list | None = None) -> dict:
+    """What people said about one row: its Decision and Why, their comments (an edited comment is a new one), their
+    answers to production's questions and the open Production log rows asking for this same clip, with their words.
+    `digest` changes when any of it, the row's version or the recording does. fresh: the log is read again now (right
+    before a plan is posted). rng: the source range log rows were matched against (the one first used)."""
     import notion_api
     src = Path(lv["local"])
+    rng = list(rng or c.get("asked_range") or [float(c["start"]), float(c["end"])])
+    probe = {**c, "asked_range": rng}
     ins = {"decision": notion_api.prop(pg, "Decision"), "why": (notion_api.prop(pg, "Why") or "").strip(),
            "comments": [[x["id"], x["text"]] for x in notion_api.human_comments(cfg, pg["id"])],
-           "replies": [[x.get("text"), bool(x.get("answer"))] for x in c.get("replies") or []], "log": []}
+           "replies": [[x.get("text"), bool(x.get("answer"))] for x in c.get("replies") or []],
+           "log": [{"url": r["url"], "Entry": r.get("Entry") or "", "Details": r.get("Details") or ""}
+                   for r in open_requests(cfg, fresh) if same_clip(lv, probe, r)]}
     key, _ = asked_format(said_in(ins) + [t for t, answer in ins["replies"] if answer])
     ins["digest"] = common.digest([c.get("version") or 1, ins, media_key(src) if src.is_file() else None,
                                    format_problem(cfg, key) if key not in (None, "one-off") else None], 24)
+    ins["range"] = rng
     return ins
+
+
+def log_seen(r: dict) -> str:
+    """One Production log row as it was read: its link and its words (an edited row is another request)."""
+    return common.digest([r.get("url"), (r.get("Entry") or "").strip(), (r.get("Details") or "").strip()], 16)
 
 
 def said_in(ins: dict) -> list[str]:
@@ -1761,12 +1832,18 @@ def same_clip(lv: dict, c: dict, row: dict) -> bool:
         near(r, c.get("asked_range") or (c["start"], c["end"])) for r in stated_ranges(text))
 
 
-def open_requests(cfg: dict) -> list[dict]:
-    """The open Production log rows people addressed to production, read once a run."""
+def open_requests(cfg: dict, fresh: bool = False) -> list[dict]:
+    """The open Production log rows people addressed to production, read once a run (fresh: read again now)."""
     memo = cfg.setdefault("_memo", {})
-    if "log" not in memo:
+    if not ((cfg.get("notion") or {}).get("log_open_view")):
+        return []
+    if fresh or "log" not in memo:
         from sync import log_rows
-        memo["log"] = [r for r in log_rows(cfg) if r.get("Who") != "Production" and r.get("For") in ("Production", "Everyone")]
+        rows = [r for r in log_rows(cfg) if r.get("Who") != "Production" and r.get("For") in ("Production", "Everyone")]
+        for r in rows:  # as sync's inbox reads them: Notion's markdown escapes taken out
+            r["Entry"] = (r.get("Entry") or "").replace("\\[", "[").replace("\\]", "]")
+            r["Ref"] = re.sub(r"\\([\\_*#\[\]`~])", r"\1", r.get("Ref") or "")
+        memo["log"] = rows
     return memo["log"]
 
 
@@ -1810,7 +1887,7 @@ def decide(cfg: dict, st: dict) -> int:
                 if not url:
                     url = keep_one(cfg, st, lv, c, pg, ins)
                     h[hkey] = {"at": now(), "result": "card", "card": url}
-                    c["acted"] = {"digest": ins["digest"], "result": "card", "card": url, "log": [r["url"] for r in ins["log"]]}
+                    c["acted"] = {"digest": ins["digest"], "result": "card", "card": url, "log": [log_seen(r) for r in ins["log"]]}
                     save(cfg, st)
                 props = {"Status": {"select": {"name": "Idea card made" if c["kind"] == "Voiceover idea" else "Card made"}},
                          "Card": {"url": url}, "Start": {"rich_text": notion_api.rt(hms(c["start"]))},
@@ -1833,7 +1910,7 @@ def decide(cfg: dict, st: dict) -> int:
             blocked(cfg, ref, f"No plan yet: {c['title']}", "Production can't make an exact plan from this moment:\n- "
                     + "\n- ".join(probs), unblock="answer all of it in one reply here, or change the row's Why or Decision. "
                     "Production looks again when something changes.", key=ins["digest"])
-            c["acted"] = {"digest": ins["digest"], "result": "blocked", "why": probs, "log": [r["url"] for r in ins["log"]]}
+            c["acted"] = {"digest": ins["digest"], "result": "blocked", "why": probs, "log": [log_seen(r) for r in ins["log"]]}
             print(f"live {short_name(lv)} {c['id']}: blocked: {'; '.join(probs)}")
             common.clip_stage(ref, dec.lower(), "blocked: " + "; ".join(probs), t0)
             done += 1
@@ -1865,21 +1942,22 @@ def keep_one(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, ins: dict) -> str
         return r["url"]
     if not src.is_file():
         raise InTheWay([f"the live {short_name(lv)} isn't on this machine any more, so nothing can be checked or cut"])
-    ins["log"] = [r for r in open_requests(cfg) if same_clip(lv, c, r)]  # the same request twice is one plan
     if c.get("reason"):  # not proposed, and the reviewer keeps it anyway: only the fixed rules can stop that
         fixed, hard = check_candidate(cfg, lv, c, live_words(cfg, lv))
         if hard:
             raise InTheWay([hard])
         c.update({k: v for k, v in fixed.items() if v is not None})
     problems = [p for p in [settle_range(cfg, lv, c, said_in(ins), [t for t, answer in ins["replies"] if answer])] if p]
-    why = None if problems else resolve(cfg, lv, c)
+    with common.purpose("evidence"):  # a range resolved on the find step is reused here without a call
+        why = None if problems else resolve(cfg, lv, c)
     problems += [why] if why else []
     fmt, p = asked_format([t for t, answer in ins["replies"] if answer and ASKED.search(t)][-1:] or said_in(ins))
     p = p or (format_problem(cfg, fmt) if fmt not in (None, "one-off") else None)
     problems += [p] if p else []
     if problems:
         raise InTheWay(problems)
-    cid = common.digest([lv["sid"], c["kind"] == "Lift", keep_ranges(c)], 12)  # this exact stretch of this exact source
+    # this exact stretch of this exact recording: a file replaced under the same source ID is another clip
+    cid = common.digest([lv["sid"], c["kind"] == "Lift", keep_ranges(c), media_key(src)], 12)
     reg = st.setdefault("clips", {})
     if (reg.get(cid) or {}).get("card") and reg[cid]["row"] != ref:
         print(f"live {short_name(lv)} {c['id']}: the same clip as {reg[cid]['row']}; its card stands for both")
@@ -1912,10 +1990,10 @@ def keep_one(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, ins: dict) -> str
             if bad:  # all of it at once, and no card: not a plan with a hole in it
                 raise InTheWay(bad)
 
-            def unchanged() -> None:
+            def unchanged() -> None:  # the row, its comments and the matching log rows (read again), right before posting
                 now_pg = notion_api.get(cfg, f"pages/{notion_api.page_id(pg['id'])}")
                 if now_pg.get("archived") or notion_api.prop(now_pg, "Status") != notion_api.prop(pg, "Status") \
-                        or instruction(cfg, lv, c, now_pg)["digest"] != ins["digest"]:
+                        or instruction(cfg, lv, c, now_pg, fresh=True, rng=ins["range"])["digest"] != ins["digest"]:
                     raise Moved()
             script.post_new_version(cfg, con, key, man, plan, 1, f"kept from the live {short_name(lv)}", guard=unchanged)
             con.commit()
@@ -1969,16 +2047,16 @@ def coalesce(cfg: dict, st: dict, r: dict) -> dict | None:
                 continue
             act, rev = c.get("acted") or {}, common.reviewer(cfg)
             name = f"candidate {c['id']} (\"{c['title']}\") of {live_label(lv)}"
-            if act.get("result") == "card" and r["url"] in (act.get("log") or []):
+            if act.get("result") == "card" and log_seen(r) in (act.get("log") or []):  # these very words were planned
                 return {"Status": "Done", "Reply": f"Production: the same clip as {name}, planned once: {act['card']}. What "
                                                    "this row says is on that plan."}
             if act.get("result") == "card":  # written after the plan: it may ask for something new, so it stays open
                 return {"For": rev, "Reply": f"Production (status): the same clip as {name}; its card is {act['card']}. The "
                                              "plan was posted before this row was read, so nothing in it was applied. Put "
                                              "any change on that card, or close this row."}
-            got = c.setdefault("replies", [])
-            if not any(x.get("row") == r["url"] for x in got):
-                got.append({"row": r["url"], "text": f"{r['Entry']}\n{r.get('Details') or ''}".strip(), "at": now()})
+            got, text = c.setdefault("replies", []), f"{r['Entry']}\n{r.get('Details') or ''}".strip()
+            if not any(x.get("row") == r["url"] and x.get("text") == text for x in got):  # an edited row is new words
+                got.append({"row": r["url"], "text": text, "at": now()})
             return {"Status": "Done", "Reply": f"Production: the same clip as {name}. This is now part of that candidate's "
                                                f"instruction; set its Decision in Live candidates to act on it."}
     return None
@@ -2185,14 +2263,18 @@ def format_misfit(f: dict, plan: dict, man: dict, reps: int | None) -> list[str]
         if reps is None or reps < s["completed_reps"][0]:
             out.append(f"{reps if reps is not None else 'no'} completed reps; {name} needs {s['completed_reps'][0]}")
         return out
-    fixed = {x["i"]: x["w"] for x in plan.get("fixes") or []}
-    wide = [g for g in caption_groups([dict(w, w=fixed.get(i, w["w"])) for i, w in enumerate(words)])
-            if lines_of(g, CAPTION_PX, d["layout"]["uppercase_captions"]) > s["caption_lines"]]
+    wide = [g for g in shown_captions(plan, man) if lines_of(g, CAPTION_PX, d["layout"]["uppercase_captions"]) > s["caption_lines"]]
     if not words:
         out.append(f"{name} captions speech, and nothing is said in this clip")
     if wide:
         out.append(f"a caption doesn't fit {s['caption_lines']} lines: \"{wide[0][:80]}\"")
     return out
+
+
+def shown_captions(plan: dict, man: dict) -> list[str]:
+    """The captions as the clip will show them: the transcript with the plan's corrections, in its caption groups."""
+    fixed = {x["i"]: x["w"] for x in plan.get("fixes") or []}
+    return caption_groups([dict(w, w=fixed.get(i, w["w"])) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])])
 
 
 def asked_format(texts: list[str]) -> tuple[str | None, str | None]:
@@ -2227,7 +2309,8 @@ def use_format(cfg: dict, key: str | None, plan: dict, man: dict, reps: int | No
     lift = plan["live"].get("lift")
     values = {"title": plan["title"], "platforms": plan["networks"], "duration_s": round(float(plan["duration_s"]), 2),
               "trims": len(plan["live"].get("trims") or []), "completed_reps": reps if lift else None,
-              "captions": common.digest([w["w"] for w in (man.get("transcript") or {}).get("words") or []], 16)}
+              "captions": None if lift else common.digest(
+                  [g.upper() if f["def"]["layout"]["uppercase_captions"] else g for g in shown_captions(plan, man)], 16)}
     plan["format_use"] = {"format": key, "digest": f["digest"], "values": values}
     plan["flags"].append(
         f"Format {key} (approved, digest {f['digest'][:12]}): same layout, captions and audio rules as its reference. "
@@ -2265,7 +2348,8 @@ def work(cfg: dict) -> None:
         while lv["status"] in STEPS and time.time() < deadline:
             stage = lv["status"]
             try:
-                STEPS[stage](cfg, st, lv, deadline)
+                with common.purpose("discovery"):  # finding moments in the recording, before anyone decided anything
+                    STEPS[stage](cfg, st, lv, deadline)
                 trouble_cleared(cfg, sid, f"live {stage}")
             except Exception as e:  # noqa: BLE001
                 n = lv.setdefault("tries", {}).get(stage, 0) + 1
@@ -2283,7 +2367,8 @@ def work(cfg: dict) -> None:
             save(cfg, st)
             if lv["status"] == stage:  # out of time in a long step: carries on next run
                 break
-    n = decisions(cfg, st)
+    with common.purpose("review"):  # acting on the reviewer's decisions
+        n = decisions(cfg, st)
     save(cfg, st)
     print(f"LIVE_DECISIONS={n}")
 

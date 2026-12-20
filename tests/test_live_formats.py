@@ -122,6 +122,21 @@ class TheFlow(Formats):
                  (self.w.cfg["data"] / "production-runs.jsonl").read_text().splitlines()]
         self.assertEqual(sum(x or 0 for x in reuse), 2)
 
+    def test_the_captions_recorded_are_the_ones_shown(self):
+        talk = self.reference(TITLES[0], "talk")
+        self.approve(talk)
+        self.keep(TITLES[3], "format: talk v1")
+        self.turn()
+        p = self.plan(TITLES[3])["plan"]
+        man = json.loads((self.w.cfg["data"] / "sources" / p["sid"] / "manifest.json").read_text())
+        shown = live.shown_captions(p, man)
+        upper = self.stored()["talk v1"]["def"]["layout"]["uppercase_captions"]
+        self.assertEqual(p["format_use"]["values"]["captions"],
+                         common.digest([g.upper() if upper else g for g in shown], 16))
+        fixed = dict(p, fixes=[{"i": 0, "w": "Mine"}])  # a spelling fix changes what is shown, so what is recorded
+        self.assertNotEqual(live.shown_captions(fixed, man), shown)
+        self.assertNotEqual(common.digest(shown, 16), common.digest([w["w"] for w in man["transcript"]["words"]], 16))
+
     def test_a_release_or_a_render_alone_never_makes_a_format(self):
         self.keep(TITLES[0])
         self.turn()
@@ -176,8 +191,9 @@ class CleanRuns(unittest.TestCase):
                 for p in plans.values():  # ids of this run's own files and pages
                     for k in ("sid", "brief"):
                         p.pop(k)
-                    for k in ("evidence",):  # names the recording's file, whose time differs between folders
+                    for k in ("evidence", "clip"):  # name the recording's file, whose time differs between folders
                         p["live"].pop(k)
+                    p["source"].pop("filename")  # the clip's file is named by its id, which names the recording
                     (p.get("format_use") or {}).pop("digest", None)
                     p["flags"] = [f for f in p["flags"] if not f.startswith("Format ")]
                 return plans, {k: normal(v) for k, v in t.w.props.items()}

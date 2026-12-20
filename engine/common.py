@@ -307,6 +307,16 @@ def cached(cfg: dict, kind: str, version: str, parts, make, keep=lambda v: True)
     return v
 
 
+def forget(cfg: dict, kind: str, parts) -> None:
+    """Drop one cached() entry, e.g. a raw reply whose answer turned out to be a failed check."""
+    if not one_pass(cfg):
+        return
+    p, k = cfg["data"] / CACHE_FILE, f"{kind}:{digest(parts, 40)}"
+    c = read_json(p, {})
+    if c.get("format") == CACHE_FORMAT and isinstance(c.get("entries"), dict) and c["entries"].pop(k, None) is not None:
+        write_json(p, c)
+
+
 _HELD: dict = {}
 
 

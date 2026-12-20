@@ -641,7 +641,9 @@ class Cost(unittest.TestCase):
         self.assertEqual((edit["model_calls"], edit["plan_versions"], edit["local"]), (0, 1, {}))
         self.assertEqual((approve["model_calls"], approve["local"]), (0, {"picture check": 1, "playback check": 1, "render": 1}))
         self.assertLess(sum(x["model_calls"] for x in s), sum(b[0] for b in BASELINE))
-        self.assertLessEqual(sum(x["notion_reads"] for x in s), sum(b[1] for b in BASELINE))
+        # the baseline's reads, plus exactly one read of the Production log again right before each new plan is posted
+        # (an edited or new request after the first read is never planned or closed unseen)
+        self.assertLessEqual(sum(x["notion_reads"] for x in s), sum(b[1] for b in BASELINE) + keep["new_cards"])
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and Path(sys.argv[1]).is_dir():
