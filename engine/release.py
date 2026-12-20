@@ -958,7 +958,9 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     (no adapter). Everything is checked before the first write. Right before EACH create and EACH schedule, after any
     slow planner or media read, the card's authority (decision, version, approval, time, copy, sign-off and release
     authorization), the local file's bytes and the Drive file are all checked again; after each write the entry is
-    read back and all of that is checked once more, after the last write too. The first thing that doesn't hold stops
+    read back and all of that is checked once more, after the last write too. Every planner read right before a write
+    must still hold each of the package's entries already verified, by UUID and in the state verified (draft or
+    queued); one missing or changed, or an empty read, is a stop. The first thing that doesn't hold stops
     the rest, and what was already done is reported as it is (partial, even if every entry reads back queued): nothing
     is taken back, moved or cleaned up."""
     adapter = adapter or PLANNER
@@ -1030,6 +1032,19 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
 
     def moved(posts) -> bool:  # the posts around this time aren't the ones spacing was judged (or cleared) on
         return near(posts, judge=False)["sig"] != sp["sig"]
+
+    def held(n: str, posts: dict, before: str) -> list[str]:
+        """Every entry of this package already verified (its UUID and the state it was verified in) still in this
+        snapshot and still exactly that. Spacing leaves the package's own entries out, so without this a snapshot that
+        lost or changed them (an empty {} included) would look like an unchanged planner."""
+        cache: dict = {}
+        for m, want in verified.items():
+            state, why = package_entry(cfg, m, posts.get(uid(m)), pk, when, cache)
+            if state != want:
+                return [f"{n}: in the planner read right before {before}, {m}'s entry {uid(m)}, verified as "
+                        f"{'queued at the approved time' if want == 'done' else 'an unpublished draft'}, "
+                        + (f"no longer holds ({why})" if state == "bad" else "has changed") + ", so nothing more is written"]
+        return []
     posts = entries_now()
     if posts is None:
         problems.append("couldn't read the Metricool planner")
@@ -1038,6 +1053,7 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     problems += [f"{n}: {why}" for n, (state, why) in now_.items() if state == "bad"]
     if problems:  # nothing is written unless every entry passes
         return res
+    verified = {n: s for n, (s, _) in now_.items() if s in ("todo", "done")}  # platform -> its entry's verified state
     sp = near(posts)
     if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:
         res.update(state="spacing", spacing=sp)
@@ -1056,6 +1072,9 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                 ahead = entries_now()
                 if ahead is None:
                     stop = [f"{n}: couldn't read the Metricool planner right before creating its draft"]
+                    break
+                stop = held(n, ahead, "creating its draft")  # first: spacing can't see the package's own entries
+                if stop:
                     break
                 if moved(ahead):
                     stop = [f"{n}: the posts around this time changed while production was releasing it, so its draft "
@@ -1081,6 +1100,7 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                     stop = [f"{n}: the new entry doesn't read back as an unpublished draft with the approved video and copy"
                             + (f" ({why})" if why else "")]
                     break
+                verified[n] = "todo"
                 stop = drifted(n, "creating its draft")
                 if stop:
                     break
@@ -1091,6 +1111,9 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
             state, why = look(n, fresh, {})
             if state == "bad":
                 stop = [f"{n}: {why}"]
+                break
+            stop = held(n, fresh, "scheduling it")  # this entry's own verified draft included: queued by someone else
+            if stop:                                # in between is a change too
                 break
             if moved(fresh):
                 stop = [f"{n}: the posts around this time changed while production was releasing it, so it isn't "
@@ -1106,6 +1129,7 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                 back = entries_now()
                 state, why = look(n, back, {}) if back is not None else ("bad", "couldn't be read back")
                 if state == "done":
+                    verified[n] = "done"
                     stop = drifted(n, "queueing it")
                     if stop:
                         break
