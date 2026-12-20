@@ -213,6 +213,42 @@ def by_person(item: dict, user: str | None) -> bool:
     return bool(user) and made == user and (edited == user or (edited is None and item.get("object") == "comment"))
 
 
+def command_by(cfg: dict, page: str, pattern: re.Pattern, user: str | None, after: str | None,
+               blocks: list[dict] | None = None, comments: list[dict] | None = None) -> str | None:
+    """None when `user` gave this exact command on the page: a line whose whole text matches `pattern`, written and last
+    edited by that Notion account (by_person), or a comment of theirs whose whole text matches, made at or after `after`
+    (Notion's own time, e.g. when the version it answers was put on the page). Otherwise why not, as a word:
+    "no account" (no user configured), "after unknown" (no time to compare with), "other" (only someone else or an
+    unknown author gave it), "stale" (only before `after`) or "missing". A page's properties, its last editor and a
+    command inside longer text never count. blocks: page_blocks(), comments: human_comments(), when at hand."""
+    if not user:
+        return "no account"
+    if not after:
+        return "after unknown"
+    blocks = page_blocks(cfg, page) if blocks is None else blocks
+    comments = human_comments(cfg, page) if comments is None else comments
+    hits = [(by_person(b, user), b.get("created_time")) for b in blocks
+            if b.get("type") in TEXT_BLOCKS and pattern.fullmatch(plain((b.get(b["type"]) or {}).get("rich_text")).strip())]
+    hits += [(c.get("by") == user, c.get("created")) for c in comments if pattern.fullmatch((c.get("text") or "").strip())]
+    if not hits:
+        return "missing"
+    mine = [t for ok, t in hits if ok]
+    if not mine:
+        return "other"
+    return None if any(t and t >= after for t in mine) else "stale"
+
+
+def command_why(why: str, who: str, line: str, what: str) -> str:
+    """command_by's word, said for a person: what isn't there, and the exact line that would be."""
+    return {"no account": f"no Notion account is set for {who} (production_review.identities), so {what} can't be "
+                          f"verified as {who}'s",
+            "after unknown": f"production can't tell when this was put on the page, so no {what} can be matched to it",
+            "other": f"\"{line}\" on the page wasn't written by {who}'s own Notion account (another or an unknown author "
+                     "wrote or edited it)",
+            "stale": f"\"{line}\" was written before this version was put on the page: it has to be written again",
+            }.get(why, f"there is no \"{line}\" from {who}'s own Notion account")
+
+
 PLACEHOLDER =re.compile(r"^\(?\s*write changes requested here\s*\)?$", re.I)
 
 

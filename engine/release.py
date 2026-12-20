@@ -66,7 +66,10 @@ def condense(raw: list) -> list:
                     "titles": {"tiktok": tt.get("title"), "youtube": yt.get("title")},
                     # as the planner holds them, None when it doesn't say (a release package compares these exactly)
                     "text_exact": p.get("text") if isinstance(p.get("text"), str) else None,
-                    "tags": {"youtube": yt.get("tags") if isinstance(yt.get("tags"), list) else None}})
+                    "tags": {"youtube": yt.get("tags") if isinstance(yt.get("tags"), list) else None},
+                    # the two flags exactly as the planner gives them, None when it doesn't say true or false ("draft"
+                    # above stays as it was for the older steps, which read a missing flag as false)
+                    "flags": {k: p.get(k) if isinstance(p.get(k), bool) else None for k in ("draft", "autoPublish")}})
     return out
 
 
@@ -240,6 +243,39 @@ def card_copy(lines: list[str]) -> dict:
             last = f if f in ("text", "description") else None
         elif net and last:
             out[net][last] += "\n" + s
+    return out
+
+
+FIELD_EXACT = re.compile(r"^[ \t]*[-•]?[ \t]*(title|caption|text|description|tags)[ \t]*:\s*(.*)$", re.I | re.S)
+
+
+def card_copy_exact(lines: list[str]) -> dict:
+    """card_copy for a release package (and a live highlight's plan copy): the same blocks and fields, but each value
+    exactly as typed. Only the space between a field's name and its value is left out; spaces inside and at the end,
+    line breaks within a block and blank lines between a caption's paragraphs are kept. Blank lines after a field's
+    last paragraph only separate it from the next block. Tags are a list of words, as in card_copy."""
+    out: dict = {}
+    net, last, gap = None, None, []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            gap.append(ln if last and out[net][last] else None)  # kept only if more of this caption follows
+            continue
+        k = re.sub(r"[\s:]+$", "", s).lower()
+        if k in NET_BY_NAME:
+            net, last, gap = NET_BY_NAME[k], None, []
+            out.setdefault(net, {})
+            continue
+        m = FIELD_EXACT.match(ln)
+        if net and m:
+            f, v = m[1].lower(), m[2]
+            f = "text" if f == "caption" else f
+            out[net][f] = [t.strip() for t in v.split(",") if t.strip()] if f == "tags" else v
+            last, gap = (f if f in ("text", "description") else None), []
+        elif net and last:
+            cur = out[net][last]
+            out[net][last] = "\n".join([cur] + [g for g in gap if g is not None] + [ln]) if cur else ln
+            gap = []
     return out
 
 
@@ -717,8 +753,9 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
     """Everything that says this package may go out, read again now: the decision, the version and its approval, the
     time, the copy and the sign-off. Run before the first write and again right before every one."""
     from publish import package_copy
+    from script import approval_problem, plan_code
     pk, out = meta["package"], []
-    row = con.execute("select version, status, plan from scripts where source_id = ?", (ref,)).fetchone()
+    row = con.execute("select version, status, plan, markdown from scripts where source_id = ?", (ref,)).fetchone()
     if not row or row[0] != pk["version"] or row[1] != "rendered":
         return [f"production's script record is {('v' + str(row[0]) + ' ' + row[1]) if row else 'missing'}, not the rendered "
                 f"v{pk['version']}"]
@@ -732,8 +769,11 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
             out.append(f"the card's Publish decision is {c['decision'] or 'empty'}, not Schedule")
         if c["script_version"] != pk["version"]:
             out.append(f"the card is on script {c['script_version_text'] or 'no version'}, but the package is v{pk['version']}")
-        elif c["review"] != "Approved":
-            out.append(f"Pre-edit review of v{pk['version']} is {c['review'] or 'empty'}, not Approved")
+        elif c["review"] == "Changes requested":
+            out.append(f"Pre-edit review of v{pk['version']} is Changes requested, not Approved")
+        else:  # the reviewer's own approval line for this version, not the property (Notion can't say who set it)
+            ap = approval_problem(cfg, card_url, pk["version"], plan_code(ref, pk["version"], plan, row[3]))
+            out += [f"v{pk['version']} isn't approved for rendering: {ap}"] if ap else []
         sp = slot_problem(cfg, c["publish_time"])
         slot = None if sp else f"{local_time(cfg, c['publish_time']):%Y-%m-%dT%H:%M}"
         if sp:
@@ -798,29 +838,39 @@ def package_entry(cfg: dict, net: str, p: dict | None, pk: dict, when: datetime,
     tags = (p.get("tags") or {}).get("youtube")
     if net == "youtube" and tags != list(want.get("tags") or []):
         return "bad", "its tags aren't exactly the approved ones" if tags is not None else "the planner doesn't show its tags"
-    if p.get("draft") is True and p.get("autoPublish") is False:
+    fl = p.get("flags") if isinstance(p.get("flags"), dict) else {}
+    draft, auto = fl.get("draft"), fl.get("autoPublish")
+    if not isinstance(draft, bool) or not isinstance(auto, bool):
+        return "bad", (f"the planner doesn't say whether it is a draft and whether it auto-publishes (draft "
+                       f"{'unknown' if not isinstance(draft, bool) else draft}, auto-publish "
+                       f"{'unknown' if not isinstance(auto, bool) else auto})")
+    if draft is True and auto is False:
         return "todo", None
-    if p.get("draft") is False and p.get("autoPublish") is True and local_time(cfg, p.get("date")) == when:
+    if draft is False and auto is True and local_time(cfg, p.get("date")) == when:
         return "done", None  # queued at exactly the approved time already (a retry)
     return "bad", (f"it is neither an unpublished draft with auto-publish off nor queued at the approved time (draft "
-                   f"{p.get('draft')}, auto-publish {p.get('autoPublish')}, {p.get('date')})")
+                   f"{draft}, auto-publish {auto}, {p.get('date')})")
 
 
 def package_spacing(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, own: set, posts: dict, when: datetime,
                     meta: dict, compare=compare_topics) -> dict:
     """spacing_check for a release package. `sig` binds the question to this package and to each neighbour exactly as
-    it stands (its time, title, text and video), so an answer or a verdict about other posts, another time, another
-    package or a neighbour that has changed since is never reused."""
+    it stands (its time, title, text and video) and as it is compared (its topic: production's own approved plan when
+    production made it), so an answer or a verdict about other posts, another time, another package or a neighbour
+    that has changed since is never reused. A verdict is kept per package and pair, as the two topics read now."""
     pairs = [(n, p, gap) for n in pk["networks"] for p, gap in neighbours(cfg, posts, n, when, own)]
-    seen = [[n, str(p["uuid"]), p.get("date"), p.get("title"), p.get("full_text"), p.get("media")] for n, p, _ in pairs]
-    sig = common.digest({"package": pk["digest"], "slot": pk["slot"], "neighbours": sorted(seen)}, 24)
-    cache = meta.setdefault("spacing_verdicts", {})
+    topics = [topic_of(con, str(p["uuid"]), p) for _, p, _ in pairs]
     mine = topic_of(con, "", ref=ref)
+    seen = [[n, str(p["uuid"]), p.get("date"), p.get("title"), p.get("full_text"), p.get("media"), common.digest(t, 24)]
+            for (n, p, _), t in zip(pairs, topics)]
+    sig = common.digest({"package": pk["digest"], "slot": pk["slot"], "mine": common.digest(mine, 24),
+                         "neighbours": sorted(seen)}, 24)
+    cache = meta.setdefault("spacing_verdicts", {})
     matches = []
-    for (n, p, gap), s in zip(pairs, seen):
-        k = common.digest([s, mine], 24)  # the verdict is about these two posts as they are now
+    for (n, p, gap), s, theirs in zip(pairs, seen, topics):
+        k = common.digest([pk["digest"], s, mine, theirs], 24)  # this package and this neighbour, as they are now
         if k not in cache:
-            cache[k] = compare(cfg, n, mine, topic_of(con, str(p["uuid"]), p))
+            cache[k] = compare(cfg, n, mine, theirs)
         v = cache[k]
         if v.get("verdict") != "distinct":
             matches.append({"net": n, "uuid": p["uuid"], "title": p.get("title") or (p.get("full_text") or "")[:60],
@@ -837,8 +887,9 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     (no adapter). Everything is checked before the first write. Right before EACH create and EACH schedule, after any
     slow planner or media read, the card's authority (decision, version, approval, time, copy, sign-off and release
     authorization), the local file's bytes and the Drive file are all checked again; after each write the entry is
-    read back. The first thing that doesn't hold stops the rest, and what was already done is reported as it is:
-    nothing is taken back, moved or cleaned up."""
+    read back and all of that is checked once more, after the last write too. The first thing that doesn't hold stops
+    the rest, and what was already done is reported as it is (partial, even if every entry reads back queued): nothing
+    is taken back, moved or cleaned up."""
     adapter = adapter or PLANNER
     pk = meta.get("package")
     res: dict = {"state": "blocked", "problems": [], "nets": {}, "when": datetime.fromisoformat(pk["slot"]) if pk else None}
@@ -866,6 +917,10 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
 
     def gate() -> list[str]:  # right before a write: authority first, then the bytes here and on Drive
         return package_problems(cfg, con, ref, card_url, meta) or asset()
+
+    def drifted(n: str, did: str) -> list[str]:  # right after a write, the last one too: does it all still hold?
+        why = gate()
+        return [f"{n}: after {did}, this no longer holds, so nothing more is written: " + "; ".join(why)] if why else []
     problems += asset()
     if problems:
         return res
@@ -938,6 +993,9 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                     stop = [f"{n}: the new entry doesn't read back as an unpublished draft with the approved video and copy"
                             + (f" ({why})" if why else "")]
                     break
+                stop = drifted(n, "creating its draft")
+                if stop:
+                    break
             fresh = fresh or entries_now()
             if fresh is None:
                 stop = ["couldn't read the Metricool planner right before scheduling"]
@@ -958,6 +1016,10 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                 adapter.schedule(cfg, uid(n), when)
                 back = entries_now()
                 state, why = look(n, back, {}) if back is not None else ("bad", "couldn't be read back")
+                if state == "done":
+                    stop = drifted(n, "queueing it")
+                    if stop:
+                        break
             if state != "done":
                 stop = [f"{n}: it doesn't read back as queued at the approved time" + (f" ({why})" if why else "")]
                 break
@@ -971,9 +1033,10 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         state, _ = look(n, after, {}) if p else ("", None)
         res["nets"][n] = "queued" if state == "done" else ("draft" if p and p.get("draft") else "not created" if not uid(n)
                                                            else "not verified")
-    if all(s == "queued" for s in res["nets"].values()):
+    if not stop and all(s == "queued" for s in res["nets"].values()):
         res["state"] = "scheduled"
         return res
+    # whatever stopped it stands, even when every entry reads back queued: what is out is reported, never taken back
     problems += stop + [f"{n}: {s}" for n, s in res["nets"].items() if s != "queued"]
     res["state"] = "partial" if wrote or "queued" in res["nets"].values() else "blocked"
     return res

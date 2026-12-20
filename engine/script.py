@@ -231,7 +231,8 @@ def ending_lines(plan: dict, man: dict | None, who: str = "He", cfg: dict | None
             f"- <b>Ending:</b> \"…{tail}\" (out-point {mmss(end)})"]
 
 
-def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
+def to_markdown(cfg: dict, plan: dict, man: dict | None = None, approval: str | None = None) -> str:
+    """approval: a live highlight's line saying exactly what the reviewer writes to approve this version (one-pass)."""
     src, b = plan["source"], plan.get("brief") or {}
     nets = plan.get("networks") or []
     dropped = set(plan.get("drop") or [])
@@ -264,12 +265,16 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None) -> str:
 
     # the planner's overview notes describe the scenes it planned: shown only while the cut still has those scenes
     current = sorted(plan.get("notes_for_drop") or []) == sorted(plan.get("drop") or []) and "notes_for_drop" in plan
+    approve = (f"approve it with the one line shown below, written from your own Notion account (as a comment, or as a line "
+               f"under \"{common.notes_heading(cfg)}\"); <b>Pre-edit review</b> alone doesn't render it. Or set "
+               f"<b>Pre-edit review</b> to <b>Changes requested</b>" if common.one_pass(cfg, plan) else
+               f"set <b>Pre-edit review</b> to <b>Approved</b>, or to <b>Changes requested</b>")
     L = [f"## {heading(plan)}" + (f" · post {plan['cut']}: {plan.get('cut_name')}" if plan.get("cut") else ""), "",
          f"<b>For {common.reviewer(cfg)}:</b> production renders nothing until this exact version is approved. Correct anything below "
-         f"directly (title, subtitle, data card, spoken excerpts to drop, caption spelling, post copy), then set "
-         f"<b>Pre-edit review</b> to <b>Approved</b>, or to <b>Changes requested</b> with the reason under "
+         f"directly (title, subtitle, data card, spoken excerpts to drop, caption spelling, post copy), then {approve} "
+         f"with the reason under "
          f"\"{common.notes_heading(cfg)}\". Approving the edit clears rendering only: release needs {speaker(cfg)}'s sign-off on the "
-         f"finished render under the card's Founder sign-off heading.", "",
+         f"finished render under the card's Founder sign-off heading.", "", *([approval, ""] if approval else []),
          "<b>Renderer limits</b> (not editorial rules): production can keep, drop or restore whole scenes, remove exact "
          "words inside a scene, set a scene's exact source start or end time, change on-screen text and caption spelling, and pick B-roll; it can't add words, reorder "
          "sentences, crop, reframe, or change speed. A request beyond that is named under \"Not possible from this "
@@ -1087,6 +1092,8 @@ def post_live_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, p
     settle_ending(plan, man)
     plan["checks"] = preflight(cfg, plan, man, key)
     md, db, ver, op = to_markdown(cfg, plan, man), calendar_db(cfg), f"v{version} · {sid}", f"plan:{key}:v{version}"
+    plan["approval_code"] = approval_code(key, version, md)  # names exactly this version as written on the card
+    md = to_markdown(cfg, plan, man, approval_text(cfg, version, plan["approval_code"]))
     types = notion_api.schema(cfg, db)
     missing = [k for k in ("Pre-edit review", "Script version") if k not in types]
     if missing:
@@ -1744,7 +1751,8 @@ def card_edits(cfg: dict, blocks: list[dict], md: str, version: int, bot: str | 
         return None
     want = [notion_api.sent_text(b) for b in notion_api.md_blocks(md)][1:]
     known = set(want)
-    have = [t for b in sec if (t := notion_api.block_text(b)) and (t in known or not notion_api.ours(b, bot))]
+    have = [t for b in sec if (t := notion_api.block_text(b)) and (t in known or not notion_api.ours(b, bot))
+            and not APPROVE_ANY.fullmatch(t)]  # an approval line is the reviewer's decision, never an edit or a note
     plain = lambda t: t.rstrip(":").replace("’", "'").lower()  # noqa: E731
     stop = plain(common.notes_heading(cfg))
 
@@ -1758,15 +1766,26 @@ def card_edits(cfg: dict, blocks: list[dict], md: str, version: int, bot: str | 
             old, new = w[a:b], hv[c:d]
             out += [[old[k] if k < len(old) else None, new[k] if k < len(new) else None] for k in range(max(len(old), len(new)))]
     at = next((k for k, t in enumerate(hv) if t.startswith("Post copy (")), len(hv))
+    raw, inside = [], False  # the post copy as typed: spaces, line breaks and blank lines kept
+    for b in sec:
+        t = notion_api.block_text(b)
+        if t.startswith("Post copy ("):
+            inside = True
+        elif inside and b.get("type") in notion_api.HEADINGS:
+            break
+        elif inside and b.get("type") in notion_api.TEXT_BLOCKS and (not t or t in known or not notion_api.ours(b, bot)) \
+                and not APPROVE_ANY.fullmatch(t):
+            raw.append(notion_api.plain((b.get(b["type"]) or {}).get("rich_text")))
     return {"lines": out, "notes": [n for n in notes if not notion_api.PLACEHOLDER.match(n)], "copy": hv[at + 1:],
-            "copy_was": w[next((k for k, t in enumerate(w) if t.startswith("Post copy (")), len(w)) + 1:]}
+            "copy_raw": raw, "copy_was": w[next((k for k, t in enumerate(w) if t.startswith("Post copy (")), len(w)) + 1:]}
 
 
 def direct_changes(plan: dict, ed: dict, nets: list[str]) -> tuple[dict, list]:
     """The edits code can apply by itself (title, subtitle, complete post copy) → (changes, the lines it can't explain)."""
-    from release import card_copy, copy_missing
+    from release import card_copy, card_copy_exact, copy_missing
     out, left = {}, []
     copy_lines = set(ed["copy"]) | set(ed["copy_was"])
+    raw = ed.get("copy_raw", ed["copy"])
     t0, s0 = plan.get("title") or "", plan.get("subtitle")
     titles = set()
     for was, now_ in ed["lines"]:
@@ -1788,8 +1807,8 @@ def direct_changes(plan: dict, ed: dict, nets: list[str]) -> tuple[dict, list]:
         out["title"] = titles.pop()
     elif titles:
         left.append([f'Title: "{t0}"', "two different new titles: " + " / ".join(sorted(titles))])
-    if ed["copy"] != ed["copy_was"]:  # the edited copy is taken whole, or not at all: never patched from the old copy
-        got = card_copy(ed["copy"])
+    got = card_copy_exact(raw)  # spacing, line breaks and blank lines inside a caption are changes too
+    if ed["copy"] != ed["copy_was"] or got != card_copy(ed["copy"]):  # taken whole, as typed, or not at all
         gaps = copy_missing(got, nets, "Post copy") if nets else ["the plan names no platform"]
         extra = sorted(set(got) - set(nets))
         if gaps or extra:
@@ -1801,16 +1820,20 @@ def direct_changes(plan: dict, ed: dict, nets: list[str]) -> tuple[dict, list]:
 
 
 def live_card(cfg: dict, pg: dict, md: str, version: int, replies: list[dict], answered: list[str],
-              blocks: list[dict] | None = None) -> dict:
+              blocks: list[dict] | None = None, code: str | None = None) -> dict:
     """One live highlight's card as it stands now, read by code. `sig` changes only when something a person decides
-    changes: review, version, their edits to this version's section, their notes, comments and log answers."""
+    changes: review, version, their edits to this version's section, their notes, comments, log answers and whether the
+    reviewer's approval line for this version (code: its approval code) stands. An approval line is never a note."""
     import notion_api
     pid = notion_api.page_id(pg["id"])
-    comments = [c for c in notion_api.human_comments(cfg, pid) if common.digest([c["id"], c["text"]], 16) not in answered]
+    every = notion_api.human_comments(cfg, pid)
+    comments = [c for c in every if common.digest([c["id"], c["text"]], 16) not in answered
+                and not APPROVE_ANY.fullmatch((c.get("text") or "").strip())]
     blocks = notion_api.page_blocks(cfg, pid) if blocks is None else blocks
     ed = card_edits(cfg, blocks, md, version, notion_api.bot_id(cfg))
     r = {"review": notion_api.prop(pg, "Pre-edit review"), "version": (notion_api.prop(pg, "Script version") or "").strip(),
-         "edits": ed, "comments": [[c["id"], c["text"]] for c in comments], "replies": [x.get("text") for x in replies]}
+         "edits": ed, "comments": [[c["id"], c["text"]] for c in comments], "replies": [x.get("text") for x in replies],
+         "approval": approval_why(cfg, pid, version, code, blocks, every) if code else "missing"}
     r["sig"] = common.digest([version, r], 24)
     return r
 
@@ -1847,6 +1870,57 @@ def bank_command(cfg: dict, page: str, version: int) -> str | None:
     if lines or said:
         return f"\"Bank v{version}\" on the card wasn't written by {rev}'s own Notion account"
     return f"the card has no \"Bank v{version}\" from {rev}'s own Notion account"
+
+
+# The reviewer approves one exact private render plan with one line, from their own Notion account: "Approve v<N> · <code>",
+# the code naming that version as production wrote it on the card. The Pre-edit review property, or who last edited the
+# page, never approves by itself: Notion can't say who set a property.
+SEP = r"\s*[·:\-–—]?\s*"
+APPROVE_ANY = re.compile(rf"\s*approve\s+v\d+{SEP}[0-9a-f]{{12}}\s*[.!]?\s*", re.I)
+
+
+def approval_code(key: str, version: int, md: str) -> str:
+    return common.digest([key, int(version), md], 12)
+
+
+def approval_line(version: int, code: str) -> str:
+    return f"Approve v{int(version)} · {code}"
+
+
+def approval_text(cfg: dict, version: int, code: str) -> str:
+    return (f"<b>To approve exactly this version for rendering</b>, {common.reviewer(cfg)} writes this one line on the card "
+            f"(as a comment, or as a line under \"{common.notes_heading(cfg)}\") from their own Notion account: "
+            f"{approval_line(version, code)}")
+
+
+def plan_code(key: str, version: int, plan: dict, md: str | None) -> str:
+    """The approval code of a posted version: recorded when it was posted, or (posted before codes) made from the card
+    text production stored for it."""
+    return plan.get("approval_code") or approval_code(key, version, md or "")
+
+
+def approval_why(cfg: dict, page: str, version: int, code: str, blocks: list[dict] | None = None,
+                 comments: list[dict] | None = None) -> str | None:
+    """None when the reviewer's own Notion account wrote exactly "Approve v<version> · <code>" on the card, as a line or a
+    comment, after this version's section was put there; otherwise notion_api.command_by's word for why not."""
+    import notion_api
+    blocks = notion_api.page_blocks(cfg, page) if blocks is None else blocks
+    head = re.compile(rf"^Pre-edit script v{int(version)}\b", re.I)
+    at = [b.get("created_time") for b in blocks if b.get("type") in notion_api.HEADINGS and head.match(notion_api.block_text(b))]
+    return notion_api.command_by(cfg, page, re.compile(rf"\s*approve\s+v{int(version)}{SEP}{code}\s*[.!]?\s*", re.I),
+                                 common.identity(cfg, "reviewer"), at[-1] if at else None, blocks, comments)
+
+
+def approval_said(cfg: dict, version: int, code: str, why: str) -> str:
+    import notion_api
+    return notion_api.command_why(why, common.reviewer(cfg), approval_line(version, code), f"an approval of v{version}")
+
+
+def approval_problem(cfg: dict, page: str, version: int, code: str, blocks: list[dict] | None = None,
+                     comments: list[dict] | None = None) -> str | None:
+    """approval_why, said for the reviewer: None, or why this version isn't approved for rendering."""
+    why = approval_why(cfg, page, version, code, blocks, comments)
+    return why and approval_said(cfg, version, code, why)
 
 
 def check_live(cfg: dict, con: sqlite3.Connection, rows: list, ready_dir: Path | None, no_render: bool) -> dict:
@@ -1931,7 +2005,8 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     if st.get("done") and st.get("settled") and st.get("quick") == quick:
         return None
     settled = notion_api.settled(pg.get("last_edited_time"))
-    now_ = live_card(cfg, pg, md, version, replies, answered)
+    code = plan_code(key, version, plan, md)
+    now_ = live_card(cfg, pg, md, version, replies, answered, code=code)
     if st.get("done") and st.get("sig") == now_["sig"]:
         st.update(quick=quick, settled=settled)
         return None
@@ -1942,13 +2017,26 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
 
     def unchanged() -> None:
         fresh = notion_api.get(cfg, f"pages/{notion_api.page_id(page)}")
-        if fresh.get("archived") or live_card(cfg, fresh, md, version, replies, answered)["sig"] != now_["sig"]:
+        if fresh.get("archived") or live_card(cfg, fresh, md, version, replies, answered, code=code)["sig"] != now_["sig"]:
             raise CardMoved()
 
     def answer() -> None:  # these comments and replies are dealt with: the next version isn't asked to do them again
         st["answered"] = (answered + [common.digest(c, 16) for c in comments])[-200:]
         reply_f.unlink(missing_ok=True)
     same = ver == f"v{version}" or ver.startswith(f"v{version} ")
+    cards_title = f"{plan.get('title')} v{version}"
+    if same and status == "pending" and review != "Changes requested":  # a change request wins: it only ever posts a
+        appr, line = now_["approval"], approval_line(version, code)       # new version to review, never a render
+        if appr is None:  # one action approves: the reviewer's own line, never the property alone
+            review = "Approved"
+        elif review == "Approved" or appr in ("other", "stale"):
+            blocked(cfg, key, f"Not approved for rendering yet: {cards_title}", f"Pre-edit review is {review or 'empty'}, "
+                    f"but {approval_said(cfg, version, code, appr)}. Setting the property alone doesn't render a live "
+                    "highlight, so nothing was rendered.", card=url, key=f"approve? {now_['sig']}",
+                    unblock=f"{common.reviewer(cfg)} writes \"{line}\" on the card (a comment, or a line under "
+                            f"\"{common.notes_heading(cfg)}\") from their own Notion account.")
+            finished()
+            return "held"
     if not same or review not in ("Approved", "Changes requested") or (
             status in ("rendered", "held") and review != "Changes requested"):
         finished()
@@ -1960,7 +2048,6 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     ch, left = direct_changes(plan, ed, nets)
     notes = ed["notes"] + [t for _, t in now_["comments"]] + [t for t in now_["replies"] if t]
     text = "\n".join(notes)
-    cards_title = f"{plan.get('title')} v{version}"
     if ch.get("copy_problem"):  # an incomplete edit of the post copy: never filled in from the copy it replaces
         blocked(cfg, key, f"Post copy incomplete: {cards_title}", "The post copy on the card was edited, but "
                 f"{ch['copy_problem']}. Production takes edited copy whole, as typed, and doesn't fill gaps from the "

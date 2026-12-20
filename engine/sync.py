@@ -392,8 +392,12 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
              f"from {when:%a %b %d %I:%M %p}, with no other post between them:\n- "
              + "\n- ".join(f"{m['net']}: \"{m['title']}\" at {m['date']} ({m['gap_h']} h away). Topic {m['verdict']}: "
                            f"{m['why']}" for m in r["spacing"]["matches"])
-             + "\nNothing was written to Metricool. Reply \"Spacing OK\" here to release at this time, or set a new "
-               "Publish time on the card." + mark, card=card, status="Open", for_="reviewer")
+             + ("\nNothing was written to Metricool. " + (
+                 f"To release at this time, {reviewer(cfg)} writes exactly \"{spacing_line(r['spacing']['sig'])}\" as a "
+                 "comment on this row from their own Notion account (a Reply alone can't be told apart from anyone "
+                 "else's), or sets a new Publish time on the card." if own else
+                 "Reply \"Spacing OK\" here to release at this time, or set a new Publish time on the card.")) + mark,
+             card=card, status="Open", for_="reviewer")
     elif r["state"] == "partial":
         emit(cfg, ref, "Held", f"Partly scheduled: {d.get('Name')}",
              f"Queued at {when:%a %b %d %I:%M %p}: {', '.join(n for n, s in r['nets'].items() if s == 'queued') or 'none'}. "
@@ -608,6 +612,7 @@ def log_rows(cfg: dict) -> list[dict]:
         if common.one_pass(cfg):  # who wrote the row and who last edited it (a reply is an edit): Notion's own record
             r["created_by"] = (p.get("created_by") or {}).get("id")
             r["edited_by"] = (p.get("last_edited_by") or {}).get("id")
+            r["created"] = p.get("created_time")
         log.append(r)
     return log
 
@@ -638,29 +643,48 @@ def read_views(cfg: dict) -> dict:
     return {"log": log, "decisions": decisions}
 
 
+def spacing_line(sig: str) -> str:
+    """The reviewer's answer that clears exactly one spacing question (its code names the question)."""
+    return f"Spacing OK {sig[:12]}"
+
+
 def spacing_cleared(cfg: dict, con: sqlite3.Connection, r: dict) -> str | None:
-    """An answer on the spacing question of a release package. "Spacing OK" clears exactly the question it answers:
-    the row's own mark names the package and every neighbour as they were when it was asked, and it must be the
-    question production is waiting on now. The reply must be the reviewer's own (Notion's last editor of the row).
-    Anything else clears nothing; the row is closed with why, and the question is asked afresh on the next release
-    attempt. Returns the note for the row, or None when the row isn't such an answer."""
+    """An answer on the spacing question of a release package. It clears exactly the question it answers, and only as
+    one exact command, "Spacing OK <code>", written as a comment (or a line) on the question's own row by the reviewer's
+    own Notion account: the code and the row's mark name the package and every neighbour as they were when it was
+    asked, and it must be the question production is waiting on now. The Reply property, the row's last editor or a
+    reply that merely contains the words never clear it ("Spacing OK? Please hold." doesn't). Anything else clears
+    nothing; the row is closed with why, and the question is asked afresh on the next release attempt. Returns the
+    note for the row, or None when the row isn't such an answer or nothing has been said on it yet."""
+    import notion_api
     from release import SPACING_MARK
     ref = (r.get("Ref") or "").strip()
     if not (r["Entry"].startswith("Check spacing") and packaged(cfg, con, ref)):
         return None
     meta = json.loads((con.execute("select meta from publish where source_id = ?", (ref,)).fetchone() or ["{}"])[0] or "{}")
     mark = SPACING_MARK.search(r.get("Details") or "")
-    rev, uid = reviewer(cfg), common.identity(cfg, "reviewer")
-    ok = re.search(r"\bspacing ok\b", r["Reply"], re.I) and not re.search(r"\b(don'?t|do not|not)\b", r["Reply"], re.I)
-    if not ok:
-        why = "the reply doesn't say \"Spacing OK\""
-    elif not uid:
-        why = f"no Notion account is set for {rev} (production_review.identities.reviewer), so the answer can't be verified"
-    elif r.get("edited_by") != uid:
-        why = f"the reply wasn't written by {rev}'s own Notion account"
-    elif not mark or mark[1] != meta.get("spacing_asked"):
-        why = "it answers an earlier spacing question; the package, the time or the posts around it have changed since"
+    rev = reviewer(cfg)  # production's own notes on the row (a row opened again keeps them) are nobody's answer
+    reply = "\n".join(x for x in (r.get("Reply") or "").splitlines() if not x.startswith("— production:")).strip()
+    if not mark:
+        if not reply:
+            return None
+        why = "the row doesn't name the question it asks"
     else:
+        line = spacing_line(mark[1])
+        cmd = re.compile(rf"\s*spacing\s+ok\s*[·:\-–—]?\s*{mark[1][:12]}\s*[.!]?\s*", re.I)
+        said = notion_api.command_by(cfg, r["url"], cmd, common.identity(cfg, "reviewer"), r.get("created"))
+        if not reply and said in ("missing", "no account", "after unknown"):
+            return None  # nothing said on it yet: the question stays open, and nothing is read into silence
+        if reply and not cmd.fullmatch(reply):
+            why = f"the reply says \"{reply[:80]}\", not exactly \"{line}\""
+        elif said:
+            why = notion_api.command_why(said, rev, line, "a spacing answer") + (
+                ". A Reply can't be told apart from anyone else's: it has to be a comment on this row" if reply else "")
+        elif mark[1] != meta.get("spacing_asked"):
+            why = "it answers an earlier spacing question; the package, the time or the posts around it have changed since"
+        else:
+            why = None
+    if not why:
         meta["spacing_ok"] = mark[1]
         con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
         con.commit()
@@ -687,7 +711,9 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
         return
     trouble_cleared(cfg, "production-log", "reading the Production log and decisions")
     rows = [r for r in res.get("log") or [] if (r.get("Who") != "Production" and r.get("For") in ("Production", "Everyone"))
-            or (r.get("Who") == "Production" and (r.get("Reply") or "").strip())]
+            or (r.get("Who") == "Production" and (r.get("Reply") or "").strip())
+            # a package's spacing question is answered by a comment on its row, so it is looked at with no Reply too
+            or (r.get("Who") == "Production" and common.one_pass(cfg) and (r.get("Entry") or "").startswith("Check spacing"))]
     for d in res.get("decisions") or []:  # rows mode returns the date as "Publish time"
         d.setdefault("date:Publish time:start", d.get("Publish time"))
     ob = cfg["data"] / "outbox.jsonl"  # rows production already answered this run, not yet sent: don't answer again
@@ -701,8 +727,11 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
         st, left = live.load(cfg), []
         for r in rows:
             if r.get("Who") == "Production":
-                note = live.take_answer(cfg, st, r) or spacing_cleared(cfg, con, r)
-                props = {"Status": "Done", "Reply": f"{r['Reply']}\n— production: {note}"} if note else None
+                said = (r.get("Reply") or "").strip()
+                note = (live.take_answer(cfg, st, r) if said else None) or spacing_cleared(cfg, con, r)
+                if not note and not said:
+                    continue  # a question nobody has answered yet: it stays open as it is
+                props = {"Status": "Done", "Reply": "\n".join(x for x in (said, f"— production: {note}") if x)} if note else None
             else:
                 try:
                     note = live.propose_format(cfg, con, r)

@@ -149,10 +149,11 @@ NETWORK_DOWN = ("no such host", "dial tcp", "i/o timeout", "connection refused",
 RETRYABLE = (DRIVE_UNREADABLE, "QA failed before Metricool: missing picture", "Resource deadlock avoided") + NETWORK_DOWN
 
 
-def card_copy_of(cfg: dict, card: str | None, networks: list[str]) -> tuple[dict | None, list[str]]:
-    """(copy, gaps): the card's complete "Approved post copy", or None and what is missing."""
+def card_copy_of(cfg: dict, card: str | None, networks: list[str], exact: bool = False) -> tuple[dict | None, list[str]]:
+    """(copy, gaps): the card's complete "Approved post copy", or None and what is missing. exact: every value as typed
+    (release.card_copy_exact), for a release package."""
     import notion_api
-    from release import card_copy, copy_heading, copy_missing
+    from release import card_copy, card_copy_exact, copy_heading, copy_missing
     if not card:
         return None, ["no card is linked to this post"]
     try:
@@ -161,21 +162,49 @@ def card_copy_of(cfg: dict, card: str | None, networks: list[str]) -> tuple[dict
         return None, [f"couldn't read the card ({str(e)[:120]})"]
     if lines is None:
         return None, [f"the card has no \"{copy_heading(cfg)}\" section"]
-    c = card_copy(lines)
+    c = (card_copy_exact if exact else card_copy)(lines)
     gaps = copy_missing(c, networks, copy_heading(cfg))
     return (None, gaps) if gaps else ({n: c[n] for n in networks}, [])
 
 
+def copy_disagrees(head: str, have: dict, planned: dict, networks: list[str], whole: bool) -> list[str]:
+    """Where the card's copy (`have`) and the plan's disagree, compared exactly, whitespace included: every field the
+    plan supplies must be on the card with the same value. whole: the plan's copy is complete, so a field only the
+    card has is a difference too; otherwise `planned` holds only what the plan supplies, and the card fills the rest."""
+    out = []
+    for n in networks:
+        c, p = have.get(n), planned.get(n) or {}
+        if not c:
+            if p:
+                out.append(f"the card's \"{head}\" has no {n} block while the plan has {n} copy")
+            continue
+        gone = [k for k in sorted(p) if p.get(k) and not c.get(k)]
+        diff = [k for k in sorted(set(p) | set(c)) if c.get(k) and p.get(k) and c.get(k) != p.get(k)]
+        extra = [k for k in sorted(c) if c.get(k) and not p.get(k)] if whole else []
+        if gone:
+            out.append(f"the card's \"{head}\" for {n} leaves out {', '.join(gone)}, which the plan's copy has")
+        if diff or extra:
+            out.append(f"the card's \"{head}\" for {n} differs from the plan's copy in {', '.join(sorted(diff + extra))}")
+    more = sorted(set(have) - set(networks))
+    if more:
+        out.append(f"the card's \"{head}\" has copy for {', '.join(more)}, which the plan doesn't post to")
+    return [x + ": make the card and the plan say the same" for x in out]
+
+
 def package_copy(cfg: dict, plan: dict, card: str | None, networks: list[str]) -> tuple[dict | None, list[str]]:
-    """(copy, what's in the way) for a release package: the copy approved in the plan or on the card, as typed. Two
-    different approved texts are the reviewer's to settle, never production's. When the card has its own copy section,
-    it must agree with the plan's copy completely: a platform missing from it, a field removed from it or any field
-    that differs is in the way. Production never fills a gap on the card from the plan, or the other way round."""
+    """(copy, what's in the way) for a release package: the copy approved in the plan or on the card, exactly as typed
+    (spaces, line breaks and blank lines kept). Two different approved texts are the reviewer's to settle, never
+    production's. When the card has its own copy section, it must agree with every field the plan's copy supplies,
+    even when the plan's copy is only partial: a platform missing from it, a field removed from it or any field that
+    differs is in the way. Production never fills a gap on the card from the plan, or the other way round."""
     import notion_api
-    from release import card_copy, copy_heading, copy_missing
+    from release import card_copy_exact, copy_heading, copy_missing
     planned = {n: (plan.get("copy") or {}).get(n) for n in networks}
+    supplied = {n: {k: v for k, v in p.items() if v} for n, p in planned.items() if isinstance(p, dict) and any(p.values())}
     if not (networks and all(planned.values())):  # no complete copy in the plan: the card's own, complete, is the copy
-        on_card, gaps = card_copy_of(cfg, card, networks)
+        on_card, gaps = card_copy_of(cfg, card, networks, exact=True)
+        if not gaps and supplied:  # what the plan does say must be exactly what the card says
+            gaps = copy_disagrees(copy_heading(cfg), on_card, supplied, networks, whole=False)
         gaps = gaps or copy_problems(cfg, on_card or {})
         return (None, gaps) if gaps else (on_card, [])
     if not card:
@@ -185,24 +214,9 @@ def package_copy(cfg: dict, plan: dict, card: str | None, networks: list[str]) -
     except notion_api.NotionError as e:
         return None, [f"couldn't read the card ({str(e)[:120]})"]
     if lines is not None:  # the card has its own copy section: every field of every platform must match the plan
-        head, have = copy_heading(cfg), card_copy(lines)
-        out = []
-        for n in networks:
-            c, p = have.get(n), planned[n]
-            if not c:
-                out.append(f"the card's \"{head}\" has no {n} block while the plan has {n} copy")
-                continue
-            gone = [k for k in p if p.get(k) and not c.get(k)]
-            diff = [k for k in sorted(set(p) | set(c)) if c.get(k) and c.get(k) != p.get(k)]
-            if gone:
-                out.append(f"the card's \"{head}\" for {n} leaves out {', '.join(gone)}, which the plan's copy has")
-            if diff:
-                out.append(f"the card's \"{head}\" for {n} differs from the plan's copy in {', '.join(diff)}")
-        extra = sorted(set(have) - set(networks))
-        if extra:
-            out.append(f"the card's \"{head}\" has copy for {', '.join(extra)}, which the plan doesn't post to")
+        out = copy_disagrees(copy_heading(cfg), card_copy_exact(lines), planned, networks, whole=True)
         if out:
-            return None, [x + ": make the card and the plan say the same" for x in out]
+            return None, out
     probs = [x.replace(f"the card's \"{copy_heading(cfg)}\"", "the plan's copy") for x in copy_missing(planned, networks)] \
         or copy_problems(cfg, planned)
     return (None, probs) if probs else (planned, [])
@@ -215,7 +229,8 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     import notion_api
     from logbook import blocking, changed, drive_id_of, export_check, fingerprint, is_blocked, playback, queue_update, unblocked
     from release import make_package, package_blocks, slot_problem, local_time
-    row = con.execute("select version, status, plan, page_url from scripts where source_id = ?", (sid,)).fetchone()
+    from script import approval_problem, plan_code
+    row = con.execute("select version, status, plan, page_url, markdown from scripts where source_id = ?", (sid,)).fetchone()
     if not row or row[1] != "rendered":
         return False  # a newer version is being reviewed or the cut is held: that comes first
     version, plan, card = row[0], json.loads(row[2] or "{}"), (row[3] or "").split("?")[0]
@@ -234,8 +249,9 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         sp = slot_problem(cfg, c["publish_time"])
         return c, caps, (probs or []) + ([sp] if sp else [])
     c, caps, probs = inputs()
-    if c["archived"] or c["decision"] == "Bank" or c["script_version"] != version or c["review"] != "Approved":
-        keep()  # the card's own state says to wait; the script check deals with it
+    if c["archived"] or c["decision"] == "Bank" or c["script_version"] != version or c["review"] == "Changes requested" \
+            or approval_problem(cfg, card, version, plan_code(sid, version, plan, row[4])):
+        keep()  # the card's own state says to wait (or the reviewer's approval line is gone); the script check deals with it
         return False
     prev = meta.get("package") or {}
     same_file = (prev.get("version"), prev.get("file"), prev.get("link")) == (version, out.name, link)
