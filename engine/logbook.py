@@ -36,8 +36,25 @@ def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card:
             st = _state(cfg, "blocked.json")
             if st.pop(ref, None) is not None:
                 _save(cfg, "blocked.json", st)
+    import common
+    if common.one_pass(cfg):  # the row's own id, written with it: an interrupted send is recognised, never repeated
+        import uuid
+        row["op"] = uuid.uuid4().hex[:12]
     with open(cfg["data"] / "outbox.jsonl", "a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def changed(cfg: dict, line: str) -> None:
+    """One thing this run changed, for its single summary row (batch_done)."""
+    cfg.setdefault("_changes", []).append(line)
+
+
+def batch_done(cfg: dict) -> None:
+    """One log row for everything a run changed; none when nothing did."""
+    lines = cfg.pop("_changes", None) or []
+    if lines:
+        emit(cfg, "live-batch", "Note", f"Live highlights: {len(lines)} change(s)", "- " + "\n- ".join(lines),
+             for_="reviewer")
 
 
 def now_iso() -> str:

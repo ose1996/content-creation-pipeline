@@ -14,9 +14,13 @@ CLI:  python3 engine/common.py shell <name>   → prints shell variables for the
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
+import os
 import shlex
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -88,22 +92,30 @@ def claude_cli(cmd: list, prompt: str, timeout: int):
         cmd[2:2] = ["--output-format", "json"]
     cmd += trim_flags(cmd)
     t0 = time.time()
-    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
-    text = r.stdout
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        count_model({})  # it ran, and what it used isn't known
+        raise
+    text, rec = r.stdout, {}
     try:
         d = json.loads(r.stdout)
         text = d.get("result") or ""
         u = d.get("usage") or {}
         rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "step": Path(sys.argv[0]).stem or "?",
-               "cost_usd": d.get("total_cost_usd") or 0.0, "input": u.get("input_tokens") or 0,
-               "cache_write": u.get("cache_creation_input_tokens") or 0,
-               "cache_read": u.get("cache_read_input_tokens") or 0, "output": u.get("output_tokens") or 0,
-               "seconds": round(time.time() - t0, 1), "error": bool(d.get("is_error"))}
+               "cost_usd": d.get("total_cost_usd"), "input": u.get("input_tokens"),
+               "cache_write": u.get("cache_creation_input_tokens"),
+               "cache_read": u.get("cache_read_input_tokens"), "output": u.get("output_tokens"),
+               "seconds": round(time.time() - t0, 1), "error": bool(d.get("is_error")), "billing": billing(),
+               "models": d.get("modelUsage") if isinstance(d.get("modelUsage"), dict) else None}
+        known = [rec[k] is not None for k in TOKEN_KEYS]  # a field the reply left out stays null, never 0
+        rec["usage"] = "reported" if all(known) else "partial" if any(known) else "unavailable"
         USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(USAGE_LOG, "a") as f:
             f.write(json.dumps(rec) + "\n")
     except (ValueError, AttributeError, OSError):
         pass  # not JSON (an older CLI or a crash): the raw output is the reply
+    count_model(rec)
     return subprocess.CompletedProcess(r.args, r.returncode, stdout=text, stderr=r.stderr)
 
 
@@ -204,6 +216,197 @@ def release_rules(cfg: dict | None) -> dict:
 def tz_name(cfg: dict | None) -> str:
     """The profile's timezone (pipeline.json metricool.timezone): publish times on cards are read in it."""
     return ((cfg or {}).get("metricool") or {}).get("timezone") or "UTC"
+
+
+# ---------- production review: one pass, opt-in (pipeline.json "production_review") ----------
+
+REVIEW_DEFAULTS = {  # off unless a profile sets "enabled": true; it changes live highlights only
+    "enabled": False,
+    "cache_entries": 400,    # derived results kept (data/derived-cache.json); the least recently made are dropped first
+    "max_clip_s": 180,       # a live clip longer than this is a blocker, not a plan
+    "rates": {},             # API prices per million tokens: {"<model>": {"input", "output", "cache_read", "cache_write"}}
+}
+
+
+def review_rules(cfg: dict | None) -> dict:
+    return {**REVIEW_DEFAULTS, **((cfg or {}).get("production_review") or {})}
+
+
+def one_pass(cfg: dict | None, plan: dict | None = None) -> bool:
+    """The profile opted in; with a plan, that plan is also a live highlight's (no other post changes)."""
+    return review_rules(cfg)["enabled"] is True and (plan is None or bool(plan.get("live")))
+
+
+def digest(value, n: int = 64) -> str:
+    """SHA-256 of a value's canonical JSON: the same content gives the same digest, whatever the key order."""
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"),
+                                     default=str).encode()).hexdigest()[:n]
+
+
+def write_json(path: Path, value) -> None:
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(value, indent=1, ensure_ascii=False))
+    tmp.replace(path)
+
+
+def read_json(path: Path, default):
+    try:
+        v = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+    return v if isinstance(v, type(default)) else default
+
+
+CACHE_FILE, CACHE_FORMAT = "derived-cache.json", 1
+
+
+def cached(cfg: dict, kind: str, version: str, parts, make, keep=lambda v: True):
+    """make()'s result, made once per `parts` (everything it depends on) and `version` (the rules that made it). A
+    missing, unreadable, older-format or other-version entry is a miss. Results keep() refuses aren't stored.
+    Without the production review the result is simply made."""
+    if not one_pass(cfg):
+        return make()
+    p, k = cfg["data"] / CACHE_FILE, f"{kind}:{digest(parts, 40)}"
+
+    def entries() -> dict:
+        c = read_json(p, {})
+        e = c.get("entries") if c.get("format") == CACHE_FORMAT else None
+        return e if isinstance(e, dict) else {}
+    hit = entries().get(k)
+    if isinstance(hit, dict) and hit.get("v") == version and "value" in hit:
+        tally("cache hits")
+        return hit["value"]
+    v = make()
+    if keep(v):
+        e = entries()  # read again: make() may have stored results of its own
+        e[k] = {"v": version, "at": time.time(), "value": v}
+        most = int(review_rules(cfg)["cache_entries"])
+        for old in sorted(e, key=lambda x: (e[x] or {}).get("at") or 0)[:max(0, len(e) - most)]:
+            del e[old]
+        write_json(p, {"format": CACHE_FORMAT, "entries": e})
+    return v
+
+
+_HELD: dict = {}
+
+
+@contextlib.contextmanager
+def single_writer(cfg: dict):
+    """True while this process is the one writer for the profile; False when another run is (it carries on, this one
+    leaves). The system drops the lock when a process ends, however it ends. Always True without the production review."""
+    if not one_pass(cfg):
+        yield True
+        return
+    import fcntl
+    p = str(cfg["data"] / ".production-writer.lock")
+    if p in _HELD:  # a step calling another in the same process
+        yield True
+        return
+    f = open(p, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        yield False
+        return
+    _HELD[p] = f
+    try:
+        yield True
+    finally:
+        _HELD.pop(p, None)
+        f.close()
+
+
+# ---------- what a run did and used (data/production-runs.jsonl; local only, never sent per call) ----------
+
+TOKEN_KEYS = ("input", "cache_write", "cache_read", "output")
+RUN: dict = {}
+RUNS_FILE, RUNS_KEPT = "production-runs.jsonl", 2000
+
+
+def tally(what: str, n: int = 1) -> None:
+    if RUN:
+        RUN["counts"][what] = RUN["counts"].get(what, 0) + n
+
+
+def clip_stage(clip: str, stage: str, outcome: str, since: float | None = None) -> None:
+    if RUN:
+        RUN["clips"].append({"clip": clip, "stage": stage, "outcome": outcome[:200],
+                             "elapsed_s": None if since is None else round(time.time() - since, 2)})
+
+
+def billing() -> str:
+    """How a model call is paid for: "api", "subscription" (Claude Code's sign-in token) or "unknown"."""
+    return ("api" if os.environ.get("ANTHROPIC_API_KEY") else
+            "subscription" if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") else "unknown")
+
+
+def count_model(rec: dict) -> None:
+    """One model call, with what its reply reported ({}: nothing known)."""
+    if RUN:
+        RUN["model"].append({**{k: rec.get(k) for k in (*TOKEN_KEYS, "models")}, "billing": billing()})
+
+
+def api_cost(call: dict, rates: dict) -> float | None:
+    """One call's API cost from its reported per-model tokens and the profile's rates; None if either isn't known."""
+    total = 0.0
+    for model, u in (call.get("models") or {}).items():
+        r = (rates or {}).get(model) or {}
+        for field, rate in (("inputTokens", "input"), ("outputTokens", "output"), ("cacheReadInputTokens", "cache_read"),
+                            ("cacheCreationInputTokens", "cache_write")):
+            if not isinstance((u or {}).get(field), (int, float)) or not isinstance(r.get(rate), (int, float)):
+                return None
+            total += u[field] * r[rate] / 1e6
+    return total if call.get("models") else None
+
+
+def model_use(calls: list[dict], rates: dict) -> dict:
+    """Calls, tokens and cost, each with a status. An unknown is null, never 0; a call covered by the subscription
+    has no API cost and is counted apart from one whose cost can't be known."""
+    tokens = {}
+    for k in TOKEN_KEYS:
+        v = [c.get(k) for c in calls]
+        tokens[k] = sum(v) if v and all(x is not None for x in v) else None
+    some = any(c.get(k) is not None for c in calls for k in TOKEN_KEYS)
+    covered = sum(1 for c in calls if c.get("billing") == "subscription")
+    costs = [api_cost(c, rates) if c.get("billing") == "api" else None for c in calls
+             if c.get("billing") != "subscription"]
+    unknown = sum(1 for x in costs if x is None)
+    return {"calls": len(calls), "tokens": tokens if calls else None,
+            "tokens_status": ("none" if not calls else "reported" if all(v is not None for v in tokens.values()) else
+                              "partial" if some else "unavailable"),
+            "cost_usd_estimate": round(sum(costs), 4) if costs and not unknown else None,
+            "cost_status": ("none" if not calls else "unavailable" if unknown else "estimated" if costs else
+                            "covered by subscription"),
+            "calls_covered_by_subscription": covered, "calls_cost_unavailable": unknown}
+
+
+@contextlib.contextmanager
+def ledger(cfg: dict, step: str):
+    """Record one run: elapsed, service calls, model calls and what they reported, cache hits, reused checks, and each
+    clip's stages. A run that did nothing isn't kept."""
+    if not one_pass(cfg) or RUN:  # off, or inside a run already being recorded
+        yield
+        return
+    t0, outcome = time.time(), "done"
+    RUN.update(counts={}, model=[], clips=[])
+    cfg.pop("_memo", None)  # what was read once for the run before
+    try:
+        yield
+    except BaseException as e:
+        outcome = f"failed: {type(e).__name__}: {str(e)[-200:]}"
+        raise
+    finally:
+        rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "step": step, "outcome": outcome,
+               "elapsed_s": round(time.time() - t0, 2), "counts": dict(RUN["counts"]),
+               "model": model_use(RUN["model"], review_rules(cfg)["rates"]), "clips": list(RUN["clips"])}
+        RUN.clear()
+        if rec["counts"] or rec["model"]["calls"] or rec["clips"] or outcome != "done":
+            p = cfg["data"] / RUNS_FILE
+            rows = p.read_text().splitlines()[-(RUNS_KEPT - 1):] if p.exists() else []
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text("\n".join(rows + [json.dumps(rec, ensure_ascii=False)]) + "\n")
+            tmp.replace(p)
 
 
 PRONOUN_FORMS = {  # template words (written for "he") → the profile's pronoun (people.pronoun)

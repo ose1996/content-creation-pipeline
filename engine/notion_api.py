@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 
@@ -20,7 +21,51 @@ HEADINGS = {"heading_1": 1, "heading_2": 2, "heading_3": 3}
 
 
 class NotionError(RuntimeError):
-    pass
+    """uncertain: a write that may have been applied although no confirmation came back."""
+    uncertain = False
+
+
+class Conflict(NotionError):
+    """Notion holds something other than what production left there: nothing is written over it."""
+
+
+SERVER = {"now": None}  # Notion's own clock at the last reply: its edit times are compared with this, not this Mac's
+
+
+def _send(cfg: dict, req, kind: str) -> dict:
+    """One request. With the production review it is counted, a throttled one (429: refused, nothing applied) is tried
+    again after the wait Notion asks for, and a write that failed without a clear refusal is marked uncertain."""
+    import common
+    on = common.one_pass(cfg)
+    for k in range(4 if on else 1):
+        if on:
+            common.tally(f"notion {kind}")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                if on:
+                    from email.utils import parsedate_to_datetime
+                    try:
+                        SERVER["now"] = parsedate_to_datetime(r.headers.get("Date"))
+                    except (TypeError, ValueError, AttributeError):
+                        SERVER["now"] = None
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if on and e.code == 429 and k < 3:
+                try:
+                    wait = float((e.headers or {}).get("Retry-After") or 1)
+                except ValueError:
+                    wait = 1.0
+                common.tally("notion throttled")
+                time.sleep(min(30.0, max(0.0, wait)))
+                continue
+            err = NotionError(f"Notion API {e.code} on {req.full_url.removeprefix(API).split('?')[0]}: "
+                              f"{e.read().decode(errors='replace')[:300]}")
+            err.uncertain = kind == "writes" and e.code >= 500
+            raise err from e
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+            err = NotionError(f"Notion API unreachable: {e}")
+            err.uncertain = kind == "writes"
+            raise err from e
 
 
 def page_id(url: str | None) -> str:
@@ -42,14 +87,7 @@ def get(cfg: dict, path: str, body: dict | None = None) -> dict:
         hdr["Content-Type"] = "application/json"
     req = urllib.request.Request(API + path, headers=hdr, data=json.dumps(body).encode() if body is not None else None,
                                  method="POST" if body is not None else "GET")
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace")[:300]
-        raise NotionError(f"Notion API {e.code} on {path.split('?')[0]}: {body}") from e
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
-        raise NotionError(f"Notion API unreachable: {e}") from e
+    return _send(cfg, req, "reads")
 
 
 def write(cfg: dict, path: str, body: dict, method: str = "PATCH") -> dict:
@@ -59,13 +97,7 @@ def write(cfg: dict, path: str, body: dict, method: str = "PATCH") -> dict:
     req = urllib.request.Request(API + path, data=json.dumps(body).encode(), method=method,
                                  headers={"Authorization": f"Bearer {tok}", "Notion-Version": VERSION,
                                           "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r)
-    except urllib.error.HTTPError as e:
-        raise NotionError(f"Notion API {e.code} on {path.split('?')[0]}: {e.read().decode(errors='replace')[:300]}") from e
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
-        raise NotionError(f"Notion API unreachable: {e}") from e
+    return _send(cfg, req, "writes")
 
 
 def rt(text: str) -> list:
@@ -152,13 +184,14 @@ def section_lines(cfg: dict, page: str, title: str) -> list[str] | None:
 PLACEHOLDER = re.compile(r"^\(?\s*write changes requested here\s*\)?$", re.I)
 
 
-def version_notes(cfg: dict, page: str, version: int) -> dict | None:
+def version_notes(cfg: dict, page: str, version: int, top: list | None = None) -> dict | None:
     """The reviewer's notes for ONE script version, read straight from the card: the lines under the notes heading inside
     the "Pre-edit script v<version> …" section (placeholders left out), with the latest edit time among them.
-    {"text": "...", "edited": ISO time or None, "blocks": n}; None if the card has no section for that version."""
+    {"text": "...", "edited": ISO time or None, "blocks": n}; None if the card has no section for that version.
+    top: the page's blocks when they're at hand already."""
     want = re.compile(rf"^(pre-edit script|voiceover plan) v{version}\b", re.I)
     lines, edited = [], None
-    top = children(cfg, page_id(page))
+    top = children(cfg, page_id(page)) if top is None else top
     inside, in_notes, sec_level = False, False, None
 
     def take(b: dict) -> None:
@@ -253,3 +286,209 @@ def sections(cfg: dict, page: str) -> list[dict]:
                 bold = all((r.get("annotations") or {}).get("bold") for r in rich if r.get("plain_text", "").strip())
                 out[-1]["paras"].append({"text": txt, "bold": bold, "edited": b.get("last_edited_time")})
     return out
+
+
+# ---------- production review: whose words they are, and writes that can be recovered ----------
+
+def bot_id(cfg: dict) -> str | None:
+    """The integration's own user id (asked once per token), or None if it can't be read: then nothing counts as
+    production's own, so nobody's change is ever skipped."""
+    import common
+    try:
+        return common.cached(cfg, "notion bot", "1", common.digest(cfg["env"].get("NOTION_TOKEN")),
+                             lambda: get(cfg, "users/me").get("id"), keep=bool)
+    except NotionError:
+        return None
+
+
+def ours(item: dict, bot: str | None) -> bool:
+    """Written by production and not touched by anyone else since. A missing author is somebody else's."""
+    made, edited = (item.get("created_by") or {}).get("id"), (item.get("last_edited_by") or {}).get("id")
+    return bool(bot) and made == bot and (edited == bot or (item.get("object") == "comment" and edited is None))
+
+
+def human_comments(cfg: dict, page: str) -> list[dict]:
+    """Every open comment on the page that production didn't write: [{"id", "at", "text"}]. An edited comment has a
+    new text and time."""
+    out, cursor = [], None
+    while True:
+        r = get(cfg, f"comments?block_id={page_id(page)}&page_size=100" + (f"&start_cursor={cursor}" if cursor else ""))
+        out += r.get("results") or []
+        if not r.get("has_more"):
+            break
+        cursor = r.get("next_cursor")
+    bot = bot_id(cfg) if out else None
+    return [{"id": c.get("id"), "at": c.get("last_edited_time") or c.get("created_time"), "text": plain(c.get("rich_text"))}
+            for c in out if not ours({**c, "object": "comment"}, bot)]
+
+
+def page_blocks(cfg: dict, page: str) -> list[dict]:
+    """The page's blocks in reading order with nested ones right after their parent, so a change inside a toggle or a
+    sub-list is seen too."""
+    out = []
+
+    def walk(parent: str) -> None:
+        for b in children(cfg, parent):
+            out.append(dict(b, has_children=False))
+            if b.get("has_children") and b.get("type") not in ("child_page", "child_database"):
+                walk(b["id"])
+    walk(page_id(page))
+    return out
+
+
+def block_text(b: dict) -> str:
+    return re.sub(r"\s+", " ", plain((b.get(b.get("type")) or {}).get("rich_text"))).strip()
+
+
+def settled(edited: str | None) -> bool:
+    """Notion's edit times are whole minutes: a page read within two minutes of its last edit can still change under
+    the same time. Both times are Notion's own, so this Mac's clock doesn't matter. Unknown: not settled."""
+    from datetime import datetime
+    if not edited or not SERVER["now"]:
+        return False
+    return (SERVER["now"] - datetime.fromisoformat(edited.replace("Z", "+00:00"))).total_seconds() >= 120
+
+
+def md_blocks(md: str) -> list[dict]:
+    """A script's markdown (headings, list items, paragraphs, <b>bold</b>) as Notion blocks. Sub-items become items
+    of their own, so every line can be read back with one request."""
+    out = []
+    for ln in md.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        h = re.match(r"(#{1,3}) (.*)", s)
+        t, text = (f"heading_{len(h[1])}", h[2]) if h else ("bulleted_list_item", s[2:]) if s.startswith("- ") else \
+            ("paragraph", s)
+        rich = []
+        for k, part in enumerate(re.split(r"</?b>", text)):
+            rich += [dict(x, annotations={"bold": True}) if k % 2 else x for x in rt(part)]
+        out.append({"object": "block", "type": t, t: {"rich_text": rich}})
+    return out
+
+
+def sent_text(b: dict) -> str:
+    """The text of a block as production sends it."""
+    return re.sub(r"\s+", " ", "".join(x["text"]["content"] for x in b[b["type"]]["rich_text"])).strip()
+
+
+def text_blocks(heading: str, paragraphs: list[str]) -> list[dict]:
+    return [{"object": "block", "type": "heading_3", "heading_3": {"rich_text": rt(heading)}}] + \
+        [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": rt(x)}} for x in paragraphs if str(x).strip()]
+
+
+OPS_FILE, OPS_KEPT = "notion-ops.json", 500
+
+
+def op_state(cfg: dict, op: str) -> dict | None:
+    """What is known about one write, by its stable id: None (never tried), "started" (it may have been applied) or
+    "done"."""
+    import common
+    return common.read_json(cfg["data"] / OPS_FILE, {}).get(op)
+
+
+def _op_set(cfg: dict, op: str, rec: dict | None) -> None:
+    import common
+    j = common.read_json(cfg["data"] / OPS_FILE, {})
+    if rec is None:
+        j.pop(op, None)
+    else:
+        j[op] = {**(j.get(op) or {}), **rec, "at": time.time()}
+        for old in sorted((k for k in j if j[k].get("state") == "done"), key=lambda k: j[k].get("at") or 0)[
+                :max(0, len(j) - OPS_KEPT)]:
+            del j[old]
+    common.write_json(cfg["data"] / OPS_FILE, j)
+
+
+def written_part(top: list[dict], blocks: list[dict]) -> int:
+    """How many of `blocks` already stand on the page, in order, from their first one. Conflict when something else
+    follows an unfinished part: adding the rest would put it in the wrong place."""
+    have, want = [(b.get("type"), block_text(b)) for b in top], [(b["type"], sent_text(b)) for b in blocks]
+    starts = [i for i, x in enumerate(have) if x == want[0]]
+    if not starts:
+        return 0
+    a, k = starts[-1], 0
+    while k < len(want) and a + k < len(have) and have[a + k] == want[k]:
+        k += 1
+    if k < len(want) and a + k < len(have):
+        raise Conflict(f"the section \"{want[0][1][:80]}\" was only partly written and other text follows it")
+    return k
+
+
+def put_blocks(cfg: dict, op: str, page: str, blocks: list[dict]) -> bool:
+    """Add a section to the end of a page exactly once, and read it back. A try that broke off is compared with what
+    the page holds and finished from there. False if this section was already complete."""
+    import common
+    h, rec, have = common.digest(blocks, 16), op_state(cfg, op), 0
+    if rec and rec.get("state") == "done" and rec.get("hash") == h:
+        return False
+    if rec:
+        have = written_part(children(cfg, page_id(page)), blocks)
+    _op_set(cfg, op, {"state": "started", "hash": h, "page": page})
+    for i in range(have, len(blocks), 100):
+        write(cfg, f"blocks/{page_id(page)}/children", {"children": blocks[i:i + 100]})
+    if have < len(blocks) and written_part(children(cfg, page_id(page)), blocks) != len(blocks):
+        raise NotionError("the section doesn't read back as written; it is checked again before another try")
+    _op_set(cfg, op, {"state": "done"})
+    return have < len(blocks)
+
+
+def put_page(cfg: dict, op: str, database: str, props: dict, blocks: list[dict], find: dict, check: bool = False) -> dict:
+    """Create a page exactly once → {"id", "url"}. `find` is the filter that recognises it in the database, used when an
+    earlier try may have made it. check: read the content back even when one confirmed request held all of it."""
+    import common
+    h, rec = common.digest([props, blocks], 16), op_state(cfg, op)
+    if rec and rec.get("state") == "done":
+        if rec.get("hash") != h:
+            raise Conflict(f"production already made this page with other content: {rec.get('url')}")
+        return {"id": rec["id"], "url": rec["url"]}
+    pg = None
+    if rec:
+        rows = [p for p in query(cfg, database, {"filter": find}) if not (p.get("archived") or p.get("in_trash"))]
+        if len(rows) > 1:
+            raise Conflict("more than one page carries this identity: " + ", ".join(str(p.get("url")) for p in rows[:3]))
+        pg = rows[0] if rows else None
+        if pg and rec.get("hash") != h:
+            raise Conflict(f"an interrupted try made this page with other content: {pg.get('url')}")
+    made = pg is None
+    if made:
+        _op_set(cfg, op, {"state": "started", "hash": h})
+        try:
+            pg = write(cfg, "pages", {"parent": {"database_id": page_id(database)}, "properties": props,
+                                      "children": blocks[:100]}, "POST")
+        except NotionError as e:
+            if not e.uncertain:  # refused: nothing was made
+                _op_set(cfg, op, None)
+            raise
+    if blocks and (check or len(blocks) > 100 or not made):
+        have = written_part(children(cfg, page_id(pg["id"])), blocks)
+        for i in range(have, len(blocks), 100):
+            write(cfg, f"blocks/{page_id(pg['id'])}/children", {"children": blocks[i:i + 100]})
+        if have < len(blocks) and written_part(children(cfg, page_id(pg["id"])), blocks) != len(blocks):
+            raise NotionError("the page doesn't read back as written; it is checked again before another try")
+    _op_set(cfg, op, {"state": "done", "id": pg["id"], "url": pg["url"]})
+    return {"id": pg["id"], "url": pg["url"]}
+
+
+def schema(cfg: dict, database: str) -> dict:
+    """{property name: type} of a database, read once a run."""
+    k = f"schema:{page_id(database)}"
+    memo = cfg.setdefault("_memo", {})
+    if k not in memo:
+        memo[k] = {n: v.get("type") for n, v in (get(cfg, f"databases/{page_id(database)}").get("properties") or {}).items()}
+    return memo[k]
+
+
+def prop_value(ptype: str, v):
+    """A plain value → the API's property value, by the property's type."""
+    if ptype in ("title", "rich_text"):
+        return {ptype: rt("" if v is None else str(v))}
+    if ptype in ("select", "status"):
+        return {ptype: {"name": str(v)} if v else None}
+    if ptype == "multi_select":
+        return {ptype: [{"name": str(x)} for x in (v if isinstance(v, list) else [v]) if x]}
+    if ptype in ("url", "number"):
+        return {ptype: v if v != "" else None}
+    if ptype == "date":
+        return {ptype: {"start": v} if v else None}
+    raise NotionError(f"a property of type {ptype} isn't written by production")

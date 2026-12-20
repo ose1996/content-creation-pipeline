@@ -146,8 +146,13 @@ def write_by_api(cfg: dict, item: dict, schema: dict) -> None:
         notion_api.write(cfg, f"pages/{page_id(item['update'])}",
                          {"properties": {k: prop_value(types[k], v) for k, v in item["props"].items()}})
         return
+    op = f"[log {item['op']}]" if item.get("op") else ""  # its identity, so an interrupted send can be found again
+    if op and item.get("tried") and notion_api.query(cfg, page_id(cfg["notion"]["log_open_view"].split("?")[0]), {
+            "filter": {"property": "Details", "rich_text": {"contains": op}}}):
+        return  # it arrived, only the confirmation was lost
     vals = {"Entry": item.get("entry"), "Who": "Production", "For": item.get("for"), "Type": item.get("type"),
-            "Status": item.get("status"), "Details": item.get("details"), "Ref": item.get("ref")}
+            "Status": item.get("status"), "Details": "\n".join(x for x in (item.get("details"), op) if x),
+            "Ref": item.get("ref")}
     if item.get("card"):
         vals["Card"] = [item["card"]]
     missing = [k for k in vals if k not in schema]
@@ -175,9 +180,16 @@ def flush_by_api(cfg: dict, box: Path) -> int:
     left, sent = list(items), 0
     for it in items:
         try:
+            first = bool(it.get("op")) and not it.get("tried")
+            if first:  # on disk before the request leaves: after a stop right there, the next run looks first
+                box.write_text("".join(json.dumps(dict(x, tried=True) if x is it else x, ensure_ascii=False) + "\n"
+                                       for x in left))
             write_by_api(cfg, it, schema)
         except Exception as e:  # noqa: BLE001
-            print(f"log: one item left for the Claude write ({str(e)[:150]})")
+            print(f"log: one item left for " + ("the next sync" if common.one_pass(cfg) else "the Claude write")
+                  + f" ({str(e)[:150]})")
+            if first:
+                it["tried"] = True
             continue
         left.remove(it)
         sent += 1
@@ -195,6 +207,13 @@ def flush(cfg: dict) -> None:
     if sent:
         print(f"log: {sent} item(s) sent through the Notion API")
     if not box.read_text().strip():
+        if common.one_pass(cfg):
+            trouble_cleared(cfg, "production-log-send", "sending log rows and card updates to Notion")
+        return
+    if common.one_pass(cfg):  # a write whose fate is unknown is never repeated by a model: it waits, and is looked up
+        n = len([x for x in box.read_text().splitlines() if x.strip()])
+        trouble(cfg, "production-log-send", "sending log rows and card updates to Notion",
+                f"{n} item(s) couldn't be sent through the Notion API; they stay queued")
         return
     items = [json.loads(x) for x in box.read_text().splitlines() if x.strip()]
     rows = [i for i in items if "update" not in i]
