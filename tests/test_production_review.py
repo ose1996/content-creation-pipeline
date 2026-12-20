@@ -438,5 +438,247 @@ class Ledger(Review):
         self.assertLessEqual(len(notes), 1)
 
 
+class Looks(Review):
+    """A look at the footage counts only when it passed on exactly the final range of exactly this recording."""
+    def talk(self) -> tuple[dict, dict]:
+        st = live.load(self.w.cfg)
+        lv = st["lives"][tpc.SID]
+        return lv, next(c for c in lv["candidates"] if c["title"] == TALK)
+
+    def test_a_moved_end_is_looked_at_on_the_final_range(self):
+        lv, c = self.talk()
+        c.pop("evidence"), c.pop("asked_range")
+        a, b = c["start"], c["end"] = c["seen"]["range"]
+        self.w.reset()
+        with mock.patch.object(live, "check_ends", lambda cfg, src, x, y, dur: (x, y + 0.6, ["end moved"])):
+            self.assertIsNone(live.resolve(self.w.cfg, lv, c))
+        self.assertEqual(self.w.model.calls, ["look"])  # the asked range passed already; the moved one is new
+        self.assertEqual(c["seen"]["range"], [a, b + 0.6])
+        self.assertEqual(c["evidence"]["range"], [a, b + 0.6])
+        self.w.reset()
+        self.w.model.say["look"] = lambda p: {"on_camera": True, "focus": "him", "private_chat": True, "shown": "phone"}
+        c.pop("evidence"), c.pop("seen")
+        c["start"], c["end"] = a, b
+        c.pop("asked_range")
+        with mock.patch.object(live, "check_ends", lambda cfg, src, x, y, dur: (x, y + 0.9, ["end moved"])):
+            why = live.resolve(self.w.cfg, lv, c)
+        self.assertIn("private chat", why)  # a failure on the asked range is never carried to the moved one
+        self.assertFalse(c["seen"]["ok"])
+
+    def test_a_replaced_recording_is_looked_at_again(self):
+        lv, c = self.talk()
+        c.pop("evidence"), c.pop("asked_range")
+        c["start"], c["end"] = c["seen"]["range"]
+        st = self.w.media.stat()
+        import os
+        os.utime(self.w.media, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        self.w.reset()
+        live.resolve(self.w.cfg, lv, c)
+        self.assertEqual(self.w.model.calls.count("look"), 1)
+
+
+class FailedLook(Review):
+    """The find step's look failed (private chat on screen): kept anyway, the footage is looked at again."""
+    def ready(self):
+        self.w.model.say["look"] = lambda p: {"on_camera": True, "focus": "him", "private_chat": True, "shown": "phone"}
+
+    def test_a_failed_look_is_never_reused(self):
+        row = self.w.row("B1")
+        self.assertIn(TALK, self.w.notion.prop(row, "Candidate"))
+        self.w.model.say.pop("look")  # the chat is off screen now
+        self.keep("B1")
+        self.turn()
+        self.assertEqual(self.w.model.calls, ["look"])
+        self.assertIsNotNone(self.plan(TALK))
+        self.turn()
+        self.assertEqual(self.w.model.calls, [])
+
+    def test_a_failing_look_is_asked_afresh_not_replayed(self):
+        self.keep("B1")
+        self.turn()
+        self.assertEqual(self.w.model.calls, ["look"])
+        self.assertIsNone(self.plan(TALK))
+        self.assertIn("private chat", self.blocks()[0]["details"])
+
+
+class Banking(Review):
+    """Banking is the reviewer's explicit "Bank vN", from their own Notion account; never read into other words."""
+    def ready(self):
+        self.w.cfg["production_review"]["identities"] = {"reviewer": tpc.DOT}
+
+    def ask(self, text, user=tpc.DOT):
+        self.carded("L1")
+        pid = self.w.card(TALK)
+        self.w.notion.comment(pid, text, user)
+        self.w.notion.set(pid, "Pre-edit review", "Changes requested")
+        self.turn()
+        return pid
+
+    def test_bank_words_alone_bank_nothing_and_revise_nothing(self):
+        self.ask("Let's bank this one.")
+        b = self.blocks()
+        self.assertEqual([x["entry"].split("?")[0] for x in b], ["Bank or change"])
+        self.assertIn("has no \"Bank v1\"", b[0]["details"])
+        self.assertEqual((self.plan(TALK)["status"], self.plan(TALK)["version"], self.w.model.calls), ("pending", 1, []))
+
+    def test_the_reviewers_own_bank_command_banks(self):
+        self.ask("Bank v1")
+        self.assertEqual((self.plan(TALK)["status"], self.blocks(), self.w.model.calls), ("held", [], []))
+
+    def test_someone_elses_bank_command_doesnt(self):
+        self.ask("Bank v1", tpc.OSE)
+        self.assertIn("wasn't written by", self.blocks()[0]["details"])
+        self.assertEqual(self.plan(TALK)["status"], "pending")
+
+    def test_without_a_reviewer_account_nothing_is_banked(self):
+        self.w.cfg["production_review"].pop("identities")
+        self.ask("Bank v1")
+        self.assertIn("no Notion account is set", self.blocks()[0]["details"])
+        self.assertEqual(self.plan(TALK)["status"], "pending")
+
+
+class EditedCopy(Review):
+    def test_a_partly_edited_post_copy_is_never_filled_in(self):
+        self.carded("L1")
+        pid = self.w.card(TALK)
+        self.w.notion.edit_line(pid, "Caption:", "Caption: Show up for the first set.")  # the TikTok title left empty
+        self.w.notion.set(pid, "Pre-edit review", "Changes requested")
+        self.turn()
+        b = self.blocks()
+        self.assertEqual(len(b), 1)
+        self.assertTrue(b[0]["entry"].startswith("Post copy incomplete"), b[0])
+        self.assertEqual((self.plan(TALK)["version"], self.w.model.calls), (1, []))
+        self.assertNotIn("copy", self.plan(TALK)["plan"])
+
+
+class LogRows(Review):
+    """A Production log row asking for a clip is part of that clip's instruction, by its words, not only its link."""
+    ENTRY = "Keep this live clip: Six Clean Hammer Curls"
+
+    def test_the_rows_words_are_in_the_instruction(self):
+        row = self.w.log_row(self.ENTRY, "Please post it whole.", ref=f"{tpc.SID}#L2")
+        st = live.load(self.w.cfg)
+        lv = st["lives"][tpc.SID]
+        c = next(c for c in lv["candidates"] if c["id"] == "L2")
+        pg = notion_api.get(self.w.cfg, f"pages/{self.w.row('L2')}")
+        one = live.instruction(self.w.cfg, lv, c, pg, fresh=True)
+        self.w.notion.set(row, "Details", "Please post it from 0:02:00 to 0:02:20.")
+        two = live.instruction(self.w.cfg, lv, c, pg, fresh=True)
+        self.assertNotEqual(one["digest"], two["digest"])
+        self.assertEqual([r["Details"] for r in two["log"]], ["Please post it from 0:02:00 to 0:02:20."])
+
+    def test_a_row_edited_before_the_plan_is_posted_is_read_again(self):
+        row = self.w.log_row(self.ENTRY, "Please post it whole.", ref=f"{tpc.SID}#L2")
+        self.keep("L2")
+        n, pid = self.w.notion, self.w.row("L2")
+
+        def change(method, path):
+            if method == "GET" and path.startswith(f"pages/{pid}") and "cut" in self.w.local:  # the recheck before posting
+                n.before = None
+                n.set(row, "Details", "Actually: also say it's the last set of the day.")
+        n.before = change
+        self.turn()
+        self.assertEqual(len(n.cards()), 0)  # the plan wasn't posted on words that changed under it
+        self.turn()
+        self.assertEqual(len(n.cards()), 1)
+        c = live.load(self.w.cfg)["lives"][tpc.SID]["candidates"][1]  # the plan was made on the edited words
+        self.assertIn("last set of the day", "\n".join(x["text"] for x in c.get("replies") or []))
+        self.assertTrue(c["acted"]["result"] == "card")
+
+    def test_a_row_edited_after_the_plan_isnt_closed_as_applied(self):
+        row = self.w.log_row(self.ENTRY, "Please post it whole.", ref=f"{tpc.SID}#L2")
+        self.keep("L2")
+        self.turn(self.w.run_check, self.w.run_live,
+                  lambda: self.w.notion.set(row, "Details", "And put the weight in the title."), self.w.run_sync)
+        self.assertEqual(len(self.w.notion.cards()), 1)
+        self.assertEqual(self.w.notion.prop(row, "Status"), "Open")
+        self.assertIn("nothing in it was applied", self.w.notion.prop(row, "Reply"))
+
+    def test_an_unchanged_row_is_closed_as_planned(self):
+        row = self.w.log_row(self.ENTRY, "Please post it whole.", ref=f"{tpc.SID}#L2")
+        self.keep("L2")
+        self.turn()
+        self.assertEqual(self.w.notion.prop(row, "Status"), "Done")
+
+
+class Replaced(Review):
+    def test_a_recording_replaced_under_the_same_id_is_cut_and_checked_again(self):
+        import os
+        self.keep("L2")
+        self.w.notion.faults.append(("before", lambda m, p, b: p == "pages" and tpc.CAL_DB in json.dumps(b), TimeoutError("x")))
+        self.turn()
+        first = live.load(self.w.cfg)["lives"][tpc.SID]["candidates"][1]["clip"]["id"]
+        self.assertEqual(self.w.local.count("cut"), 1)
+        st = self.w.media.stat()  # same bytes, same source id; another file
+        os.utime(self.w.media, ns=(st.st_atime_ns, st.st_mtime_ns + 7_000_000_000))
+        self.turn()
+        self.assertEqual(self.w.local.count("cut"), 1)  # cut again from the new file, not the old clip reused
+        self.assertGreater(self.w.local.count("boundary audio check"), 0)  # and its evidence checked again
+        self.assertIn("verify lift", self.w.model.calls)
+        p = self.plan(LIFT)["plan"]["live"]
+        self.assertNotEqual(p["clip"], first)
+
+
+class Discovery(Review):
+    def test_a_resolved_moment_costs_no_call_and_discovery_is_reported_apart(self):
+        runs = [json.loads(x) for x in (self.w.cfg["data"] / common.RUNS_FILE).read_text().splitlines()]
+        self.assertGreater(runs[-1]["model"]["discovery_calls"], 0)
+        self.assertEqual(runs[-1]["model"]["by_purpose"].get("discovery"), runs[-1]["model"]["discovery_calls"])
+        self.assertIn("evidence", runs[-1]["model"]["by_purpose"])
+        self.assertEqual(runs[-1]["counts"].get("moments resolved"), 2)
+        self.assertNotIn("moments unresolved", runs[-1]["counts"])
+        self.carded()
+        self.assertEqual(self.w.model.calls, [])
+        runs = [json.loads(x) for x in (self.w.cfg["data"] / common.RUNS_FILE).read_text().splitlines()]
+        live_runs = [r for r in runs[1:] if r["model"]["calls"]]
+        self.assertEqual(live_runs, [])
+
+    def test_a_moment_that_couldnt_be_checked_is_reported_unresolved(self):
+        self.w.lives({tpc.SID: self.w.live()})
+
+        def away(*a):
+            raise RuntimeError("the audio check is away")
+        with mock.patch.object(live, "check_ends", away):  # the talk's ends can't be heard; the lift's can
+            self.turn(self.w.run_live)
+        runs = [json.loads(x) for x in (self.w.cfg["data"] / common.RUNS_FILE).read_text().splitlines()]
+        self.assertEqual(runs[-1]["counts"].get("moments unresolved"), 1)
+        ev = [c for c in runs[-1]["clips"] if c["stage"] == "evidence"]
+        self.assertTrue(any(c["outcome"].startswith("unresolved") for c in ev), ev)
+
+
+class Silent(Review):
+    """A live where nothing is said: the qualifying sets are the moments, found by code with no transcript sent."""
+    def ready(self):
+        m = self.w.cfg["data"] / "sources" / tpc.SID / "manifest.json"
+        man = json.loads(m.read_text())
+        man["transcript"]["words"] = []
+        m.write_text(json.dumps(man))
+        self.w.lives({tpc.SID: self.w.live(sets={"0": tpc.one_set(1, "hammer curl", 120.0),
+                                                 "1": tpc.one_set(2, "hammer curl", 300.0, done=3, tried=3)})})
+        m.write_text(json.dumps(man))
+
+    def test_no_find_call_and_every_set_accounted_for(self):
+        self.assertNotIn("find moments", self.w.model.calls)
+        lv = live.load(self.w.cfg)["lives"][tpc.SID]
+        self.assertEqual([(c["kind"], c["set"]) for c in lv["candidates"]], [("Lift", 1)])
+        self.assertEqual([(b["set"], b["reason"]) for b in lv["banked"]], [(2, "fewer than 5 completed reps (3)")])
+        runs = [json.loads(x) for x in (self.w.cfg["data"] / common.RUNS_FILE).read_text().splitlines()]
+        self.assertEqual(runs[-1]["counts"].get("moments found by code"), 1)
+
+
+class RawReplies(Review):
+    def test_a_reply_put_right_never_sends_the_prompt_again(self):
+        self.w.reset()
+        prompt = "You find standalone short posts in a synthetic live. " + "transcript line\n" * 500
+        self.w.model.say["find moments"] = lambda p: 'Here you go: {"candidates": [}'
+        self.w.model.say["other"] = lambda p: {"candidates": [], "banked": []}
+        self.assertEqual(live.ask(prompt, cfg=self.w.cfg), {"candidates": [], "banked": []})
+        self.assertEqual(self.w.model.calls, ["find moments", "other"])
+        self.assertNotIn("transcript line", self.w.model.prompts[1])  # only the answer goes back to be put right
+        self.w.reset()
+        self.assertEqual(live.ask(prompt, cfg=self.w.cfg), {"candidates": [], "banked": []})
+        self.assertEqual(self.w.model.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
