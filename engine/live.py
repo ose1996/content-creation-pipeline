@@ -1734,7 +1734,9 @@ def instruction(cfg: dict, lv: dict, c: dict, pg: dict) -> dict:
     ins = {"decision": notion_api.prop(pg, "Decision"), "why": (notion_api.prop(pg, "Why") or "").strip(),
            "comments": [[x["id"], x["text"]] for x in notion_api.human_comments(cfg, pg["id"])],
            "replies": [[x.get("text"), bool(x.get("answer"))] for x in c.get("replies") or []], "log": []}
-    ins["digest"] = common.digest([c.get("version") or 1, ins, media_key(src) if src.is_file() else None], 24)
+    key, _ = asked_format(said_in(ins) + [t for t, answer in ins["replies"] if answer])
+    ins["digest"] = common.digest([c.get("version") or 1, ins, media_key(src) if src.is_file() else None,
+                                   format_problem(cfg, key) if key not in (None, "one-off") else None], 24)
     return ins
 
 
@@ -1872,6 +1874,9 @@ def keep_one(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, ins: dict) -> str
     problems = [p for p in [settle_range(cfg, lv, c, said_in(ins), [t for t, answer in ins["replies"] if answer])] if p]
     why = None if problems else resolve(cfg, lv, c)
     problems += [why] if why else []
+    fmt, p = asked_format([t for t, answer in ins["replies"] if answer and ASKED.search(t)][-1:] or said_in(ins))
+    p = p or (format_problem(cfg, fmt) if fmt not in (None, "one-off") else None)
+    problems += [p] if p else []
     if problems:
         raise InTheWay(problems)
     cid = common.digest([lv["sid"], c["kind"] == "Lift", keep_ranges(c)], 12)  # this exact stretch of this exact source
@@ -1901,7 +1906,11 @@ def keep_one(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, ins: dict) -> str
         if not row:
             plan = live_plan(cfg, lv, c, sid, man, ins["why"])
             plan["live"].update(clip=cid, evidence=c["evidence"]["digest"], ends_checked=CHECKS_V)
+            plan["live"]["reps"] = c["verified"]["reps"] if c.get("verified") else None
             plan["flags"] += extra_flags(cfg, c, ins)
+            bad = use_format(cfg, fmt, plan, man, plan["live"]["reps"])
+            if bad:  # all of it at once, and no card: not a plan with a hole in it
+                raise InTheWay(bad)
 
             def unchanged() -> None:
                 now_pg = notion_api.get(cfg, f"pages/{notion_api.page_id(pg['id'])}")
@@ -1975,9 +1984,262 @@ def coalesce(cfg: dict, st: dict, r: dict) -> dict | None:
     return None
 
 
+# ---------- reusable formats: approved once, pinned, filled only within their bounds ----------
+#
+# The reviewer picks a successful post as the reference with a Production log row "Format: <name>" whose Ref is that post.
+# Production writes the format down as an immutable version on its own calendar card (Pending); Approved there approves
+# the format, once. "format: <name> v<N>" on a candidate then uses it. Being released never makes a post a format.
+
+FORMATS = "live-formats.json"  # data/: "<name> v<N>" → {"def": the canonical rules, "digest", "card", "approved"}
+ASKED = re.compile(r"\bformat\s*:\s*([a-z][a-z0-9-]*)(?:\s+v(\d+))?", re.I)
+SHAPES = {  # what each kind of format fixes, and the bounds of what may vary
+    "conversation": {"picture": "one clip of the live at original speed, the creator central", "audio": "original, as recorded",
+                     "captions": "speech, word by word", "b_roll": "none", "inside_cuts": "only the trims shown on the plan",
+                     "lesson": "not required", "slots": {"title_lines": 2, "caption_lines": 3, "duration_s": [8, None],
+                                                         "trims": 2}},
+    "lift": {"picture": "one continuous shot from the setup through the rest, original speed, the creator central",
+             "audio": "original gym audio, as recorded", "captions": "none", "b_roll": "none", "inside_cuts": "none",
+             "lesson": "not required", "slots": {"title_lines": 2, "caption_lines": 0, "duration_s": [10, None], "trims": 0,
+                                                 "completed_reps": [5, None]}}}
+TITLE_PX, CAPTION_PX = (56, 860), (62, 820)  # letter size and line width in render/src/Short.tsx
+
+
+def lines_of(text: str, px: tuple, upper: bool) -> int:
+    """How many lines a text takes at this size and width, from average letter widths (an estimate, on the wide side)."""
+    room, n, cur = int(px[1] / (px[0] * (0.62 if upper else 0.55))), 1, 0
+    for w in text.split():
+        if len(w) > room:  # a word wider than the line runs out of the safe zone however it wraps
+            return 99
+        if cur and cur + 1 + len(w) > room:
+            n, cur = n + 1, 0
+        cur += len(w) + (1 if cur else 0)
+    return n
+
+
+def caption_groups(words: list[dict]) -> list[str]:
+    """The captions as the renderer groups them (groupWords in render/src/Short.tsx)."""
+    out, cur = [], []
+    for i, w in enumerate(words):
+        prev = words[i - 1] if i else None
+        left = next((k + 1 for k, x in enumerate(words[i:]) if re.search(r"[.?!,]$", x["w"])), len(words) - i)
+        if cur and (len(cur) >= 7 or (len(cur) >= 5 and left > 2) or w["start"] - prev["end"] > 0.5
+                    or re.search(r"[.?!]$", prev["w"]) or (prev["w"].endswith(",") and len(cur) >= 2)):
+            out.append(" ".join(cur))
+            cur = []
+        cur.append(w["w"])
+    return out + ([" ".join(cur)] if cur else [])
+
+
+def formats(cfg: dict) -> dict:
+    return common.read_json(cfg["data"] / FORMATS, {})
+
+
+def format_text(cfg: dict, name: str, f: dict) -> str:
+    """The format's card: its canonical rules, one line each."""
+    rev, flat = common.reviewer(cfg), []
+
+    def walk(k, v):
+        if isinstance(v, dict):
+            for x in sorted(v):
+                walk(f"{k}.{x}" if k else x, v[x])
+        else:
+            flat.append(f"- {k}: {json.dumps(v, ensure_ascii=False)}")
+    walk("", f["def"])
+    return "\n".join([f"## Reusable format {name}", f"For {rev}: Approved here approves this format once, for every later clip "
+                      "that fits it. Each clip's exact plan is still approved on its own card, and the finished render is "
+                      "signed off separately. This version never changes: an edit here isn't picked up, ask for a new "
+                      "version instead. Any other review value, or archiving this card, retires it.",
+                      f"To use it: \"format: {name}\" in a candidate's Why.", f"Digest: {f['digest']}", "### Canonical rules", *flat])
+
+
+def propose_format(cfg: dict, con: sqlite3.Connection, r: dict) -> str | None:
+    """A log row "Format: <name>" about a rendered live highlight → its next immutable version on a card, Pending.
+    Returns the reply for the row, or None when it isn't such a row."""
+    import notion_api
+    import script
+    from autoedit import file_sha256, pins
+    m = re.fullmatch(r"\s*format\s*:\s*([a-z][a-z0-9-]*)\s*", r.get("Entry") or "", re.I)
+    if not m:
+        return None
+    if r.get("Who") != common.reviewer(cfg):
+        return f"Not done: only {common.reviewer(cfg)} chooses a format's reference."
+    name, ref = m[1].lower(), (r.get("Ref") or "").strip()
+    row = con.execute("select s.version, s.status, s.page_url, s.plan, d.output from scripts s join drafts d on d.source_id = "
+                      "s.source_id where s.source_id = ?", (ref,)).fetchone()
+    plan = json.loads(row[3]) if row else {}
+    if not row or row[1] != "rendered" or not plan.get("live"):
+        return f"Not done: Ref must name a live highlight that is rendered in its current version (\"{ref or 'empty'}\" isn't one)."
+    out, lift = Path(row[4] or ""), bool(plan["live"].get("lift"))
+    if not out.is_file():
+        return "Not done: the reference's finished file isn't on this machine, so it can't be pinned."
+    th = cfg.get("theme") or {}
+    shape = json.loads(json.dumps(SHAPES["lift" if lift else "conversation"]))
+    shape["slots"]["duration_s"][1] = common.review_rules(cfg)["max_clip_s"]
+    if lift:
+        shape["slots"]["completed_reps"][0] = max(5, int(rules(cfg)["min_reps"]))
+    known = formats(cfg)
+    body = {"kind": "lift" if lift else "conversation", "name": name, "platforms": sorted(plan.get("networks") or []),
+            "reference": {"post": ref, "version": row[0], "card": (row[2] or "").split("?")[0], "preview": out.name,
+                          "preview_sha256": file_sha256(out)},
+            "layout": {"frame": [1080, 1920], "title_top": th.get("titleTop", 240), "caption_top": th.get("captionTop", 1180),
+                       "title_px": list(TITLE_PX), "caption_px": list(CAPTION_PX), "uppercase_captions": th.get("uppercase", True)},
+            "rules": shape, "pins": pins(cfg)}
+    gone = [k for k, v in body["pins"].items() if v is None]
+    if gone:
+        return "Not done: these parts of the renderer are missing, so they can't be pinned: " + ", ".join(gone) + "."
+    mine = sorted((k for k in known if known[k]["def"]["name"] == name), key=lambda k: known[k]["def"]["version"])
+    last = known[mine[-1]] if mine else None
+    if last and {k: v for k, v in last["def"].items() if k != "version"} == body:
+        ver = last["def"]["version"]  # the same request again, or one that broke off: the same version
+    else:
+        ver = last["def"]["version"] + 1 if last else 1
+    key, d = f"{name} v{ver}", {**body, "version": ver}
+    f = known.get(key) or {"def": d, "digest": common.digest(d), "card": None, "approved": None}
+    known[key] = f
+    common.write_json(cfg["data"] / FORMATS, known)  # written down before its card: a retry proposes this same version
+    if not f["card"]:
+        db = script.calendar_db(cfg)
+        types, mark = notion_api.schema(cfg, db), f"format {key} · {f['digest'][:12]}"
+        vals = {"Name": f"Reusable format: {key}", "Status": "In review", "Pre-edit review": "Pending", "Script version": mark}
+        f["card"] = notion_api.put_page(cfg, f"format:{key}", db, {k: notion_api.prop_value(types[k], v) for k, v in vals.items()
+                                                                   if k in types}, notion_api.md_blocks(format_text(cfg, key, f)),
+                                        {"property": "Script version", "rich_text": {"equals": mark}})["url"]
+        common.write_json(cfg["data"] / FORMATS, known)
+    return f"{key} is written down from {ref} v{row[0]} and waits for your approval: {f['card']}. Nothing uses it before that."
+
+
+def format_problem(cfg: dict, key: str, fresh: bool = False) -> str | None:
+    """Why a format version can't be used now, or None: its card in Notion must still approve exactly these rules, and
+    the renderer, packages, theme and font must be byte for byte the ones it was approved with."""
+    import notion_api
+    import script
+    from autoedit import pins
+    known = formats(cfg)
+    f = known.get(key)
+    if not f:
+        return f"there is no format \"{key}\" (known: {', '.join(sorted(known)) or 'none yet'})"
+    if common.digest(f["def"]) != f["digest"]:
+        return f"format {key}: production's stored rules don't match their digest, so they can't be trusted"
+    memo = cfg.setdefault("_memo", {})
+    if fresh:
+        memo.pop("formats", None), memo.pop(f"format:{key}", None)
+    if "formats" not in memo:
+        memo["formats"] = notion_api.query(cfg, script.calendar_db(cfg), {"filter": {
+            "property": "Script version", "rich_text": {"starts_with": "format "}}})
+    mark = f"format {key} · {f['digest'][:12]}"
+    cards = [p for p in memo["formats"] if notion_api.prop(p, "Script version") == mark
+             and not (p.get("archived") or p.get("in_trash"))]
+    if len(cards) != 1:
+        return f"more than one card claims to be format {key}" if cards else \
+            f"format {key} is retired (its card is archived or gone)"
+    review = notion_api.prop(cards[0], "Pre-edit review")
+    if review != "Approved":
+        return f"format {key} is " + (f"retired (its card says {review or 'nothing'})" if f.get("approved") else
+                                      f"not approved yet ({f['card']})")
+    if f"format:{key}" not in memo:
+        memo[f"format:{key}"] = [t for b in notion_api.page_blocks(cfg, cards[0]["id"]) if (t := notion_api.block_text(b))]
+    want = [notion_api.sent_text(b) for b in notion_api.md_blocks(format_text(cfg, key, f))]
+    if memo[f"format:{key}"][:len(want)] != want:
+        return (f"the card of format {key} was edited: what was approved isn't what production wrote down. Ask for a new "
+                "version with the change")
+    if not f.get("approved"):
+        f["approved"] = now()
+        common.write_json(cfg["data"] / FORMATS, known)
+    have = pins(cfg)
+    gone = [k for k, v in have.items() if v is None]
+    moved = [k for k, v in f["def"]["pins"].items() if have.get(k) is not None and have[k] != v]
+    if gone:
+        return f"format {key}: missing on this machine: {', '.join(gone)}"
+    if moved:
+        return f"format {key} was approved with another version of: {', '.join(moved)}"
+    return None
+
+
+def format_misfit(f: dict, plan: dict, man: dict, reps: int | None) -> list[str]:
+    """Every bound of the format this exact plan breaks (its own checked inputs only, nothing from the reference)."""
+    d, out = f["def"], []
+    s, lift = d["rules"]["slots"], bool((plan.get("live") or {}).get("lift"))
+    words = (man.get("transcript") or {}).get("words") or []
+    name = f"format {d['name']} v{d['version']}"
+    if lift != (d["kind"] == "lift"):
+        return [f"{name} is for a {d['kind']}, and this clip is a {'lift' if lift else 'conversation'}"]
+    extra = [n for n in plan.get("networks") or [] if n not in d["platforms"]]
+    if extra or not plan.get("networks"):
+        out.append(f"{name} covers {', '.join(d['platforms'])}, not {', '.join(extra) or 'a plan without platforms'}")
+    if not (plan.get("title") or "").strip():
+        out.append(f"{name} needs a title")
+    elif lines_of(plan["title"], TITLE_PX, False) > s["title_lines"]:
+        out.append(f"the title \"{plan['title']}\" doesn't fit {s['title_lines']} lines")
+    if plan.get("subtitle"):
+        out.append(f"{name} has no subtitle")
+    lo, hi = s["duration_s"]
+    if not lo <= float(plan["duration_s"]) <= hi:
+        out.append(f"the clip is {float(plan['duration_s']):.1f} s; {name} runs {lo}–{hi} s")
+    if len(plan["live"].get("trims") or []) > s["trims"]:
+        out.append(f"{len(plan['live']['trims'])} trims inside the clip; {name} allows {s['trims']}")
+    if plan.get("mode") != "full_take" or any(plan.get(k) for k in ("broll", "opener", "data_card", "drop", "cuts")):
+        out.append(f"{name} plays the clip whole, without B-roll, cuts or cards")
+    if lift:
+        if words:
+            out.append(f"{name} has no captions, and this clip has a transcript")
+        if reps is None or reps < s["completed_reps"][0]:
+            out.append(f"{reps if reps is not None else 'no'} completed reps; {name} needs {s['completed_reps'][0]}")
+        return out
+    fixed = {x["i"]: x["w"] for x in plan.get("fixes") or []}
+    wide = [g for g in caption_groups([dict(w, w=fixed.get(i, w["w"])) for i, w in enumerate(words)])
+            if lines_of(g, CAPTION_PX, d["layout"]["uppercase_captions"]) > s["caption_lines"]]
+    if not words:
+        out.append(f"{name} captions speech, and nothing is said in this clip")
+    if wide:
+        out.append(f"a caption doesn't fit {s['caption_lines']} lines: \"{wide[0][:80]}\"")
+    return out
+
+
+def asked_format(texts: list[str]) -> tuple[str | None, str | None]:
+    """(format key, problem) from "format: <name> v<N>" in people's words; ("one-off", None) for none on purpose."""
+    got = list(dict.fromkeys((m[1].lower(), m[2]) for t in texts for m in ASKED.finditer(t or "")))
+    if not got:
+        return None, None
+    if len(got) > 1:
+        return None, "more than one format is named: " + ", ".join(f"{n} v{v}" if v else n for n, v in got)
+    n, v = got[0]
+    if n in ("one-off", "none"):
+        return "one-off", None
+    return (f"{n} v{v}", None) if v else (None, f"which version of format \"{n}\"? Versions are never picked for you")
+
+
+def use_format(cfg: dict, key: str | None, plan: dict, man: dict, reps: int | None, fresh: bool = False) -> list[str]:
+    """Fill the format's slots from this clip and record which version, digest and values the plan uses. Returns what
+    stops it, all of it, so a plan is either complete or not made."""
+    plan["flags"] = [x for x in plan.get("flags") or [] if not str(x).startswith("Format ")]
+    plan.pop("format_use", None)
+    if key in (None, "one-off"):
+        if key:
+            plan["flags"].append("Format none: a one-off, reviewed on its own")
+        return []
+    why = format_problem(cfg, key, fresh)
+    if why:
+        return [why]
+    f = formats(cfg)[key]
+    bad = format_misfit(f, plan, man, reps)
+    if bad:
+        return bad
+    lift = plan["live"].get("lift")
+    values = {"title": plan["title"], "platforms": plan["networks"], "duration_s": round(float(plan["duration_s"]), 2),
+              "trims": len(plan["live"].get("trims") or []), "completed_reps": reps if lift else None,
+              "captions": common.digest([w["w"] for w in (man.get("transcript") or {}).get("words") or []], 16)}
+    plan["format_use"] = {"format": key, "digest": f["digest"], "values": values}
+    plan["flags"].append(
+        f"Format {key} (approved, digest {f['digest'][:12]}): same layout, captions and audio rules as its reference. "
+        f"Different in this clip: title \"{values['title']}\"; {values['duration_s']} s; platforms {', '.join(values['platforms'])}; "
+        f"{values['trims']} trim(s); " + (f"{reps} completed reps" if lift else "its own captions"))
+    common.tally("formats reused")
+    return []
+
+
 # ---------- the run ----------
 
-STEPS ={"received": step_transcribe, "transcribed": step_scan, "scanned": step_sets, "sets_checked": step_find,
+STEPS = {"received": step_transcribe, "transcribed": step_scan, "scanned": step_sets, "sets_checked": step_find,
          "found": step_batch}
 
 

@@ -1931,7 +1931,11 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     notes = ed["notes"] + [t for _, t in now_["comments"]] + [t for t in now_["replies"] if t]
     text = "\n".join(notes)
     cards_title = f"{plan.get('title')} v{version}"
-    if review == "Changes requested" and not (ch or left or text):
+    import live
+    fmt, fmt_why = live.asked_format([text])  # "format: …" is an instruction code follows; the rest of the note stands
+    text = re.sub(r"\n\s*\n+", "\n", live.ASKED.sub("", text)).strip(" \n.;")
+    used = (plan.get("format_use") or {}).get("format")
+    if review == "Changes requested" and not (ch or left or text or fmt or fmt_why):
         blocked(cfg, key, f"Changes requested, but none given: {cards_title}", "The card asks for changes and has no note, "
                 "comment or edit for this version.", card=url, unblock=f"write the change under {common.notes_heading(cfg)} on the card.")
         finished()
@@ -1972,9 +1976,21 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     nxt["copy"] = plan.get("copy")  # post copy is only ever what a person typed, never a model's reading of it
     nxt.update(ch)
     material = material_changes(plan, nxt)
+    if fmt or fmt_why or used:  # the format this version uses, checked again against Notion and the files on disk
+        nxt["flags"] = list(plan.get("flags") or [])
+        bad = [fmt_why] if fmt_why else live.use_format(cfg, fmt or used, nxt, man, plan["live"].get("reps"), fresh=True)
+        if bad:  # only this use waits; nothing is swapped in for it
+            blocked(cfg, key, f"The format can't be used for {cards_title}", "- " + "\n- ".join(bad), card=url,
+                    unblock="write \"format: one-off\" on the card to review this clip on its own, or name an approved "
+                    "version that fits (\"format: <name> v<N>\").")
+            return "held"
+        if (nxt.get("format_use") or {}).get("digest") != (plan.get("format_use") or {}).get("digest"):
+            material.append(f"format: {used or 'none'} → {(nxt.get('format_use') or {}).get('format') or 'none (one-off)'}")
+        plan = {**plan, "flags": [f for f in nxt["flags"] if str(f).startswith("Format ")] + [
+            f for f in plan.get("flags") or [] if not str(f).startswith("Format ")]}
     if review == "Changes requested" or material:
         if review == "Changes requested" and not material and not (nxt.get("copy") != plan.get("copy")) and not why:
-            blocked(cfg, key, f"Nothing to change found: {cards_title}", f"The request reads: {asked[:600] if left or text else '-'}. "
+            blocked(cfg, key, f"Nothing to change found: {cards_title}", f"The request reads: {(text or edits or 'only a format that is already used')[:600]}. "
                     "It changes nothing production can render.", card=url, unblock="say what should look or sound different.")
             finished()
             return "held"

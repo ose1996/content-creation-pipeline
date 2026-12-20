@@ -566,7 +566,13 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 note = live.take_answer(cfg, st, r)
                 props = {"Status": "Done", "Reply": f"{r['Reply']}\n— production: {note}"} if note else None
             else:
-                props = live.coalesce(cfg, st, r)
+                try:
+                    note = live.propose_format(cfg, con, r)
+                except Exception as e:  # noqa: BLE001  (this row stays open and is tried again)
+                    print(f"log: couldn't write down the format ({str(e)[-200:]}); will retry")
+                    trouble(cfg, r["url"], "writing down a reusable format", str(e)[-400:])
+                    continue
+                props = {"Status": "Done", "Reply": f"Production: {note}"} if note else live.coalesce(cfg, st, r)
             if props:
                 live.save(cfg, st)
                 queue_update(cfg, r["url"], props)
