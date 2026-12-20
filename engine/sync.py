@@ -490,6 +490,24 @@ def utc_z(start: str | None) -> str | None:
     return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
+def log_rows(cfg: dict) -> list[dict]:
+    """The open Production log rows (Status = Open, oldest first), read by code."""
+    import notion_api
+    log = []
+    for p in notion_api.query(cfg, page_id(cfg["notion"]["log_open_view"].split("?")[0]),
+                              {"filter": {"property": "Status", "select": {"equals": "Open"}},
+                               "sorts": [{"timestamp": "created_time", "direction": "ascending"}]}):
+        if p.get("archived") or p.get("in_trash"):
+            continue
+        r = {k: v if isinstance(v := notion_api.prop(p, k), str) else None
+             for k in ("Entry", "Details", "For", "Ref", "Reply", "Status", "Type", "Who")}
+        r["Card"] = ["https://app.notion.com/p/" + x["id"].replace("-", "")
+                     for x in notion_api.prop(p, "Card") or []]
+        r["url"] = "https://app.notion.com/p/" + p["id"].replace("-", "")
+        log.append(r)
+    return log
+
+
 def read_views(cfg: dict) -> dict:
     """The two saved views, read by code through the Notion API (no model), as rows shaped like the view query's:
     the open Production log rows (Status = Open, oldest first) and the cards with a Publish decision."""
@@ -503,18 +521,7 @@ def read_views(cfg: dict) -> dict:
         v = notion_api.prop(p, k)
         return v if isinstance(v, str) else None
 
-    log = []
-    for p in notion_api.query(cfg, page_id(nc["log_open_view"].split("?")[0]),
-                              {"filter": {"property": "Status", "select": {"equals": "Open"}},
-                               "sorts": [{"timestamp": "created_time", "direction": "ascending"}]}):
-        if p.get("archived") or p.get("in_trash"):
-            continue
-        r = {k: text(p, k) for k in ("Entry", "Details", "For", "Ref", "Reply", "Status", "Type", "Who")}
-        r["Card"] = ["https://app.notion.com/p/" + x["id"].replace("-", "")
-                     for x in notion_api.prop(p, "Card") or []]
-        r["url"] = url(p)
-        log.append(r)
-    decisions = []
+    log, decisions = log_rows(cfg), []
     for p in notion_api.query(cfg, page_id(nc["decisions_view"].split("?")[0]),
                               {"filter": {"property": "Publish decision", "select": {"is_not_empty": True}}}):
         if p.get("archived") or p.get("in_trash"):
@@ -551,6 +558,22 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
     for r in rows:
         r["Entry"] = (r.get("Entry") or "").replace("\\[", "[").replace("\\]", "]")
         r["Ref"] = re.sub(r"\\([\\_*#\[\]`~])", r"\1", r.get("Ref") or "")  # Notion markdown escapes "src\_…"
+    if common.one_pass(cfg) and rows:  # rows about a live candidate join it: no model, no second analysis or card
+        import live
+        st, left = live.load(cfg), []
+        for r in rows:
+            if r.get("Who") == "Production":
+                note = live.take_answer(cfg, st, r)
+                props = {"Status": "Done", "Reply": f"{r['Reply']}\n— production: {note}"} if note else None
+            else:
+                props = live.coalesce(cfg, st, r)
+            if props:
+                live.save(cfg, st)
+                queue_update(cfg, r["url"], props)
+                print(f"log: '{r['Entry'][:60]}' joined to its live candidate")
+            else:
+                left.append(r)
+        rows = left
     for r in rows:
         ref = (r.get("Ref") or "").strip()
         if r.get("Who") == "Production":  # someone answered production's question
@@ -816,14 +839,23 @@ def main() -> None:
     cfg = pipeline(a.pipeline)
     if not (cfg.get("notion") or {}).get("log"):
         return
+    with common.single_writer(cfg) as mine:
+        if not mine:
+            print("sync: another production run is writing; this one leaves it to that run")
+            return
+        with common.ledger(cfg, "sync"):
+            run(cfg, a.force)
+
+
+def run(cfg: dict, force: bool) -> None:
     con = sqlite3.connect(cfg["data"] / "studio.db")
     snap_p = cfg["data"] / "metricool-snapshot.json"
     snap = json.loads(snap_p.read_text()) if snap_p.exists() else {}
     try:
         if (cfg.get("metricool") or {}).get("brand_id") and not NO_METRICOOL \
-                and due(cfg, "metricool", metricool_every(cfg, snap), a.force):
+                and due(cfg, "metricool", metricool_every(cfg, snap), force):
             snap = metricool(cfg, con, snap)  # first, so decisions act on Metricool as it is now
-        if due(cfg, "inbox", INBOX_EVERY_MIN, a.force):
+        if due(cfg, "inbox", INBOX_EVERY_MIN, force):
             inbox(cfg, con, snap)
     except Exception as e:  # noqa: BLE001
         print(f"sync FAILED {str(e)[-300:]}")

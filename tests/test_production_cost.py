@@ -33,6 +33,7 @@ import sync  # noqa: E402
 CAND_DB, CAL_DB, LOG_DB = "c" * 31 + "1", "c" * 31 + "2", "c" * 31 + "3"
 BOT, DOT, OSE, CONNECTOR = "bot-user", "dot-user", "ose-user", "connector-user"
 SID = "src_5717171717aa"
+NOTION_GET = notion_api.get
 
 
 # ---------- Notion, in memory, at the HTTP level ----------
@@ -497,7 +498,7 @@ class World:
         (job / "job.json").write_text(json.dumps(props))
         out.write_bytes(json.dumps([props["hook"]["title"], props["durationInSeconds"], len(props["words"])]).encode() * 20)
 
-    def verify(self, out, plan, man, words):
+    def verify(self, out, plan, man, words, listen=None):
         self.local.append("playback check")
         self.playback.append(Path(out).name)
         return {"file": Path(out).name, "heard": "", "captions": "", "problems": [], "captions_match": 1.0}
@@ -510,7 +511,8 @@ class World:
     def on(self):
         import ingest
         sync_cfg[0] = self.cfg
-        ps = [mock.patch("urllib.request.urlopen", self.notion.urlopen), mock.patch("common.claude_cli", self.model.cli),
+        ps = [mock.patch.object(notion_api, "get", NOTION_GET),  # other test files replace it and leave it replaced
+              mock.patch("urllib.request.urlopen", self.notion.urlopen),mock.patch("common.claude_cli", self.model.cli),
               mock.patch("time.sleep", lambda s: None),
               mock.patch("live.cut_clip", self.cut_clip), mock.patch("live.ingest_file", self.ingest_file),
               mock.patch("live.lift_manifest", self.lift_manifest), mock.patch("live.window_words", self.window_words),

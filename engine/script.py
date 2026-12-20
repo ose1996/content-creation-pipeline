@@ -28,6 +28,7 @@ import re
 import subprocess
 import sqlite3
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -787,6 +788,8 @@ def revise_call(plan: dict, reason: str, history: str, library: dict, whole: boo
     ch = json_in(run_claude(ask))
     pay = ch.get("payoff_lands") if isinstance(ch.get("payoff_lands"), dict) else {}
     drop = {int(n) for n in ch.get("drop") or plan.get("drop") or []}
+    if common.one_pass(cfg, plan):  # a live highlight needs no landed payoff, so the whole context isn't sent again
+        return ch
     if not pay or (pay.get("kind") == "spoken" and pay.get("scene") is not None and int(pay["scene"]) in drop):
         ch = json_in(run_claude(ask + "\nYOUR LAST ANSWER'S payoff_lands was missing or in a scene you leave out. "
                                 "Return the whole JSON again with payoff_lands for the (new) title, in a kept scene, "
@@ -1042,8 +1045,77 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
     print(f"SCRIPTS_POSTED={posted}")
 
 
+def calendar_db(cfg: dict) -> str:
+    """The content calendar's database, for direct reads and writes."""
+    nc = cfg.get("notion") or {}
+    db = nc.get("calendar_db") or (nc.get("decisions_view") or "").split("?")[0]
+    if not db:
+        raise RuntimeError("no content-calendar database in the profile (notion.calendar_db)")
+    return db
+
+
+def store_version(cfg: dict, con: sqlite3.Connection, key: str, plan: dict, page: str, md: str, note: str) -> None:
+    """A posted script version in production's own records."""
+    sid, version = base_sid(key), plan["version"]
+    con.execute("insert or replace into scripts values (?,?,?,?,?,?,?,?)",
+                (key, version, "pending", page, json.dumps(plan), md, now(), note))
+    if not con.execute("select 1 from drafts where source_id = ?", (key,)).fetchone():
+        con.execute("insert into drafts values (?, 'script', ?, null, ?, null)", (key, plan["title"], now()))
+    (cfg["data"] / "drafts" / sid).mkdir(parents=True, exist_ok=True)
+    tag = f"-c{plan['cut']}" if plan.get("cut") else ""
+    (cfg["data"] / "drafts" / sid / f"script{tag}-v{version}.md").write_text(md)
+    print(f"  posted script v{version} → {page}")
+
+
+def post_live_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, plan: dict, version: int, note: str,
+                      guard=None) -> bool:
+    """A live highlight's plan version, written to its card by code exactly once. The write is known by post and version:
+    a try that broke off is found on the card and finished, never repeated. guard() runs right before the first write
+    and raises when what this version answers has changed."""
+    import notion_api
+    from logbook import changed
+    sid, page = base_sid(key), (plan.get("brief") or {}).get("page_url")
+    if page and not notion_api.op_state(cfg, f"plan:{key}:v{version}"):  # a number already on the card isn't used again
+        free = max(version, versions_on(notion_api.children(cfg, notion_api.page_id(page))) + 1)
+        if free != version:
+            plan["flags"] = [re.sub(rf"^v{version} addresses:", f"v{free} addresses:", str(f)) for f in plan.get("flags") or []]
+            version = free
+    plan.update(version=version, physique_fade=True, opener=None,
+                networks=plan.get("networks") or (cfg.get("metricool") or {}).get("networks", ["tiktok"]))
+    for k in ("payoff_ok", "payoff_lands", "approved", "held_sig", "pending_sig"):
+        plan.pop(k, None)
+    settle_ending(plan, man)
+    plan["checks"] = preflight(cfg, plan, man, key)
+    md, db, ver, op = to_markdown(cfg, plan, man), calendar_db(cfg), f"v{version} · {sid}", f"plan:{key}:v{version}"
+    types = notion_api.schema(cfg, db)
+    missing = [k for k in ("Pre-edit review", "Script version") if k not in types]
+    if missing:
+        raise RuntimeError(f"the content calendar has no property {missing}")
+
+    def props(**vals) -> dict:
+        return {k: notion_api.prop_value(types[k], v) for k, v in vals.items() if k in types}
+    state = {"Pre-edit review": "Pending", "Script version": ver, "Production status": "Script posted"}
+    if guard:
+        guard()
+    if page:
+        notion_api.put_blocks(cfg, op, page, notion_api.md_blocks(md))
+        notion_api.write(cfg, f"pages/{notion_api.page_id(page)}", {"properties": props(**state)})
+    else:
+        page = notion_api.put_page(cfg, op, db, props(**{
+            "Name": plan["title"], "Status": "In review", "Platform": [NET_NAMES.get(n, n) for n in plan["networks"]], **state}),
+            notion_api.md_blocks(md), {"property": "Script version", "rich_text": {"equals": ver}})["url"]
+    plan["brief"] = dict(plan.get("brief") or {}, page_url=page)
+    store_version(cfg, con, key, plan, page, md, note)
+    con.commit()
+    changed(cfg, f"Plan v{version} waiting for review: {plan['title']} · {page.split('?')[0]}"
+            + (f" (why: {note[:200]})" if version > 1 else ""))
+    return True
+
+
 def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, plan: dict, version: int,
-                     note: str) -> None:
+                     note: str, guard=None) -> None:
+    if common.one_pass(cfg, plan):
+        return post_live_version(cfg, con, key, man, plan, version, note, guard)
     sid = base_sid(key)
     mc = cfg.get("metricool") or {}
     asked = version
@@ -1071,14 +1143,7 @@ def post_new_version(cfg: dict, con: sqlite3.Connection, key: str, man: dict, pl
     plan["brief"] = dict(plan.get("brief") or {}, page_url=page)  # later versions go on the same card
     if not plan["brief"].get("sig"):  # record the brief of the post's own card, or revise sees it as "changed"
         plan["brief"].update(brief_record(cfg, con, key, page))
-    con.execute("insert or replace into scripts values (?,?,?,?,?,?,?,?)",
-                (key, version, "pending", page, json.dumps(plan), md, now(), note))
-    if not con.execute("select 1 from drafts where source_id = ?", (key,)).fetchone():
-        con.execute("insert into drafts values (?, 'script', ?, null, ?, null)", (key, plan["title"], now()))
-    (cfg["data"] / "drafts" / sid).mkdir(parents=True, exist_ok=True)
-    tag = f"-c{plan['cut']}" if plan.get("cut") else ""
-    (cfg["data"] / "drafts" / sid / f"script{tag}-v{version}.md").write_text(md)
-    print(f"  posted script v{version} → {page}")
+    store_version(cfg, con, key, plan, page, md, note)
     emit(cfg, key, "Note", f"Script v{version} posted for review: {plan['title']}",
          (f"Why a new version: {note}" if note else "New post from a recording.") + " Review it on the card.",
          card=page.split("?")[0], for_="reviewer", prod_status="Script posted")
@@ -1338,10 +1403,16 @@ def used_version(cfg: dict, page: str | None) -> int:
     if not page:
         return 0
     try:
-        heads = [notion_api.plain((b.get(b["type"]) or {}).get("rich_text")) for b in notion_api.children(cfg, notion_api.page_id(page))
-                 if b.get("type", "").startswith("heading_")]
+        return versions_on(notion_api.children(cfg, notion_api.page_id(page)))
     except notion_api.NotionError:
         return 0
+
+
+def versions_on(blocks: list) -> int:
+    """The highest "Pre-edit script vN" among a card's blocks; 0 if there is none."""
+    import notion_api
+    heads = [notion_api.plain((b.get(b["type"]) or {}).get("rich_text")) for b in blocks
+             if b.get("type", "").startswith("heading_")]
     return max([int(m.group(1)) for h in heads if (m := re.match(r"\s*Pre-edit script v(\d+)\b", h))] or [0])
 
 
@@ -1431,6 +1502,9 @@ def clear_rejected(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None) -
                        "where d.status = 'ready' and d.output is not null and s.status in ('held', 'pending')").fetchall()
     moved = 0
     for sid, version, status, page, note, output, title in rows:
+        if common.one_pass(cfg) and common.one_pass(cfg, json.loads(con.execute(
+                "select plan from scripts where source_id = ?", (sid,)).fetchone()[0] or "{}")):
+            continue  # a live highlight's earlier render stays where its record says; its package is marked instead
         pub = con.execute("select status from publish where source_id = ?", (sid,)).fetchone() if has_pub else None
         if pub and pub[0] in ("scheduled", "published"):
             continue  # already released: never moved from here
@@ -1635,6 +1709,313 @@ def hold_conflict(cfg: dict, con: sqlite3.Connection, sid: str, plan: dict, vers
             unblock="edit the card's note (it then counts as newest) and set Changes requested, or answer in the log.")
 
 
+# ---------- live highlights in one pass (pipeline.json production_review): cards read and answered by code ----------
+
+LIVE_CARDS = "live-cards.json"  # data/: post → what was last read on its card, and whether that was acted on
+QUOTED = r"[\"“]([^\"“”]+)[\"”]"
+
+
+def live_section(blocks: list[dict], version: int) -> list[dict] | None:
+    """The card's blocks for one script version, heading left out; None if the card has no such section."""
+    import notion_api
+    head = re.compile(rf"^Pre-edit script v{version}\b", re.I)
+    lv = notion_api.HEADINGS
+    at = [i for i, b in enumerate(blocks) if b.get("type") in lv and head.match(notion_api.block_text(b))]
+    if not at:
+        return None
+    a = at[-1]
+    end = next((i for i in range(a + 1, len(blocks)) if blocks[i].get("type") in lv
+                and lv[blocks[i]["type"]] <= lv[blocks[a]["type"]]), len(blocks))
+    return blocks[a + 1:end]
+
+
+def card_edits(cfg: dict, blocks: list[dict], md: str, version: int, bot: str | None) -> dict | None:
+    """What people changed in this version's section, compared line by line with what production wrote: {"lines": [[was,
+    is], …] (None: added or removed), "notes": […] under the notes heading, "copy": the post-copy lines as they stand}.
+    Production's own later lines are left out; a line whose author is unknown counts as a person's."""
+    import difflib
+    import notion_api
+    sec = live_section(blocks, version)
+    if sec is None:
+        return None
+    want = [notion_api.sent_text(b) for b in notion_api.md_blocks(md)][1:]
+    known = set(want)
+    have = [t for b in sec if (t := notion_api.block_text(b)) and (t in known or not notion_api.ours(b, bot))]
+    plain = lambda t: t.rstrip(":").replace("’", "'").lower()  # noqa: E731
+    stop = plain(common.notes_heading(cfg))
+
+    def split(lines):
+        i = next((k for k in range(len(lines) - 1, -1, -1) if plain(lines[k]) == stop), len(lines))
+        return lines[:i], lines[i + 1:]
+    (w, _), (hv, notes) = split(want), split(have)
+    out = []
+    for tag, a, b, c, d in difflib.SequenceMatcher(None, w, hv, autojunk=False).get_opcodes():
+        if tag != "equal":
+            old, new = w[a:b], hv[c:d]
+            out += [[old[k] if k < len(old) else None, new[k] if k < len(new) else None] for k in range(max(len(old), len(new)))]
+    at = next((k for k, t in enumerate(hv) if t.startswith("Post copy (")), len(hv))
+    return {"lines": out, "notes": [n for n in notes if not notion_api.PLACEHOLDER.match(n)], "copy": hv[at + 1:],
+            "copy_was": w[next((k for k, t in enumerate(w) if t.startswith("Post copy (")), len(w)) + 1:]}
+
+
+def direct_changes(plan: dict, ed: dict, nets: list[str]) -> tuple[dict, list]:
+    """The edits code can apply by itself (title, subtitle, complete post copy) → (changes, the lines it can't explain)."""
+    from release import card_copy, copy_missing
+    out, left = {}, []
+    copy_lines = set(ed["copy"]) | set(ed["copy_was"])
+    t0, s0 = plan.get("title") or "", plan.get("subtitle")
+    titles = set()
+    for was, now_ in ed["lines"]:
+        if (was is None or was in copy_lines) and (now_ is None or now_ in copy_lines) and (was or now_):
+            continue  # the post copy: read as a whole below, never interpreted
+        if was and now_ and f'"{t0}"' in was:
+            a, b = was.split(f'"{t0}"', 1)
+            m = re.fullmatch(re.escape(a) + QUOTED + re.escape(b), now_)
+            if m and m[1].strip():
+                titles.add(m[1].strip())
+                continue
+        if was and now_ and was == "Subtitle: " + (f'"{s0}"' if s0 else "none"):
+            m = re.fullmatch(r"Subtitle:\s*(?:" + QUOTED + r"|none|)", now_, re.I)
+            if m:
+                out["subtitle"] = (m[1] or "").strip() or None
+                continue
+        left.append([was, now_])
+    if len(titles) == 1:
+        out["title"] = titles.pop()
+    elif titles:
+        left.append([f'Title: "{t0}"', "two different new titles: " + " / ".join(sorted(titles))])
+    if ed["copy"] != ed["copy_was"]:
+        got = card_copy(ed["copy"])
+        if nets and not copy_missing(got, nets):
+            out["copy"] = {n: got[n] for n in nets}
+    return out, left
+
+
+def live_card(cfg: dict, pg: dict, md: str, version: int, replies: list[dict], answered: list[str],
+              blocks: list[dict] | None = None) -> dict:
+    """One live highlight's card as it stands now, read by code. `sig` changes only when something a person decides
+    changes: review, version, their edits to this version's section, their notes, comments and log answers."""
+    import notion_api
+    pid = notion_api.page_id(pg["id"])
+    comments = [c for c in notion_api.human_comments(cfg, pid) if common.digest([c["id"], c["text"]], 16) not in answered]
+    blocks = notion_api.page_blocks(cfg, pid) if blocks is None else blocks
+    ed = card_edits(cfg, blocks, md, version, notion_api.bot_id(cfg))
+    r = {"review": notion_api.prop(pg, "Pre-edit review"), "version": (notion_api.prop(pg, "Script version") or "").strip(),
+         "edits": ed, "comments": [[c["id"], c["text"]] for c in comments], "replies": [x.get("text") for x in replies]}
+    r["sig"] = common.digest([version, r], 24)
+    return r
+
+
+class CardMoved(Exception):
+    """The card changed between reading it and acting on it."""
+
+
+def ask_once(cfg: dict, kind: str, prompt: str) -> dict:
+    """A model's answer to one scoped question, asked once: a retry after a failure further on reuses it."""
+    import live
+    return common.cached(cfg, kind, "1", [common.digest(prompt)], lambda: live.ask(prompt, cfg=cfg), keep=bool)
+
+
+BANK_WORDS = re.compile(r"\b(bank\w*|drop|skip|scrap|shelve|kill|abandon|stop|cancel|don'?t (?:make|post|do|use)|no longer)\b", re.I)
+
+
+def check_live(cfg: dict, con: sqlite3.Connection, rows: list, ready_dir: Path | None, no_render: bool) -> dict:
+    """Every live highlight's card, in one query; only a card where a person changed something is read further or acted
+    on, each on its own. Approved as posted renders with no model call; a title, subtitle or copy edited on the card
+    is taken verbatim; a model is asked only what a note means, and sees only that."""
+    import notion_api
+    from logbook import batch_done
+    n = {"rendered": 0, "revised": 0, "held": 0, "banked": 0}
+    if not rows:
+        return n
+    with common.single_writer(cfg) as mine:
+        if not mine:
+            print("live cards: another production run is writing; this one leaves them to that run")
+            return n
+        with common.ledger(cfg, "live cards"):
+            db, sids, pages = calendar_db(cfg), sorted({base_sid(r[0]) for r in rows}), {}
+            try:
+                for i in range(0, len(sids), 50):
+                    for p in notion_api.query(cfg, db, {"filter": {"or": [
+                            {"property": "Script version", "rich_text": {"contains": s}} for s in sids[i:i + 50]]}}):
+                        pages[notion_api.page_id(p["id"])] = p
+                trouble_cleared(cfg, "live-cards", "reading the live highlights' cards")
+            except notion_api.NotionError as e:
+                print(f"live cards: not read ({str(e)[:200]}); will retry")
+                trouble(cfg, "live-cards", "reading the live highlights' cards", str(e)[-400:])
+                return n
+            store = cfg["data"] / LIVE_CARDS
+            for r in rows:
+                seen = common.read_json(store, {})
+                st, t0 = seen.get(r[0]) or {}, time.time()
+                try:
+                    did = live_post(cfg, con, r, pages.get(notion_api.page_id(r[2])), st, ready_dir, no_render)
+                    trouble_cleared(cfg, r[0], "acting on the card")
+                except CardMoved:
+                    print(f"{r[0]}: the card changed while production worked on it; read again on the next check")
+                    did = "read again"
+                except notion_api.Conflict as e:
+                    blocked(cfg, r[0], f"The card holds something production didn't expect: {json.loads(r[3]).get('title')}",
+                            str(e), card=r[2].split("?")[0], unblock="remove the unfinished section on the card, or say "
+                            "what to keep. Nothing was written over it.")
+                    did = "held"
+                except Exception as e:  # noqa: BLE001  (this card only; the others go on)
+                    print(f"{r[0]}: not done yet ({str(e)[-300:]}); will retry")
+                    trouble(cfg, r[0], "acting on the card", str(e)[-400:], card=r[2].split("?")[0])
+                    did = "retry: " + str(e)[-120:]
+                if did:
+                    common.clip_stage(r[0], "card", did, t0)
+                if did in n:
+                    n[did] += 1
+                seen = common.read_json(store, {})
+                seen[r[0]] = st
+                common.write_json(store, seen)
+                con.commit()
+            batch_done(cfg)
+    return n
+
+
+def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, st: dict, ready_dir: Path | None,
+              no_render: bool) -> str | None:
+    """One live highlight's card: what changed, and the one thing to do about it. `st` (kept between runs) says what was
+    last read and answered. Returns what was done, or None."""
+    import notion_api
+    from logbook import changed, unblocked
+    key, version, page, plan_s, _, mpath, status = row
+    plan, man = json.loads(plan_s), json.loads(Path(mpath).read_text())
+    url, base = page.split("?")[0], base_sid(key)
+    md = con.execute("select markdown from scripts where source_id = ?", (key,)).fetchone()[0] or ""
+    if not pg or pg.get("archived") or pg.get("in_trash"):
+        if status != "held":
+            blocked(cfg, key, f"The card of \"{plan.get('title')}\" can't be matched to its plan",
+                    f"No card on the content calendar has v{version} · {base} as its Script version (archived, deleted or "
+                    f"edited). Nothing renders or goes out from it. Last known card: {url}",
+                    unblock=f"put the Script version back to \"v{version} · {base}\", or reply that it can be dropped.")
+        return None
+    reply_f = cfg["data"] / "drafts" / base / f"reply-{key.split('#')[1]}.txt"
+    replies = [x for x in read_replies(reply_f) if x.get("version") is None or int(x["version"]) >= version]
+    answered = st.get("answered") or []
+    review, ver = notion_api.prop(pg, "Pre-edit review"), (notion_api.prop(pg, "Script version") or "").strip()
+    comments = [[c["id"], c["text"]] for c in notion_api.human_comments(cfg, pg["id"])]
+    quick = common.digest([pg.get("last_edited_time"), comments, [x.get("text") for x in replies], version, status, review, ver], 24)
+    if st.get("done") and st.get("settled") and st.get("quick") == quick:
+        return None
+    settled = notion_api.settled(pg.get("last_edited_time"))
+    now_ = live_card(cfg, pg, md, version, replies, answered)
+    if st.get("done") and st.get("sig") == now_["sig"]:
+        st.update(quick=quick, settled=settled)
+        return None
+    st.update(sig=now_["sig"], quick=quick, settled=settled, done=False)
+
+    def finished() -> None:
+        st["done"] = True
+
+    def unchanged() -> None:
+        fresh = notion_api.get(cfg, f"pages/{notion_api.page_id(page)}")
+        if fresh.get("archived") or live_card(cfg, fresh, md, version, replies, answered)["sig"] != now_["sig"]:
+            raise CardMoved()
+
+    def answer() -> None:  # these comments and replies are dealt with: the next version isn't asked to do them again
+        st["answered"] = (answered + [common.digest(c, 16) for c in comments])[-200:]
+        reply_f.unlink(missing_ok=True)
+    same = ver == f"v{version}" or ver.startswith(f"v{version} ")
+    if not same or review not in ("Approved", "Changes requested") or (
+            status in ("rendered", "held") and review != "Changes requested"):
+        finished()
+        return None
+    ed = now_["edits"]
+    if ed is None:
+        raise notion_api.Conflict(f"the section \"Pre-edit script v{version}\" isn't on the card any more")
+    nets = plan.get("networks") or []
+    ch, left = direct_changes(plan, ed, nets)
+    notes = ed["notes"] + [t for _, t in now_["comments"]] + [t for t in now_["replies"] if t]
+    text = "\n".join(notes)
+    cards_title = f"{plan.get('title')} v{version}"
+    if review == "Changes requested" and not (ch or left or text):
+        blocked(cfg, key, f"Changes requested, but none given: {cards_title}", "The card asks for changes and has no note, "
+                "comment or edit for this version.", card=url, unblock=f"write the change under {common.notes_heading(cfg)} on the card.")
+        finished()
+        return "held"
+    bank = False
+    if review == "Changes requested" and BANK_WORDS.search(text):
+        prompt = BANK_PROMPT.format(version=version, notes=text[-6000:])
+        bank = str(ask_once(cfg, "bank or revise", prompt).get("decision", "")).strip().lower() == "bank"
+    if bank:
+        con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
+                    (f"banked by the reviewer {BANK_MARK}: {text[:400]}", now(), key))
+        queue_update(cfg, url, {"Production status": "Banked"})
+        changed(cfg, f"Banked by {common.reviewer(cfg)}: {cards_title}")
+        answer(), finished(), unblocked(cfg, key)
+        print(f"{key}: v{version} banked by the reviewer; no new version")
+        return "banked"
+    words = (man.get("transcript") or {}).get("words") or []
+    edits = "\n".join(f"- {'was: ' + a if a else 'added'} {'→ now: ' + b if b else '→ removed'}" for a, b in left)
+    nxt, why = {**plan}, []
+    if left or text:  # only what code can't read for itself goes to the model: the note and the edited lines
+        asked = "\n".join(x for x in (text, ("Lines edited on the card:\n" + edits) if edits else "") if x)
+        if review == "Approved":
+            got = ask_once(cfg, "approval note", RECONCILE_PROMPT.format(
+                plan=json.dumps(revision_view(plan, asked), ensure_ascii=False), section=edits or "(no lines edited)", notes=text))
+            nxt = apply_changes(plan, got, words, cfg=cfg) if got.get("changed") else nxt
+        else:
+            got = common.cached(cfg, "revision", "1", [common.digest([key, version, asked, plan["title"]])],
+                                lambda: revise_call(plan, asked, version_history(cfg, key), {}, cfg=cfg), keep=bool)
+            nxt = apply_changes(plan, got, words, cfg=cfg)
+        cant = list(nxt.pop("unsupported", None) or [])
+        why = [f"Not possible from this take: {x}" for x in cant][:5] + \
+            [f"Check: {x}" for x in as_list(got.get("notes_for_reviewer")) if str(x).strip()][:5]
+        if review == "Approved" and cant:
+            blocked(cfg, key, f"Not rendered after approval: {cards_title}", "The approval asks for things production can't "
+                    "do:\n- " + "\n- ".join(cant), card=url, unblock="say which can be ignored in a reply here or on the card.")
+            finished()
+            return "held"
+    nxt["copy"] = plan.get("copy")  # post copy is only ever what a person typed, never a model's reading of it
+    nxt.update(ch)
+    material = material_changes(plan, nxt)
+    if review == "Changes requested" or material:
+        if review == "Changes requested" and not material and not (nxt.get("copy") != plan.get("copy")) and not why:
+            blocked(cfg, key, f"Nothing to change found: {cards_title}", f"The request reads: {asked[:600] if left or text else '-'}. "
+                    "It changes nothing production can render.", card=url, unblock="say what should look or sound different.")
+            finished()
+            return "held"
+        if status == "rendered":
+            supersede(cfg, con, key, version)
+        reason = "; ".join(material) or "post copy"
+        nxt["flags"] = base_flags(plan.get("flags")) + (
+            [f"Changed at approval of v{version}, so not rendered under that approval: {reason}. Approve this version to render it."]
+            if review == "Approved" else [f"v{version + 1} addresses: {(text or reason)[:300]}"]) + \
+            [f"What changed from v{version}: {reason}"] + why
+        post_new_version(cfg, con, key, man, nxt, version + 1, (text or reason)[:500], guard=unchanged)
+        answer(), finished(), unblocked(cfg, key)
+        return "revised"
+    mark_queued(cfg, key, version)
+    if no_render:
+        print(f"{key}: v{version} approved; not rendered in this test run")
+        return None
+    unchanged()
+    final = {**nxt, "approved": True}
+    print(f"{key}: v{version} approved — rendering", flush=True)
+    try:
+        res = render_plan(cfg, base, man, final, False, ready_dir)
+    except Exception as e:  # noqa: BLE001
+        if "QA failed" not in str(e):
+            raise
+        con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?", (str(e)[-500:], now(), key))
+        blocked(cfg, key, f"Render failed playback checks: {cards_title}", str(e)[-900:] + "\nNothing was shared or sent.",
+                card=url, unblock=f"tell {common.creator(cfg)}: the render or its checks need a fix.")
+        finished()
+        return "held"
+    con.execute("update drafts set status = 'ready', title = ?, output = ?, meta = ? where source_id = ?",
+                (res["title"], res["output"], json.dumps(res), key))
+    con.execute("update scripts set status = 'rendered', plan = ?, updated_at = ? where source_id = ?",
+                (json.dumps(final), now(), key))
+    queue_update(cfg, url, {"Production status": "Rendered"})
+    changed(cfg, f"Rendered and checked: {cards_title} ({Path(res['output']).name})")
+    answer(), finished(), unblocked(cfg, key)
+    print(f"{key}: rendered {Path(res['output']).name}")
+    return "rendered"
+
+
 def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only: str | None,
                   no_render: bool = False) -> None:
     # Waiting scripts, plus rendered posts not yet scheduled or published: the reviewer may still ask for changes
@@ -1644,6 +2025,11 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                        f"where (s.status = 'pending' or ({RENDERED_ANY_SQL}) or ({HELD_WATCH_SQL}))"
                        + (" and s.source_id = ?" if only else ""), (only,) if only else ()).fetchall()
     rendered = revised = held = banked = 0
+    if common.one_pass(cfg):  # live highlights are read and answered by code; every other post stays on the steps below
+        live_rows = [r for r in rows if common.one_pass(cfg, json.loads(r[3]))]
+        rows = [r for r in rows if r not in live_rows]
+        n = check_live(cfg, con, live_rows, ready_dir, no_render)
+        rendered, revised, held, banked = n["rendered"], n["revised"], n["held"], n["banked"]
     recent = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat(timespec="seconds")
     retry_swaps(cfg, con, ready_dir, only)
     if not only:

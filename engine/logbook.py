@@ -115,6 +115,13 @@ def blocked(cfg: dict, ref: str, entry: str, reason: str, *, card: str | None = 
     return True
 
 
+def unblocked(cfg: dict, ref: str) -> None:
+    """What was in the way is settled: the same problem later is a new report."""
+    st = _state(cfg, "blocked.json")
+    if st.pop(ref, None) is not None:
+        _save(cfg, "blocked.json", st)
+
+
 def is_blocked(cfg: dict, ref: str) -> bool:
     return ref in _state(cfg, "blocked.json")
 

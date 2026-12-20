@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
 from common import ROOT, pipeline  # noqa: E402
 from brief import as_prompt, get_brief  # noqa: E402
 
@@ -286,7 +287,7 @@ def transcribe_file(path) -> str:
     return " ".join((r.stdout or "").split())
 
 
-def verify_export(out: Path, plan: dict, man: dict, caption_words: list) -> dict:
+def verify_export(out: Path, plan: dict, man: dict, caption_words: list, listen=None) -> dict:
     """The finished file, checked at normal speed before it can reach Drive: what is heard (Whisper on the export)
     must match the captions, and the last words must be heard in full. A full take must also be the whole source
     (from its start trim, for a minimal edit), same length, with its audio untouched (loudness envelope matching the
@@ -295,7 +296,7 @@ def verify_export(out: Path, plan: dict, man: dict, caption_words: list) -> dict
     if not caption_words and is_full(plan):  # nothing said, so no captions to match: only the untouched source
         res = {"file": out.name, "heard": "", "captions": "", "problems": [], "speech": "none"}
         return full_take_check(out, plan, man, res)
-    heard = transcribe_file(out)
+    heard = (listen or transcribe_file)(out)  # listen: a stored listen of these same bytes (checked_export)
     caps = " ".join(w["w"] for w in caption_words)
     res = {"file": out.name, "heard": heard, "captions": caps, "problems": []}
     if not heard:
@@ -333,6 +334,68 @@ def full_take_check(out: Path, plan: dict, man: dict, res: dict) -> dict:
             res["problems"].append(f"full take audio differs from the original ({alike:.3f} alike, window by "
                                    f"window, at the best shift {shift} ms): something was cut, sped or filtered")
     return res
+
+
+EXPORT_V = "1"  # the export checks' version: bump it when what they measure or accept changes
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def checked_export(cfg: dict, out: Path, plan: dict, man: dict, caption_words: list, expected_s, still_until: float) -> dict:
+    """The picture and playback checks of one finished file. For a one-pass live highlight a pass is reused for the same
+    bytes under the same expectations and checks; other captions, another source range or other check rules run again
+    (the listening itself is reused: the same bytes sound the same). A failure is never stored."""
+    def picture() -> list:
+        return qa_video(out, expected_s, still_until=still_until)
+    if not common.one_pass(cfg, plan):
+        probs = picture()
+        return {"file": out.name, "problems": probs, "picture": True} if probs else verify_export(out, plan, man, caption_words)
+    sha = file_sha256(out)
+    probs = common.cached(cfg, "picture check", EXPORT_V, [sha, expected_s, still_until], picture, keep=lambda v: not v)
+    if probs:
+        return {"file": out.name, "problems": probs, "picture": True, "sha256": sha}
+
+    def listen(path) -> str:
+        return common.cached(cfg, "export heard", EXPORT_V, [sha], lambda: transcribe_file(path), keep=bool)
+
+    def play() -> dict:
+        common.tally("playback checks")
+        return verify_export(out, plan, man, caption_words, listen=listen)
+    s = Path(man["path"])
+    src = [s.stat().st_size, s.stat().st_mtime_ns] if s.is_file() else None
+    want = [[w["w"] for w in caption_words], is_full(plan), full_start(plan), man["duration_s"], man.get("source_id"), src]
+    return {**common.cached(cfg, "playback", EXPORT_V, [sha, want], play, keep=lambda v: not v["problems"]),
+            "file": out.name, "sha256": sha}
+
+
+RENDER_KEYS = ("title", "subtitle", "data_card", "fixes", "scenes", "drop", "cuts", "scene_times", "mode", "start_at",
+               "broll", "opener", "physique_label", "physique_fade", "cut")
+PINNED = ("src/Short.tsx", "src/Root.tsx", "src/index.ts", "package-lock.json")  # what decides how props become pixels
+
+
+def pins(cfg: dict) -> dict:
+    """SHA-256 of the renderer, its locked packages, the theme and the font as they are on disk now (None: missing)."""
+    theme = dict(cfg.get("theme") or {})
+    font = cfg["dir"] / theme["fontFile"] if theme.get("fontFile") else None
+    out = {f: file_sha256(RENDER / f) if (RENDER / f).is_file() else None for f in PINNED}
+    out["theme"] = common.digest([theme, cfg.get("caption_lead", 0.15)])
+    out["font"] = common.digest(theme.get("font")) if not font else file_sha256(font) if font.is_file() else None
+    return out
+
+
+RENDERS = "live-renders.json"  # data/: what went into a live highlight's render → the checked file
+
+
+def render_key(cfg: dict, plan: dict, man: dict) -> str:
+    s = Path(man["path"]).stat()
+    return common.digest([EXPORT_V, {k: plan.get(k) for k in RENDER_KEYS}, man.get("source_id"), s.st_size, s.st_mtime_ns,
+                          common.digest(man.get("transcript")), pins(cfg)], 32)
 
 
 def clips_cover(props: dict) -> list[str]:
@@ -652,6 +715,11 @@ def plan_draft(cfg: dict, sid: str, man: dict, refresh_brief: bool = False) -> d
 
 def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_dir: Path | None) -> dict:
     """Render exactly what the (approved) plan says: its scenes, on-screen text and caption fixes. Nothing else."""
+    one = common.one_pass(cfg, plan)
+    done_p, same = cfg["data"] / RENDERS, render_key(cfg, plan, man) if one else None
+    made = common.read_json(done_p, {}).get(same) if one else None
+    if made and Path(made["output"]).is_file() and file_sha256(Path(made["output"])) == made["sha256"]:
+        return reuse_render(cfg, sid, plan, made, ready_dir)
     words = [dict(w, i=i) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])]
     for f in plan.get("fixes") or []:
         words[f["i"]]["w"] = f["w"]
@@ -731,26 +799,30 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     # fetched an earlier render (Metricool, Drive caches) can serve it again under the same name
     ver = f"-v{plan['version']}" if plan.get("version") else ""
     out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{slug(title)}{ver}_{tag}.mp4"
+    if one and out.exists():  # another edit's file under this name is never written over
+        out = out.with_name(f"{out.stem.rsplit('_', 1)[0]}-{same[:6]}_{tag}.mp4")
     short = clips_cover(props)
     if short:
         raise RuntimeError("QA failed: " + "; ".join(short) + " (a clip would run out: sped-up or frozen picture)")
     render(cfg, job, props, out, post=f"{sid}#c{plan['cut']}" if plan.get("cut") else sid, title=title)
     still = opener_end if any((c.get("clip") or "").split("#")[0].lower().endswith((".jpg", ".jpeg", ".png", ".heic"))
                               for c in ((plan.get("opener") or {}).get("clips") or [])) else 0.0
-    probs = qa_video(out, props.get("durationInSeconds"), still_until=still or 0.0)
-    if not probs:  # by ear, on the actual export: the ending, the captions, and for a full take the untouched audio
-        check = verify_export(out, plan, man, props["words"])
+    # the picture, then by ear, on the actual export: the ending, the captions, and for a full take the untouched audio
+    check = checked_export(cfg, out, plan, man, props["words"], props.get("durationInSeconds"), still or 0.0)
+    probs = check["problems"]
+    if not check.get("picture"):
         (cfg["data"] / "drafts" / sid).mkdir(parents=True, exist_ok=True)
         (cfg["data"] / "drafts" / sid / f"export-check{('-c' + str(plan['cut'])) if plan.get('cut') else ''}"
                                          f"-v{plan.get('version')}.json").write_text(json.dumps(check, indent=1))
-        probs = check["problems"]
     clear_progress()  # the export checks are done: nothing is rendering now
     if probs:  # never let a broken video reach Drive or Metricool
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
         out.rename(bad)
         raise RuntimeError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})")
     # An update replaces the earlier version (only once the new render has succeeded).
-    replaced = remove_previous(tag, out.name, cfg["out"], ready_dir, ready_dir / NOT_FOR_RELEASE if ready_dir else None)
+    # A one-pass live highlight's earlier renders stay: a package names each of them.
+    replaced = [] if one else remove_previous(tag, out.name, cfg["out"], ready_dir,
+                                              ready_dir / NOT_FOR_RELEASE if ready_dir else None)
     album = (cfg.get("photos") or {}).get("ready_album")
     imported = to_photos(out, album) if photos and album else False
 
@@ -772,9 +844,29 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         shutil.copy2(out, ready_dir / out.name)
         shutil.copy2(rev / f"review{ctag}.md", ready_dir / (out.stem + " - check before posting.txt"))
     (rev / f"plan{ctag}.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
-    return {"status": "ready", "title": title, "output": str(out), "imported": imported, "replaced": replaced,
-            "flags": len(flags), "meta": props["_meta"], "expected_s": props.get("durationInSeconds"),
-            "still_until": still or 0.0}
+    res = {"status": "ready", "title": title, "output": str(out), "imported": imported, "replaced": replaced,
+           "flags": len(flags), "meta": props["_meta"], "expected_s": props.get("durationInSeconds"),
+           "still_until": still or 0.0}
+    if one:
+        j = common.read_json(done_p, {})
+        j[same] = {"output": str(out), "sha256": check["sha256"], "check": check, "res": res}
+        common.write_json(done_p, dict(list(j.items())[-200:]))
+    return res
+
+
+def reuse_render(cfg: dict, sid: str, plan: dict, made: dict, ready_dir: Path | None) -> dict:
+    """The same edit of the same source by the same renderer is already made and checked (a run that stopped before
+    recording it, or a version that only changed words on the card): that file stands, nothing is rendered or played."""
+    common.tally("renders reused")
+    out, d, ctag = Path(made["output"]), cfg["data"] / "drafts" / sid, f"-c{plan['cut']}" if plan.get("cut") else ""
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"export-check{ctag}-v{plan.get('version')}.json").write_text(json.dumps(made["check"], indent=1))
+    (d / f"plan{ctag}.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
+    if ready_dir and not (ready_dir / out.name).exists():
+        ready_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out, ready_dir / out.name)
+    meta = {**made["res"]["meta"], "script_version": plan.get("version"), "brief": plan.get("brief")}
+    return {**made["res"], "title": plan.get("title") or sid, "meta": meta, "replaced": []}
 
 
 def is_full(plan: dict) -> bool:

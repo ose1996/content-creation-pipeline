@@ -201,9 +201,40 @@ def drive_link(lv: dict) -> str | None:
     return f"https://drive.google.com/file/d/{lv['drive_id']}/view" if lv.get("drive_id") else None
 
 
-def ask(prompt: str, tools: str = "", timeout: int = 600) -> dict:
+def ask(prompt: str, tools: str = "", timeout: int = 600, cfg: dict | None = None) -> dict:
     from publish import json_in, run_claude
-    return json_in(run_claude(prompt, tools=tools, timeout=timeout))
+    out = run_claude(prompt, tools=tools, timeout=timeout)
+    try:
+        return json_in(out)
+    except (RuntimeError, ValueError):
+        if not common.one_pass(cfg) or not out.strip():
+            raise
+        # the answer is there but isn't valid JSON: only the answer goes back, never the whole context again
+        return json_in(run_claude("Return this answer as one valid JSON object, changing nothing else. Reply with only "
+                                  "the JSON.\n" + out[-20000:], timeout=300))
+
+
+CHECKS_V = "1"  # the footage and audio checks' version: bump it when what they ask or measure changes
+
+
+def media_key(path: Path) -> str:
+    """Which exact recording this is: its source id (size, first and last 4 MB) plus its modification time, so an
+    edit in place is a different recording."""
+    memo = _MEDIA.get(str(path))
+    s = path.stat()
+    if not memo or memo[0] != (s.st_size, s.st_mtime_ns):
+        _MEDIA[str(path)] = memo = ((s.st_size, s.st_mtime_ns), f"{source_id(path)}:{s.st_size}:{s.st_mtime_ns}")
+    return memo[1]
+
+
+_MEDIA: dict = {}
+
+
+def seen(cfg: dict, src: Path, kind: str, template: str, parts: list, make):
+    """A look at the footage (or a listen to its audio), done once per recording, range, question and rules."""
+    if not common.one_pass(cfg):
+        return make()
+    return common.cached(cfg, kind, CHECKS_V, [media_key(src), common.digest(template, 16), common.creator(cfg), *parts], make)
 
 
 # ---------- receive and transcribe ----------
@@ -314,8 +345,8 @@ def step_scan(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
         group = sh[g:g + k]
         listing = "\n".join(f"- {p} (frames {(g + i) * PER_SHEET + 1}–{(g + i + 1) * PER_SHEET}, from "
                             f"{hms((g + i) * PER_SHEET * step)})" for i, p in enumerate(group))
-        res = ask(common.speak(cfg, SCAN_PROMPT).format(sheets=listing, creator=common.creator(cfg), step=step),
-                  tools="Read")
+        res = seen(cfg, Path(lv["local"]), "scan", SCAN_PROMPT, [step, g, k, lr["rules"]], lambda: ask(
+            common.speak(cfg, SCAN_PROMPT).format(sheets=listing, creator=common.creator(cfg), step=step), tools="Read"))
         scan["done"][str(g)] = [x for x in res.get("lifting") or [] if isinstance(x, dict) and isinstance(x.get("frame"), int)]
         save(cfg, st)
     hits = sorted({(x["frame"] - 1) * step: x for v in scan["done"].values() for x in v}.items())
@@ -370,8 +401,9 @@ def step_sets(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
         step = 1 / fps
         sh = sheets(Path(lv["local"]), a, b, fps, d, f"set{k}")
         listing = "\n".join(f"- {p} (frames {i * PER_SHEET + 1}–{(i + 1) * PER_SHEET})" for i, p in enumerate(sh))
-        res = ask(common.speak(cfg, SET_PROMPT).format(sheets=listing, creator=common.creator(cfg), t0=hms(a), step=step,
-                                                     exercise=s["exercise"]), tools="Read", timeout=900)
+        res = seen(cfg, Path(lv["local"]), "set tags", SET_PROMPT, [a, b, fps, s["exercise"], lr["rules"]], lambda: ask(
+            common.speak(cfg, SET_PROMPT).format(sheets=listing, creator=common.creator(cfg), t0=hms(a), step=step,
+                                                 exercise=s["exercise"]), tools="Read", timeout=900))
         at = lambda n: round(a + (int(n) - 1) * step, 2) if isinstance(n, (int, float)) else None  # noqa: E731
         reps = [r for r in res.get("reps") or [] if isinstance(r, dict)]
         lv["sets"][str(k)] = {
@@ -473,6 +505,11 @@ their line and his response stay together; or null", "trims": []}}],
 "banked": [{{"kind": "...", "title": "...", "start": 0.0, "end": 0.0, "set": null, "reason": "specific reason"}}]}}"""
 
 
+TALK_RULE = """
+A conversation is worth proposing for the exchange itself: it needs no finished lesson, only a moment that stands on
+its own. Production never banks: list what you don't propose under "banked" with its reason, and the reviewer decides."""
+
+
 SHOWN_PROMPT = """Read these images with the Read tool, in order:
 {sheets}
 Contact sheets from {creator}'s gym livestream, 16 frames each in reading order, one frame every {step:g} s from
@@ -495,8 +532,9 @@ def look(cfg: dict, lv: dict, a: float, b: float, what: str, tag: str) -> dict:
     key = hashlib.sha1(f"{a:.2f}-{b:.2f}".encode()).hexdigest()[:8]
     sh = sheets(Path(lv["local"]), a, b, 1 / step, d, f"{tag}_{key}")[:2]
     listing = "\n".join(f"- {p}" for p in sh)
-    return ask(common.speak(cfg, SHOWN_PROMPT).format(sheets=listing, creator=common.creator(cfg), step=step,
-                                                     t0=hms(a), t1=hms(b), what=what), tools="Read")
+    return seen(cfg, Path(lv["local"]), "look", SHOWN_PROMPT, [a, b, what], lambda: ask(
+        common.speak(cfg, SHOWN_PROMPT).format(sheets=listing, creator=common.creator(cfg), step=step,
+                                               t0=hms(a), t1=hms(b), what=what), tools="Read"))
 
 
 def word_safe(words: list, a: float, b: float, breathe: float) -> tuple[float, float, list[str]]:
@@ -605,10 +643,12 @@ def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
     save(cfg, st)
     man = manifest(cfg, lv["sid"]) or {}
     words = (man.get("transcript") or {}).get("words") or []
-    res = ask(common.speak(cfg, FIND_PROMPT).format(
+    one = common.one_pass(cfg)
+    prompt = common.speak(cfg, FIND_PROMPT).format(
         creator=common.creator(cfg), file=short_name(lv), dur=hms(lv["duration_s"]), rules=lr["rules"] or "(none)",
         transcript=transcript_text(words)[:180000], sets=sets_text(lv, int(lr["min_reps"])),
-        max=int(lr["max_candidates"])), timeout=1200)
+        max=int(lr["max_candidates"])) + (TALK_RULE if one else "")
+    res = seen(cfg, Path(lv["local"]), "moments", "", [common.digest(prompt)], lambda: ask(prompt, timeout=1200, cfg=cfg))
     kept, banked = [], []
     for c in res.get("candidates") or []:
         if not isinstance(c, dict):
@@ -632,6 +672,8 @@ def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
             continue
         v = look(cfg, lv, c["start"], c["end"], c.get("shown") or "talking", "c")
         c["shown"] = v.get("shown") or c.get("shown")
+        if one:
+            c["seen_at"] = [c["start"], c["end"]]
         if v.get("private_chat"):
             banked.append(dict(c, reason="private chat is readable on screen"))
         elif not v.get("on_camera") or v.get("focus") == "other":
@@ -661,7 +703,19 @@ def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
         b.update(id=f"B{i}", version=1, kind=b.get("kind") if b.get("kind") in KINDS else "Insight",
                  title=str(b.get("title") or "Moment")[:90])
     lv.update(candidates=final, banked=banked, status="found")
-    print(f"live {short_name(lv)}: {len(final)} candidate(s), {len(banked)} banked")
+    if one:  # everything a plan depends on is settled now, on the exact range, before the reviewer is asked
+        for c in final:
+            if c["kind"] == "Voiceover idea":
+                continue
+            t0 = time.time()
+            try:
+                why = resolve(cfg, lv, c)
+            except Exception as e:  # noqa: BLE001  (one moment's check failing holds up no other; checked again on Keep)
+                why = None
+                print(f"live {short_name(lv)} {c['id']}: not checked yet ({str(e)[-200:]})")
+            common.clip_stage(f"{lv['sid']}#{c['id']}", "evidence", why or "resolved", t0)
+            save(cfg, st)
+    print(f"live {short_name(lv)}: {len(final)} candidate(s), {len(banked)} " + ("not proposed" if one else "banked"))
 
 
 # ---------- Notion: the batch and the reviewer's decisions ----------
@@ -679,7 +733,7 @@ DB_PROPS = {
                                         {"name": "Bank", "color": "gray"}]}},
     "Why": {"rich_text": {}},
     "Version": {"number": {}},
-    "Status": {"select": {"options": [{"name": n} for n in ("Waiting on Dot", "Banked by production", "Reworking",
+    "Status": {"select": {"options": [{"name": n} for n in ("Waiting on {reviewer}", "Banked by production", "Reworking",
                                                             "Card made", "Idea card made", "Banked")]}},
     "Card": {"url": {}},
     "Live ID": {"rich_text": {}},
@@ -695,7 +749,7 @@ def waiting(cfg: dict) -> str:
 def setup_db(cfg: dict, parent: str) -> str:
     """Create the Live candidates database under `parent` (a Notion page the integration can edit)."""
     import notion_api
-    props = json.loads(json.dumps(DB_PROPS).replace("Waiting on Dot", waiting(cfg)))
+    props = json.loads(json.dumps(DB_PROPS).replace(WAITING, waiting(cfg)))
     r = notion_api.write(cfg, "databases", {
         "parent": {"type": "page_id", "page_id": notion_api.page_id(parent)},
         "title": [{"type": "text", "text": {"content": "Live candidates"}}],
@@ -728,7 +782,18 @@ def row_body(cfg: dict, lv: dict, c: dict) -> list[str]:
                  f"card on the content calendar for {common.creator(cfg)} to record.")
     for n in c.get("notes") or []:
         L.append("Note: " + n)
-    if c.get("reason"):
+    if common.one_pass(cfg):
+        rev, ev = common.reviewer(cfg), c.get("evidence") or {}
+        if c.get("attempted_extra"):
+            L.append(f"In the clip but not counted: {c['attempted_extra']} borderline attempt(s).")
+        if ev.get("why"):
+            L.append(f"Production can't make it as it is: {ev['why']}. Keep won't post a plan until that changes.")
+        if c.get("reason"):
+            L.append(f"Not proposed by production: {c['reason']}.")
+        L.append(f"{rev}: set Decision to Keep, Rework or Bank, and say why in Why; only {rev} banks. To use an approved "
+                 "format write \"format: <name> v<N>\" in Why. Keep posts one exact plan (v1 Pending) or one list of "
+                 "what's in the way.")
+    elif c.get("reason"):
         L.append("Banked by production: " + c["reason"] + f". {common.reviewer(cfg)} can still set Keep or Rework with a "
                  "Why; production re-proposes it if the rules allow.")
     else:
@@ -745,6 +810,10 @@ def row_props(cfg: dict, lv: dict, c: dict, banked: bool) -> dict:
          "Production's call": {"select": {"name": "Banked by production" if banked else "Proposed"}},
          "Status": {"select": {"name": "Banked by production" if banked else waiting(cfg)}},
          "Live ID": {"rich_text": rt(lv["sid"])}, "Candidate ID": {"rich_text": rt(c["id"])}}
+    if common.one_pass(cfg):  # banking is the reviewer's: every row waits for a decision, proposed or not
+        p["Status"] = {"select": {"name": waiting(cfg)}}
+        if banked:
+            p.pop("Production's call")
     if drive_link(lv):
         p["Source"] = {"url": drive_link(lv)}
     if c.get("reps") is not None:
@@ -763,13 +832,21 @@ def step_batch(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
         for c in group:
             if c["id"] in rows:
                 continue  # already on the batch (a stopped run carries on without duplicates)
-            r = notion_api.create_page(cfg, db, row_props(cfg, lv, c, banked), row_body(cfg, lv, c))
+            if common.one_pass(cfg):  # found again by its live and candidate ids if a try broke off
+                same = lambda k, v: {"property": k, "rich_text": {"equals": v}}  # noqa: E731
+                r = notion_api.put_page(cfg, f"row:{lv['sid']}:{c['id']}", db, row_props(cfg, lv, c, banked),
+                                        [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": notion_api.rt(x)}}
+                                         for x in row_body(cfg, lv, c)],
+                                        {"and": [same("Live ID", lv["sid"]), same("Candidate ID", c["id"])]})
+            else:
+                r = notion_api.create_page(cfg, db, row_props(cfg, lv, c, banked), row_body(cfg, lv, c))
             rows[c["id"]] = r["id"]
             save(cfg, st)
     n, b = len(lv.get("candidates") or []), len(lv.get("banked") or [])
     view = rules(cfg).get("view")
     emit(cfg, lv["sid"], "Question", f"Live highlights to review: {short_name(lv)}",
-         f"{n} candidate(s) and {b} moment(s) banked by production, each with its reason, in Live candidates under "
+         f"{n} candidate(s) and {b} moment(s) " + ("not proposed" if common.one_pass(cfg) else "banked by production")
+         + ", each with its reason, in Live candidates under "
          f"\"{live_label(lv)}\"" + (f" ({view})" if view else "") + ". Set Decision to Keep, Rework or Bank on each "
          "candidate and say why. Keep makes an exact plan on the content calendar; nothing renders before that plan "
          "is approved, and nothing is scheduled or published from the live.", status="Open", for_="reviewer")
@@ -789,6 +866,8 @@ def decisions(cfg: dict, st: dict) -> int:
     db = rules(cfg)["candidates_db"]
     if not db or not any(lv.get("status") == "batched" for lv in st["lives"].values()):
         return 0
+    if common.one_pass(cfg):
+        return decide(cfg, st)
     pages = notion_api.query(cfg, db, {"filter": {"and": [
         {"property": "Decision", "select": {"is_not_empty": True}},
         {"or": [{"property": "Status", "select": {"equals": waiting(cfg)}},
@@ -878,23 +957,34 @@ def rework(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, why: str, dec: str)
     a, b = float(c.get("start") or 0), float(c.get("end") or 0)
     cand = {k: c.get(k) for k in ("kind", "title", "start", "end", "set", "opening", "closing", "payoff", "shown",
                                   "others", "trims", "reason")}
-    res = ask(common.speak(cfg, REWORK_PROMPT).format(
+    one = common.one_pass(cfg)
+    prompt = common.speak(cfg, REWORK_PROMPT).format(
         reviewer=common.reviewer(cfg), creator=common.creator(cfg), rules=lr["rules"] or "(none)",
         version=c.get("version") or 1, cand=json.dumps(cand, ensure_ascii=False), decision=dec, why=why or "(none given)",
-        transcript=transcript_text(words, max(0.0, a - 120), b + 120), sets=sets_text(lv, int(lr["min_reps"]))))
+        transcript=transcript_text(words, max(0.0, a - 120), b + 120), sets=sets_text(lv, int(lr["min_reps"])))
+    res = seen(cfg, Path(lv["local"]), "rework", "", [common.digest(prompt)], lambda: ask(prompt, cfg=cfg))
+
+    def note(heading: str, lines: list[str]) -> None:
+        if one:
+            notion_api.put_blocks(cfg, f"rework:{lv['sid']}:{c['id']}:{common.digest([c.get('version'), dec, why], 12)}",
+                                  pg["id"], notion_api.text_blocks(heading, lines))
+        else:
+            notion_api.append_text(cfg, pg["id"], heading, lines)
     new, problem = None, res.get("cannot")
     if not problem and isinstance(res.get("candidate"), dict):
         new, problem = check_candidate(cfg, lv, res["candidate"], words)
         if not problem and new["kind"] not in ("Lift", "Voiceover idea"):
             v = look(cfg, lv, new["start"], new["end"], new.get("shown") or "talking", "r")
             new["shown"] = v.get("shown") or new.get("shown")
+            if one:
+                new["seen_at"] = [new["start"], new["end"]]
             if v.get("private_chat"):
                 problem = "private chat is readable on screen"
             elif not v.get("on_camera") or v.get("focus") == "other":
                 problem = "he isn't the focus on camera there"
     ver = int(c.get("version") or 1)
     if problem or not new:
-        notion_api.append_text(cfg, pg["id"], f"Rework of version {ver} not made", [
+        note(f"Rework of version {ver} not made", [
             f"{common.reviewer(cfg)} asked: {dec}: {why or '(no reason given)'}",
             f"Not possible within the rules: {problem or 'no new version came back'}.",
             f"Version {ver} above still stands: set Keep (if it was proposed), Bank, or Rework with a different why."])
@@ -904,14 +994,19 @@ def rework(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, why: str, dec: str)
     new.update(id=c["id"], version=ver + 1, history=(c.get("history") or []) + [
         {k: c.get(k) for k in ("version", "start", "end", "title", "trims", "reason")} | {"asked": f"{dec}: {why}"}])
     new["changes"] = str(res.get("changes") or "")[:300]
+    if one and new["kind"] != "Voiceover idea":
+        resolve(cfg, lv, new)  # the new version's row says at once whether it can be made
+    changes = [f"Changes: {new['changes']}"] if new.get("changes") else []
+    if one:  # on the row first: a try that breaks off is made again from the same answer
+        note(f"Version {new['version']} (rework: {why or dec})", changes + row_body(cfg, lv, new))
     for k in list(c):
-        if k != "handled":
+        if k not in ("handled", "acted"):
             c.pop(k)
     c.update(new)
     if c.get("reason") is not None:
         c.pop("reason", None)
-    notion_api.append_text(cfg, pg["id"], f"Version {c['version']} (rework: {why or dec})",
-                           ([f"Changes: {c['changes']}"] if c.get("changes") else []) + row_body(cfg, lv, c))
+    if not one:
+        note(f"Version {c['version']} (rework: {why or dec})", changes + row_body(cfg, lv, c))
     props = row_props(cfg, lv, c, banked=False)
     props.pop("Candidate ID", None), props.pop("Live ID", None)
     props["Decision"] = {"select": None}
@@ -975,8 +1070,9 @@ def count_reps(cfg: dict, lv: dict, c: dict, a: float, b: float, box: list | Non
         done_flag.touch()
     sh = sorted(out.glob("r_*.jpg"))
     listing = "\n".join(f"- {p} (frames {i * PER_SHEET + 1}–{(i + 1) * PER_SHEET})" for i, p in enumerate(sh))
-    res = ask(common.speak(cfg, REPS_PROMPT).format(sheets=listing, creator=common.creator(cfg),
-                                                  exercise=c.get("exercise") or "a lift"), tools="Read", timeout=900)
+    res = seen(cfg, Path(lv["local"]), "rep count", REPS_PROMPT, [a, b, [x0, y0, x1, y1], c.get("exercise")], lambda: ask(
+        common.speak(cfg, REPS_PROMPT).format(sheets=listing, creator=common.creator(cfg),
+                                              exercise=c.get("exercise") or "a lift"), tools="Read", timeout=900))
     reps = res.get("reps")
     return sum(1 for r in reps if isinstance(r, dict) and r.get("completed")) if isinstance(reps, list) else None
 
@@ -1003,8 +1099,9 @@ def ending(cfg: dict, lv: dict, c: dict, a: float, b: float) -> dict:
     key = hashlib.sha1(f"end-{a:.2f}-{b:.2f}".encode()).hexdigest()[:8]
     sh = sheets(Path(lv["local"]), a, b, 1 / step, d, f"{c['id']}_{key}", width=360)
     listing = "\n".join(f"- {p} (frames {i * PER_SHEET + 1}–{(i + 1) * PER_SHEET})" for i, p in enumerate(sh))
-    res = ask(common.speak(cfg, END_PROMPT).format(sheets=listing, creator=common.creator(cfg), t0=hms(a), step=step,
-                                                 exercise=c.get("exercise") or "a lift"), tools="Read", timeout=600)
+    res = seen(cfg, Path(lv["local"]), "lift ending", END_PROMPT, [a, b, step, c.get("exercise")], lambda: ask(
+        common.speak(cfg, END_PROMPT).format(sheets=listing, creator=common.creator(cfg), t0=hms(a), step=step,
+                                             exercise=c.get("exercise") or "a lift"), tools="Read", timeout=600))
     at = lambda n: round(a + (int(n) - 1) * step, 2) if isinstance(n, (int, float)) else None  # noqa: E731
     return {"from": round(a, 2), "to": round(b, 2), "settled_at": at(res.get("settled")), "cut_at": at(res.get("cut")),
             "weight_first": res.get("weight_first"), "weight_last": res.get("weight_last"),
@@ -1054,9 +1151,10 @@ def verify_lift(cfg: dict, lv: dict, c: dict) -> tuple[dict, str | None]:
     key = hashlib.sha1(f"{a:.2f}-{end:.2f}-{fps:.3f}".encode()).hexdigest()[:8]
     sh = sheets(Path(lv["local"]), a, end, fps, d, f"{c['id']}_{key}")
     listing = "\n".join(f"- {p} (frames {i * PER_SHEET + 1}–{(i + 1) * PER_SHEET})" for i, p in enumerate(sh))
-    res = ask(common.speak(cfg, VERIFY_PROMPT).format(sheets=listing, creator=common.creator(cfg), t0=hms(a),
-                                                    t1=hms(end), step=step, exercise=c.get("exercise") or "a lift"),
-              tools="Read", timeout=900)
+    res = seen(cfg, Path(lv["local"]), "lift check", VERIFY_PROMPT, [a, end, fps, c.get("exercise")], lambda: ask(
+        common.speak(cfg, VERIFY_PROMPT).format(sheets=listing, creator=common.creator(cfg), t0=hms(a),
+                                                t1=hms(end), step=step, exercise=c.get("exercise") or "a lift"),
+        tools="Read", timeout=900))
     at = lambda n: round(a + (int(n) - 1) * step, 2) if isinstance(n, (int, float)) else None  # noqa: E731
     reps = [(at(r.get("end")), bool(r.get("completed"))) for r in res.get("reps") or [] if isinstance(r, dict)]
     done = [t for t, ok in reps if ok and t is not None]
@@ -1157,6 +1255,14 @@ def window_words(cfg: dict, src: Path, a: float, b: float) -> list[dict]:
     return [{**w, "start": round(w["start"] + a, 3), "end": round(w["end"] + a, 3)} for w in t["words"]]
 
 
+def heard_at(cfg: dict, src: Path, a: float, b: float) -> list[dict]:
+    """window_words, listened to once per recording and boundary."""
+    def listen():
+        common.tally("boundary audio checks")
+        return window_words(cfg, src, a, b)
+    return seen(cfg, src, "boundary audio", "small.en dtw", [round(a, 2), round(b, 2)], listen)
+
+
 def check_ends(cfg: dict, src: Path, a: float, b: float, dur: float) -> tuple[float, float, list[str]]:
     """A spoken clip's start and end, checked against fresh word times from the live's audio around each end.
     The start moves earlier only if it cuts into the clip's own first words (a word running straight on into the
@@ -1164,7 +1270,7 @@ def check_ends(cfg: dict, src: Path, a: float, b: float, dur: float) -> tuple[fl
     plus a breath (word_safe's rule) and never moves earlier. Returns (start, end, what changed)."""
     breathe = float(rules(cfg)["breathe_s"])
     notes = []
-    ws = window_words(cfg, src, max(0.0, a - 6), min(dur, a + 6))
+    ws = heard_at(cfg, src, max(0.0, a - 6), min(dur, a + 6))
     inw = next((w for w in ws if w["start"] + 0.03 < a < w["end"] - 0.03), None)
     nxt = ws[ws.index(inw) + 1] if inw and ws.index(inw) + 1 < len(ws) else None
     if inw and nxt and nxt["start"] - inw["end"] < 0.3:  # the clip's own first word is cut: start before it
@@ -1174,7 +1280,7 @@ def check_ends(cfg: dict, src: Path, a: float, b: float, dur: float) -> tuple[fl
         new_a = round(max(inw["start"] - 0.25, (prev + inw["start"]) / 2, 0.0), 2)
         notes.append(f"start moved from {hms(a)} to {hms(new_a)}: it fell inside \"{inw['w']}\" in the live's audio")
         a = new_a
-    we = window_words(cfg, src, max(0.0, b - 8), min(dur, b + 12))
+    we = heard_at(cfg, src, max(0.0, b - 8), min(dur, b + 12))
     if [w for w in we if w["start"] < b]:
         _, b2, _ = word_safe(we, max(0.0, b - 8), b, breathe)
         b2 = round(min(b2, dur), 2)
@@ -1458,13 +1564,436 @@ def keep(cfg: dict, st: dict, lv: dict, c: dict, why: str) -> str:
     return row[0].split("?")[0]
 
 
+# ---------- one pass (pipeline.json production_review): evidence first, one plan or one blocker per decision ----------
+
+class InTheWay(Exception):
+    """Everything that stops a kept moment from becoming a plan, reported together."""
+
+    def __init__(self, problems: list[str]):
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+class Moved(Exception):
+    """The row or the card changed while production worked on it: nothing is posted, the next run reads it again."""
+
+
+NOT_CENTRAL = "he isn't the focus on camera there"
+TIME = r"(\d{1,2}:\d\d(?::\d\d)?(?:\.\d+)?)"
+RANGE = re.compile(TIME + r"\s*(?:to|until|through|–|—|-)\s*" + TIME + r"(?![\d:])(?!\s*(?:[ap]\.?m\b|E[SD]?T\b))", re.I)
+NEAR_S = 5.0  # two ranges name the same moment when both ends are this close
+
+
+def secs(t: str) -> float:
+    s = 0.0
+    for p in t.split(":"):
+        s = s * 60 + float(p)
+    return s
+
+
+def stated_ranges(text: str | None) -> list[tuple[float, float]]:
+    """The source ranges a person wrote ("0:02:00 to 0:02:28"), in seconds of the live. Clock times don't count."""
+    return [(a, b) for a, b in ((secs(m[1]), secs(m[2])) for m in RANGE.finditer(text or "")) if a < b]
+
+
+def near(x, y) -> bool:
+    return abs(x[0] - y[0]) <= NEAR_S and abs(x[1] - y[1]) <= NEAR_S
+
+
+def live_words(cfg: dict, lv: dict) -> list[dict]:
+    return ((manifest(cfg, lv["sid"]) or {}).get("transcript") or {}).get("words") or []
+
+
+def backing(cfg: dict, lv: dict, c: dict, r) -> int | bool | None:
+    """What production has checked at a range: the number of a set of the same lift there, or (speech) whether the
+    moment's own opening words are said there. None: nothing."""
+    if c["kind"] == "Lift":
+        want = (c.get("exercise") or "").strip().lower()
+        for s in sorted((lv.get("sets") or {}).values(), key=lambda s: s["n"]):
+            spans = [(s.get("setup_at") or s["from"], s.get("end_at") or s["to"])]
+            if not set_verdict(s, 0):
+                spans.append(set_range(s, float(lv["duration_s"])))
+            if any(near(r, x) for x in spans) and (not want or s["exercise"].strip().lower() == want):
+                return s["n"]
+        return None
+    from script import _w
+    want = _w(c.get("opening"))[:4]
+    said = [t for w in live_words(cfg, lv) if r[0] - NEAR_S <= w["start"] <= r[0] + NEAR_S + 3 for t in _w(w["w"])]
+    return True if want and any(said[i:i + len(want)] == want for i in range(len(said))) else None
+
+
+def settle_range(cfg: dict, lv: dict, c: dict, said: list[str], answers: list[str]) -> str | None:
+    """Which source range the decision is about. People's times that differ from the candidate's are compared with what
+    was checked: exactly one range backed by that decides; two do not, and nothing is guessed. An answer to
+    production's own question decides between them. Returns what's in the way, or None (c["asked_range"] is set)."""
+    own = tuple(c.setdefault("asked_range", [float(c["start"]), float(c["end"])]))
+
+    def adopt(r, n) -> str | None:
+        if c["kind"] == "Lift":
+            s = next(s for s in lv["sets"].values() if s["n"] == n)
+            why = set_verdict(s, int(rules(cfg)["min_reps"]))
+            if why:
+                return f"the set at {hms(r[0])}–{hms(r[1])}: {why}"
+            c.update(set=n, reps=s["reps"], exercise=s["exercise"])
+            r = set_range(s, float(lv["duration_s"]))
+        c.update(start=r[0], end=r[1], asked_range=[r[0], r[1]])
+        c.pop("evidence", None), c.pop("verified", None), c.pop("seen_at", None)
+        return None
+
+    decided = [r for t in answers for r in stated_ranges(t)]
+    if decided:
+        r = decided[-1]
+        if near(r, own):
+            return None
+        n = backing(cfg, lv, c, r)
+        return adopt(r, n) if n else (f"nothing production checked is at {hms(r[0])}–{hms(r[1])} (the range in the answer)")
+    others: list = []
+    for r in (r for t in said for r in stated_ranges(t)):
+        if not near(r, own) and not any(near(r, x) for x in others):
+            others.append(r)
+    if not others:
+        return None
+    found = [(r, n) for r in others if (n := backing(cfg, lv, c, r))]
+    mine = backing(cfg, lv, c, own)
+    if mine and not found:
+        c["range_note"] = (f"Times given: {', '.join(f'{hms(a)}–{hms(b)}' for a, b in others)}. Nothing checked in the live "
+                           f"matches them; this plan uses the checked moment at {hms(own[0])}–{hms(own[1])}")
+        return None
+    if len(found) == 1 and not mine:
+        return adopt(*found[0])
+    what = [f"{hms(own[0])}–{hms(own[1])} (the candidate" + (f", set {c['set']}" if c.get("set") else "") + ")"] + [
+        f"{hms(a)}–{hms(b)} (the note" + (f", set {n}" if isinstance(n, int) and n is not True else "") + ")"
+        for (a, b), n in (found or [(r, None) for r in others])]
+    return "the source times disagree and the footage can't settle it: " + " or ".join(what) + ". Say which one range to use"
+
+
+def words_at_ends(cfg: dict, src: Path, a: float, b: float, dur: float) -> list[str]:
+    """A lift keeps its gym audio: speech the clip's start or end cuts into is named on the card, never moved or hidden."""
+    out = []
+    for name, t, x, y in (("start", a, max(0.0, a - 6), min(dur, a + 6)), ("end", b, max(0.0, b - 8), min(dur, b + 12))):
+        w = next((w for w in heard_at(cfg, src, x, y) if w["start"] + 0.05 < t < w["end"] - 0.05), None)
+        if w:
+            out.append(f"someone is speaking at the clip's {name} (\"{w['w']}\" is cut); the set's own range is kept")
+    return out
+
+
+def resolve(cfg: dict, lv: dict, c: dict) -> str | None:
+    """Everything a plan needs from the source, checked on the exact range and kept as evidence: the continuous shot, the
+    completed reps and the settled ending (a lift), the creator on camera and the audio at both ends. The same range
+    under the same rules is never checked twice. Returns what's in the way, or None."""
+    lr, src = rules(cfg), Path(lv["local"])
+    dur, most = float(lv.get("duration_s") or 0), float(common.review_rules(cfg)["max_clip_s"])
+    a, b = c.setdefault("asked_range", [float(c["start"]), float(c["end"])])
+    lift = c["kind"] == "Lift"
+    key = common.digest([CHECKS_V, media_key(src), a, b, [] if lift else c.get("trims") or [], c["kind"], c.get("set"),
+                         c.get("exercise"), int(lr["min_reps"]), lr["breathe_s"], most], 24)
+    ev = c.get("evidence") or {}
+    if ev.get("key") == key:
+        common.tally("checks reused")
+        return ev.get("why")
+    t = {**c, "start": a, "end": b}
+    t.pop("verified", None)
+    why, notes, ends = None, [], []
+    if not 0 <= a < b <= dur + 0.5:
+        why = f"the range {hms(a)}–{hms(b)} isn't inside the live"
+    elif lift:
+        t["trims"] = []
+        t, why = verify_lift(cfg, lv, t)
+        if not why:
+            notes = words_at_ends(cfg, src, t["start"], t["end"], dur)
+    else:
+        if c.get("seen_at") != [a, b]:
+            v = look(cfg, lv, a, b, c.get("shown") or "talking", "k")
+            why = "private chat is readable on screen" if v.get("private_chat") else \
+                common.speak(cfg, NOT_CENTRAL) if not v.get("on_camera") or v.get("focus") == "other" else None
+        if not why:
+            t["start"], t["end"], ends = check_ends(cfg, src, a, b, dur)
+    length = sum(y - x for x, y in keep_ranges(t)) if not why else 0
+    if length > most:
+        why = f"the clip runs {length:.0f} s; production makes live clips up to {most:g} s"
+    v = t.get("verified") or {}
+    c["attempted_extra"] = max(0, int(v.get("attempted") or 0) - int(v.get("clip_reps") or 0)) or None
+    if why:
+        c.update(start=a, end=b)
+        c.pop("verified", None)
+    else:
+        c.update(start=t["start"], end=t["end"], trims=t.get("trims") or [])
+        if lift:
+            c.update(verified=v, reps=v["reps"])
+    c["evidence"] = {"key": key, "why": why, "range": [c["start"], c["end"]], "notes": notes, "ends": ends, "checked": v}
+    c["evidence"]["digest"] = common.digest([key, why, c["evidence"]["range"], notes, ends,
+                                             {k: x for k, x in v.items() if k != "checked"}], 24)
+    return why
+
+
+def instruction(cfg: dict, lv: dict, c: dict, pg: dict) -> dict:
+    """What people said about one row: its Decision and Why, their comments (an edited comment is a new one) and their
+    answers to production's questions. `digest` changes when any of it, the row's version or the recording does."""
+    import notion_api
+    src = Path(lv["local"])
+    ins = {"decision": notion_api.prop(pg, "Decision"), "why": (notion_api.prop(pg, "Why") or "").strip(),
+           "comments": [[x["id"], x["text"]] for x in notion_api.human_comments(cfg, pg["id"])],
+           "replies": [[x.get("text"), bool(x.get("answer"))] for x in c.get("replies") or []], "log": []}
+    ins["digest"] = common.digest([c.get("version") or 1, ins, media_key(src) if src.is_file() else None], 24)
+    return ins
+
+
+def said_in(ins: dict) -> list[str]:
+    return [x for x in [ins["why"], *(t for _, t in ins["comments"]), *(t for t, answer in ins["replies"] if not answer),
+                        *(f"{r['Entry']}\n{r.get('Details') or ''}" for r in ins["log"])] if x and x.strip()]
+
+
+def same_clip(lv: dict, c: dict, row: dict) -> bool:
+    """A Production log row that asks for this very candidate: its Ref names it, or it is about this live and gives the
+    candidate's title or times. A question is never one: it gets its own answer."""
+    from script import _w
+    text, ref = f"{row.get('Entry') or ''}\n{row.get('Details') or ''}", (row.get("Ref") or "").strip()
+    if "?" in (row.get("Entry") or ""):
+        return False
+    if ref == f"{lv['sid']}#{c['id']}":
+        return True
+    if ref and ref != lv["sid"] or not ref and short_name(lv).lower() not in text.lower():
+        return False
+    title, said = _w(c.get("title")), _w(text)
+    return (len(title) > 1 and any(said[i:i + len(title)] == title for i in range(len(said)))) or any(
+        near(r, c.get("asked_range") or (c["start"], c["end"])) for r in stated_ranges(text))
+
+
+def open_requests(cfg: dict) -> list[dict]:
+    """The open Production log rows people addressed to production, read once a run."""
+    memo = cfg.setdefault("_memo", {})
+    if "log" not in memo:
+        from sync import log_rows
+        memo["log"] = [r for r in log_rows(cfg) if r.get("Who") != "Production" and r.get("For") in ("Production", "Everyone")]
+    return memo["log"]
+
+
+def decide(cfg: dict, st: dict) -> int:
+    """The one-pass form of decisions(): every row with a Decision is read in one query, and only a changed instruction
+    is acted on. Keep ends in exactly one posted plan or one blocker; no row waits for another."""
+    import notion_api
+    from logbook import blocked, changed, trouble, trouble_cleared, unblocked
+    opts = lambda *names: {"or": [{"property": "Status", "select": {"equals": n}} for n in names]}  # noqa: E731
+    pages = notion_api.query(cfg, rules(cfg)["candidates_db"], {"filter": {"and": [
+        {"property": "Decision", "select": {"is_not_empty": True}}, opts(waiting(cfg), "Banked by production", "Card made")]}})
+    done = 0
+    for pg in pages:
+        lv = st["lives"].get(notion_api.prop(pg, "Live ID") or "")
+        c = find_row(lv, pg["id"]) if lv else None
+        if not c or pg.get("archived") or pg.get("in_trash"):
+            continue
+        ref, dec, t0 = f"{lv['sid']}#{c['id']}", notion_api.prop(pg, "Decision"), time.time()
+        what = f"acting on {dec} for live moment \"{c['title']}\""
+        act, h = c.get("acted") or {}, c.setdefault("handled", {})
+        hkey = f"{c.get('version') or 1}:{dec}"
+        try:
+            if notion_api.prop(pg, "Status") == "Card made":
+                if dec != "Keep" and act.get("late") != dec:  # the card owns the post now; the row can't undo it
+                    blocked(cfg, ref, f"{dec} was set after the card was made: {c['title']}",
+                            f"This moment already has a card: {act.get('card') or notion_api.prop(pg, 'Card')}. Nothing was changed.",
+                            unblock=f"say it on that card (Pre-edit review or {common.notes_heading(cfg)}).", key=f"late {dec}")
+                    c["acted"] = {**act, "late": dec}
+                    done += 1
+                continue
+            ins = instruction(cfg, lv, c, pg)
+            if act.get("digest") == ins["digest"] and act.get("result") == "blocked":
+                continue  # already answered, and nothing it depends on changed
+            if dec == "Bank":
+                notion_api.write(cfg, f"pages/{pg['id']}", {"properties": {"Status": {"select": {"name": "Banked"}}}})
+                h[hkey] = {"at": now(), "result": "banked"}
+                c["acted"] = {"digest": ins["digest"], "result": "banked"}
+                changed(cfg, f"Banked by {common.reviewer(cfg)}: {c['title']}")
+            elif dec == "Keep":
+                url = act.get("card") if act.get("digest") == ins["digest"] and act.get("result") == "card" else None
+                if not url:
+                    url = keep_one(cfg, st, lv, c, pg, ins)
+                    h[hkey] = {"at": now(), "result": "card", "card": url}
+                    c["acted"] = {"digest": ins["digest"], "result": "card", "card": url, "log": [r["url"] for r in ins["log"]]}
+                    save(cfg, st)
+                props = {"Status": {"select": {"name": "Idea card made" if c["kind"] == "Voiceover idea" else "Card made"}},
+                         "Card": {"url": url}, "Start": {"rich_text": notion_api.rt(hms(c["start"]))},
+                         "End": {"rich_text": notion_api.rt(hms(c["end"]))}}
+                if c.get("verified"):
+                    props["Reps"] = {"number": c["verified"]["reps"]}
+                notion_api.write(cfg, f"pages/{pg['id']}", {"properties": props})
+            elif dec == "Rework":
+                rework(cfg, st, lv, c, pg, "\n".join(said_in(ins) + [t for t, answer in ins["replies"] if answer]), dec)
+                h[hkey] = {"at": now(), "result": f"v{c['version']}"}
+                changed(cfg, f"Candidate version {c['version']} on the row: {c['title']}")
+            done += 1
+            unblocked(cfg, ref)
+            trouble_cleared(cfg, ref, what)
+            common.clip_stage(ref, dec.lower(), "done", t0)
+        except Moved:
+            print(f"live {short_name(lv)} {c['id']}: the row changed while production worked on it; read again next run")
+        except (InTheWay, notion_api.Conflict) as e:
+            probs = e.problems if isinstance(e, InTheWay) else [str(e)]
+            blocked(cfg, ref, f"No plan yet: {c['title']}", "Production can't make an exact plan from this moment:\n- "
+                    + "\n- ".join(probs), unblock="answer all of it in one reply here, or change the row's Why or Decision. "
+                    "Production looks again when something changes.", key=ins["digest"])
+            c["acted"] = {"digest": ins["digest"], "result": "blocked", "why": probs, "log": [r["url"] for r in ins["log"]]}
+            print(f"live {short_name(lv)} {c['id']}: blocked: {'; '.join(probs)}")
+            common.clip_stage(ref, dec.lower(), "blocked: " + "; ".join(probs), t0)
+            done += 1
+        except Exception as e:  # noqa: BLE001
+            print(f"live {short_name(lv)} {c['id']}: {dec} not done yet ({str(e)[-300:]}); will retry")
+            trouble(cfg, ref, what, str(e)[-400:], for_="creator")
+            common.clip_stage(ref, dec.lower(), "retry: " + str(e)[-120:], t0)
+        save(cfg, st)
+    return done
+
+
+def keep_one(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, ins: dict) -> str:
+    """Keep, in one pass: the instruction, the range, the evidence and the constraints are all settled first; then one
+    card with one exact plan. Raises InTheWay with everything that isn't settled."""
+    import notion_api
+    import script
+    ref, src = f"{lv['sid']}#{c['id']}", Path(lv["local"])
+    if c["kind"] == "Voiceover idea":
+        cal = script.calendar_db(cfg)
+        r = notion_api.put_page(cfg, f"idea:{ref}", cal, {"Name": {"title": notion_api.rt(c["title"])},
+                                                          "Status": {"status": {"name": "Idea"}}},
+                                notion_api.text_blocks("Possible voiceover", [
+                                    f"From {common.creator(cfg)}'s live {short_name(lv)} {hms(c['start'])}–{hms(c['end'])}"
+                                    + (f" ({drive_link(lv)})" if drive_link(lv) else ""),
+                                    f"Said: {c.get('opening') or ''} … {c.get('closing') or ''}", f"Payoff: {c.get('payoff') or ''}",
+                                    f"Kept by {common.reviewer(cfg)}" + (f": {ins['why']}" if ins["why"] else "")]),
+                                {"property": "Name", "title": {"equals": c["title"]}})
+        print(f"live {short_name(lv)} {c['id']}: idea card made")
+        return r["url"]
+    if not src.is_file():
+        raise InTheWay([f"the live {short_name(lv)} isn't on this machine any more, so nothing can be checked or cut"])
+    ins["log"] = [r for r in open_requests(cfg) if same_clip(lv, c, r)]  # the same request twice is one plan
+    if c.get("reason"):  # not proposed, and the reviewer keeps it anyway: only the fixed rules can stop that
+        fixed, hard = check_candidate(cfg, lv, c, live_words(cfg, lv))
+        if hard:
+            raise InTheWay([hard])
+        c.update({k: v for k, v in fixed.items() if v is not None})
+    problems = [p for p in [settle_range(cfg, lv, c, said_in(ins), [t for t, answer in ins["replies"] if answer])] if p]
+    why = None if problems else resolve(cfg, lv, c)
+    problems += [why] if why else []
+    if problems:
+        raise InTheWay(problems)
+    cid = common.digest([lv["sid"], c["kind"] == "Lift", keep_ranges(c)], 12)  # this exact stretch of this exact source
+    reg = st.setdefault("clips", {})
+    if (reg.get(cid) or {}).get("card") and reg[cid]["row"] != ref:
+        print(f"live {short_name(lv)} {c['id']}: the same clip as {reg[cid]['row']}; its card stands for both")
+        return reg[cid]["card"]
+    old = c.get("clip") or {}
+    out = lives_dir(cfg) / "clips" / f"{lv['sid']}_{c['id']}_{cid}.mp4"
+    out.parent.mkdir(exist_ok=True)
+    man = manifest(cfg, old["sid"]) if old.get("id") == cid and old.get("sid") and out.exists() else None
+    if not man:
+        if not out.exists():
+            part = out.with_suffix(".part.mp4")
+            cut_clip(src, keep_ranges(c), part)
+            part.replace(out)
+        sid = source_id(out)
+        man = manifest(cfg, sid) or (lift_manifest if c["kind"] == "Lift" else ingest_file)(cfg, out, sid)
+        c["clip"] = {"id": cid, "sid": sid}
+        save(cfg, st)
+    sid = c["clip"]["sid"]
+    key = f"{sid}#c1"
+    con = sqlite3.connect(cfg["data"] / "studio.db")
+    try:
+        script.table(con)
+        row = con.execute("select page_url from scripts where source_id = ?", (key,)).fetchone()
+        if not row:
+            plan = live_plan(cfg, lv, c, sid, man, ins["why"])
+            plan["live"].update(clip=cid, evidence=c["evidence"]["digest"], ends_checked=CHECKS_V)
+            plan["flags"] += extra_flags(cfg, c, ins)
+
+            def unchanged() -> None:
+                now_pg = notion_api.get(cfg, f"pages/{notion_api.page_id(pg['id'])}")
+                if now_pg.get("archived") or notion_api.prop(now_pg, "Status") != notion_api.prop(pg, "Status") \
+                        or instruction(cfg, lv, c, now_pg)["digest"] != ins["digest"]:
+                    raise Moved()
+            script.post_new_version(cfg, con, key, man, plan, 1, f"kept from the live {short_name(lv)}", guard=unchanged)
+            con.commit()
+            row = con.execute("select page_url from scripts where source_id = ?", (key,)).fetchone()
+    finally:
+        con.close()
+    if not row or not row[0]:
+        raise RuntimeError("the plan wasn't posted on a card")
+    url = row[0].split("?")[0]
+    reg[cid] = {"row": ref, "card": url, "key": key}
+    print(f"live {short_name(lv)} {c['id']}: plan v1 posted ({url})")
+    return url
+
+
+def extra_flags(cfg: dict, c: dict, ins: dict) -> list[str]:
+    """What the reviewer should see on the plan beyond live_plan's own lines."""
+    ev = c.get("evidence") or {}
+    return ([f"Ends checked against the live's own audio: {'; '.join(ev['ends'])}"] if ev.get("ends") else []) + \
+        [f"Audio: {n}" for n in ev.get("notes") or []] + \
+        ([f"In the clip but not counted as completed: {c['attempted_extra']} borderline attempt(s)"]
+         if c.get("attempted_extra") else []) + \
+        ([c["range_note"]] if c.get("range_note") else []) + \
+        ([f"Not proposed at first ({c['reason']}); kept by {common.reviewer(cfg)}"] if c.get("reason") else []) + \
+        [f"Comment on the candidate: {t}" for _, t in ins["comments"]] + \
+        [f"Also asked in the Production log: {r['Entry']}" + (f" ({r['Details']})" if r.get("Details") else "")
+         for r in ins["log"]] + [f"Answer to production's question: {t}" for t, answer in ins["replies"] if answer]
+
+
+CANDIDATE_REF = re.compile(r"(src_[0-9a-f]+)#([LB]\d+)")
+
+
+def take_answer(cfg: dict, st: dict, r: dict) -> str | None:
+    """A reply to production's blocker about a candidate becomes part of that candidate's instruction, once."""
+    m = CANDIDATE_REF.fullmatch((r.get("Ref") or "").strip())
+    lv = st["lives"].get(m[1]) if m else None
+    c = next((c for c in (lv.get("candidates") or []) + (lv.get("banked") or []) if c["id"] == m[2]), None) if lv else None
+    if not c:
+        return None
+    got = c.setdefault("replies", [])
+    if not any(x.get("row") == r["url"] and x.get("text") == r["Reply"].strip() for x in got):
+        got.append({"row": r["url"], "text": r["Reply"].strip(), "answer": True, "at": now()})
+    return "Picked up: production looks at this moment again with your answer on its next check."
+
+
+def coalesce(cfg: dict, st: dict, r: dict) -> dict | None:
+    """A log row asking for a moment that is already a candidate: what to write on it (no second analysis, no second
+    card), or None when it isn't one."""
+    for lv in st["lives"].values():
+        for c in (lv.get("candidates") or []) + (lv.get("banked") or []):
+            if not same_clip(lv, c, r):
+                continue
+            act, rev = c.get("acted") or {}, common.reviewer(cfg)
+            name = f"candidate {c['id']} (\"{c['title']}\") of {live_label(lv)}"
+            if act.get("result") == "card" and r["url"] in (act.get("log") or []):
+                return {"Status": "Done", "Reply": f"Production: the same clip as {name}, planned once: {act['card']}. What "
+                                                   "this row says is on that plan."}
+            if act.get("result") == "card":  # written after the plan: it may ask for something new, so it stays open
+                return {"For": rev, "Reply": f"Production (status): the same clip as {name}; its card is {act['card']}. The "
+                                             "plan was posted before this row was read, so nothing in it was applied. Put "
+                                             "any change on that card, or close this row."}
+            got = c.setdefault("replies", [])
+            if not any(x.get("row") == r["url"] for x in got):
+                got.append({"row": r["url"], "text": f"{r['Entry']}\n{r.get('Details') or ''}".strip(), "at": now()})
+            return {"Status": "Done", "Reply": f"Production: the same clip as {name}. This is now part of that candidate's "
+                                               f"instruction; set its Decision in Live candidates to act on it."}
+    return None
+
+
 # ---------- the run ----------
 
-STEPS = {"received": step_transcribe, "transcribed": step_scan, "scanned": step_sets, "sets_checked": step_find,
+STEPS ={"received": step_transcribe, "transcribed": step_scan, "scanned": step_sets, "sets_checked": step_find,
          "found": step_batch}
 
 
 def run(cfg: dict) -> None:
+    with common.single_writer(cfg) as mine:
+        if not mine:
+            print("live: another production run is writing; this one leaves it to that run")
+            return
+        with common.ledger(cfg, "live"):
+            work(cfg)
+            if common.one_pass(cfg):
+                from logbook import batch_done
+                batch_done(cfg)
+
+
+def work(cfg: dict) -> None:
     from logbook import blocked, trouble, trouble_cleared
     st = load(cfg)
     receive(cfg, st)
