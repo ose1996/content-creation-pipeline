@@ -402,6 +402,12 @@ class FakeModel:
 sync_cfg = [None]  # the profile in play, for the fake model's card read
 
 
+def approval_line(notion: FakeNotion, pid: str) -> str | None:
+    """The approval line the card names last (a plan's newest version, or a format), or None."""
+    got = re.findall(r"Approve (?:format \S+ )?v\d+ · [0-9a-f]{12}", "\n".join(notion.lines(pid)))
+    return got[-1] if got else None
+
+
 class World:
     """One profile in a temporary folder, with every external edge replaced and counted."""
 
@@ -422,8 +428,8 @@ class World:
                        "log_open_view": f"https://www.notion.so/{LOG_DB}?v=1",
                        "decisions_view": f"https://www.notion.so/{CAL_DB}?v=2"},
             "live": {"candidates_db": CAND_DB, "rules": "Ose is central."}}
-        if one_pass:
-            self.cfg["production_review"] = {"enabled": True}
+        if one_pass:  # synthetic Notion accounts: whose words count for the creator's and the reviewer's own decisions
+            self.cfg["production_review"] = {"enabled": True, "identities": {"creator": OSE, "reviewer": DOT}}
         self.cfg.update(over)
         sync_cfg[0] = self.cfg
         for k in ("data", "out", "inbox", "lives"):
@@ -574,6 +580,16 @@ class World:
     def card(self, title) -> str:
         return next(p["id"] for p in self.notion.cards() if notion_api.prop(p, "Name") == title)
 
+    def approve(self, pid, user=DOT, prop=True) -> str:
+        """The reviewer's one approval: the exact line the card asks for (a plan version or a format), as a comment from
+        their own account. prop: they set Pre-edit review to Approved as well, which by itself approves nothing."""
+        line = approval_line(self.notion, pid)
+        if line:  # an engine from before approval lines (the harness runs on older ones too) has the property only
+            self.notion.comment(pid, line, user)
+        if prop or not line:
+            self.notion.set(pid, "Pre-edit review", "Approved", user)
+        return line
+
     def plans(self) -> list:
         con = sqlite3.connect(self.cfg["data"] / "studio.db")
         out = [dict(zip(("key", "version", "status", "page", "plan", "note"), r)) for r in con.execute(
@@ -616,7 +632,10 @@ def scenario(one_pass=True) -> dict:
         if not one_pass:  # the base engine acts on a note, not on the edited line alone
             w.notion.write_under(pid, "Dot's notes", ['Use the title "Just Show Up".'])
         stage("5 one edit on one card", w.watch)
-        w.notion.set(w.card("Six Clean Hammer Curls"), "Pre-edit review", "Approved")
+        if one_pass:  # one line from the reviewer's own account approves the exact plan (the property alone doesn't)
+            w.approve(w.card("Six Clean Hammer Curls"), prop=False)
+        else:
+            w.notion.set(w.card("Six Clean Hammer Curls"), "Pre-edit review", "Approved")
         stage("6 one approval", w.watch)
         stage("7 unchanged after the render", w.watch)
     return out

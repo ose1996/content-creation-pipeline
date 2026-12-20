@@ -310,12 +310,12 @@ class MidRun(Review):
     def test_an_approval_taken_back_before_the_render_stops_it(self):
         self.carded("L2")
         pid, n = self.w.card(LIFT), self.w.notion
-        n.set(pid, "Pre-edit review", "Approved")
+        self.w.approve(pid)
 
-        def change(method, path):
+        def change(method, path):  # the reviewer deletes their approval line while production is about to render
             if method == "GET" and path.startswith(f"pages/{pid}"):
                 n.before = None
-                n.set(pid, "Pre-edit review", "Pending")
+                n.comments[pid].clear()
         n.before = change
         self.turn()
         self.assertEqual((self.w.local.count("render"), self.plan(LIFT)["status"]), (0, "pending"))
@@ -469,12 +469,21 @@ class Looks(Review):
         lv, c = self.talk()
         c.pop("evidence"), c.pop("asked_range")
         c["start"], c["end"] = c["seen"]["range"]
-        st = self.w.media.stat()
-        import os
-        os.utime(self.w.media, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        set_back_mtime(self.w.media, lambda: middle_bytes(self.w.media, b"LIVE"))  # other bytes, the time put back
         self.w.reset()
         live.resolve(self.w.cfg, lv, c)
         self.assertEqual(self.w.model.calls.count("look"), 1)
+
+    def test_the_same_bytes_with_a_new_file_time_arent_looked_at_again(self):
+        import os
+        lv, c = self.talk()
+        c.pop("evidence"), c.pop("asked_range")
+        c["start"], c["end"] = c["seen"]["range"]
+        st = self.w.media.stat()
+        os.utime(self.w.media, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        self.w.reset()
+        self.assertIsNone(live.resolve(self.w.cfg, lv, c))
+        self.assertEqual(self.w.model.calls, [])
 
 
 class FailedLook(Review):
@@ -535,6 +544,112 @@ class Banking(Review):
         self.ask("Bank v1")
         self.assertIn("no Notion account is set", self.blocks()[0]["details"])
         self.assertEqual(self.plan(TALK)["status"], "pending")
+
+
+class CandidateBank(Review):
+    """Banking a candidate row is the reviewer's own "Bank vN" on that row; the Decision property alone banks nothing."""
+
+    def bank(self, cid="L1"):
+        pid = self.w.row(cid)
+        self.w.notion.set(pid, "Decision", "Bank")
+        self.turn()
+        return pid
+
+    def status(self, pid):
+        return self.w.notion.prop(pid, "Status")
+
+    def test_the_decision_alone_banks_nothing_and_is_said_once(self):
+        pid = self.bank()
+        self.assertNotEqual(self.status(pid), "Banked")
+        b = self.blocks()
+        self.assertEqual(len(b), 1)
+        self.assertTrue(b[0]["entry"].startswith("Bank not applied"), b[0])
+        self.assertIn("no \"Bank v1\"", b[0]["details"])
+        self.turn()
+        self.assertEqual((len(self.blocks()), self.w.model.calls, self.w.local), (1, [], []))  # nothing changed: not said again
+        self.w.notion.comment(pid, "Bank v1")  # the reviewer's own line: the one action that banks
+        self.turn()
+        self.assertEqual((self.status(pid), len(self.blocks()), self.w.model.calls), ("Banked", 1, []))
+
+    def test_the_reviewers_own_line_on_the_row_banks(self):
+        pid = self.w.row("L1")
+        self.w.notion.append(pid, [{"type": "paragraph", "paragraph": {"rich_text": tpc.rich("Bank v1")}}], tpc.DOT)
+        self.bank()
+        self.assertEqual(self.status(pid), "Banked")
+
+    def test_someone_elses_line_or_other_words_bank_nothing(self):
+        pid = self.w.row("L1")
+        for text, user, want in (("Bank v1", tpc.OSE, "wasn't written by Dot's own Notion account"),
+                                 ("Bank v1? Not yet.", tpc.DOT, "no \"Bank v1\""),
+                                 ("Bank v2", tpc.DOT, "no \"Bank v1\"")):
+            with self.subTest(text=text, user=user):
+                self.w.notion.comment(pid, text, user)
+                self.w.notion.set(pid, "Decision", "Bank")
+                self.turn()
+                self.assertNotEqual(self.status(pid), "Banked")
+                self.assertIn(want, self.blocks()[-1]["details"])
+                self.w.notion.comments[pid].clear()
+
+    def test_without_a_reviewer_account_nothing_is_banked(self):
+        self.w.cfg["production_review"].pop("identities")
+        pid = self.w.row("L1")
+        self.w.notion.comment(pid, "Bank v1")
+        self.bank()
+        self.assertNotEqual(self.status(pid), "Banked")
+        self.assertIn("no Notion account is set", self.blocks()[0]["details"])
+
+
+class RenderApproval(Review):
+    """A render is approved by the reviewer's own "Approve vN · code" line for that exact version, nothing else."""
+
+    def card_(self):
+        self.carded("L2")
+        return self.w.card(LIFT)
+
+    def renders(self):
+        return self.w.local.count("render")
+
+    def test_the_property_alone_renders_nothing_and_the_line_alone_renders(self):
+        pid = self.card_()
+        self.w.notion.set(pid, "Pre-edit review", "Approved")
+        self.turn()
+        self.assertEqual((self.renders(), self.plan(LIFT)["status"]), (0, "pending"))
+        b = self.blocks()
+        self.assertEqual(len(b), 1)
+        self.assertTrue(b[0]["entry"].startswith("Not approved for rendering yet"), b[0])
+        self.assertIn(tpc.approval_line(self.w.notion, pid), b[0]["unblock"] if "unblock" in b[0] else b[0]["details"])
+        self.turn()
+        self.assertEqual((self.renders(), len(self.blocks())), (0, 1))  # said once
+        self.w.notion.set(pid, "Pre-edit review", "Pending")
+        self.w.approve(pid, prop=False)
+        self.turn()
+        self.assertEqual((self.renders(), self.plan(LIFT)["status"]), (1, "rendered"))
+
+    def test_someone_elses_line_renders_nothing(self):
+        pid = self.card_()
+        self.w.approve(pid, user=tpc.OSE, prop=False)
+        self.turn()
+        self.assertEqual((self.renders(), self.plan(LIFT)["status"]), (0, "pending"))
+        self.assertIn("wasn't written by Dot's own Notion account", self.blocks()[0]["details"])
+
+    def test_a_line_for_another_version_or_code_renders_nothing(self):
+        pid = self.card_()
+        line = tpc.approval_line(self.w.notion, pid)
+        for text in (line.replace("v1", "v2"), line[:-12] + "0123456789ab", f"{line}, once the notes are in"):
+            with self.subTest(text=text):
+                self.w.notion.comment(pid, text)
+                self.turn()
+                self.assertEqual((self.renders(), self.plan(LIFT)["status"]), (0, "pending"))
+                self.w.notion.comments[pid].clear()
+
+    def test_a_line_older_than_the_version_renders_nothing(self):
+        pid = self.card_()
+        self.w.approve(pid, prop=False)
+        for c in self.w.notion.comments[pid]:
+            c["created_time"] = "2026-01-01T00:00:00.000Z"
+        self.turn()
+        self.assertEqual((self.renders(), self.plan(LIFT)["status"]), (0, "pending"))
+        self.assertIn("before", self.blocks()[0]["details"])
 
 
 class EditedCopy(Review):
@@ -602,21 +717,102 @@ class LogRows(Review):
 
 
 class Replaced(Review):
-    def test_a_recording_replaced_under_the_same_id_is_cut_and_checked_again(self):
-        import os
+    def first_try(self) -> str:
+        """Keep the lift; its card doesn't arrive, so the clip is cut and checked but not planned yet."""
         self.keep("L2")
         self.w.notion.faults.append(("before", lambda m, p, b: p == "pages" and tpc.CAL_DB in json.dumps(b), TimeoutError("x")))
         self.turn()
-        first = live.load(self.w.cfg)["lives"][tpc.SID]["candidates"][1]["clip"]["id"]
         self.assertEqual(self.w.local.count("cut"), 1)
-        st = self.w.media.stat()  # same bytes, same source id; another file
-        os.utime(self.w.media, ns=(st.st_atime_ns, st.st_mtime_ns + 7_000_000_000))
+        return live.load(self.w.cfg)["lives"][tpc.SID]["candidates"][1]["clip"]["id"]
+
+    def test_a_recording_replaced_under_the_same_id_is_cut_and_checked_again(self):
+        first = self.first_try()
+        set_back_mtime(self.w.media, lambda: middle_bytes(self.w.media, b"LIVE"))  # same size, same source id, same time
         self.turn()
-        self.assertEqual(self.w.local.count("cut"), 1)  # cut again from the new file, not the old clip reused
+        self.assertEqual(self.w.local.count("cut"), 1)  # cut again from the new bytes, not the old clip reused
         self.assertGreater(self.w.local.count("boundary audio check"), 0)  # and its evidence checked again
         self.assertIn("verify lift", self.w.model.calls)
         p = self.plan(LIFT)["plan"]["live"]
         self.assertNotEqual(p["clip"], first)
+
+    def test_the_same_bytes_with_another_file_time_are_the_same_recording(self):
+        import os
+        first = self.first_try()
+        st = self.w.media.stat()  # copied again (Drive, a backup): the time moves, the bytes don't
+        os.utime(self.w.media, ns=(st.st_atime_ns, st.st_mtime_ns + 7_000_000_000))
+        self.turn()
+        self.assertEqual((self.w.local.count("cut"), self.w.local.count("boundary audio check")), (0, 0))
+        self.assertEqual(self.w.model.calls, [])  # nothing looked at or listened to again
+        self.assertEqual(self.plan(LIFT)["plan"]["live"]["clip"], first)
+
+
+def middle_bytes(f: Path, new: bytes) -> None:
+    data = bytearray(f.read_bytes())
+    at = len(data) // 2
+    data[at:at + len(new)] = new
+    f.write_bytes(bytes(data))
+
+
+def set_back_mtime(f: Path, change) -> None:
+    """Change the file, then put its modification time back exactly as it was."""
+    import os
+    st = f.stat()
+    change()
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert f.stat().st_mtime_ns == st.st_mtime_ns and f.stat().st_size == st.st_size
+
+
+class MediaKey(unittest.TestCase):
+    """A recording is named by all of its bytes; reading them is remembered only while the file is untouched."""
+
+    def setUp(self):
+        import tempfile
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d = Path(t.name)
+        self.cfg = {"data": self.d, "production_review": {"enabled": True}}
+        self.f = self.d / "live.mp4"
+        self.f.write_bytes(bytes(range(256)) * 400)
+        live._MEDIA.clear()
+        self.addCleanup(live._MEDIA.clear)
+        self.reads = []
+        real = live.file_digest
+        p = mock.patch.object(live, "file_digest", lambda path: self.reads.append(1) or real(path))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_key_is_the_content_digest_read_once_while_untouched(self):
+        import hashlib
+        k = live.media_key(self.f, self.cfg)
+        self.assertEqual(k, "sha256:" + hashlib.sha256(self.f.read_bytes()).hexdigest())
+        live.media_key(self.f, self.cfg), live.media_key(self.f, self.cfg)
+        self.assertEqual(len(self.reads), 1)
+        live._MEDIA.clear()  # another run: remembered on disk against the same file identity
+        self.assertEqual(live.media_key(self.f, self.cfg), k)
+        self.assertEqual(len(self.reads), 1)
+
+    def test_identical_bytes_with_a_new_time_keep_their_key(self):
+        import os
+        k = live.media_key(self.f, self.cfg)
+        st = self.f.stat()
+        os.utime(self.f, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        self.assertEqual(live.media_key(self.f, self.cfg), k)
+        self.assertEqual(len(self.reads), 2)  # read again (the stat moved), and found the same
+
+    def test_changed_middle_bytes_with_the_time_put_back_are_another_recording(self):
+        k = live.media_key(self.f, self.cfg)
+        set_back_mtime(self.f, lambda: middle_bytes(self.f, b"\xff\xfe"))
+        live._MEDIA.clear()
+        self.assertNotEqual(live.media_key(self.f, self.cfg), k)  # also across runs: the stored stat no longer matches
+        self.assertEqual(len(self.reads), 2)
+
+    def test_a_replaced_file_is_read_again(self):
+        k = live.media_key(self.f, self.cfg)
+        other = self.d / "copy.mp4"
+        other.write_bytes(self.f.read_bytes())
+        other.replace(self.f)  # same bytes, another inode
+        self.assertEqual(live.media_key(self.f, self.cfg), k)
+        self.assertEqual(len(self.reads), 2)
 
 
 class Discovery(Review):

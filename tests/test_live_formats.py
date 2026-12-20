@@ -78,7 +78,8 @@ class Formats(unittest.TestCase):
         return next((x for x in self.w.plans() if x["plan"]["title"] == title), None)
 
     def approve(self, pid):
-        self.w.notion.set(pid, "Pre-edit review", "Approved")
+        """The reviewer's one approval line (a plan version or a format), with the property set too."""
+        self.w.approve(pid)
 
     def reference(self, title, name) -> str:
         """Keep, approve and render a moment, then make it the reference of a format. Returns the format's card."""
@@ -188,18 +189,15 @@ class CleanRuns(unittest.TestCase):
                 t.setUp()
                 t.test_each_format_renders_its_fixed_props()
                 plans = {x["plan"]["title"]: x["plan"] for x in t.w.plans()}
-                for p in plans.values():  # ids of this run's own files and pages
-                    for k in ("sid", "brief"):
-                        p.pop(k)
-                    for k in ("evidence", "clip"):  # name the recording's file, whose time differs between folders
-                        p["live"].pop(k)
-                    p["source"].pop("filename")  # the clip's file is named by its id, which names the recording
-                    (p.get("format_use") or {}).pop("digest", None)
-                    p["flags"] = [f for f in p["flags"] if not f.startswith("Format ")]
-                return plans, {k: normal(v) for k, v in t.w.props.items()}
+                ids = {k: (p["live"]["clip"], p["live"]["evidence"], p["source"]["filename"], p["sid"])
+                       for k, p in plans.items()}
+                return plans, ids, {k: normal(v) for k, v in t.w.props.items()}
             finally:
                 t.doCleanups()
-        self.assertEqual(once(), once())
+        one, two = once(), once()
+        # the same recording in another folder, with other file times: the same clip ids, evidence, file names and plans
+        self.assertEqual(one[1], two[1])
+        self.assertEqual(one, two)
 
 
 class Held(Formats):
@@ -237,6 +235,24 @@ class Held(Formats):
         _, b, cards = self.use()
         self.assertEqual((len(b), cards), (1, 0))
         self.assertIn("retired", b[0]["details"])
+
+    def test_only_the_reviewers_own_format_line_approves_it(self):
+        def problem():
+            return live.format_problem(self.w.cfg, "talk v1", fresh=True)
+        self.w.notion.set(self.fmt, "Pre-edit review", "Approved")  # the property alone
+        self.assertIn("not approved yet", problem())
+        line = tpc.approval_line(self.w.notion, self.fmt)
+        self.assertTrue(line.startswith("Approve format talk v1 · "), line)
+        self.w.notion.comment(self.fmt, line, tpc.OSE)  # someone else's line
+        self.assertIn("wasn't written by Dot's own Notion account", problem())
+        self.w.notion.comments[self.fmt].clear()
+        for text in (line[:-12] + "0123456789ab", line.replace("v1", "v2"), f"{line} after the next live"):
+            self.w.notion.comment(self.fmt, text)  # another digest, another version, or words that only contain it
+            self.assertIn("not approved yet", problem(), text)
+            self.w.notion.comments[self.fmt].clear()
+        self.w.notion.set(self.fmt, "Pre-edit review", "Pending")
+        self.w.approve(self.fmt, prop=False)  # the reviewer's own line alone
+        self.assertIsNone(problem())
 
     def test_a_missing_and_a_changed_asset_are_told_apart(self):
         self.approve(self.fmt)

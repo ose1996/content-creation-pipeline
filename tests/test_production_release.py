@@ -40,7 +40,8 @@ class Planner:
         self.shas[url] = sha
         self.posts[uuid] = {"uuid": uuid, "networks": {net: {"status": status}}, "media": url, "media_all": [url], "draft": draft,
                             "autoPublish": not draft, "date": date, "full_text": text, "text_exact": text, "title": title,
-                            "titles": {net: title}, "tags": {"youtube": tags if net == "youtube" else None}}
+                            "titles": {net: title}, "tags": {"youtube": tags if net == "youtube" else None},
+                            "flags": {"draft": draft, "autoPublish": not draft}}
 
     def read(self, cfg):
         if self.on_read:
@@ -65,7 +66,8 @@ class Planner:
         self.calls.append(("schedule", next(iter(self.posts[uuid]["networks"]))))
         assert self.posts[uuid]["draft"]
         if self.sticks:
-            self.posts[uuid].update(draft=False, autoPublish=True, date=f"{when:%Y-%m-%dT%H:%M:%S}")
+            self.posts[uuid].update(draft=False, autoPublish=True, date=f"{when:%Y-%m-%dT%H:%M:%S}",
+                                    flags={"draft": False, "autoPublish": True})
         if self.after_schedule:
             self.after_schedule()
 
@@ -95,7 +97,7 @@ class Post(unittest.TestCase):
         w.notion.set(w.row("L1"), "Decision", "Keep")
         self.turn(w.watch)
         self.pid = w.card(TITLE)
-        w.notion.set(self.pid, "Pre-edit review", "Approved")
+        w.approve(self.pid)
         self.turn(lambda: w.run_check(self.ready))
         self.key = w.plans()[0]["key"]
 
@@ -268,6 +270,40 @@ class Package(Post):
         self.assertIsNone(got)
         self.assertIn("tiktok text", why[0])
 
+    def test_a_partial_plan_copy_is_still_compared_with_the_whole_card(self):
+        card = ["TikTok", "Title: A", "Caption: B", "YouTube Shorts", "Title: Y", "Description: D", "Tags: a"]
+
+        def with_plan(c):
+            with mock.patch("notion_api.section_lines", lambda *a: card):
+                return publish.package_copy(self.w.cfg, {"copy": c}, "x", ["tiktok", "youtube"])
+        got, why = with_plan({"tiktok": {"title": "A"}})  # what the plan says agrees: the card's whole copy is the copy
+        self.assertEqual(why, [])
+        self.assertEqual((got["tiktok"]["text"], got["youtube"]["description"]), ("B", "D"))
+        for c, want in (({"tiktok": {"title": "Other"}}, "for tiktok differs from the plan's copy in title"),
+                        ({"youtube": {"description": "D "}}, "for youtube differs from the plan's copy in description"),
+                        ({"youtube": {"tags": ["a", "b"]}}, "for youtube differs from the plan's copy in tags")):
+            got, why = with_plan(c)
+            self.assertIsNone(got, c)
+            self.assertIn(want, " ".join(why))
+
+    def test_the_card_copy_goes_into_the_package_exactly_as_typed(self):
+        self.w.notion.write_under(self.pid, "Approved post copy", [
+            "TikTok", "Title: Just Show Up", "Caption: The first set  is the whole trick. ", "", "Second paragraph.", "", "",
+            "YouTube Shorts", "Title: How To Keep Going", "Description: Show up.", "", "", "Then do the first set.", "",
+            "Tags: gym, habit"])
+        self.w.notion.set(self.pid, "Publish time", SLOT)
+        self.turn(self.publish)
+        pk = self.row()[1]["package"]
+        self.assertEqual(pk["copy"]["tiktok"]["text"], "The first set  is the whole trick. \n\nSecond paragraph.")
+        self.assertEqual(pk["copy"]["youtube"]["description"], "Show up.\n\n\nThen do the first set.")
+        self.assertEqual(pk["copy"]["youtube"]["tags"], ["gym", "habit"])
+        self.sign(pk)
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.turn(self.sync)  # read again from the card at every gate: the same exact text, so it goes out as typed
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertIn("The first set  is the whole trick. \n\nSecond paragraph.",
+                      [p["text_exact"] for p in self.planner.posts.values()])
+
     def test_a_live_highlight_already_in_metricool_is_held_not_released_on_the_old_steps(self):
         con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
         con.execute("insert into publish values (?, 'draft', 'x', ?)", (self.key, json.dumps({"metricool": {"tiktok": {"uuid": "u"}}})))
@@ -324,8 +360,17 @@ class Release(Post):
 
     def test_a_review_taken_back(self):
         self.signed()
-        self.w.notion.set(self.pid, "Pre-edit review", "Pending")
-        self.refused("is Pending, not Approved")
+        self.w.notion.set(self.pid, "Pre-edit review", "Changes requested")
+        self.refused("is Changes requested, not Approved")
+
+    def test_an_approval_line_removed_or_edited_by_someone_else(self):
+        self.signed()
+        self.w.notion.comments[self.pid].clear()  # the reviewer took their approval line back
+        self.refused("v1 isn't approved for rendering: there is no \"Approve v1")
+        self.w.notion.set(self.pid, "Pre-edit review", "Approved")  # the property alone is never enough
+        self.refused("v1 isn't approved for rendering")
+        self.w.approve(self.pid, user=tpc.OSE)  # the creator typing the reviewer's line
+        self.refused("wasn't written by Dot's own Notion account")
 
     def test_another_version_on_the_card(self):
         self.signed()
@@ -410,10 +455,45 @@ class Release(Post):
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [])
         self.assertIn("queued earlier and left as they are: tiktok", self.log("Held")[-1]["details"])
-        self.w.notion.set(self.pid, "Pre-edit review", "Approved")
+        self.w.notion.set(self.pid, "Pre-edit review", "Pending")  # the change request taken back; the approval line stands
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [("create", "youtube"), ("schedule", "youtube")])  # only what was missing
         self.assertEqual(self.row()[0], "scheduled")
+
+    def test_a_change_right_after_the_last_schedule_is_partial_though_everything_reads_queued(self):
+        self.signed()
+        n = [0]
+
+        def after():
+            n[0] += 1
+            if n[0] == 2:  # youtube's schedule, the last write
+                self.w.notion.set(self.pid, "Publish decision", "Hold")
+        self.planner.after_schedule = after
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok"), ("create", "youtube"),
+                                              ("schedule", "youtube")])
+        self.assertEqual([p["draft"] for p in self.planner.posts.values()], [False, False])  # nothing taken back
+        held = self.log("Held")[-1]
+        self.assertIn("Partly scheduled", held["entry"])
+        self.assertIn("youtube: after queueing it, this no longer holds", held["details"])
+        self.assertIn("Publish decision is Hold", held["details"])
+        self.assertNotEqual(self.row()[0], "scheduled")
+
+    def test_drive_drift_right_after_a_create_stops_before_its_schedule(self):
+        pk = self.signed()
+        real = self.planner.create
+
+        def create(cfg, op, info, file):
+            u = real(cfg, op, info, file)
+            self.md5[pk["file"]] = "0" * 32
+            return u
+        self.planner.create = create
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertTrue(all(p["draft"] for p in self.planner.posts.values()))
+        details = self.log("Held")[-1]["details"]
+        self.assertIn("tiktok: after creating its draft, this no longer holds", details)
+        self.assertIn("different bytes", details)
 
     def test_a_create_whose_answer_was_lost_makes_one_entry(self):
         self.signed()
@@ -450,7 +530,7 @@ class Release(Post):
         self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))  # judged once
         q = [p for p in self.w.notion.rows(tpc.LOG_DB) if notion_api.prop(p, "Entry").startswith("Check spacing")]
         self.assertEqual(len(q), 1)
-        self.w.notion.set(q[0]["id"], "Reply", "Spacing OK")
+        self.w.notion.comment(q[0]["id"], sync.spacing_line(release.SPACING_MARK.search(notion_api.prop(q[0], "Details"))[1]))
         self.turn(self.sync)
         self.assertEqual(self.row()[0], "scheduled")
 
@@ -642,8 +722,20 @@ class Evidence(Post):
 
     def test_a_draft_with_auto_publish_on_is_not_an_unpublished_draft(self):
         self.entry()
-        self.planner.posts["u-tiktok"]["autoPublish"] = True
+        self.planner.posts["u-tiktok"]["flags"]["autoPublish"] = True
         self.refused("neither an unpublished draft with auto-publish off")
+
+    def test_flags_the_planner_doesnt_give_are_unknown_never_false(self):
+        got = release.condense([{"uuid": "u", "providers": [{"network": "tiktok", "status": "PENDING"}]},
+                                {"uuid": "v", "draft": "true", "autoPublish": 0},
+                                {"uuid": "w", "draft": True, "autoPublish": False}])
+        self.assertEqual([g["flags"] for g in got], [{"draft": None, "autoPublish": None}] * 2
+                         + [{"draft": True, "autoPublish": False}])
+        self.assertEqual([g["draft"] for g in got], [False, True, True])  # the older steps read them as before
+        self.entry()
+        for fl in ({"draft": None, "autoPublish": False}, {"draft": True, "autoPublish": None}, {}):
+            self.planner.posts["u-tiktok"]["flags"] = fl
+            self.refused("doesn't say whether it is a draft and whether it auto-publishes")
 
     def test_a_create_that_reads_back_different_stops_before_scheduling(self):
         self.signed()
@@ -672,22 +764,69 @@ class Spacing(Post):
     def questions(self):
         return [p for p in self.w.notion.rows(tpc.LOG_DB) if notion_api.prop(p, "Entry").startswith("Check spacing")]
 
+    def ok(self, q, user=tpc.DOT, text=None):
+        """The reviewer's answer: exactly the line the question names, as a comment on its own row."""
+        line = text or sync.spacing_line(release.SPACING_MARK.search(notion_api.prop(q, "Details"))[1])
+        self.assertIn(f"\"{sync.spacing_line(release.SPACING_MARK.search(notion_api.prop(q, 'Details'))[1])}\"",
+                      notion_api.prop(q, "Details"))  # the question says exactly what clears it
+        return self.w.notion.comment(q["id"], line, user)
+
     def test_the_question_names_its_exact_package_and_neighbours(self):
         q = self.questions()
         self.assertEqual(len(q), 1)
         self.assertRegex(notion_api.prop(q[0], "Details"), r"\[spacing [0-9a-f]{24}\]")
 
+    def test_an_unanswered_question_stays_open_and_costs_no_write(self):
+        self.turn(self.sync)
+        self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+        self.assertEqual(notion_api.prop(self.questions()[0], "Status"), "Open")
+        self.assertEqual(len(self.questions()), 1)
+
     def test_an_answer_from_someone_else_clears_nothing(self):
-        self.w.notion.set(self.questions()[0]["id"], "Reply", "Spacing OK", user=tpc.OSE)
+        self.ok(self.questions()[0], user=tpc.OSE)
         self.turn(self.sync)
         self.assertNotEqual(self.row()[0], "scheduled")
         self.assertEqual(self.planner.calls, [])
         self.assertIn("wasn't written by Dot's own Notion account", notion_api.prop(self.questions()[0], "Reply"))
 
+    def test_an_answer_whose_author_notion_doesnt_show_clears_nothing(self):
+        self.w.notion.hide_authors = True
+        self.ok(self.questions()[0])
+        self.turn(self.sync)
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.assertIn("wasn't written by Dot's own Notion account", notion_api.prop(self.questions()[0], "Reply"))
+
+    def test_a_reply_alone_or_words_that_only_contain_it_clear_nothing(self):
+        q0 = self.questions()[0]
+        line = sync.spacing_line(release.SPACING_MARK.search(notion_api.prop(q0, "Details"))[1])
+        self.w.notion.set(q0["id"], "Reply", line)  # the exact words, but as the property: nobody can say who typed them
+        self.turn(self.sync)
+        self.assertEqual((notion_api.prop(q0, "Status"), self.row()[0]), ("Done", "package"))
+        self.assertIn("has to be a comment on this row", notion_api.prop(q0, "Reply"))
+        self.turn(self.sync)  # the next release attempt asks again, on a new row, about the same unchanged question
+        q1 = self.questions()[-1]
+        self.assertNotEqual(q1["id"], q0["id"])
+        self.w.notion.comment(q1["id"], "Spacing OK? Please hold.")  # the reviewer's own, but not the command
+        self.turn(self.sync)
+        self.assertEqual((notion_api.prop(q1, "Status"), self.row()[0]), ("Open", "package"))
+        self.w.notion.set(q1["id"], "Reply", "Spacing OK? Please hold.")
+        self.w.notion.comment(q1["id"], line)  # the command, contradicted by the reply on the same row: not clear enough
+        self.turn(self.sync)
+        self.assertEqual((notion_api.prop(q1, "Status"), self.row()[0]), ("Done", "package"))
+        self.assertIn("not exactly", notion_api.prop(q1, "Reply"))
+        self.assertEqual((self.planner.calls, self.w.model.calls), ([], []))
+
+    def test_an_answer_naming_another_question_clears_nothing(self):
+        self.ok(self.questions()[0], text="Spacing OK 0123456789ab")
+        self.turn(self.sync)
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.planner.calls, [])
+
     def test_an_answer_to_a_question_whose_neighbour_changed_is_stale(self):
         q = self.questions()[0]
         self.planner.posts["other"]["full_text"] = "Show up, a different post now"  # changed before the answer is used
-        self.w.notion.set(q["id"], "Reply", "Spacing OK")
+        self.ok(q)
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [])
         self.assertNotEqual(self.row()[0], "scheduled")
@@ -696,27 +835,58 @@ class Spacing(Post):
         self.assertEqual(len(new), 1)  # and asked again, on its own row, with its own mark
         self.assertNotEqual(release.SPACING_MARK.search(notion_api.prop(new[0], "Details"))[1],
                             release.SPACING_MARK.search(notion_api.prop(q, "Details"))[1])
-        self.w.notion.set(q["id"], "Reply", "Spacing OK again")  # the old row answered again: still the old question
+        self.ok(q)  # the old row answered again: still the old question
         self.w.notion.set(q["id"], "Status", "Open")
         self.turn(self.sync)
         self.assertIn("answers an earlier spacing question", notion_api.prop(q, "Reply"))
         self.assertNotEqual(self.row()[0], "scheduled")
-        self.w.notion.set(new[0]["id"], "Reply", "Spacing OK")
+        self.ok(new[0])
         self.turn(self.sync)
         self.assertEqual(self.row()[0], "scheduled")
 
     def test_a_moved_neighbour_is_a_new_question(self):
         q = self.questions()[0]
         self.planner.posts["other"]["date"] = "2099-01-02T09:00:00"  # still close, but not the post that was asked about
-        self.w.notion.set(q["id"], "Reply", "Spacing OK")
+        self.ok(q)
         self.turn(self.sync)
         self.assertNotEqual(self.row()[0], "scheduled")
         self.assertEqual(len(self.questions()), 2)
 
+    def test_the_package_and_each_neighbours_own_plan_are_part_of_the_question_and_verdict(self):
+        from datetime import datetime
+        pk, posts, asked = self.row()[1]["package"], self.planner.read(self.w.cfg), []
+
+        def compare(cfg, n, a, b):
+            asked.append(b)
+            return {"verdict": "similar", "why": "x"}
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)  # never committed: rolled back on close
+        meta = {}
+
+        def check(p=pk):
+            return release.package_spacing(self.w.cfg, con, self.key, p, set(), posts, datetime.fromisoformat(p["slot"]),
+                                           meta, compare)["sig"]
+        first = check()
+        con.execute("insert into publish values ('n-ref', 'published', 'x', ?)",
+                    (json.dumps({"metricool": {"tiktok": {"uuid": "other"}}}),))
+        con.execute("insert into scripts (source_id, version, status, plan) values ('n-ref', 1, 'rendered', ?)",
+                    (json.dumps({"title": "Show Up", "takeaway": "one"}),))
+        second = check()  # the neighbour is production's: its approved plan is its topic now
+        con.execute("update scripts set plan = ? where source_id = 'n-ref'", (json.dumps({"title": "Show Up", "takeaway": "two"}),))
+        third = check()  # the same planner entry, another plan behind it
+        self.assertEqual(check(), third)
+        self.assertEqual(len({first, second, third}), 3)
+        self.assertEqual(len(asked), 3)  # each topic judged once, never a verdict about another one
+        self.assertIn("takeaway: two", asked[-1])
+        other = check({**pk, "digest": "f" * 64})  # another package beside the same neighbour: its own question and verdict
+        self.assertNotEqual(other, third)
+        self.assertEqual(len(asked), 4)
+
     def test_the_reviewers_answer_to_this_question_releases_it(self):
-        self.w.notion.set(self.questions()[0]["id"], "Reply", "Spacing OK")
+        self.ok(self.questions()[0])
         self.turn(self.sync)
         self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.w.model.calls, [])  # the verdict was kept for this package and neighbour, not asked again
 
 
 class Legacy(Post):
@@ -796,6 +966,23 @@ class IdlePlanner(Post):
                 self.turn(sync.main)
         self.assertEqual((reads, self.w.model.calls), ([], []))
         self.assertTrue((self.w.cfg["data"] / ".sync-metricool").exists())  # stamped: the watcher doesn't retry every minute
+
+
+class CopyExact(unittest.TestCase):
+    """A release package's copy is read exactly as typed; the older parser stays as it was."""
+
+    def test_spaces_line_breaks_and_blank_lines_are_kept(self):
+        got = release.card_copy_exact(["TikTok", "Title:  Two  spaces ", "Caption:", "First line ", "", "", "Third", "", "",
+                                       "YouTube Shorts:", "Description: D", "line two", "Tags:  gym ,habit, ", "",
+                                       "Instagram", "Text: x"])
+        self.assertEqual(got, {"tiktok": {"title": "Two  spaces ", "text": "First line \n\n\nThird"},
+                               "youtube": {"description": "D\nline two", "tags": ["gym", "habit"]},
+                               "instagram": {"text": "x"}})
+
+    def test_the_older_parser_is_unchanged(self):
+        lines = ["TikTok", "Title: A ", "Caption: B", "", "C"]
+        self.assertNotEqual(release.card_copy(lines), release.card_copy_exact(lines))
+        self.assertEqual(release.card_copy_exact(lines)["tiktok"], {"title": "A ", "text": "B\n\nC"})
 
 
 class Slots(unittest.TestCase):
