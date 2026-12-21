@@ -1,9 +1,13 @@
 """Release packages for live highlights: one per finished render, signed off as exactly that package, released only through
-a deterministic planner adapter with every authority read again before each write. The adapter here is an in-memory
-contract; no real one is installed, and without one nothing goes out. Package writes are off by default: these fixtures
-opt in explicitly (make_ready) with a synthetic profile that passes the real readiness check. Offline fixtures only."""
+a planner adapter that declares the whole contract (release.PLANNER_CONTRACT: complete reads, private exact bytes,
+idempotent creates with an authoritative operation lookup, a schedule conditional on the exact verified snapshot), with
+every authority read again before each write and each write claimed durably before it is sent. The adapter here is an
+in-memory contract; no real one is installed, and without one nothing goes out. Package writes are off by default: these
+fixtures opt in explicitly (make_ready) with a synthetic profile that passes the real readiness check. Offline only."""
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -49,11 +53,17 @@ COPY = ["TikTok", "Title: Just Show Up", "Caption: The first set is the whole tr
 
 
 class Planner:
-    """The adapter contract, in memory."""
+    """The adapter contract (release.PLANNER_CONTRACT), in memory: complete reads of one brand in its timezone, each entry
+    with a version and the hash of the bytes it holds; creates that take the file's bytes (never a link) and never make
+    a second entry for one operation; an authoritative lookup by operation; and a schedule applied only to the exact
+    version verified. lose: the answer to the next "create" or "schedule" is lost after it took effect."""
+    contract = release.PLANNER_CONTRACT
     deterministic = True
+    guarantees = release.PLANNER_GUARANTEES
 
     def __init__(self):
-        self.posts, self.ops, self.calls, self.shas = {}, {}, [], {}
+        self.posts, self.ops, self.calls, self.shas, self.lookups = {}, {}, [], {}, []
+        self.sent = []  # every create and schedule request, by its operation: ("create", op) / ("schedule", uuid, version)
         self.after_schedule = self.on_read = None
         self.lose, self.sticks, self.down = set(), True, False
 
@@ -64,35 +74,61 @@ class Planner:
         self.posts[uuid] = {"uuid": uuid, "networks": {net: {"status": status}}, "media": url, "media_all": [url], "draft": draft,
                             "autoPublish": not draft, "date": date, "full_text": text, "text_exact": text, "title": title,
                             "titles": {net: title}, "tags": {"youtube": tags if net == "youtube" else None},
-                            "flags": {"draft": draft, "autoPublish": not draft}}
+                            "flags": {"draft": draft, "autoPublish": not draft}, "media_sha256": sha}
+
+    @staticmethod
+    def version(p) -> str:
+        """The entry's revision: it changes whenever anything in it changes."""
+        return common.digest({k: v for k, v in p.items() if k != "version"}, 16)
+
+    def snapshot(self, cfg) -> dict:
+        ents = copy.deepcopy(self.posts)
+        for p in ents.values():
+            p["version"] = self.version(p)
+        return {"contract": release.PLANNER_CONTRACT, "complete": True, "brand": cfg["metricool"]["brand_id"],
+                "timezone": release.tz_of(cfg), "entries": ents}
 
     def read(self, cfg):
         if self.on_read:
             self.on_read()
-        return None if self.down else copy.deepcopy(self.posts)
+        return None if self.down else self.snapshot(cfg)
 
-    def create(self, cfg, op, info, file):
-        self.calls.append(("create", info["providers"][0]["network"]))
+    def create(self, cfg, op, info, media):
+        net = info["providers"][0]["network"]
+        self.calls.append(("create", net))
+        self.sent.append(("create", op))
+        assert info["draft"] and not info["autoPublish"] and info["media"] == []  # no link: the bytes come with it
         if op not in self.ops:
-            net = info["providers"][0]["network"]
-            assert info["draft"] and not info["autoPublish"]
+            data = Path(media["path"]).read_bytes()
+            assert (hashlib.sha256(data).hexdigest(), len(data)) == (media["sha256"], media["size"])
             self.ops[op] = f"u-{net}-{len(self.ops)}"
-            self.add(self.ops[op], net, hashlib.sha256(Path(file).read_bytes()).hexdigest(), info["text"],
+            self.add(self.ops[op], net, hashlib.sha256(data).hexdigest(), info["text"],
                      (info.get("tiktokData") or info.get("youtubeData") or {}).get("title"),
                      tags=(info.get("youtubeData") or {}).get("tags"))
         if "create" in self.lose:
             self.lose.remove("create")
             raise TimeoutError("no answer")
-        return self.ops[op]
+        return {"op": op, "uuid": self.ops[op]}
 
-    def schedule(self, cfg, uuid, when):
-        self.calls.append(("schedule", next(iter(self.posts[uuid]["networks"]))))
-        assert self.posts[uuid]["draft"]
+    def lookup(self, cfg, op):
+        self.lookups.append(op)
+        return {"op": op, "authoritative": True, "uuids": [self.ops[op]] if op in self.ops else []}
+
+    def schedule(self, cfg, uuid, when, expected):
+        cur = self.posts.get(uuid)
+        self.calls.append(("schedule", next(iter(cur["networks"])) if cur else None))
+        self.sent.append(("schedule", uuid, expected["version"]))
+        if not cur or self.version(cur) != expected["version"] or cur["flags"]["draft"] is not True:
+            return {"uuid": uuid, "result": "stale"}  # not the snapshot verified: nothing is changed
         if self.sticks:
-            self.posts[uuid].update(draft=False, autoPublish=True, date=f"{when:%Y-%m-%dT%H:%M:%S}",
-                                    flags={"draft": False, "autoPublish": True})
+            cur.update(draft=False, autoPublish=True, date=f"{when:%Y-%m-%dT%H:%M:%S}",
+                       flags={"draft": False, "autoPublish": True})
         if self.after_schedule:
             self.after_schedule()
+        if "schedule" in self.lose:
+            self.lose.remove("schedule")
+            raise TimeoutError("no answer")
+        return {"uuid": uuid, "result": "applied"}
 
 
 class Post(unittest.TestCase):
@@ -368,8 +404,10 @@ class Release(Post):
             if adapter:
                 self.assertEqual(adapter.method_calls, [])
         b = [r for r in self.log("Blocked") if "can't schedule it" in r["entry"]]
-        self.assertEqual(len(b), 1)
-        self.assertIn("no code-only access", b[0]["details"])
+        self.assertEqual(len(b), 2)  # once per reason: none installed, then one that doesn't declare the contract
+        self.assertTrue(all("no code-only access" in r["details"] for r in b))
+        self.assertIn("no planner adapter is installed", b[0]["details"])
+        self.assertIn(f"doesn't declare the planner contract {release.PLANNER_CONTRACT}", b[1]["details"])
         self.assertEqual((self.w.model.calls, self.planner.calls, self.row()[0]), ([], [], "package"))
 
     def refused(self, want, **kw):
@@ -513,8 +551,8 @@ class Release(Post):
         pk = self.signed()
         real = self.planner.create
 
-        def create(cfg, op, info, file):
-            u = real(cfg, op, info, file)
+        def create(cfg, op, info, media):
+            u = real(cfg, op, info, media)
             self.md5[pk["file"]] = "0" * 32
             return u
         self.planner.create = create
@@ -526,29 +564,45 @@ class Release(Post):
         self.assertIn("different bytes", details)
 
     def test_a_create_whose_answer_was_lost_makes_one_entry(self):
-        self.signed()
+        pk = self.signed()
         self.planner.lose.add("create")
-        self.turn(self.sync)
-        self.assertNotEqual(self.row()[0], "scheduled")
-        self.assertIn("no answer", self.log("Held")[-1]["details"])
-        self.turn(self.sync)
+        self.turn(self.sync)  # the planner's own record of the operation names the draft: it goes on from there
         self.assertEqual(self.row()[0], "scheduled")
         self.assertEqual(len(self.planner.posts), 2)
+        self.assertEqual(self.planner.lookups, [common.digest([pk["digest"], "tiktok"], 24)])
+        self.assertEqual([c for c in self.planner.calls if c[0] == "create"], [("create", "tiktok"), ("create", "youtube")])
+        self.assertEqual(self.row()[1]["package_report"]["networks"]["tiktok"]["confirmed"],
+                         ["draft_found_by_operation", "draft_verified", "schedule_applied", "queued_verified"])
 
     def test_a_schedule_that_doesnt_stick_is_reported_as_it_is(self):
         self.signed()
-        self.planner.sticks = False
+        self.planner.sticks = False  # the planner says "applied", but a fresh read shows a draft
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
-        self.assertIn("doesn't read back as queued", self.log("Held")[-1]["details"])
+        details = self.log("Held")[-1]["details"]
+        self.assertIn("tiktok: held for a person to check: the planner said it scheduled it, but a fresh read doesn't "
+                      "show it queued at the approved time", details)
         self.assertEqual(self.row()[0], "package")
+        self.planner.calls.clear()
+        self.turn(self.sync)  # never a second schedule for it, and nothing else is written meanwhile
+        self.assertEqual(self.planner.calls, [])
+        self.assertEqual(self.row()[1]["package_report"]["networks"]["tiktok"]["next_step"], "human_check")
 
     def test_a_planner_that_goes_away_after_a_write(self):
         self.signed()
         self.planner.after_schedule = lambda: setattr(self.planner, "down", True)
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
-        self.assertIn("tiktok: not verified", self.log("Held")[-1]["details"])
+        details = self.log("Held")[-1]["details"]
+        self.assertIn("tiktok: held for a person to check", details)
+        self.assertIn("(couldn't be read back)", details)
+        self.assertIn("tiktok: unknown", details)
+        self.planner.down = False
+        self.planner.after_schedule = None
+        self.planner.calls.clear()
+        self.turn(self.sync)  # the fresh read now shows it queued: settled without a second schedule, youtube goes on
+        self.assertEqual(self.planner.calls, [("create", "youtube"), ("schedule", "youtube")])
+        self.assertEqual(self.row()[0], "scheduled")
 
     def test_spacing_rules_still_hold(self):
         self.signed()
@@ -772,9 +826,9 @@ class Evidence(Post):
         self.signed()
         real = self.planner.create
 
-        def sloppy(cfg, op, info, file):
-            u = real(cfg, op, info, file)
-            self.planner.posts[u]["text_exact"] = info["text"].strip() + "!"
+        def sloppy(cfg, op, info, media):
+            u = real(cfg, op, info, media)
+            self.planner.posts[u["uuid"]]["text_exact"] = info["text"].strip() + "!"
             return u
         self.planner.create = sloppy
         self.turn(self.sync)
@@ -885,7 +939,7 @@ class Spacing(Post):
 
     def test_the_package_and_each_neighbours_own_plan_are_part_of_the_question_and_verdict(self):
         from datetime import datetime
-        pk, posts, asked = self.row()[1]["package"], self.planner.read(self.w.cfg), []
+        pk, posts, asked = self.row()[1]["package"], self.planner.read(self.w.cfg)["entries"], []
 
         def compare(cfg, n, a, b):
             asked.append(b)
@@ -1220,10 +1274,11 @@ class Display(Post):
     def test_a_change_to_the_package_mid_release_stops_the_rest(self):
         real = self.planner.schedule
 
-        def schedule(cfg, uuid, when):
-            real(cfg, uuid, when)
+        def schedule(cfg, uuid, when, expected):
+            got = real(cfg, uuid, when, expected)
             b = self.block("Description: Show up and do the first set.", "quote")  # youtube's, before its create
             self.set_rich(b, tpc.rich("Description: Something else."))
+            return got
         self.planner.schedule = schedule
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
@@ -1332,7 +1387,7 @@ class Refresh(Post):
         def read(cfg):
             self.reads += 1
             got = real(cfg)
-            return make(got) if self.reads == n else got
+            return {**got, "entries": make(got["entries"])} if self.reads == n and got else got
         self.planner.read = read
 
     def own(self, net) -> str:
@@ -1402,6 +1457,586 @@ class Refresh(Post):
         self.turn(self.sync)
         self.assertEqual(self.planner.calls, [("create", "youtube"), ("schedule", "youtube")])
         self.assertEqual(self.row()[0], "scheduled")
+
+
+# ---------- OF-004 revision 2: the planner contract and the guards inside release_package ----------
+
+SECRET = "SYNTHETIC-PLANNER-SECRET"  # in every error an adapter raises and in the brand: it must never be repeated
+
+
+class Crash(BaseException):
+    """The process dies in the middle of a request (not an Exception: nothing in production catches it)."""
+
+
+def never(*_a, **_k):
+    raise AssertionError("the adapter was called")
+
+
+class Contract(unittest.TestCase):
+    """contract_problem: only the adapter's declarations count, looked at statically, and nothing of it runs."""
+
+    def adapter(self, drop=(), **over):
+        attrs = {"contract": release.PLANNER_CONTRACT, "deterministic": True, "guarantees": release.PLANNER_GUARANTEES,
+                 **{m: never for m in release.PLANNER_CALLS}, **over}
+        for k in drop:
+            attrs.pop(k)
+        return type("Adapter", (), attrs)()
+
+    def test_the_full_contract_passes(self):
+        self.assertIsNone(release.contract_problem(self.adapter()))
+        self.assertIsNone(release.contract_problem(Planner()))
+
+    def test_nothing_is_installed_and_no_capability_is_assumed(self):
+        self.assertIsNone(release.PLANNER)
+        self.assertEqual(release.contract_problem(release.PLANNER), "no planner adapter is installed")
+
+    def test_deterministic_alone_or_a_vague_object_is_not_enough(self):
+        relay = type("Relay", (), {"deterministic": True, "read": never, "create": never, "schedule": never})()
+        for a in (mock.Mock(), mock.Mock(deterministic=True), mock.MagicMock(deterministic=True), relay, object()):
+            with self.subTest(a=a):
+                self.assertIn(f"doesn't declare the planner contract {release.PLANNER_CONTRACT}",
+                              release.contract_problem(a))
+                if isinstance(a, mock.Mock):
+                    self.assertEqual(a.method_calls, [])
+
+    def test_each_guarantee_is_required(self):
+        for g in sorted(release.PLANNER_GUARANTEES):
+            with self.subTest(g):
+                self.assertEqual(release.contract_problem(self.adapter(guarantees=release.PLANNER_GUARANTEES - {g})),
+                                 f"the adapter doesn't guarantee {g}")
+
+    def test_malformed_declarations(self):
+        cases = {
+            "an older contract": ({"contract": "osefit.planner-adapter/1"}, "doesn't declare the planner contract"),
+            "contract as bytes": ({"contract": release.PLANNER_CONTRACT.encode()}, "doesn't declare the planner contract"),
+            "contract as a str subclass": ({"contract": type("S", (str,), {})(release.PLANNER_CONTRACT)},
+                                           "doesn't declare the planner contract"),
+            "deterministic 1": ({"deterministic": 1}, "doesn't declare itself deterministic"),
+            "deterministic text": ({"deterministic": "true"}, "doesn't declare itself deterministic"),
+            "guarantees as text": ({"guarantees": "complete_reads"}, "aren't a set of names"),
+            "guarantees as a mapping": ({"guarantees": dict.fromkeys(release.PLANNER_GUARANTEES, True)},
+                                        "aren't a set of names"),
+            "a guarantee that isn't text": ({"guarantees": [*release.PLANNER_GUARANTEES, 1]}, "aren't a set of names"),
+            "an unknown guarantee": ({"guarantees": release.PLANNER_GUARANTEES | {"fast"}}, "doesn't define"),
+            "a call that isn't callable": ({"lookup": "lookup"}, "lookup isn't callable"),
+        }
+        for name, (over, want) in cases.items():
+            with self.subTest(name):
+                self.assertIn(want, release.contract_problem(self.adapter(**over)))
+        for k in ("contract", "deterministic", "guarantees", *release.PLANNER_CALLS):
+            with self.subTest(missing=k):
+                self.assertIsNotNone(release.contract_problem(self.adapter(drop=(k,))))
+
+    def test_declarations_are_never_run(self):
+        ran = []
+
+        class Sly:
+            @property
+            def contract(self):
+                ran.append("contract")
+                return release.PLANNER_CONTRACT
+            deterministic, guarantees = True, release.PLANNER_GUARANTEES
+            read = create = lookup = schedule = never
+
+        class Anything:
+            def __getattr__(self, name):
+                ran.append(name)
+                return {"contract": release.PLANNER_CONTRACT, "deterministic": True,
+                        "guarantees": release.PLANNER_GUARANTEES}.get(name, never)
+        for a in (Sly(), Anything()):
+            with self.subTest(a=type(a).__name__):
+                self.assertIn("doesn't declare the planner contract", release.contract_problem(a))
+        self.assertEqual(ran, [])
+
+        class Raises:
+            def __getattribute__(self, name):
+                raise RuntimeError(SECRET)
+        self.assertNotIn(SECRET, release.contract_problem(Raises()) or "")
+
+
+class Snapshot(unittest.TestCase):
+    """planner_snapshot: a complete read of the profile's own brand, in its timezone, under the contract, or nothing."""
+    CFG = {"metricool": {"brand_id": 7, "timezone": "America/New_York"}}
+
+    def good(self) -> dict:
+        return {"contract": release.PLANNER_CONTRACT, "complete": True, "brand": 7, "timezone": "America/New_York",
+                "entries": {"u1": {"uuid": "u1", "version": "v1"}}}
+
+    def test_a_complete_read_passes(self):
+        self.assertEqual(release.planner_snapshot(self.CFG, self.good()), {"u1": {"uuid": "u1", "version": "v1"}})
+        self.assertEqual(release.planner_snapshot(self.CFG, {**self.good(), "entries": {}}), {})  # empty, but complete
+
+    def test_anything_less_is_unreadable(self):
+        g = self.good
+
+        def entry(**kw):
+            return {**g(), "entries": kw}
+        cases = {
+            "not a read": ["u1"], "nothing": None, "older contract": {**g(), "contract": "osefit.planner-adapter/1"},
+            "truncated": {**g(), "complete": False}, "a page": {**g(), "complete": "yes"},
+            "completeness unknown": {k: v for k, v in g().items() if k != "complete"},
+            "another brand": {**g(), "brand": 8}, "no brand": {**g(), "brand": None},
+            "another timezone": {**g(), "timezone": "UTC"}, "entries as a list": {**g(), "entries": [{"uuid": "u1"}]},
+            "no version": entry(u1={"uuid": "u1"}), "empty version": entry(u1={"uuid": "u1", "version": ""}),
+            "a uuid that isn't its key": entry(u1={"uuid": "u2", "version": "v"}),
+            "a uuid with other characters": entry(**{"u 1": {"uuid": "u 1", "version": "v"}}),
+            "an entry that isn't one": entry(u1="u1"),
+        }
+        for name, got in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(release.planner_snapshot(self.CFG, got))
+        self.assertIsNone(release.planner_snapshot({"metricool": {"timezone": "America/New_York"}}, {**g(), "brand": None}))
+
+
+class Guards(Post):
+    """release_package under the contract: durable operations, no blind repeat of an uncertain write, a schedule only on
+    the exact snapshot verified, private bytes, and a redacted per-platform report (OF-004 revision 2)."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(release, "media_sha256", side_effect=AssertionError("a video was fetched by its link"))
+        self.urlopen = p.start()
+        self.addCleanup(p.stop)
+
+    def tearDown(self):
+        """Whatever happened: at most one request per operation, no model, no link fetched or shared."""
+        from collections import Counter
+        self.assertLessEqual(max(Counter(self.planner.sent).values(), default=0), 1, self.planner.sent)
+        self.assertEqual(self.w.model.calls, [])
+        self.assertEqual(self.urlopen.call_count, 0)
+        self.assertFalse([c for c in self.shell if Path(c[0]).name == "rclone" and c[1] == "link"])
+
+    def op(self, net) -> str:
+        return common.digest([self.row()[1]["package"]["digest"], net], 24)
+
+    def ops(self) -> list:
+        """Every operation production recorded (none at all when it never got as far as recording one)."""
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        try:
+            if not con.execute("select name from sqlite_master where name = 'release_ops'").fetchone():
+                return []
+            return [tuple(r) for r in con.execute("select net, kind, state from release_ops order by rowid").fetchall()]
+        finally:
+            con.close()
+
+    def report(self) -> dict:
+        return self.row()[1]["package_report"]
+
+    def details(self) -> str:
+        return self.log("Held")[-1]["details"]
+
+    def sent(self, kind) -> list:
+        return [s for s in self.planner.sent if s[0] == kind]
+
+    def again(self, times=2):
+        """More syncs: nothing more is sent."""
+        before = list(self.planner.sent)
+        for _ in range(times):
+            self.turn(self.sync)
+        self.assertEqual(self.planner.sent, before)
+
+    # -- the whole release, once
+    def test_a_clean_release_records_each_operation_once(self):
+        self.signed()
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok"), ("create", "youtube"),
+                                              ("schedule", "youtube")])
+        self.assertEqual(self.ops(), [("tiktok", "create", "done"), ("tiktok", "schedule", "done"),
+                                      ("youtube", "create", "done"), ("youtube", "schedule", "done")])
+        self.assertEqual(self.planner.lookups, [])
+        rep = self.report()
+        self.assertEqual(json.loads(json.dumps(rep)), rep)
+        self.assertEqual((rep["contract"], rep["state"]), (release.PLANNER_CONTRACT, "scheduled"))
+        for n in ("tiktok", "youtube"):
+            self.assertEqual(rep["networks"][n], {"state": "queued", "unknown": [], "next_step": "none",
+                                                  "confirmed": ["draft_created", "draft_verified", "schedule_applied",
+                                                                "queued_verified"],
+                                                  "operation": rep["networks"][n]["operation"]})
+        self.again()
+
+    # -- the contract
+    def test_any_missing_guarantee_reaches_nothing_through_sync(self):
+        self.signed()
+        touched = []
+        for g in sorted(release.PLANNER_GUARANTEES):
+            with self.subTest(g):
+                a = Planner()
+                for m in release.PLANNER_CALLS:
+                    setattr(a, m, lambda *_a, _m=m, **_k: touched.append(_m))
+                a.guarantees = release.PLANNER_GUARANTEES - {g}
+                with mock.patch.object(release, "PLANNER", a):
+                    self.turn(self.sync)
+                self.assertEqual(list(self.row()[1]["release"].values())[-1]["state"], "dependency")
+                self.assertIn(f"doesn't guarantee {g}", self.log("Blocked")[-1]["details"])
+        self.assertEqual((touched, self.planner.calls, self.planner.lookups), ([], [], []))
+        self.assertEqual(self.ops(), [])
+
+    def test_a_contract_withdrawn_after_a_create_stops_before_the_schedule(self):
+        self.signed()
+
+        def on_read():
+            if self.planner.calls == [("create", "tiktok")]:
+                self.planner.guarantees = release.PLANNER_GUARANTEES - {"conditional_schedule"}
+        self.planner.on_read = on_read
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertIn("doesn't guarantee conditional_schedule", self.details())
+
+    # -- an unknown create outcome
+    def test_a_crash_after_the_create_took_effect_is_settled_by_its_operation_only(self):
+        self.signed()
+        real = self.planner.create
+
+        def create(cfg, op, info, media):
+            real(cfg, op, info, media)
+            raise Crash()
+        self.planner.create = create
+        with self.assertRaises(Crash):
+            self.turn(self.sync)
+        self.assertEqual(self.ops(), [("tiktok", "create", "claimed")])  # on disk before the request went out
+        self.assertEqual(self.row()[1]["metricool"]["tiktok"], {"op": self.op("tiktok")})
+        del self.planner.create
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.planner.lookups, [self.op("tiktok")])
+        self.assertEqual(len(self.sent("create")), 2)  # one per platform: tiktok's was never sent again
+        self.assertEqual(len(self.planner.posts), 2)
+        self.assertEqual(self.report()["networks"]["tiktok"]["confirmed"][0], "draft_found_by_operation")
+
+    def test_a_crash_before_the_create_took_effect_holds_for_a_person(self):
+        pk = self.signed()
+
+        def create(cfg, op, info, media):
+            self.planner.sent.append(("create", op))
+            raise Crash()
+        self.planner.create = create
+        with self.assertRaises(Crash):
+            self.turn(self.sync)
+        del self.planner.create
+        c = pk["copy"]["tiktok"]  # a look-alike made by hand: same copy, same bytes; never adopted
+        self.planner.add("lookalike", "tiktok", pk["sha256"], text=c["text"], title=c["title"])
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("tiktok: held for a person to check: an earlier request to create its draft has no confirmed "
+                      "outcome, and the planner's own record of that operation says it made no entry", self.details())
+        self.assertNotIn("uuid", self.row()[1]["metricool"]["tiktok"])
+        rep = self.report()["networks"]
+        self.assertEqual((rep["tiktok"]["unknown"], rep["tiktok"]["next_step"], rep["tiktok"]["state"]),
+                         (["create_outcome"], "human_check", "unknown"))
+        self.assertEqual(rep["youtube"]["next_step"], "retry_when_checks_pass")
+        self.again()
+        self.assertEqual(len(self.planner.lookups), 3)  # one read-only lookup a run, never a second create
+
+    def lost_create(self, lookup, effect=True):
+        """tiktok's create raises (with a secret in its text) after it took effect or not; the lookup answers `lookup`."""
+        self.signed()
+        real = self.planner.create
+
+        def create(cfg, op, info, media):
+            if effect:
+                real(cfg, op, info, media)
+            else:
+                self.planner.sent.append(("create", op))
+            raise RuntimeError(f"429 rate limited {SECRET}")
+        self.planner.create = create
+        self.planner.lookup = lambda cfg, op: (self.planner.lookups.append(op), lookup(op))[1]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok")] if effect else [])
+        self.assertIn("tiktok: held for a person to check: the request to create its draft got no clear answer",
+                      self.details())
+        self.assertEqual(self.ops(), [("tiktok", "create", "uncertain")])
+        self.assertNotIn(SECRET, out.getvalue() + repr(self.w.outbox()) + json.dumps(self.row()[1]))
+        del self.planner.create
+        self.again()
+        return self.details()
+
+    def test_a_lost_create_whose_lookup_is_unreadable(self):
+        def boom(op):
+            raise TimeoutError(SECRET)
+        self.assertIn("record of that operation couldn't be read", self.lost_create(boom))
+
+    def test_a_lost_create_whose_lookup_names_two_entries(self):
+        self.assertIn("names more than one entry", self.lost_create(
+            lambda op: {"op": op, "authoritative": True, "uuids": ["u-a", "u-b"]}))
+
+    def test_a_lost_create_whose_lookup_isnt_authoritative(self):
+        self.assertIn("couldn't be read", self.lost_create(lambda op: {"op": op, "authoritative": False, "uuids": ["u-a"]}))
+
+    def test_a_lost_create_whose_lookup_is_about_another_operation(self):
+        self.assertIn("couldn't be read", self.lost_create(lambda op: {"op": "other", "authoritative": True, "uuids": ["u-a"]}))
+
+    def test_a_lost_create_whose_lookup_names_something_that_isnt_a_uuid(self):
+        self.assertIn("couldn't be read", self.lost_create(
+            lambda op: {"op": op, "authoritative": True, "uuids": [f"u {SECRET}"]}))
+
+    def test_a_lost_create_whose_lookup_isnt_a_list(self):
+        self.assertIn("couldn't be read", self.lost_create(lambda op: {"op": op, "authoritative": True, "uuids": "u-a"}))
+
+    def test_a_rate_limited_create_that_made_nothing_is_never_retried(self):
+        self.assertIn("says it made no entry", self.lost_create(
+            lambda op: {"op": op, "authoritative": True, "uuids": []}, effect=False))
+        self.assertEqual(self.planner.posts, {})
+
+    def test_a_disagreement_between_the_records_about_an_entry_holds(self):
+        pk = self.signed()
+        real = self.planner.create
+
+        def create(cfg, op, info, media):  # created, then the Drive copy drifts: stopped before its schedule
+            u = real(cfg, op, info, media)
+            self.md5[pk["file"]] = "0" * 32
+            return u
+        self.planner.create = create
+        self.turn(self.sync)
+        del self.planner.create
+        self.md5.clear()
+        self.put_meta(metricool={"tiktok": {"op": self.op("tiktok"), "uuid": "u-elsewhere"}})
+        self.planner.calls.clear()
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("production's record names entry u-elsewhere, but the operation that created its draft made u-tiktok-0",
+                      self.details())
+        self.assertEqual(self.report()["networks"]["tiktok"]["unknown"], ["entry_conflict"])
+
+    # -- an unknown schedule outcome
+    def test_a_lost_schedule_answer_is_settled_by_a_fresh_read(self):
+        self.signed()
+        self.planner.lose.add("schedule")  # applied, then no answer
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(len(self.sent("schedule")), 2)
+        self.assertEqual(self.report()["networks"]["tiktok"]["confirmed"],
+                         ["draft_created", "draft_verified", "queued_verified"])
+
+    def test_a_lost_schedule_that_isnt_queued_is_never_sent_again(self):
+        self.signed()
+        self.planner.lose.add("schedule")
+        self.planner.sticks = False  # no answer, and the fresh read shows the draft
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        self.assertIn("tiktok: held for a person to check: the request to schedule it got no clear answer, and a fresh "
+                      "read doesn't show it queued", self.details())
+        self.assertEqual(self.ops(), [("tiktok", "create", "done"), ("tiktok", "schedule", "uncertain")])
+        self.again()
+        u = self.row()[1]["metricool"]["tiktok"]["uuid"]  # the request lands late
+        self.planner.posts[u].update(draft=False, autoPublish=True, date="2099-01-02T18:00:00",
+                                     flags={"draft": False, "autoPublish": True})
+        self.planner.sticks = True
+        self.turn(self.sync)  # a fresh read settles it: no second schedule, youtube goes on
+        self.assertEqual(self.row()[0], "scheduled", (self.ops(), self.details()))
+        self.assertEqual([s[1] for s in self.sent("schedule")], [u, "u-youtube-1"])
+        self.assertIn(("tiktok", "schedule", "done"), self.ops())
+
+    def test_a_planner_change_between_verification_and_schedule_is_refused_not_overwritten(self):
+        self.signed()
+        real = self.planner.schedule
+
+        def schedule(cfg, uuid, when, expected):  # someone edits the draft in the planner just before the request lands
+            self.planner.posts[uuid]["text_exact"] = "Edited in the planner"
+            return real(cfg, uuid, when, expected)
+        self.planner.schedule = schedule
+        self.turn(self.sync)
+        del self.planner.schedule
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        p = next(iter(self.planner.posts.values()))
+        self.assertEqual((p["text_exact"], p["flags"]["draft"]), ("Edited in the planner", True))  # left as it is
+        self.assertIn("tiktok: its entry changed after production verified it, so the planner refused to schedule it and "
+                      "nothing was overwritten", self.details())
+        self.assertIn("schedule_refused_stale", self.report()["networks"]["tiktok"]["confirmed"])
+        self.assertEqual(self.ops()[-1], ("tiktok", "schedule", "refused"))
+        self.planner.calls.clear()
+        self.turn(self.sync)  # the edited draft isn't the approved copy any more: nothing is written
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("its text isn't exactly the approved copy", self.details())
+
+    def test_a_queued_entry_taken_back_is_never_queued_a_second_time(self):
+        self.signed()
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        u = self.row()[1]["metricool"]["tiktok"]["uuid"]
+        self.planner.posts[u].update(draft=True, autoPublish=False, flags={"draft": True, "autoPublish": False})
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")  # as if the release ran again on the package
+        meta = json.loads(con.execute("select meta from publish where source_id = ?", (self.key,)).fetchone()[0])
+        r = release.release_package(self.w.cfg, con, self.key, f"https://www.notion.so/{self.pid}", meta)
+        con.close()
+        self.assertEqual(len(self.sent("schedule")), 2)
+        self.assertEqual(r["state"], "blocked")
+        self.assertIn("tiktok: held for a person to check: production queued it earlier, and the planner no longer shows "
+                      "that entry queued", r["problems"][0])
+        self.assertEqual(r["report"]["networks"]["tiktok"]["unknown"], ["schedule_reverted"])
+
+    # -- two runs at once, each on its own connection
+    def other_run(self) -> dict:
+        """A second release run on its own connection, with the record as it stands on disk."""
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        try:
+            meta = json.loads(con.execute("select meta from publish where source_id = ?", (self.key,)).fetchone()[0])
+            return release.release_package(self.w.cfg, con, self.key, f"https://www.notion.so/{self.pid}", meta)
+        finally:
+            con.close()
+
+    def test_a_second_run_during_a_create_sends_nothing(self):
+        self.signed()
+        real, other = self.planner.create, []
+
+        def create(cfg, op, info, media):
+            if not other:
+                other.append(self.other_run())
+            return real(cfg, op, info, media)
+        self.planner.create = create
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(other[0]["state"], "blocked")
+        self.assertIn("tiktok: held for a person to check: an earlier request to create its draft has no confirmed "
+                      "outcome", other[0]["problems"][0])
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok"), ("create", "youtube"),
+                                              ("schedule", "youtube")])
+
+    def test_a_second_run_during_a_schedule_sends_nothing(self):
+        self.signed()
+        real, other = self.planner.schedule, []
+
+        def schedule(cfg, uuid, when, expected):
+            if not other:
+                other.append(self.other_run())
+            return real(cfg, uuid, when, expected)
+        self.planner.schedule = schedule
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertIn("tiktok: held for a person to check: an earlier request to schedule it has no confirmed outcome",
+                      other[0]["problems"][0])
+        self.assertEqual(len(self.sent("schedule")), 2)
+
+    def test_a_second_run_after_the_create_landed_never_duplicates_anything(self):
+        self.signed()
+        real, other = self.planner.create, []
+
+        def create(cfg, op, info, media):
+            got = real(cfg, op, info, media)
+            if not other:  # the draft exists, the first run hasn't recorded it yet: the second one finishes the release
+                other.append(self.other_run())
+            return got
+        self.planner.create = create
+        self.turn(self.sync)
+        self.assertEqual(other[0]["state"], "scheduled")
+        self.assertNotEqual(self.row()[0], "scheduled")  # the first run saw its draft already queued: it says so
+        self.assertEqual(len(self.planner.posts), 2)  # one entry per platform
+        self.assertEqual(sorted(s[0] for s in self.planner.sent), ["create", "create", "schedule", "schedule"])
+        self.assertTrue(all(not p["draft"] for p in self.planner.posts.values()))
+        del self.planner.create
+        self.turn(self.sync)  # the operations on record settle it, though the first run's record overwrote the second's
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(sorted(s[0] for s in self.planner.sent), ["create", "create", "schedule", "schedule"])
+
+    def test_one_operation_is_claimed_once_across_connections(self):
+        self.signed()
+        db = self.w.cfg["data"] / "studio.db"
+        a, b = sqlite3.connect(db), sqlite3.connect(db)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        a.execute(release.INTENTS)
+        a.commit()
+        row = ("op1", self.key, "d", "tiktok", "create", "claimed", "run-a", None, None, "t", "t")
+        a.execute("insert into release_ops values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row)
+        a.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            b.execute("insert into release_ops values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (*row[:6], "run-b", *row[7:]))
+
+    # -- the bytes, the read and what is said
+    def test_the_bytes_go_privately_and_must_read_back_exactly(self):
+        self.signed()
+        real = self.planner.create
+
+        def create(cfg, op, info, media):  # the planner holds other bytes than it was given (a transcode)
+            u = real(cfg, op, info, media)
+            self.planner.posts[u["uuid"]]["media_sha256"] = "e" * 64
+            return u
+        self.planner.create = create
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertIn("not byte-identical", self.details())
+        del self.planner.create
+        u = self.row()[1]["metricool"]["tiktok"]["uuid"]
+        self.planner.posts[u].pop("media_sha256")
+        self.turn(self.sync)
+        self.assertIn("the planner doesn't say which bytes its video is", self.details())
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+
+    def test_an_incomplete_or_foreign_read_is_never_nothing_there(self):
+        self.signed()
+        real = self.planner.read
+        for name, change in (("truncated", lambda g: {**g, "complete": False}), ("another brand", lambda g: {**g, "brand": 2}),
+                             ("another timezone", lambda g: {**g, "timezone": "UTC"}),
+                             ("no versions", lambda g: {**g, "entries": {"x": {"uuid": "x"}}}),
+                             ("expired authorization", lambda g: (_ for _ in ()).throw(PermissionError(SECRET)))):
+            with self.subTest(name):
+                self.planner.read = lambda cfg, c=change: c(real(cfg))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.turn(self.sync)
+                self.assertEqual((self.planner.calls, self.planner.lookups), ([], []))
+                self.assertIn("couldn't read the Metricool planner", self.details())
+                self.assertNotIn(SECRET, out.getvalue() + repr(self.w.outbox()))
+        self.planner.read = real
+        n = [0]
+
+        def truncated_before_the_schedule(cfg):  # read 3 is the read-back after tiktok's create
+            n[0] += 1
+            g = real(cfg)
+            return {**g, "complete": False} if n[0] == 3 else g
+        self.planner.read = truncated_before_the_schedule
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertIn("tiktok: the new entry couldn't be read back", self.details())
+
+    def test_a_partial_multi_platform_state_is_reported_without_secrets(self):
+        self.w.cfg["metricool"]["brand_id"] = SECRET  # the brand matches (the adapter reads the profile's own)
+        self.signed()
+        real = self.planner.create
+
+        def create(cfg, op, info, media):
+            if info["providers"][0]["network"] == "youtube":
+                self.planner.sent.append(("create", op))
+                raise ConnectionResetError(f"{SECRET} at /Users/someone/token")
+            return real(cfg, op, info, media)
+        self.planner.create = create
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.turn(self.sync)
+        held = self.log("Held")[-1]
+        self.assertIn("Partly scheduled", held["entry"])
+        self.assertIn("youtube: held for a person to check", held["details"])
+        rep = self.report()
+        self.assertEqual(rep["state"], "partial")
+        self.assertEqual(rep["networks"]["tiktok"]["next_step"], "none")
+        self.assertEqual({k: rep["networks"]["youtube"][k] for k in ("state", "unknown", "next_step", "operation")},
+                         {"state": "unknown", "unknown": ["create_outcome"], "next_step": "human_check",
+                          "operation": self.op("youtube")[:12]})
+        self.assertEqual(set(rep["networks"]["youtube"]), {"state", "confirmed", "unknown", "next_step", "operation"})
+        everything = out.getvalue() + repr(self.w.outbox()) + json.dumps(self.row()[1]) + repr(self.ops())
+        for s in (SECRET, "/Users/someone", "ConnectionResetError"):
+            self.assertNotIn(s, everything)
+
+    def test_an_answer_that_breaks_production_names_no_text_and_leaves_the_operation_unknown(self):
+        self.signed()
+        real = self.planner.create
+
+        class Odd(dict):  # an answer that raises as production reads it, after the create took effect
+            def get(self, *_a):
+                raise ValueError(SECRET)
+        self.planner.create = lambda cfg, op, info, media: Odd(real(cfg, op, info, media))
+        self.turn(self.sync)
+        details = self.details()
+        self.assertIn("tiktok: production stopped on an unexpected error (ValueError)", details)
+        self.assertNotIn(SECRET, details + json.dumps(self.row()[1]))
+        self.assertEqual(self.report()["networks"]["tiktok"]["unknown"], ["create_outcome"])
+        self.assertEqual(self.ops(), [("tiktok", "create", "claimed")])
+        del self.planner.create
+        self.turn(self.sync)  # settled by the planner's own record of the operation, never sent again
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.planner.lookups, [self.op("tiktok")])
 
 
 class CopyExact(unittest.TestCase):

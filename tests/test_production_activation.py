@@ -799,7 +799,7 @@ class CountingPlanner(tpr.Planner):
 
     def tally(self) -> dict:
         return {"reads": self.reads, "creates": [c for c in self.calls if c[0] == "create"],
-                "schedules": [c for c in self.calls if c[0] == "schedule"]}
+                "schedules": [c for c in self.calls if c[0] == "schedule"], "lookups": list(self.lookups)}
 
 
 def last_release(meta: dict) -> str | None:
@@ -829,7 +829,7 @@ class Path_(tpr.Post):
         return super().sh(cmd, **kw)
 
     def nothing_reached_the_planner(self):
-        self.assertEqual(self.planner.tally(), {"reads": 0, "creates": [], "schedules": []})
+        self.assertEqual(self.planner.tally(), {"reads": 0, "creates": [], "schedules": [], "lookups": []})
         self.assertEqual(self.planner.posts, {})
 
     def writes_off(self) -> list:
@@ -1053,6 +1053,49 @@ class GateOpen(Path_):
         os.chmod(self.w.cfg["data"], 0o700)
 
 
+class GateOpenContract(Path_):
+    """Package writes on and the profile ready, on the actual path: an adapter must also declare the whole planner
+    contract (release.PLANNER_CONTRACT, OF-004 revision 2). `deterministic = True` alone, a relay shaped like the older
+    contract or one missing any guarantee is never called: no read, lookup, create or schedule, nothing shared."""
+    WRITES = True
+
+    def refused(self, adapter, want):
+        with mock.patch.object(release, "PLANNER", adapter):
+            self.turn(self.sync)
+        self.assertEqual(last_release(self.row()[1]), "dependency")
+        self.assertIn(want, self.log("Blocked")[-1]["details"])
+        self.assertIn("no code-only access", self.log("Blocked")[-1]["details"])
+        self.nothing_reached_the_planner()
+        self.assertEqual((self.w.model.calls, TRIPS), ([], []))
+
+    def test_deterministic_alone_is_not_the_contract_though_readiness_lists_it(self):
+        self.signed()
+        adapter = mock.Mock(deterministic=True)
+        ok, text = common.readiness_report(self.w.cfg, adapter)  # the offline report only looks for the flag
+        self.assertIn("planner adapter: installed", text)
+        self.refused(adapter, f"doesn't declare the planner contract {release.PLANNER_CONTRACT}")
+        self.assertEqual(adapter.method_calls, [])
+
+    def test_a_relay_shaped_like_the_older_contract_is_refused(self):
+        self.signed()
+        calls = []
+        relay = type("Relay", (), {"deterministic": True, **{m: (lambda *a, _m=m, **k: calls.append(_m))
+                                                              for m in ("read", "create", "schedule")}})()
+        self.refused(relay, "doesn't declare the planner contract")
+        self.assertEqual(calls, [])
+
+    def test_each_missing_guarantee_reaches_nothing(self):
+        self.signed()
+        for g in sorted(release.PLANNER_GUARANTEES):
+            with self.subTest(g):
+                self.planner.guarantees = release.PLANNER_GUARANTEES - {g}
+                self.refused(self.planner, f"doesn't guarantee {g}")
+        del self.planner.guarantees
+        self.turn(self.sync)  # the whole contract again: released once
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(len(self.planner.tally()["creates"]), 2)
+
+
 class GateOpenPinnedLog(GateOpen):
     """GateOpen again on the actual package path, with the log read through its own data source id (distinct from its
     database's, as Notion gives them) and that pair pinned in notion.log_pins (OF-006). Drift on either side, or a
@@ -1222,7 +1265,7 @@ class LegacyDraft:
                 self.turn(self.publish, lambda: self.w.run_check(self.ready), self.sync)
             self.assertEqual([m.call_count for m in (swap, old_release, package, align, move, share, share_r)], [0] * 7)
         self.assertEqual(len([r for r in self.log("Blocked") if r["entry"].startswith("Live highlight held")]), 1)
-        self.assertEqual(self.planner.tally(), {"reads": 0, "creates": [], "schedules": []})
+        self.assertEqual(self.planner.tally(), {"reads": 0, "creates": [], "schedules": [], "lookups": []})
         self.assertEqual(self.planner.posts, self.before)
         self.assertEqual(self.w.model.calls, [])
         status, meta = self.row()
@@ -2754,6 +2797,16 @@ def counts() -> dict:
                 ("reused format", lambda t: (t.reuse(), t.turn(t.sync)), ProbeFormat),
                 ("withdrawal", lambda t: (t.signed(), t.w.notion.set(t.pid, "Publish decision", "Hold"), t.turn(t.sync)),
                  Probe),
+                # OF-004 revision 2: an answer lost after the request took effect, then two more syncs
+                ("lost create answer", lambda t: (t.signed(), t.planner.lose.add("create"), t.turn(t.sync), t.turn(t.sync),
+                                                  t.turn(t.sync)), Probe),
+                ("lost schedule answer", lambda t: (t.signed(), t.planner.lose.add("schedule"), t.turn(t.sync),
+                                                    t.turn(t.sync), t.turn(t.sync)), Probe),
+                ("lost schedule, not queued", lambda t: (t.signed(), t.planner.lose.add("schedule"),
+                                                         setattr(t.planner, "sticks", False), t.turn(t.sync),
+                                                         t.turn(t.sync), t.turn(t.sync)), Probe),
+                ("contract missing a guarantee", lambda t: (t.signed(), setattr(t.planner, "guarantees", frozenset(
+                    release.PLANNER_GUARANTEES - {"operation_lookup"})), t.turn(t.sync)), Probe),
                 ("held, review off", lambda t: (t.signed(), review_off(t), [t.turn(
                     t.publish, lambda: t.w.run_check(t.ready), t.sync) for _ in range(3)]), Probe)):
             kind.WRITES = writes

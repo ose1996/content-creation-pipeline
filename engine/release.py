@@ -22,12 +22,15 @@ unschedules, moves a slot or touches a published post.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
 import urllib.request
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -640,21 +643,114 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
 # digest covers all of that, and the creator's sign-off names the digest: anything that changes afterwards is another
 # package and needs its own sign-off. Nothing is shared by link and nothing goes to the planner before that.
 #
-# The planner is used through a deterministic adapter only, never through a model. An adapter has `deterministic = True`
-# and three calls:
-#   read(cfg) → {uuid: entry, as condense() gives them}, or None when it can't be read
-#   create(cfg, op, info, file) → the uuid of an unpublished draft (auto-publish off) with build_info()'s fields and this
-#       file as its video; the same `op` always answers with the same entry, so a broken-off try never makes a second one
-#   schedule(cfg, uuid, when) → queues an unpublished draft at this planner-local time; refuses anything else
-# None is installed: Metricool is only reachable through a model connection here. Until there is one, a signed-off package
-# stops with that reason and nothing is written.
+# The planner is used through a trusted adapter only, never through a model. `deterministic = True` alone is not enough:
+# the adapter has to declare this exact versioned contract (class or instance attributes, read without calling anything):
+#   contract = PLANNER_CONTRACT         deterministic = True         guarantees = PLANNER_GUARANTEES, exactly
+# and four calls:
+#   read(cfg) → {"contract": PLANNER_CONTRACT, "complete": True, "brand": <metricool.brand_id>, "timezone": <its tz>,
+#       "entries": {uuid: entry}}: every entry of that one brand, never a page of them. Each entry is as condense() gives it
+#       plus "version" (an opaque revision that changes whenever anything in the entry changes) and "media_sha256" (the
+#       SHA-256 of the video bytes the planner itself holds). Anything else (a partial, truncated or other brand's read, an
+#       entry without a version) is unreadable, never "nothing there".
+#   create(cfg, op, info, media) → {"op": op, "uuid": ...}: one unpublished draft, auto-publish off, with build_info()'s
+#       fields and, as its video, the exact bytes of media["path"] (media["sha256"], media["size"]) ingested privately:
+#       info["media"] is empty and nothing is shared by link. The same op never makes a second entry.
+#   lookup(cfg, op) → {"op": op, "authoritative": True, "uuids": [...]}: every entry that op ever made, from the planner's
+#       own record of the operation (never a match by copy, file or time).
+#   schedule(cfg, uuid, when, expected) → {"uuid": uuid, "result": "applied" | "stale"}: queues the entry at this
+#       planner-local time in one atomic step only if it is still exactly expected["version"] (the snapshot production
+#       verified, expected["entry"]) and an unpublished draft; otherwise "stale", and nothing is changed.
+# An exception, a timeout or any other answer from create or schedule is an unknown outcome, never a failure: nothing is
+# sent again for it (see release_package).
+#
+# None is installed: Metricool is only reachable through a model connection here, and that connection can't give these
+# guarantees (no operation lookup, no conditional schedule, no private byte upload). Until an adapter can, a signed-off
+# package stops with that reason and nothing is written.
 #
 # Ahead of choosing an adapter at all there is a separate write gate, off by default: the profile has to set
 # production_review.package_writes to true AND pass common.readiness() (checked offline, again right before every write).
 # While the gate is shut no adapter is chosen or called (no read, create or schedule), even when one is installed.
 PLANNER = None
+PLANNER_CONTRACT = "osefit.planner-adapter/2"
+PLANNER_GUARANTEES = frozenset({
+    "complete_reads",        # read() is the brand's whole planner or nothing, in the brand's own timezone
+    "private_exact_bytes",   # create() ingests the file's own bytes without a public link; entries hash what is held
+    "idempotent_create",     # the same op never makes a second entry
+    "operation_lookup",      # lookup() says authoritatively which entries an op made
+    "conditional_schedule",  # schedule() applies atomically only to the exact verified unpublished snapshot
+    "no_model_transport",    # no language model between production and the planner
+    "no_public_sharing",     # nothing is shared by link or made public before it is published
+})
+PLANNER_CALLS = ("read", "create", "lookup", "schedule")
 NO_PLANNER = ("production has no code-only access to the Metricool planner, so it can't verify or schedule this package; a "
               "model-run connection isn't used for it")
+PLANNER_ID = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{0,99}")  # an entry's uuid as production records and reports it
+HUMAN = "held for a person to check"
+
+
+def contract_problem(adapter) -> str | None:
+    """Why this adapter can't be trusted with a release package, or None. Only its declarations are looked at (statically:
+    no property, __getattr__ or call runs); the reason names the contract's own terms, never a value from the adapter."""
+    if adapter is None:
+        return "no planner adapter is installed"
+    try:
+        def declared(name):
+            return inspect.getattr_static(adapter, name)
+        try:
+            contract = declared("contract")
+        except AttributeError:
+            contract = None
+        if type(contract) is not str or contract != PLANNER_CONTRACT:
+            return f"the adapter doesn't declare the planner contract {PLANNER_CONTRACT}"
+        try:
+            det = declared("deterministic")
+        except AttributeError:
+            det = None
+        if det is not True:
+            return "the adapter doesn't declare itself deterministic"
+        try:
+            g = declared("guarantees")
+        except AttributeError:
+            return "the adapter declares no guarantees"
+        if type(g) not in (frozenset, set, tuple, list) or any(type(x) is not str for x in g):
+            return "the adapter's guarantees aren't a set of names"
+        missing = sorted(PLANNER_GUARANTEES - set(g))
+        if missing:
+            return "the adapter doesn't guarantee " + ", ".join(missing)
+        if set(g) - PLANNER_GUARANTEES:
+            return f"the adapter declares guarantees {PLANNER_CONTRACT} doesn't define"
+        for name in PLANNER_CALLS:
+            try:
+                if not callable(declared(name)):
+                    return f"the adapter's {name} isn't callable"
+            except AttributeError:
+                return f"the adapter has no {name}"
+    except Exception:  # noqa: BLE001  (a declaration that can't even be looked at is not a contract)
+        return "the adapter's contract couldn't be read"
+    return None
+
+
+def planner_snapshot(cfg: dict, got) -> dict | None:
+    """The entries of a complete read under the contract, {uuid: entry}; None when the read isn't one (another contract,
+    a partial or truncated read, another brand or timezone, an entry without its uuid, version or a malformed one)."""
+    try:
+        if not isinstance(got, dict) or got.get("contract") != PLANNER_CONTRACT or got.get("complete") is not True:
+            return None
+        brand = ((cfg.get("metricool") or {}).get("brand_id"))
+        if brand in (None, "") or str(got.get("brand")) != str(brand) or got.get("timezone") != tz_of(cfg):
+            return None
+        ents = got.get("entries")
+        if not isinstance(ents, dict):
+            return None
+        for k, e in ents.items():
+            if not (isinstance(k, str) and PLANNER_ID.fullmatch(k) and isinstance(e, dict) and e.get("uuid") == k
+                    and isinstance(e.get("version"), str) and e["version"]):
+                return None
+        return ents
+    except Exception:  # noqa: BLE001
+        return None
+
+
 WRITES_OFF = ("release package writes are off for this profile (production_review.package_writes isn't true), so nothing "
               "goes to the planner")
 NOT_READY = "this profile isn't ready to release packages: "
@@ -903,9 +999,10 @@ UNPUBLISHED = ("PENDING",)  # provider states that say, in so many words, "not p
 
 def package_entry(cfg: dict, net: str, p: dict | None, pk: dict, when: datetime, cache: dict) -> tuple[str, str | None]:
     """('todo'|'done'|'bad', problem) for one platform entry of a release package as the planner holds it now. Only
-    affirmative evidence passes: the provider must say the post is unpublished, the video must hash to the package's,
-    and the text, title and tags must be exactly the approved ones, whitespace included. Anything missing or unknown
-    is a problem, never a pass."""
+    affirmative evidence passes: the provider must say the post is unpublished, the bytes the planner holds must hash to
+    the package's (its own media_sha256, under the adapter contract: nothing is fetched from a link here), and the text,
+    title and tags must be exactly the approved ones, whitespace included. Anything missing or unknown is a problem,
+    never a pass. cache: unused, kept for callers."""
     if not p:
         return "bad", "not in the Metricool planner"
     provs = p.get("networks") if isinstance(p.get("networks"), dict) else {}
@@ -918,9 +1015,9 @@ def package_entry(cfg: dict, net: str, p: dict | None, pk: dict, when: datetime,
         return "bad", f"the planner doesn't say it is unpublished (provider status {status or 'missing'})"
     if len(p.get("media_all") or []) != 1 or not p.get("media"):
         return "bad", "it doesn't carry exactly one video"
-    got = media_sha256(p["media"], cache)
-    if got is None:
-        return "bad", "its video couldn't be read, so it can't be compared with the package"
+    got = p.get("media_sha256")
+    if not isinstance(got, str) or not re.fullmatch(r"[0-9a-f]{64}", got):
+        return "bad", "the planner doesn't say which bytes its video is, so it can't be compared with the package"
     if got != pk.get("sha256"):
         return "bad", "its video is not byte-identical to the approved render"
     want = pk["copy"].get(net) or {}
@@ -979,20 +1076,43 @@ def package_spacing(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, own:
 
 
 SPACING_MARK = re.compile(r"\[spacing ([0-9a-f]{24})\]")
+INTENTS = """create table if not exists release_ops (
+    op text primary key, ref text not null, package text not null, net text not null, kind text not null,
+    state text not null, owner text not null, uuid text, version text, at text not null, updated text not null)"""
+# claimed: durable before the request goes out; applied: the planner said it scheduled it, not yet read back; uncertain:
+# no clear answer. In any of these the request may have taken effect, so it is never sent again: only an authoritative
+# lookup (a create) or a fresh read showing it queued (a schedule) settles it, or a person does.
+OPEN_OPS = ("claimed", "applied", "uncertain")
+LOOKUP_WHY = {"none": "the planner's own record of that operation says it made no entry (it may still be under way)",
+              "ambiguous": "the planner's own record of that operation names more than one entry",
+              "unreadable": "the planner's own record of that operation couldn't be read"}
 
 
 def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, adapter=None,
                     compare=compare_topics) -> dict:
-    """Release one signed-off package through the planner adapter. Same result as release(), plus the states "disabled"
-    (the write gate is shut: package_write_problems(); checked before an adapter is even chosen, so none is called) and
-    "dependency" (no adapter). Everything is checked before the first write. Right before EACH create and EACH schedule,
-    after any slow planner or media read, the write gate, the card's authority (decision, version, approval, time, copy,
-    sign-off and release authorization), the local file's bytes and the Drive file are all checked again; after each
-    write the entry is read back and all of that is checked once more, after the last write too. Every planner read
+    """Release one signed-off package through a trusted planner adapter. Same result as release(), plus the states
+    "disabled" (the write gate is shut: package_write_problems(); checked before an adapter is even chosen, so none is
+    called) and "dependency" (no adapter, or one that doesn't declare the full contract: contract_problem(); checked
+    before any of its calls). Everything is checked before the first write. Right before EACH create and EACH schedule,
+    after any slow planner read, the write gate, the contract, the card's authority (decision, version, approval, time,
+    copy, sign-off and release authorization), the local file's bytes and the Drive file are all checked again; after
+    each write the entry is read back and all of that is checked once more, after the last write too. Every planner read
     right before a write must still hold each of the package's entries already verified, by UUID and in the state
-    verified (draft or queued); one missing or changed, or an empty read, is a stop. The first thing that doesn't hold
-    stops the rest, and what was already done is reported as it is (partial, even if every entry reads back queued):
-    nothing is taken back, moved or cleaned up."""
+    verified (draft or queued); one missing or changed, or an empty read, is a stop.
+
+    Each create and schedule is an operation with a key (create: the package and platform; schedule: the package,
+    platform, entry and the exact version verified), claimed durably in studio.db (release_ops) before the request goes
+    out. A key already claimed (by another run, or an earlier one that broke off) is never sent again: an unanswered
+    create is settled only by the planner's authoritative lookup of its key, and an unanswered schedule only by a fresh
+    read showing the entry queued at the approved time; otherwise that platform is held for a person, and nothing more
+    is written for it. The schedule carries the snapshot it was verified on, so a planner that changed in between
+    refuses it rather than overwriting anything.
+
+    The first thing that doesn't hold stops the rest, and what was already done is reported as it is (partial, even if
+    every entry reads back queued): nothing is taken back, moved or cleaned up. Once an adapter has passed the contract,
+    res["report"] (also meta["package_report"]) is a redacted per-platform account: what was confirmed, which outcomes
+    are unknown, and the next safe step ("none", "retry_when_checks_pass" or "human_check"); it never carries an
+    exception's text, a value from the profile or anything the adapter said but a UUID."""
     pk = meta.get("package")
     res: dict = {"state": "blocked", "problems": [], "nets": {}, "when": datetime.fromisoformat(pk["slot"]) if pk else None}
     problems = res["problems"]
@@ -1012,9 +1132,10 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         problems += shut
         res["state"] = "disabled"
         return res
-    adapter = adapter or PLANNER
-    if getattr(adapter, "deterministic", False) is not True:
-        problems.append(NO_PLANNER)
+    adapter = PLANNER if adapter is None else adapter
+    why_not = contract_problem(adapter)  # declarations only: nothing of the adapter is called before this passes
+    if why_not:
+        problems.append(f"{NO_PLANNER} ({why_not})")
         res["state"] = "dependency"
         return res
     out = Path((con.execute("select output from drafts where source_id = ?", (ref,)).fetchone() or [""])[0] or "")
@@ -1027,8 +1148,10 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         dp = drive_check(cfg, pk)
         return [dp] if dp else []
 
-    def gate() -> list[str]:  # right before a write: the write gate, authority, then the bytes here and on Drive
-        return package_write_problems(cfg) or package_problems(cfg, con, ref, card_url, meta) or asset()
+    def gate() -> list[str]:  # right before a write: the write gate, the contract, authority, then the bytes here and on Drive
+        why = contract_problem(adapter)
+        return (package_write_problems(cfg) or ([f"{NO_PLANNER} ({why})"] if why else [])
+                or package_problems(cfg, con, ref, card_url, meta) or asset())
 
     def drifted(n: str, did: str) -> list[str]:  # right after a write, the last one too: does it all still hold?
         why = gate()
@@ -1038,26 +1161,157 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         return res
     nets, when, ents = pk["networks"], res["when"], meta.setdefault("metricool", {})
     meta.update(per_network=True, networks=nets)
+    run = secrets.token_hex(8)  # this run's claim on the operations it starts
+    track = {n: {"confirmed": [], "unknown": [], "op": None} for n in nets}
 
     def uid(n):
         return str((ents.get(n) or {}).get("uuid") or "")
 
     def entries_now() -> dict | None:
+        """A complete read under the contract, or None (unreadable is never read as "nothing there")."""
         common.tally("planner reads")
         try:
-            got = adapter.read(cfg)
-        except Exception as e:  # noqa: BLE001  (unreadable is never read as "nothing there")
+            got = planner_snapshot(cfg, adapter.read(cfg))
+        except Exception:  # noqa: BLE001  (what it raised is never repeated)
+            got = None
+        if got is None:
             common.tally("planner reads failed")
-            print(f"{ref}: the planner couldn't be read ({str(e)[-150:]})")
-            return None
-        if not isinstance(got, dict):
-            common.tally("planner reads failed")
-            return None
+            print(f"{ref}: the planner couldn't be read completely under {PLANNER_CONTRACT}")
         return got
+
+    def ask(call):
+        """A create or schedule request: its answer, or None when there was none (the outcome is then unknown)."""
+        try:
+            return call()
+        except Exception:  # noqa: BLE001  (a timeout or error after sending is not a "no": never retried blindly)
+            common.tally("planner writes unanswered")
+            return None
+
+    def lookup(op: str) -> tuple[str, str | None]:
+        """('one', uuid) | ('none'|'ambiguous'|'unreadable', None): the planner's authoritative record of an operation."""
+        common.tally("planner lookups")
+        try:
+            got = adapter.lookup(cfg, op)
+        except Exception:  # noqa: BLE001
+            got = None
+        us = got.get("uuids") if isinstance(got, dict) and got.get("op") == op and got.get("authoritative") is True else None
+        if not isinstance(us, list) or not all(isinstance(u, str) and PLANNER_ID.fullmatch(u) for u in us):
+            common.tally("planner lookups failed")
+            return "unreadable", None
+        return ("none", None) if not us else ("one", us[0]) if len(set(us)) == 1 else ("ambiguous", None)
 
     def keep() -> None:
         con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
         con.commit()
+
+    def stamp() -> str:
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    fields = ("op", "state", "owner", "uuid", "version")
+
+    def intent(op: str) -> dict | None:
+        r = con.execute("select op, state, owner, uuid, version from release_ops where op = ?", (op,)).fetchone()
+        return dict(zip(fields, r)) if r else None
+
+    def intents(n: str, kind: str) -> list[dict]:
+        return [dict(zip(fields, r)) for r in con.execute(
+            "select op, state, owner, uuid, version from release_ops where package = ? and net = ? and kind = ? "
+            "order by at, rowid", (pk["digest"], n, kind)).fetchall()]
+
+    def claim(op: str, n: str, kind: str, state: str = "claimed", uuid: str | None = None,
+              version: str | None = None) -> str | None:
+        """The operation, on disk before its request goes out: one row per key, so of two runs (on two connections) only
+        one ever claims it. None when claimed; otherwise why this run doesn't send it."""
+        try:
+            con.commit()
+            con.execute("insert into release_ops (op, ref, package, net, kind, state, owner, uuid, version, at, updated) "
+                        "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (op, ref, pk["digest"], n, kind, state, run, uuid, version, stamp(), stamp()))
+            con.commit()
+            return None
+        except sqlite3.IntegrityError:
+            con.rollback()
+            return "another release run already started this operation"
+        except sqlite3.Error:
+            con.rollback()
+            return "production's record of planner operations couldn't be written"
+
+    def settle(row: dict, to: str, uuid: str | None = None) -> bool:
+        """Move an operation on only from the state and owner just seen (conditional: two runs never both move it). If
+        another run moved it first, that is fine only when it says the same."""
+        try:
+            n_moved = con.execute("update release_ops set state = ?, uuid = coalesce(?, uuid), updated = ? where op = ? "
+                                  "and state = ? and owner = ?",
+                                  (to, uuid, stamp(), row["op"], row["state"], row["owner"])).rowcount
+            con.commit()
+            if n_moved == 1:
+                row.update(state=to, uuid=uuid or row.get("uuid"))
+                return True
+            now = intent(row["op"])
+        except sqlite3.Error:
+            con.rollback()
+            return False
+        return bool(now and now["state"] == to and (uuid is None or now["uuid"] == uuid))
+
+    def hold(n: str, code: str, what: str) -> list[str]:
+        track[n]["unknown"].append(code)
+        return [f"{n}: {HUMAN}: {what}. Production sends nothing more for {n} (no second create or schedule); a person "
+                "checks its entry in the Metricool planner and finishes it by hand if it is still needed"]
+
+    def resolve_create(n: str) -> list[str]:
+        """An earlier create for this package and platform: its entry from production's record, or from the planner's
+        authoritative lookup when its outcome was never confirmed. Never from a match by copy, file or time."""
+        op = common.digest([pk["digest"], n], 24)
+        row, mine = intent(op), uid(n)
+        earlier = (ents.get(n) or {}).get("op") == op and not mine  # sent before operations were recorded here
+        if row is None and not earlier:
+            return []  # never sent under this package (an entry recorded without one is verified by reading it)
+        track[n]["op"] = op
+        if row and row["state"] == "done":
+            if mine and mine != row["uuid"]:
+                return hold(n, "entry_conflict", f"production's record names entry {mine}, but the operation that created "
+                                                 f"its draft made {row['uuid']}")
+            if not mine:
+                ents[n] = {"op": op, "uuid": row["uuid"]}
+                keep()
+            return []
+        kind, u = lookup(op)
+        if kind != "one":
+            return hold(n, "create_outcome", "an earlier request to create its draft has no confirmed outcome, and "
+                                             + LOOKUP_WHY[kind])
+        if mine and mine != u:
+            return hold(n, "entry_conflict", f"production's record names entry {mine}, but the planner says the operation "
+                                             f"that created its draft made {u}")
+        if not (claim(op, n, "create", "done", u) is None if row is None else settle(row, "done", u)):
+            return hold(n, "intent_conflict", "production's record of the operation that created its draft changed while "
+                                              "it was being settled")
+        ents[n] = {"op": op, "uuid": u}
+        keep()
+        track[n]["confirmed"].append("draft_found_by_operation")
+        return []
+
+    def resolve_schedule(n: str, posts: dict) -> list[str]:
+        """An earlier schedule for this package and platform: settled only by a fresh read showing it queued."""
+        rows = intents(n, "schedule")
+        open_ = [r for r in rows if r["state"] in OPEN_OPS]
+        done = [r for r in rows if r["state"] == "done"]
+        if not open_ and not done:
+            return []
+        track[n]["op"] = (open_ or done)[-1]["op"]
+        state, why = look(n, posts, {})
+        if state == "done" and all(r["uuid"] == uid(n) for r in open_ + done):
+            if not all(settle(r, "done") for r in open_):
+                return hold(n, "intent_conflict", "production's record of the operation that scheduled it changed while "
+                                                  "it was being settled")
+            if open_:
+                track[n]["confirmed"].append("queued_verified")
+            return []
+        if open_:
+            return hold(n, "schedule_outcome", "an earlier request to schedule it has no confirmed outcome, and a fresh "
+                                               "read of the planner doesn't show it queued at the approved time"
+                                               + (f" ({why})" if why else ""))
+        return hold(n, "schedule_reverted", "production queued it earlier, and the planner no longer shows that entry "
+                                            "queued at the approved time; production doesn't queue it a second time")
 
     def look(n, posts, cache) -> tuple[str, str | None]:
         return package_entry(cfg, n, posts.get(uid(n)), pk, when, cache) if uid(n) else ("new", None)
@@ -1065,8 +1319,12 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     def near(posts, judge=True) -> dict:
         return package_spacing(cfg, con, ref, pk, {uid(n) for n in nets if uid(n)}, posts, when, meta, compare, judge)
 
+    sp: dict = {}
+
     def moved(posts) -> bool:  # the posts around this time aren't the ones spacing was judged (or cleared) on
         return near(posts, judge=False)["sig"] != sp["sig"]
+
+    verified: dict = {}  # platform -> the state its entry was verified in
 
     def held(n: str, posts: dict, before: str) -> list[str]:
         """Every entry of this package already verified (its UUID and the state it was verified in) still in this
@@ -1080,111 +1338,205 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                         f"{'queued at the approved time' if want == 'done' else 'an unpublished draft'}, "
                         + (f"no longer holds ({why})" if state == "bad" else "has changed") + ", so nothing more is written"]
         return []
-    posts = entries_now()
-    if posts is None:
-        problems.append("couldn't read the Metricool planner")
-        return res
-    now_ = {n: look(n, posts, {}) for n in nets}
-    problems += [f"{n}: {why}" for n, (state, why) in now_.items() if state == "bad"]
-    if problems:  # nothing is written unless every entry passes
-        return res
-    verified = {n: s for n, (s, _) in now_.items() if s in ("todo", "done")}  # platform -> its entry's verified state
-    sp = near(posts)
-    if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:
-        res.update(state="spacing", spacing=sp)
-        problems += [f"{SPACING_PREFIX}: {m['net']}: \"{m['title']}\" is {m['gap_h']} h away ({m['date']}), "
-                     f"topic {m['verdict']}: {m['why']}" for m in sp["matches"]]
-        return res
-    wrote, stop = False, []
-    for n in nets:
-        if now_[n][0] == "done":
-            continue
+
+    def go() -> None:
         try:
-            fresh = None
-            if not uid(n):
-                # right before each create, the second platform's too: the planner read again, the posts around the
-                # time still the ones spacing was judged on, then (after that read) the card and the file again
-                ahead = entries_now()
-                if ahead is None:
-                    stop = [f"{n}: couldn't read the Metricool planner right before creating its draft"]
-                    break
-                stop = held(n, ahead, "creating its draft")  # first: spacing can't see the package's own entries
-                if stop:
-                    break
-                if moved(ahead):
-                    stop = [f"{n}: the posts around this time changed while production was releasing it, so its draft "
-                            "isn't created"]
-                    break
-                stop = gate()
-                if stop:
-                    break
-                info = build_info(cfg, {n: pk["copy"][n]}, pk["link"], placeholder(cfg), tz_of(cfg), exact=True)
-                op = common.digest([pk["digest"], n], 24)
-                ents[n] = {"op": op}
-                keep()  # on disk before the request: a broken-off try asks for the same entry again
-                wrote = True
-                common.tally("planner creates")
-                ents[n] = {"op": op, "uuid": str(adapter.create(cfg, op, info, out))}
-                keep()
-                fresh = entries_now()  # read back: the unpublished draft with exactly the package's video and copy
+            con.commit()
+            con.execute(INTENTS)
+            con.commit()
+            holds = [w for n in nets for w in resolve_create(n)]  # lookups first: the read below then shows what they found
+        except sqlite3.Error:
+            problems.append("production's record of planner operations couldn't be read, so nothing is written")
+            return
+        posts = entries_now()
+        if posts is None:
+            problems.extend(holds + ["couldn't read the Metricool planner"])
+            return
+        try:
+            holds += [w for n in nets for w in resolve_schedule(n, posts)]
+        except sqlite3.Error:
+            holds.append("production's record of planner operations couldn't be read, so nothing is written")
+        if holds:  # an outcome nobody can confirm: nothing is written for this package until a person has looked
+            problems.extend(holds)
+            return
+        now_ = {n: look(n, posts, {}) for n in nets}
+        problems.extend(f"{n}: {why}" for n, (state, why) in now_.items() if state == "bad")
+        if problems:  # nothing is written unless every entry passes
+            return
+        verified.update({n: s for n, (s, _) in now_.items() if s in ("todo", "done")})
+        sp.update(near(posts))
+        if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:
+            res.update(state="spacing", spacing=dict(sp))
+            problems.extend(f"{SPACING_PREFIX}: {m['net']}: \"{m['title']}\" is {m['gap_h']} h away ({m['date']}), "
+                            f"topic {m['verdict']}: {m['why']}" for m in sp["matches"])
+            return
+        wrote, stop = False, []
+        for n in nets:
+            if now_[n][0] == "done":
+                continue
+            try:
+                fresh = None
+                if not uid(n):
+                    # right before each create, the second platform's too: the planner read again, the posts around the
+                    # time still the ones spacing was judged on, then (after that read) the card and the file again
+                    ahead = entries_now()
+                    if ahead is None:
+                        stop = [f"{n}: couldn't read the Metricool planner right before creating its draft"]
+                        break
+                    stop = held(n, ahead, "creating its draft")  # first: spacing can't see the package's own entries
+                    if stop:
+                        break
+                    if moved(ahead):
+                        stop = [f"{n}: the posts around this time changed while production was releasing it, so its draft "
+                                "isn't created"]
+                        break
+                    stop = gate()
+                    if stop:
+                        break
+                    info = build_info(cfg, {n: pk["copy"][n]}, "", placeholder(cfg), tz_of(cfg), exact=True)
+                    info["media"] = []  # no link: the bytes themselves go with the request, privately
+                    media = {"path": str(out), "sha256": pk["sha256"], "size": out.stat().st_size}
+                    op = common.digest([pk["digest"], n], 24)
+                    track[n]["op"] = op
+                    why = claim(op, n, "create")  # on disk before the request
+                    if why:
+                        stop = [f"{n}: {why}, so its draft isn't created"]
+                        break
+                    row = {"op": op, "state": "claimed", "owner": run}
+                    ents[n] = {"op": op}
+                    keep()
+                    wrote = True
+                    common.tally("planner creates")
+                    got = ask(lambda: adapter.create(cfg, op, info, media))
+                    u = got.get("uuid") if isinstance(got, dict) and got.get("op") == op else None
+                    if isinstance(u, str) and PLANNER_ID.fullmatch(u):
+                        if not settle(row, "done", u):
+                            stop = hold(n, "intent_conflict", "production's record of the request that created its draft "
+                                                              "changed while it was under way")
+                            break
+                        track[n]["confirmed"].append("draft_created")
+                    else:  # no clear answer: only the planner's own record of this operation can say what it made
+                        settle(row, "uncertain")
+                        kind, u = lookup(op)
+                        if kind != "one":
+                            stop = hold(n, "create_outcome", "the request to create its draft got no clear answer, and "
+                                                             + LOOKUP_WHY[kind])
+                            break
+                        if not settle(row, "done", u):
+                            stop = hold(n, "intent_conflict", "production's record of the request that created its draft "
+                                                              "changed while it was under way")
+                            break
+                        track[n]["confirmed"].append("draft_found_by_operation")
+                    ents[n] = {"op": op, "uuid": u}
+                    keep()
+                    fresh = entries_now()  # read back: the unpublished draft with exactly the package's video and copy
+                    if fresh is None:
+                        stop = [f"{n}: the new entry couldn't be read back"]
+                        break
+                    state, why = look(n, fresh, {})
+                    if state != "todo":
+                        stop = [f"{n}: the new entry doesn't read back as an unpublished draft with the approved video and "
+                                "copy" + (f" ({why})" if why else "")]
+                        break
+                    verified[n] = "todo"
+                    track[n]["confirmed"].append("draft_verified")
+                    stop = drifted(n, "creating its draft")
+                    if stop:
+                        break
+                fresh = fresh or entries_now()
                 if fresh is None:
-                    stop = [f"{n}: the new entry couldn't be read back"]
+                    stop = ["couldn't read the Metricool planner right before scheduling"]
                     break
                 state, why = look(n, fresh, {})
-                if state != "todo":
-                    stop = [f"{n}: the new entry doesn't read back as an unpublished draft with the approved video and copy"
-                            + (f" ({why})" if why else "")]
+                if state == "bad":
+                    stop = [f"{n}: {why}"]
                     break
-                verified[n] = "todo"
-                stop = drifted(n, "creating its draft")
-                if stop:
+                stop = held(n, fresh, "scheduling it")  # this entry's own verified draft included: queued by someone else
+                if stop:                                # in between is a change too
                     break
-            fresh = fresh or entries_now()
-            if fresh is None:
-                stop = ["couldn't read the Metricool planner right before scheduling"]
-                break
-            state, why = look(n, fresh, {})
-            if state == "bad":
-                stop = [f"{n}: {why}"]
-                break
-            stop = held(n, fresh, "scheduling it")  # this entry's own verified draft included: queued by someone else
-            if stop:                                # in between is a change too
-                break
-            if moved(fresh):
-                stop = [f"{n}: the posts around this time changed while production was releasing it, so it isn't "
-                        "scheduled"]
-                break
-            if state == "todo":
-                stop = gate()  # after the planner and media reads above, right before the write
-                if stop:
+                if moved(fresh):
+                    stop = [f"{n}: the posts around this time changed while production was releasing it, so it isn't "
+                            "scheduled"]
                     break
-                wrote = True
-                common.tally("planner schedules")
-                adapter.schedule(cfg, uid(n), when)
-                back = entries_now()
-                state, why = look(n, back, {}) if back is not None else ("bad", "couldn't be read back")
-                if state == "done":
+                if state == "todo":
+                    stop = gate()  # after the planner and media reads above, right before the write
+                    if stop:
+                        break
+                    p = deepcopy(fresh[uid(n)])  # the exact snapshot verified: the planner applies it only to this
+                    op = common.digest([pk["digest"], n, "schedule", uid(n), p["version"]], 24)
+                    track[n]["op"] = op
+                    why = claim(op, n, "schedule", uuid=uid(n), version=p["version"])  # on disk before the request
+                    if why:
+                        stop = [f"{n}: {why}, so it isn't scheduled"]
+                        break
+                    row = {"op": op, "state": "claimed", "owner": run}
+                    wrote = True
+                    common.tally("planner schedules")
+                    got = ask(lambda: adapter.schedule(cfg, uid(n), when, {"version": p["version"], "entry": p}))
+                    said = got.get("result") if isinstance(got, dict) and got.get("uuid") == uid(n) else None
+                    if said == "stale":  # refused, nothing changed: the entry isn't the one verified any more
+                        settle(row, "refused")
+                        track[n]["confirmed"].append("schedule_refused_stale")
+                        stop = [f"{n}: its entry changed after production verified it, so the planner refused to schedule "
+                                "it and nothing was overwritten"]
+                        break
+                    settle(row, "applied" if said == "applied" else "uncertain")
+                    if said == "applied":
+                        track[n]["confirmed"].append("schedule_applied")
+                    back = entries_now()  # a fresh read, the only thing that settles it
+                    state, why = look(n, back, {}) if back is not None else ("bad", "couldn't be read back")
+                    if state != "done":
+                        stop = hold(n, "schedule_outcome", ("the planner said it scheduled it, but" if said == "applied"
+                                                            else "the request to schedule it got no clear answer, and")
+                                    + " a fresh read doesn't show it queued at the approved time" + (f" ({why})" if why else ""))
+                        break
+                    if not settle(row, "done"):
+                        stop = hold(n, "intent_conflict", "production's record of the request that scheduled it changed "
+                                                          "while it was under way")
+                        break
                     verified[n] = "done"
+                    track[n]["confirmed"].append("queued_verified")
                     stop = drifted(n, "queueing it")
                     if stop:
                         break
-            if state != "done":
-                stop = [f"{n}: it doesn't read back as queued at the approved time" + (f" ({why})" if why else "")]
+                if state != "done":
+                    stop = [f"{n}: it doesn't read back as queued at the approved time" + (f" ({why})" if why else "")]
+                    break
+            except Exception as e:  # noqa: BLE001  (production's own error: its name only, never its text)
+                common.tally("planner writes failed")
+                stop = [f"{n}: production stopped on an unexpected error ({type(e).__name__}); what was sent is reported "
+                        "as it is"]
                 break
-        except Exception as e:  # noqa: BLE001
-            common.tally("planner writes failed")
-            stop = [f"{n}: {str(e)[-200:] or type(e).__name__}"]
-            break
-    after = entries_now() or {}
-    for n in nets:  # read back: queued at the approved time, same video, same copy
-        p = after.get(uid(n))
-        state, _ = look(n, after, {}) if p else ("", None)
-        res["nets"][n] = "queued" if state == "done" else ("draft" if p and p.get("draft") else "not created" if not uid(n)
-                                                           else "not verified")
-    if not stop and all(s == "queued" for s in res["nets"].values()):
-        res["state"] = "scheduled"
-        return res
-    # whatever stopped it stands, even when every entry reads back queued: what is out is reported, never taken back
-    problems += stop + [f"{n}: {s}" for n, s in res["nets"].items() if s != "queued"]
-    res["state"] = "partial" if wrote or "queued" in res["nets"].values() else "blocked"
+        after = entries_now() or {}
+        for n in nets:  # read back: queued at the approved time, same video, same copy
+            p = after.get(uid(n))
+            state, _ = look(n, after, {}) if p else ("", None)
+            res["nets"][n] = ("queued" if state == "done" else "unknown" if track[n]["unknown"] else "draft"
+                              if p and p.get("draft") else "not created" if not uid(n) else "not verified")
+        if not stop and all(s == "queued" for s in res["nets"].values()):
+            res["state"] = "scheduled"
+            return
+        # whatever stopped it stands, even when every entry reads back queued: what is out is reported, never taken back
+        problems.extend(stop + [f"{n}: {s}" for n, s in res["nets"].items() if s != "queued"])
+        res["state"] = "partial" if wrote or "queued" in res["nets"].values() else "blocked"
+
+    go()
+    try:  # an operation this run started and couldn't settle (an error of production's own in between): unknown too
+        for n, kind in con.execute("select net, kind from release_ops where owner = ? and state in (?, ?, ?)",
+                                   (run, *OPEN_OPS)).fetchall():
+            if n in track and f"{kind}_outcome" not in track[n]["unknown"]:
+                track[n]["unknown"].append(f"{kind}_outcome")
+    except sqlite3.Error:
+        pass
+    report = {"contract": PLANNER_CONTRACT, "package": pk["digest"][:12], "state": res["state"], "networks": {}}
+    for n in nets:
+        t = track[n]
+        st = res["nets"].get(n) or ("unknown" if t["unknown"] else "not attempted")
+        report["networks"][n] = {
+            "state": st, "confirmed": list(t["confirmed"]), "unknown": list(t["unknown"]),
+            "operation": t["op"][:12] if t["op"] else None,
+            "next_step": "human_check" if t["unknown"] else "none" if st == "queued" else "retry_when_checks_pass"}
+    res["report"] = meta["package_report"] = report
     return res
+
+
