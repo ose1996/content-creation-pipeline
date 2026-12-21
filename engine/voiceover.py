@@ -1268,8 +1268,9 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
                        and sp["fam"] in families(c.get("exercise") or "", parents=True)),
                       key=lambda c: c.get("captured") or "", reverse=True)
         need = sp["to"] - sp["from"] - sum(g["out"] - g["in"] for c in pool for g in c.get("segments") or [])
-        if not pool and not more and tpl.get("examples_ok"):
-            # one side of a comparison isn't filmed: show the side that is, as an example, never unrelated footage
+        if tpl.get("examples_ok") and not any(c.get("segments") for c in pool + more):
+            # one side of a comparison isn't filmed (or its clips have no usable stretch yet): show the side that is,
+            # as an example, never unrelated footage
             for f in [x for x in dict.fromkeys(first) if x and x != sp["fam"]]:  # only what this read talks about
                 ex = sorted((c for c in lib if not c.get("shirtless") and c.get("segments")
                              and f in families(c.get("exercise") or "", parents=True)),

@@ -194,6 +194,44 @@ class NutritionResearchPlan(Base):
         said = next(w for w in words(self.say) if w["w"] == "2.1")
         self.assertAlmostEqual(r["from"] + p["voice"]["from"], said["start"], places=2)
 
+    def assert_example_fallback(self, p):
+        self.assertEqual(p["blockers"], [])
+        foot = p["timeline"][1:]
+        self.assertTrue(foot and all(x["clip"] in ("IMG_0401.MOV", "IMG_0402.MOV") for x in foot), foot)
+        self.assertTrue(any("as an example" in n for n in p["notes"]), p["notes"])
+        self.assertFalse(any(x["clip"] == "IMG_0500.MOV" for x in p["timeline"]))
+
+    def test_unfilmed_side_with_an_empty_library_entry_still_shows_the_example(self):
+        # a clip tagged with the unfilmed side but no usable stretch (empty or missing segments) is no footage of it
+        for entry in ({"segments": []}, {}):
+            lib = LIB + [{"file": "IMG_0500.MOV", "exercise": "plated meals and portions", "captured": "2026-12-13",
+                          **entry}]
+            with self.subTest(entry=entry):
+                self.assert_example_fallback(self.plan(self.food_card(), lib=lib))
+
+    def test_unfilmed_side_with_an_empty_named_clip_still_shows_the_example(self):
+        for entry in ({"segments": []}, {}):
+            lib = LIB + [{"file": "IMG_0500.MOV", "exercise": "plated meals and portions", "captured": "2026-12-13",
+                          **entry}]
+            with self.subTest(entry=entry):
+                shots = "Meal prep footage; portions. IMG_0500"
+                p = self.plan(dict(self.food_card(), shots=shots, lifts=vo.families(shots)), lib=lib)
+                self.assert_example_fallback(p)
+
+    def test_filmed_side_keeps_its_own_footage(self):
+        # normal routing: a usable clip of that side is used for its lines, no example stand-in
+        lib = LIB + [{"file": "IMG_0500.MOV", "exercise": "plated meals and portions", "captured": "2026-12-13",
+                      "segments": [{"in": 0.0, "out": 40.0, "kind": "plates"}]}]
+        base = self.plan(self.food_card(), lib=lib)
+        self.assertTrue(any(x["clip"] == "IMG_0500.MOV" for x in base["timeline"]), base["timeline"])
+        self.assertFalse(any("as an example" in n for n in base["notes"]), base["notes"])
+        # an extra empty entry of the same side changes nothing
+        more = lib + [{"file": "IMG_0501.MOV", "exercise": "plated meals and portions", "captured": "2026-12-14",
+                       "segments": []}]
+        p = self.plan(self.food_card(), lib=more)
+        self.assertEqual(p["timeline"], base["timeline"])
+        self.assertEqual(p["blockers"], base["blockers"])
+
     def test_footage_gaps_need_only_one_filmed_side(self):
         lifts = ["meal prep", "plated meals and portions"]
         self.assertEqual(vo.footage_gaps(lifts, LIB, examples_ok=True), [])
@@ -320,6 +358,80 @@ class MergedWithCheckIns(Base):
         reads = [b for b in p["template"]["beats"] if b["beat"] == "read"]
         self.assertTrue(reads and all(b.get("over") == "physique" for b in reads), p["template"]["beats"])
         self.assertFalse(any(x["what"].startswith(("workout", "footage")) for x in p["timeline"]), p["timeline"])
+
+
+SHORT = Path(__file__).resolve().parent.parent / "render" / "src" / "Short.tsx"
+
+
+class ResultOverlayRender(unittest.TestCase):
+    """The result card under the title (Short.tsx), checked offline: the TSX isn't compiled or run here, so the source
+    is read and its reveal timing is replayed frame by frame with the same formula."""
+
+    def setUp(self):
+        self.src = SHORT.read_text()
+        start = self.src.index("{p.dataCard && p.dataCard.underTitle &&")
+        self.block = self.src[start:self.src.index("{p.dataCard && !p.dataCard.underTitle &&")]
+
+    @staticmethod
+    def reveal(lines, length):  # mirrors resultReveal in Short.tsx (the source is checked below)
+        if (lines - 1) * 8 + 9 < length:
+            return 8, 9
+        return 0, min(9, length // 3)
+
+    @staticmethod
+    def opacity(frame, delay, rise):  # mirrors Reveal: clamped 0→1 over `rise` frames from `delay`
+        return 1.0 if rise <= 0 else min(1.0, max(0.0, (frame - delay) / rise))
+
+    def test_reveal_formula_matches_the_source(self):
+        self.assertIn("if ((lines - 1) * 8 + 9 < len) return { step: 8, rise: 9 };", self.src)
+        self.assertIn("return { step: 0, rise: Math.min(9, Math.floor(len / 3)) };", self.src)
+        self.assertIn("const p = rise <= 0 ? 1", self.src)
+        self.assertIn("resultReveal(dc.lines.length, len)", self.block)
+        self.assertIn("delay={i * step} rise={rise}", self.block)
+
+    def test_every_line_is_fully_shown_before_the_card_leaves(self):
+        for n in range(1, 11):
+            for length in range(1, 301):
+                step, rise = self.reveal(n, length)
+                last = length - 1  # the card's last frame
+                for i in range(n):
+                    self.assertEqual(self.opacity(last, i * step, rise), 1.0, (n, length, i))
+
+    def test_seven_lines_in_45_frames_show_together(self):
+        step, rise = self.reveal(7, 45)
+        self.assertEqual((step, rise), (0, 9))
+        self.assertEqual([self.opacity(rise, i * step, rise) for i in range(7)], [1.0] * 7)  # all up at frame 9
+        self.assertEqual(self.opacity(44, 6 * 8, 9), 0.0)  # the old fixed stagger never showed the 7th line
+
+    def test_usual_cards_keep_the_staggered_reveal(self):
+        # the research result is 1-2 lines shown up to 4 s: unchanged timing
+        for n, length in ((1, 120), (2, 120), (2, 60), (3, 45)):
+            self.assertEqual(self.reveal(n, length), (8, 9))
+
+    def test_duplicate_lines_have_distinct_stable_keys(self):
+        self.assertIn("key={`line${i}`}", self.block)
+        self.assertNotIn("key={l}", self.block)
+
+    def test_visible_subtitle_space_is_reserved_under_the_title(self):
+        # the invisible copy uses the visible subtitle's own style object and text, inside the same 110 px-inset
+        # box as the title, so it wraps to the same lines and takes exactly the same height
+        self.assertIn('const SUBTITLE: React.CSSProperties = { fontWeight: 600, fontSize: 42, marginTop: 12 };', self.src)
+        self.assertIn("<div style={SUBTITLE}>{p.hook.subtitle}</div>", self.src)  # persistent subtitle
+        self.assertIn("<div style={{ ...SUBTITLE, ...edge(th, 0.8) }}>", self.src)  # subtitle that leaves at the cut
+        self.assertIn('{underSubtitle && <div style={{ visibility: "hidden", ...SUBTITLE }}>{p.hook.subtitle}</div>}',
+                      self.block)
+        self.assertIn("left: 110, right: 110", self.block)
+        # reserved only while the subtitle is on screen as the result appears: a citation that left at the cut
+        # leaves the result where it was
+        self.assertIn("const subtitleEnd = p.hook.subtitleUntil === undefined ? titleFrames : "
+                      "Math.min(titleFrames, Math.round(p.hook.subtitleUntil * FPS));", self.block)
+        self.assertIn("const underSubtitle = !!p.hook.subtitle && subtitleEnd > from;", self.block)
+        self.assertLess(self.block.index("{p.hook.title}"), self.block.index("{underSubtitle &&"))
+        self.assertLess(self.block.index("{underSubtitle &&"), self.block.index("dc.lines.map"))
+
+    def test_other_data_cards_unchanged(self):
+        other = self.src[self.src.index("{p.dataCard && !p.dataCard.underTitle &&"):]
+        self.assertIn("{p.dataCard.lines.map((l, i) => <Reveal key={l} delay={i * 8}>{l}</Reveal>)}", other)
 
 
 class FootageTags(unittest.TestCase):
