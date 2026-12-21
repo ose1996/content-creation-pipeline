@@ -207,11 +207,17 @@ def project(bundle, sha, directory, observations):
 
 def discover(bundle, source, pipeline, observation=None):
     """An optional observation must target the exact recheck previously shown to the reviewer."""
+    automatic = bundle.get("automatic_visual_recheck") is True
+    if automatic:
+        import auto_recheck
+        identity = auto_recheck._identity(source)
     sha = checked_source(bundle, source)
     cap = bundle["max_bytes"]
     with private_directory(pipeline, cap) as directory:
         report = project(bundle, sha, directory, visual.load(directory, cap))
         if observation is None:
+            if automatic:
+                return auto_recheck.apply(report, bundle, source, directory, timed_words(bundle["manifest"]), identity)
             return report
         token = observation.get("recheck")
         matches = [item for group in ("historical", "suggestions") for item in report[group]
