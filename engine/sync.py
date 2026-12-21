@@ -649,7 +649,18 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     if meta.get("release_reported") == sig:
         return record if own else None
     meta["release_reported"] = sig
-    if r["state"] == "disabled" and common.supervised_on(cfg):  # the supervised mode can't be used (or conflicts)
+    auto = common.automatic_on(cfg)
+    if r["state"] == "manual":  # OF-007: an automatic release was claimed and didn't end verified: once, for a person
+        blocked(cfg, ref, f"Automatic release stopped, a person reconciles it: {d.get('Name')}",
+                "; ".join(r["problems"]), card=card, for_="creator", key=f"automatic {meta['package']['digest'][:12]}",
+                unblock="a person, in Metricool and on the card. Production does nothing more for this package.")
+    elif r["state"] == "disabled" and auto:
+        blocked(cfg, ref, f"No automatic release: the profile can't be used for it now: {d.get('Name')}",
+                f"Production didn't release package {meta['package']['digest'][:12]}: " + "; ".join(r["problems"])
+                + ". Nothing was copied, shared, read from or written to Metricool.", card=card, for_="creator",
+                unblock="the profile is fixed so `common.py readiness` passes; production then checks everything again "
+                        "by itself.")
+    elif r["state"] == "disabled" and common.supervised_on(cfg):  # the supervised mode can't be used (or conflicts)
         # never "signed off" (with both modes on the card isn't even read) and never a way to schedule it anyway
         blocked(cfg, ref, f"No hand-off: the supervised mode can't be used now: {d.get('Name')}",
                 f"Production didn't hand release package {meta['package']['digest'][:12]} over"
@@ -698,7 +709,8 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
              ("Nothing was written to Metricool" + (f" now; queued earlier and left as they are: {', '.join(earlier)}"
                                                     if own and earlier else "") + ". What failed:\n- ")
              + "\n- ".join(r["problems"]) + "\nProduction checks again every sync and "
-             + ("hands it over to be scheduled by hand" if own and common.supervised_on(cfg) else "schedules")
+             + ("releases it automatically, once," if own and auto else "hands it over to be scheduled by hand"
+                if own and common.supervised_on(cfg) else "schedules")
              + " once all of these pass.", card=card, status="Open",
              for_="creator" if size_q else "reviewer")
     return record if own else None

@@ -255,7 +255,12 @@ REVIEW_DEFAULTS = {  # off unless a profile sets "enabled": true; it changes liv
                               # the same id). Only exactly true, with supervised_mcp true, package_writes false, enabled
                               # true and delegated_final_signoff_profile naming this very profile; otherwise it fails closed
     "delegated_final_signoff_profile": None,
-    "timezone": None,        # the timezone the review is run in; readiness() needs it to be READINESS_TIMEZONE, and
+    "automatic_release": False,  # OF-007 v1: a NEW package made with this on says so in its own text and digest, and once
+                              # signed off and released production itself uploads a separate Drive copy and schedules it
+                              # (engine/metricool_auto.py). Only exactly true, with supervised_mcp true, package_writes
+                              # false, enabled true and automatic_release_profile naming this very profile; else shut
+    "automatic_release_profile": None,
+    "timezone": None,       # the timezone the review is run in; readiness() needs it to be READINESS_TIMEZONE, and
                               # the planner's (metricool.timezone) to be the same: card times are read in it
 }
 
@@ -465,7 +470,7 @@ def _review_problems(cfg: dict, sec: dict) -> list[str]:
             out.append(f"production_review.{k} isn't true or false")
     if modes_conflict(cfg):
         out.append(MODES_CONFLICT)
-    return out + delegation_problems(cfg)
+    return out + delegation_problems(cfg) + automatic_problems(cfg)
 
 
 def _mapping_problems(cfg: dict, sec: dict) -> list[str]:
@@ -655,6 +660,46 @@ def delegated(cfg) -> bool:
         return False
 
 
+AUTO = "automatic_release"
+AUTO_PIN = "automatic_release_profile"
+AUTOMATIC = "automatic"  # a package's "release" when it was made for automatic release (part of its digest)
+
+
+def automatic_problems(cfg) -> list[str]:
+    """Why production_review.automatic_release can't be used as set, by field name only; [] when it is off (absent or
+    exactly false) or set consistently: exactly true, enabled true, supervised_mcp true, package_writes set to false and
+    automatic_release_profile exactly this profile's name (a flag copied into another profile stays shut). Never raises."""
+    pr = cfg.get("production_review") if isinstance(cfg, dict) else None
+    if not isinstance(pr, dict) or pr.get(AUTO) is None:
+        return []
+    f = f"production_review.{AUTO}"
+    if type(pr[AUTO]) is not bool:
+        return [f"{f} isn't true or false"]
+    if pr[AUTO] is False:
+        return []
+    out = [f"{f} needs production_review.{k} {'set to false' if want is False else 'true'}"
+           for k, want in (("enabled", True), ("supervised_mcp", True), ("package_writes", False)) if pr.get(k) is not want]
+    pin, name = pr.get(AUTO_PIN), cfg.get("name")
+    if not (isinstance(pin, str) and isinstance(name, str) and name and pin == name):
+        out.append(f"production_review.{AUTO_PIN} doesn't name this profile")
+    return out
+
+
+def automatic_on(cfg) -> bool:
+    """production_review.automatic_release is on and set consistently (automatic_problems). Never raises."""
+    try:
+        pr = cfg.get("production_review") if isinstance(cfg, dict) else None
+        return isinstance(pr, dict) and pr.get(AUTO) is True and not automatic_problems(cfg)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def release_mode(cfg) -> str | None:
+    """How a new release package is released, made part of the package (and its digest): None by default (a person
+    schedules it, or the package writes), AUTOMATIC with automatic_release on."""
+    return AUTOMATIC if automatic_on(cfg) else None
+
+
 def signoff_policy(cfg) -> dict | None:
     """Whose final sign-off a new release package asks for, made part of the package (and so of its digest): None by
     default (the creator's own account, separate from the reviewer's); with delegated_final_signoff on, the reviewer's
@@ -684,10 +729,15 @@ def readiness_report(cfg, planner=None) -> tuple[bool, str]:
     pr = cfg.get("production_review") if isinstance(cfg, dict) else None
     if isinstance(pr, dict) and pr.get(DELEGATED) is not None:  # only shown for a profile that sets it
         lines.insert(3, f"delegated final sign-off: {'on' if delegated(cfg) else 'off'} (production_review.{DELEGATED})")
+    if isinstance(pr, dict) and pr.get(AUTO) is not None:  # only shown for a profile that sets it
+        lines.insert(3, f"automatic release: {'on' if automatic_on(cfg) else 'off'} (production_review.{AUTO})")
     lines += [f"NOT READY: {w}" for w in why] or ["every readiness check passed"]
     ok = not why and on and not sup and has_planner
     if on and sup:
         result = "both modes are on, which conflict: no package can reach the planner"
+    elif sup and automatic_on(cfg):
+        result = ("automatic release of new packages made for it: production uploads a separate Drive copy and schedules "
+                  "it in Metricool once signed off and released" if not why else "no package can be released automatically")
     elif sup:
         result = ("supervised handoff only: production makes one read-only planner check and a person schedules in "
                   "Metricool; production writes nothing" if not why else "no supervised handoff can be prepared")

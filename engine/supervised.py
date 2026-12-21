@@ -232,17 +232,48 @@ def assess(cfg: dict, pk: dict, text: str) -> dict:
 def planner_check(cfg: dict, pk: dict) -> dict:
     """One advisory read of the planner around the package's time (see the module's notes). Never raises."""
     common.tally("supervised planner checks")
+    why, text = strict_read(cfg, pk)
+    return unavailable(why) if why else assess(cfg, pk, text)
+
+
+def server_problem(cfg: dict) -> str | None:
+    """A REASONS key when the pinned Metricool server or the brand can't be used, else None. Never raises."""
     try:
         conf = common.user_mcp_servers().get(SERVER)
     except Exception:  # noqa: BLE001
         conf = None
     if conf is None:
-        return unavailable("server_not_configured")
+        return "server_not_configured"
     if not pinned(conf):
-        return unavailable("server_not_pinned")
+        return "server_not_pinned"
+    return None if brand_ok((cfg.get("metricool") or {}).get("brand_id")) else "no_brand"
+
+
+def stream(out: str | None) -> tuple[list, bool]:
+    """The CLI's stream-json output → (its events that are JSON objects, whether there were any and every nonempty line
+    was one)."""
+    events, ok = [], True
+    for ln in (out or "").splitlines():
+        try:
+            e = json.loads(ln) if ln.strip() else None
+        except ValueError:
+            e, ok = None, False
+        if e is not None:
+            if isinstance(e, dict):
+                events.append(e)
+            else:
+                ok = False
+    return events, ok and bool(events)
+
+
+def strict_read(cfg: dict, pk: dict) -> tuple[str | None, str | None]:
+    """(a REASONS key, None) or (None, the server's own answer): one read-only getScheduledPosts call for exactly the
+    brand, the package's timezone and the whole days around its time, verified from the CLI's own events. Used by the
+    advisory check and by the automatic release (engine/metricool_auto.py). Never raises."""
+    why = server_problem(cfg)
+    if why:
+        return why, None
     mc = cfg.get("metricool") or {}
-    if not brand_ok(mc.get("brand_id")):
-        return unavailable("no_brand")
     _, _, start, end = window(cfg, pk)
     want = {"brandId": mc["brand_id"], "timezone": pk["timezone"], "fromDate": start, "toDate": end}
     fd, path = tempfile.mkstemp(suffix=".json")  # owner-only, and only the pinned entry: never the user's settings
@@ -253,33 +284,30 @@ def planner_check(cfg: dict, pk: dict) -> dict:
             code, out = spawn(command(path), PROMPT.format(args=json.dumps(want)), TIMEOUT_S)
         except subprocess.TimeoutExpired:
             common.count_model({"error": True})
-            return unavailable("timeout")
+            return "timeout", None
         except OSError:
-            return unavailable("cli_unavailable")
+            return "cli_unavailable", None
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
-    events = []
-    for ln in (out or "").splitlines():
-        try:
-            e = json.loads(ln) if ln.strip() else None
-        except ValueError:
-            e = "bad"
-        if e is not None:
-            events.append(e)
-    done = [e for e in events if isinstance(e, dict) and e.get("type") == "result"]
+    events, ok = stream(out)
+    count_usage(events, code)
+    if code:
+        return "cli_failed", None
+    if not ok:
+        return "unreadable_stream", None
+    return verified_result(events, want)
+
+
+def count_usage(events: list, code) -> None:
+    """Telemetry: token counts only, from the CLI's result event."""
+    done = [e for e in events if e.get("type") == "result"]
     u = (done[-1].get("usage") or {}) if done and isinstance(done[-1].get("usage"), dict) else {}
-    common.count_model({"input": u.get("input_tokens"), "output": u.get("output_tokens"),  # telemetry: counts only
+    common.count_model({"input": u.get("input_tokens"), "output": u.get("output_tokens"),
                         "cache_read": u.get("cache_read_input_tokens"),
                         "cache_write": u.get("cache_creation_input_tokens"), "error": bool(code)})
-    if code:
-        return unavailable("cli_failed")
-    if not events or not all(isinstance(e, dict) for e in events):
-        return unavailable("unreadable_stream")
-    why, text = verified_result(events, want)
-    return unavailable(why) if why else assess(cfg, pk, text)
 
 
 def summary_lines(result: dict | None) -> tuple[str, list[str]]:

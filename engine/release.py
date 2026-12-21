@@ -863,9 +863,10 @@ def slot_problem(cfg: dict, raw: str | None) -> str | None:
 def make_package(cfg: dict, ref: str, render: dict, nets: list[str], copy: dict, slot: str) -> dict:
     """render: {"version", "file", "drive_id", "sha256", "md5", "link"}; slot: planner-local, to the minute."""
     pol = common.signoff_policy(cfg)  # only a delegated profile's packages carry one: the default package is unchanged
+    mode = common.release_mode(cfg)  # only an automatic-release profile's packages carry one (OF-007)
     pk = {"ref": ref, **{k: render.get(k) for k in ("version", "file", "drive_id", "sha256", "md5", "link")},
           "networks": sorted(nets), "copy": {n: copy[n] for n in sorted(nets)}, "slot": slot, "timezone": tz_of(cfg),
-          **({"signoff": pol} if pol else {})}
+          **({"signoff": pol} if pol else {}), **({"release": mode} if mode else {})}
     return {**pk, "digest": common.digest(pk)}
 
 
@@ -897,6 +898,8 @@ def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> li
            b("bulleted_list_item", f"Render v{pk['version']} · {checks}"),
            b("bulleted_list_item", f"Goes out: {when:%a %b %d %Y, %I:%M %p %Z} ({pk['timezone']}) on "
                                    + ", ".join(NET_LABEL.get(n, n) for n in pk["networks"]))]
+    if pk.get("release") == common.AUTOMATIC:
+        out.append(b("bulleted_list_item", AUTO_WORDING))
     for n in pk["networks"]:
         c = pk["copy"][n]
         out.append(b("heading_2", f"Copy for {NET_LABEL.get(n, n)}, as approved"))
@@ -912,11 +915,18 @@ def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> li
                   b("quote", package_line(cfg, pk)), b("quote", release_line(cfg, pk))]
 
 
+AUTO_WORDING = ("Automatic release: once this package is signed off, its release authorized and the Publish decision is "
+                "Schedule, production itself copies this exact file to a new Google Drive folder, shares only that copy "
+                "as anyone with the link can view, and schedules one Metricool entry per platform to publish at the time "
+                "above. Nobody schedules it by hand. Production tries once, never retries, moves or deletes anything, and "
+                "leaves anything unclear for a person to reconcile.")
+
+
 def release_line(cfg: dict, pk: dict) -> str:
-    pol = pk.get("signoff")
+    pol, what = pk.get("signoff"), "automatic release" if pk.get("release") == common.AUTOMATIC else "release"
     if pol:
-        return f"{pol['final']} authorizes release of package {pk['digest'][:12]} for {pol['for']} {SHARED}"
-    return f"{cfg.get('speaker') or 'the creator'} authorizes release of package {pk['digest'][:12]}"
+        return f"{pol['final']} authorizes {what} of package {pk['digest'][:12]} for {pol['for']} {SHARED}"
+    return f"{cfg.get('speaker') or 'the creator'} authorizes {what} of package {pk['digest'][:12]}"
 
 
 def _when(t: str | None) -> datetime | None:
@@ -1048,6 +1058,8 @@ REPLACED = "production's record of this post no longer holds this package"
 POLICY_CHANGED = ("this package was made under another sign-off policy than the profile's now (production_review."
                   "delegated_final_signoff, the people or the shared account changed), so no sign-off of it counts: a new "
                   "package is made for a new sign-off")
+MODE_CHANGED = ("this package was made for another way of release than the profile's now (production_review."
+                "automatic_release changed), so no sign-off of it counts: a new package is made for a new sign-off")
 
 
 def stored_record(con: sqlite3.Connection, ref: str) -> tuple[str | None, dict | None]:
@@ -1090,6 +1102,8 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
     pk, out = meta["package"], []
     if pk.get("signoff") != common.signoff_policy(cfg):  # made for another sign-off policy: none of its lines count now
         return [POLICY_CHANGED]
+    if pk.get("release") != common.release_mode(cfg):  # made for another way of release: its sign-off doesn't carry over
+        return [MODE_CHANGED]
     gone = stored_problem(con, ref, pk)  # the record as it stands on disk now, never the copy this run started from
     if gone:
         return [gone]
@@ -1346,6 +1360,9 @@ def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
     if problems:
         res["state"] = "expired" if problems[-1].startswith(EXPIRED) and len(problems) == 1 else "blocked"
         return res
+    if common.automatic_on(cfg):  # OF-007: production uploads a separate copy and schedules it itself, once
+        import metricool_auto
+        return metricool_auto.run(cfg, con, ref, card_url, meta, res, seen, base)
     if common.supervised_on(cfg):  # a person schedules it; production only checks and hands it over
         return supervised_package(cfg, con, ref, card_url, meta, res, decision, seen, base)
     shut = package_write_problems(cfg)  # the write gate, before any adapter is chosen
