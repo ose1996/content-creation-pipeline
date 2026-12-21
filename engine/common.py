@@ -247,8 +247,8 @@ REVIEW_DEFAULTS = {  # off unless a profile sets "enabled": true; it changes liv
                              # counts only when Notion says that user wrote it; without an id it is never assumed.
     "package_writes": False,  # a signed-off release package may reach the planner only when this is true AND the
                               # profile passes readiness() at that moment; off, nothing is read from or written to it
-    "timezone": None,         # the timezone the review is run in (e.g. "America/New_York"); readiness() needs it, and
-                              # it must be the planner's (metricool.timezone): card times are read in it
+    "timezone": None,         # the timezone the review is run in; readiness() needs it to be READINESS_TIMEZONE, and
+                              # the planner's (metricool.timezone) to be the same: card times are read in it
 }
 
 
@@ -291,16 +291,26 @@ def identity(cfg: dict | None, role: str) -> str | None:
 
 
 # ---------- readiness: may a release package reach the planner? (checked offline, before any adapter is chosen) ----------
+# What readiness says names fields only (where in the profile, or the local.env key), never what they hold: no id, token,
+# timezone, folder, path, profile or preset name. Anything it can't read is a blocker by field, never a pass or a crash.
 
-READINESS_MAPPINGS = (  # (where in the profile, what it is): each must name exactly one Notion id
-    (("notion", "calendar_db"), "the content calendar database"),
-    (("notion", "decisions_view"), "the Publish decisions view"),
-    (("notion", "log"), "the Production log"),
-    (("notion", "log_open_view"), "the Production log's open view"),
-    (("live", "candidates_db"), "the Live candidates database"),
+READINESS_TIMEZONE = "America/New_York"  # this activation runs in Eastern Time: the review and the planner both
+READINESS_SECTIONS = ("production_review", "notion", "live", "metricool", "approval", "drive", "env")  # each a mapping
+READINESS_MAPPINGS = (  # where in the profile, and how production's code reads it: "database" through
+    (("notion", "calendar_db"), "database"),      # notion_api.page_id (the last 32 lowercase hex digits of the path),
+    (("notion", "decisions_view"), "database"),   # "source" as the text after "//" (sync.flush), whole, as it is
+    (("notion", "log"), "source"),
+    (("notion", "log_open_view"), "database"),
+    (("live", "candidates_db"), "database"),
 )
-READINESS_ENV = (("NOTION_TOKEN", "Notion's API"), ("RCLONE_REMOTE", "Drive checksums"), ("DRIVE_ROOT", "the Drive folders"))
+READINESS_TARGETS = (  # a view must be a view of the database it stands for
+    (("notion", "decisions_view"), ("notion", "calendar_db")),
+    (("notion", "log_open_view"), ("notion", "log")),
+)
+READINESS_DISTINCT = (("notion", "calendar_db"), ("notion", "log"), ("live", "candidates_db"))  # three databases
+READINESS_ENV = ("NOTION_TOKEN", "RCLONE_REMOTE", "DRIVE_ROOT")
 READINESS_TOOLS = (("rclone", "/usr/local/bin/rclone"), ("xattr", "/usr/bin/xattr"))
+READINESS_UNREADABLE = "the profile couldn't be loaded (pipeline.json, its preset or local.env)"
 
 
 def tool_path(name: str, fallback: str | None = None) -> str | None:
@@ -312,26 +322,93 @@ def tool_path(name: str, fallback: str | None = None) -> str | None:
     return fallback if fallback and os.path.isfile(fallback) and os.access(fallback, os.X_OK) else None
 
 
+def notion_read_id(v) -> str | None:
+    """The database id production's code takes from a Notion mapping, exactly as notion_api.page_id does: the last 32
+    lowercase hex digits of the link's path, hyphens left out. None where that code would find none."""
+    import re
+    m = re.search(r"([0-9a-f]{32})(?![0-9a-f])", (v if isinstance(v, str) else "").split("?")[0].replace("-", ""))
+    return m.group(1) if m else None
+
+
+_LOWER_UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}"
+
+
+def _mapping(name: str, v, kind: str) -> tuple[str | None, str | None]:
+    """(problem, id): the id production's code would read from this mapping, as 32 hex digits, or why it can't be used.
+    It must name exactly one Notion id, and the code reading it must arrive at that same id: case, spaces or a second
+    id in the link would send it elsewhere, so they fail closed instead of being tidied up here."""
+    import re
+    if not (isinstance(v, str) and v.strip()):
+        return f"{name} is missing", None
+    one = notion_ref_uuid(v)
+    if not one:
+        return f"{name} doesn't name a Notion id", None
+    if kind == "source":
+        tail = v.split("//")[-1]
+        read = tail.replace("-", "") if re.fullmatch(_LOWER_UUID, tail) else None
+    else:
+        read = notion_read_id(v) if v == v.strip() else None
+    if read != one.replace("-", ""):
+        return f"{name} isn't usable as production reads it (one lowercase Notion id)", None
+    return None, read
+
+
+def _section(cfg: dict, name: str) -> dict | None:
+    """A profile section: {} when absent, None when it is there but isn't a mapping."""
+    v = cfg.get(name)
+    return {} if v is None else (v if isinstance(v, dict) else None)
+
+
 def readiness(cfg: dict | None) -> list[str]:
     """Why this profile's release packages may not reach the planner, by field name; [] when ready. Offline: it reads the
     profile and this Mac only (no service call, nothing made or changed), and never puts a configured value in what it
-    says (ids, tokens and folder names stay out of it). Checked:
+    says. Checked:
+      - every section it reads is a mapping (READINESS_SECTIONS)
       - production_review.enabled is true
       - production_review.identities: the creator and the reviewer each a Notion user id, and two different accounts
-        (compared in Notion's own form, so case and hyphens don't make one account two)
-      - every Notion mapping the package path uses names exactly one Notion id (READINESS_MAPPINGS)
-      - production_review.timezone is set, is a real timezone and is the planner's (metricool.timezone, set itself)
-      - approval.render_signoff is on (release checks run only with it)
+        (compared in Notion's own form, as identity() gives them, so case and hyphens don't make one account two)
+      - every Notion mapping the package path uses is read by production's code as exactly the one id it names
+        (READINESS_MAPPINGS); each view is a view of its database (READINESS_TARGETS); the calendar, the log and the
+        Live candidates are three databases
+      - production_review.timezone and metricool.timezone are both Eastern Time (READINESS_TIMEZONE), whose zone data
+        is on this Mac
+      - metricool.brand_id is set
+      - approval.render_signoff is true (release checks run only with it)
       - private output: the data and output folders are real folders that only their owner can read or write
       - dependencies: NOTION_TOKEN, RCLONE_REMOTE and DRIVE_ROOT in local.env, the Drive ready folder (drive.ready) on
         this Mac, rclone and xattr
+    A check that fails in an unexpected way reports its field as one that couldn't be checked; it never raises.
     Whether a deterministic planner adapter is installed is the release step's own check, made after this one."""
-    cfg = cfg or {}
+    if cfg is None:
+        cfg = {}
+    if not isinstance(cfg, dict):
+        return ["the profile isn't a mapping"]
     out: list[str] = []
-    rules = review_rules(cfg)
-    if rules.get("enabled") is not True:
+    sec = {}
+    for name in READINESS_SECTIONS:
+        sec[name] = _section(cfg, name)
+        if sec[name] is None:
+            out.append(f"{name} isn't a mapping")
+            sec[name] = {}
+    for field, check in (("production_review", _review_problems), ("notion", _mapping_problems),
+                         ("production_review.timezone", _timezone_problems), ("metricool.brand_id", _brand_problems),
+                         ("approval.render_signoff", _signoff_problems), ("the workspace folders", _folder_problems),
+                         ("local.env", _env_problems), ("drive.ready", _drive_problems), ("tools", _tool_problems)):
+        try:
+            out += check(cfg, sec)
+        except Exception:  # noqa: BLE001  (unreadable is never ready, and says nothing it read)
+            out.append(f"{field} couldn't be checked")
+    return out
+
+
+def _review_problems(cfg: dict, sec: dict) -> list[str]:
+    pr, out = sec["production_review"], []
+    if pr.get("enabled") is not True:
         out.append("production_review.enabled is not true")
-    ids = rules.get("identities") if isinstance(rules.get("identities"), dict) else {}
+    ids = pr.get("identities")
+    if ids is not None and not isinstance(ids, dict):
+        out.append("production_review.identities isn't a mapping")
+    ids = ids if isinstance(ids, dict) else {}
     canon = {}
     for role in ("creator", "reviewer"):
         v = ids.get(role)
@@ -344,47 +421,77 @@ def readiness(cfg: dict | None) -> list[str]:
     if len(canon) == 2 and canon["creator"] == canon["reviewer"]:
         out.append("production_review.identities.creator and .reviewer are the same Notion account: the creator's "
                    "sign-off and the reviewer's approval must come from two different accounts")
-    for path, what in READINESS_MAPPINGS:
-        v = (cfg.get(path[0]) or {}).get(path[1]) if isinstance(cfg.get(path[0]), dict) else None
-        name = ".".join(path)
+    return out
+
+
+def _mapping_problems(cfg: dict, sec: dict) -> list[str]:
+    out, got = [], {}
+    for path, kind in READINESS_MAPPINGS:
+        why, rid = _mapping(".".join(path), sec[path[0]].get(path[1]), kind)
+        if why:
+            out.append(why)
+        else:
+            got[path] = rid
+    for view, db in READINESS_TARGETS:
+        if view in got and db in got and got[view] != got[db]:
+            out.append(f"{'.'.join(view)} doesn't target {'.'.join(db)}")
+    seen = [p for p in READINESS_DISTINCT if p in got]
+    for i, a in enumerate(seen):
+        for b in seen[i + 1:]:
+            if got[a] == got[b]:
+                out.append(f"{'.'.join(a)} and {'.'.join(b)} name the same Notion database")
+    return out
+
+
+def _timezone_problems(cfg: dict, sec: dict) -> list[str]:
+    from zoneinfo import ZoneInfo
+    out = []
+    for name, v in (("production_review.timezone", sec["production_review"].get("timezone")),
+                    ("metricool.timezone", sec["metricool"].get("timezone"))):
         if not (isinstance(v, str) and v.strip()):
-            out.append(f"{name} ({what}) is missing")
-        elif not notion_ref_uuid(v):
-            out.append(f"{name} ({what}) doesn't name a Notion id")
-    out += _timezone_problems(cfg, rules)
-    if not (cfg.get("approval") or {}).get("render_signoff"):
-        out.append("approval.render_signoff is not on")
+            out.append(f"{name} is missing")
+        elif v != READINESS_TIMEZONE:  # exactly: the planner and card times use it as written
+            out.append(f"{name} isn't Eastern Time ({READINESS_TIMEZONE})")
+    try:
+        ZoneInfo(READINESS_TIMEZONE)
+    except (ValueError, OSError, LookupError):
+        out.append(f"the time zone data for {READINESS_TIMEZONE} isn't on this Mac")
+    return out
+
+
+def _brand_problems(cfg: dict, sec: dict) -> list[str]:
+    v = sec["metricool"].get("brand_id")
+    ok = (isinstance(v, str) and v.strip()) or (isinstance(v, int) and not isinstance(v, bool) and v > 0)
+    return [] if ok else ["metricool.brand_id is missing"]
+
+
+def _signoff_problems(cfg: dict, sec: dict) -> list[str]:
+    return [] if sec["approval"].get("render_signoff") is True else ["approval.render_signoff is not true"]
+
+
+def _folder_problems(cfg: dict, sec: dict) -> list[str]:
+    out = []
     for key, what in (("data", "data folder"), ("out", "output folder")):
         out += _private_folder_problem(cfg.get(key), f"the workspace {what}")
-    env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
-    for k, what in READINESS_ENV:
-        if not (isinstance(env.get(k), str) and env[k].strip()):
-            out.append(f"{k} ({what}) is missing from local.env")
-    if not (cfg.get("drive") or {}).get("ready"):
-        out.append("drive.ready (the Drive ready folder) is missing")
-    elif env.get("DRIVE_ROOT") and not ready_dir(cfg):
-        out.append("the Drive ready folder (drive.ready under DRIVE_ROOT) isn't on this Mac")
-    for name, fallback in READINESS_TOOLS:
-        if not tool_path(name, fallback):
-            out.append(f"{name} isn't installed on this Mac")
     return out
 
 
-def _timezone_problems(cfg: dict, rules: dict) -> list[str]:
-    from zoneinfo import ZoneInfo
-    want, planner = rules.get("timezone"), (cfg.get("metricool") or {}).get("timezone")
-    out = []
-    for name, v in (("production_review.timezone", want), ("metricool.timezone", planner)):
-        if not (isinstance(v, str) and v.strip()):
-            out.append(f"{name} is missing" + (" (it would default to UTC)" if name.startswith("metricool") else ""))
-            continue
-        try:
-            ZoneInfo(v.strip())
-        except (ValueError, OSError, LookupError):
-            out.append(f"{name} isn't a known timezone")
-    if not out and want.strip() != planner.strip():
-        out.append("metricool.timezone isn't production_review.timezone: card times would be read in another timezone")
-    return out
+def _env_problems(cfg: dict, sec: dict) -> list[str]:
+    return [f"{k} is missing from local.env" for k in READINESS_ENV
+            if not (isinstance(sec["env"].get(k), str) and sec["env"][k].strip())]
+
+
+def _drive_problems(cfg: dict, sec: dict) -> list[str]:
+    ready, root = sec["drive"].get("ready"), sec["env"].get("DRIVE_ROOT")
+    if not (isinstance(ready, str) and ready.strip()):
+        return ["drive.ready is missing"]
+    if isinstance(root, str) and root.strip() and not ready_dir({"env": sec["env"], "drive": sec["drive"]}):
+        return ["drive.ready isn't on this Mac under DRIVE_ROOT"]
+    return []
+
+
+def _tool_problems(cfg: dict, sec: dict) -> list[str]:
+    return [f"{name} isn't installed on this Mac" for name, fallback in READINESS_TOOLS if not tool_path(name, fallback)]
 
 
 def _private_folder_problem(p, what: str) -> list[str]:
@@ -394,7 +501,7 @@ def _private_folder_problem(p, what: str) -> list[str]:
         return [f"{what} isn't set"]
     try:
         st = os.lstat(p)
-    except OSError:
+    except (OSError, TypeError, ValueError):
         return [f"{what} doesn't exist"]
     if not stat.S_ISDIR(st.st_mode):
         return [f"{what} isn't a real folder (it is a link or a file)"]
@@ -405,17 +512,26 @@ def _private_folder_problem(p, what: str) -> list[str]:
     return []
 
 
-def readiness_report(cfg: dict, planner=None) -> tuple[bool, str]:
-    """(ready, text) for the CLI: each check by field name, never a value. planner: the installed adapter, reported as
-    its own line (release.PLANNER)."""
+def package_writes_on(cfg) -> bool:
+    """production_review.package_writes is exactly true. Never raises: a profile or section that isn't a mapping is off."""
+    pr = cfg.get("production_review") if isinstance(cfg, dict) else None
+    return isinstance(pr, dict) and pr.get("package_writes") is True
+
+
+def readiness_report(cfg, planner=None) -> tuple[bool, str]:
+    """(ready, text) for the CLI: each check by field name, never a value (not even the profile's name). planner: the
+    installed adapter, reported as its own line (release.PLANNER). Never raises."""
     why = readiness(cfg)
-    rules = review_rules(cfg)
-    has_planner = getattr(planner, "deterministic", False) is True
-    lines = [f"profile {cfg.get('name') or '?'}: release package readiness (offline)",
-             f"package writes: {'on' if rules.get('package_writes') is True else 'off'} (production_review.package_writes)",
+    on = package_writes_on(cfg)
+    try:
+        has_planner = getattr(planner, "deterministic", False) is True
+    except Exception:  # noqa: BLE001
+        has_planner = False
+    lines = ["release package readiness (offline)",
+             f"package writes: {'on' if on else 'off'} (production_review.package_writes)",
              f"planner adapter: {'installed' if has_planner else 'none installed'}"]
     lines += [f"NOT READY: {w}" for w in why] or ["every readiness check passed"]
-    ok = not why and rules.get("package_writes") is True and has_planner
+    ok = not why and on and has_planner
     lines.append("result: " + ("packages may be released" if ok else "no package can reach the planner"))
     return ok, "\n".join(lines)
 
@@ -689,12 +805,29 @@ def notes_heading(cfg: dict) -> str:
 
 
 def readiness_main(name: str) -> int:
-    """`common.py readiness <name>`: prints readiness_report() for the profile; 0 when packages may be released."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import release  # the installed planner adapter (release.PLANNER); importing it calls nothing
-    ok, text = readiness_report(pipeline(name, create=False), release.PLANNER)
+    """`common.py readiness <name>`: prints readiness_report() for the profile; 0 when packages may be released. Loading
+    the profile can fail (no such profile, an unknown preset, a file that isn't JSON): that is a blocker by field too,
+    with no traceback, and whatever loading would have said (a name, a preset, a path) is never printed."""
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import release  # the installed planner adapter (release.PLANNER); importing it calls nothing
+            cfg, planner = pipeline(name, create=False), release.PLANNER
+    except (Exception, SystemExit):  # noqa: BLE001
+        print(_readiness_failed(READINESS_UNREADABLE))
+        return 1
+    try:
+        ok, text = readiness_report(cfg, planner)
+    except Exception:  # noqa: BLE001  (readiness_report never raises; this is the last guard)
+        ok, text = False, _readiness_failed("readiness couldn't be checked")
     print(text)
     return 0 if ok else 1
+
+
+def _readiness_failed(why: str) -> str:
+    return "\n".join(["release package readiness (offline)", f"NOT READY: {why}", "result: no package can reach the planner"])
 
 
 def shell(name: str) -> str:

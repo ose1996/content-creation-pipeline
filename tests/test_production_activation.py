@@ -156,45 +156,201 @@ class Readiness(unittest.TestCase):
 
     def test_each_notion_mapping_is_required_and_names_one_id(self):
         for (sec, key), _ in common.READINESS_MAPPINGS:
-            for bad, want in ((None, "is missing"), ("", "is missing"), ("collection://cal", "doesn't name a Notion id"),
+            for bad, want in ((None, "is missing"), ("", "is missing"), ("   ", "is missing"), (["x"], "is missing"),
+                              (7, "is missing"), ({"id": CAL}, "is missing"),
+                              ("collection://cal", "doesn't name a Notion id"),
                               (f"https://www.notion.so/{SECRET}?v=1", "doesn't name a Notion id"),
-                              (CAL[:-2], "doesn't name a Notion id"), (["x"], "is missing")):
+                              (CAL[:-2], "doesn't name a Notion id"), (CAL + "0", "doesn't name a Notion id")):
                 with self.subTest(field=f"{sec}.{key}", bad=bad):
                     keep = copy.deepcopy(self.cfg[sec])
                     if bad is None:
                         self.cfg[sec].pop(key)
                     else:
                         self.cfg[sec][key] = bad
-                    self.assert_blocks(f"{sec}.{key} (")
-                    self.assertTrue(any(want in w for w in common.readiness(self.cfg)))
+                    self.assert_blocks(f"{sec}.{key} {want}")
                     self.cfg[sec] = keep
         self.cfg.pop("live")
-        self.assert_blocks("live.candidates_db (the Live candidates database) is missing")
+        self.assert_blocks("live.candidates_db is missing")
 
     def test_mapping_ids_in_any_of_notions_forms(self):
+        """notion_ref_uuid names the one id a link names, whatever its form; readiness then requires production's own
+        code to arrive at that same id (test_uppercase_mismatched_and_malformed_references)."""
         for v in (CAL, CAL.upper(), f"{CAL[:8]}-{CAL[8:12]}-{CAL[12:16]}-{CAL[16:20]}-{CAL[20:]}",
                   f"https://www.notion.so/{CAL}?v=2", f"https://www.notion.so/Content-Calendar-{CAL}?v=2",
                   f"collection://{CAL}", f"https://www.notion.so/ws/{CAL.upper()}"):
             self.assertEqual(common.notion_ref_uuid(v), common.notion_uuid(CAL), v)
         self.assertIsNone(common.notion_ref_uuid("https://www.notion.so/"))
 
-    def test_the_timezone_must_be_set_real_and_the_planners(self):
+    def test_accepted_references_are_read_by_productions_code_as_that_same_id(self):
+        """Every form readiness accepts is read by the actual consumers (notion_api.page_id for a database or view,
+        sync.page_id for a view, the text after "//" for the log's data source) as exactly the id readiness checked."""
+        import sync
+        hy = lambda h: f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"  # noqa: E731
+        forms = {("notion", "calendar_db"): [CAL, hy(CAL), f"https://www.notion.so/{CAL}?v=2"],
+                 ("notion", "decisions_view"): [f"https://www.notion.so/{CAL}?v=2",
+                                                f"https://www.notion.so/Content-Calendar-{CAL}?v=2",
+                                                f"https://www.notion.so/ws/{hy(CAL)}?v=2"],
+                 ("notion", "log"): [f"collection://{LOG}", f"collection://{hy(LOG)}", LOG],
+                 ("notion", "log_open_view"): [f"https://www.notion.so/{LOG}?v=1",
+                                               f"https://www.notion.so/Production-Log-{hy(LOG)}?v=1"],
+                 ("live", "candidates_db"): [CAND, hy(CAND), f"collection://{CAND}"]}
+        kinds = dict(common.READINESS_MAPPINGS)
+        for (sec, key), values in forms.items():
+            want = {"calendar_db": CAL, "decisions_view": CAL, "log": LOG, "log_open_view": LOG, "candidates_db": CAND}[key]
+            for v in values:
+                with self.subTest(field=f"{sec}.{key}", v=v):
+                    keep = self.cfg[sec][key]
+                    self.cfg[sec][key] = v
+                    self.assertEqual(common.readiness(self.cfg), [])
+                    if kinds[(sec, key)] == "database":
+                        self.assertEqual((notion_api.page_id(v), sync.page_id(v.split("?")[0])), (want, want))
+                    else:
+                        self.assertEqual(v.split("//")[-1].replace("-", ""), want)
+                    self.cfg[sec][key] = keep
+
+    def test_uppercase_mismatched_and_malformed_references(self):
+        """A reference production's code would read as another id, or as none, fails closed; so does a view that isn't
+        a view of its database, or two databases that are one."""
+        usable = "isn't usable as production reads it"
+        other = "e" * 32
+        cases = (  # (field, value, what readiness says)
+            (("notion", "calendar_db"), CAL.upper(), f"notion.calendar_db {usable}"),
+            (("notion", "decisions_view"), f"https://www.notion.so/{CAL.upper()}?v=2", f"notion.decisions_view {usable}"),
+            (("notion", "log"), f"collection://{LOG.upper()}", f"notion.log {usable}"),
+            (("notion", "log_open_view"), f"https://www.notion.so/Production-Log-{LOG.upper()}?v=1",
+             f"notion.log_open_view {usable}"),
+            (("live", "candidates_db"), CAND.upper(), f"live.candidates_db {usable}"),
+            (("notion", "calendar_db"), f"{CAL[:16].upper()}{CAL[16:]}", f"notion.calendar_db {usable}"),  # mixed case
+            (("notion", "calendar_db"), f" {CAL}", f"notion.calendar_db {usable}"),  # spaces production would keep
+            (("notion", "log"), f"collection://{LOG} ", f"notion.log {usable}"),
+            (("notion", "log"), f"https://www.notion.so/{LOG}", f"notion.log {usable}"),  # not a data source reference
+            (("notion", "decisions_view"), f"https://www.notion.so/{CAL}/{other}?v=2", f"notion.decisions_view {usable}"),
+            (("notion", "decisions_view"), f"https://www.notion.so/{LOG}?v=2",
+             "notion.decisions_view doesn't target notion.calendar_db"),
+            (("notion", "log_open_view"), f"https://www.notion.so/{CAL}?v=1", "notion.log_open_view doesn't target notion.log"),
+            (("notion", "log_open_view"), f"https://www.notion.so/{other}?v=1",
+             "notion.log_open_view doesn't target notion.log"),
+            (("live", "candidates_db"), CAL, "notion.calendar_db and live.candidates_db name the same Notion database"),
+        )
+        for (sec, key), v, want in cases:
+            with self.subTest(field=f"{sec}.{key}", v=v):
+                keep = self.cfg[sec][key]
+                self.cfg[sec][key] = v
+                self.assert_blocks(want)
+                for s in common.readiness(self.cfg):
+                    self.assertNotIn(CAL, s.lower()), self.assertNotIn(LOG, s.lower()), self.assertNotIn(other, s)
+                self.cfg[sec][key] = keep
+        self.cfg["notion"].update(log=f"collection://{CAL}", log_open_view=f"https://www.notion.so/{CAL}?v=1")
+        self.assert_blocks("notion.calendar_db and notion.log name the same Notion database")
+        self.cfg["notion"] = {k: v.upper() for k, v in ready_profile(self.d / "again")["notion"].items()}
+        got = common.readiness(self.cfg)
+        self.assertEqual(sorted(w for w in got if w.startswith("notion.")),
+                         sorted(f"notion.{k} {usable} (one lowercase Notion id)" for k in self.cfg["notion"]))
+
+    def test_the_timezone_must_be_eastern_time_for_both(self):
         pr, mc = self.cfg["production_review"], self.cfg["metricool"]
-        for review, planner, want in ((None, "America/New_York", "production_review.timezone is missing"),
-                                      ("America/New_York", None, "metricool.timezone is missing (it would default to UTC)"),
-                                      ("America/New_York", "UTC", "metricool.timezone isn't production_review.timezone"),
-                                      ("America/New_York", "Europe/London", "isn't production_review.timezone"),
-                                      ("Mars/Olympus", "Mars/Olympus", "production_review.timezone isn't a known timezone"),
-                                      ("America/New_York", "../etc/passwd", "metricool.timezone isn't a known timezone")):
+        et = "isn't Eastern Time (America/New_York)"
+        for review, planner, want in ((None, "America/New_York", ["production_review.timezone is missing"]),
+                                      ("America/New_York", None, ["metricool.timezone is missing"]),
+                                      ("UTC", "UTC", [f"production_review.timezone {et}", f"metricool.timezone {et}"]),
+                                      ("America/New_York", "UTC", [f"metricool.timezone {et}"]),
+                                      ("Europe/London", "Europe/London", [f"production_review.timezone {et}",
+                                                                          f"metricool.timezone {et}"]),
+                                      ("US/Eastern", "America/New_York", [f"production_review.timezone {et}"]),
+                                      ("America/New_York", "EST5EDT", [f"metricool.timezone {et}"]),
+                                      (" America/New_York", "America/New_York", [f"production_review.timezone {et}"]),
+                                      ("america/new_york", "America/New_York", [f"production_review.timezone {et}"]),
+                                      ("Mars/Olympus", "America/New_York", [f"production_review.timezone {et}"]),
+                                      ("America/New_York", "../etc/passwd", [f"metricool.timezone {et}"]),
+                                      (["America/New_York"], "America/New_York", ["production_review.timezone is missing"])):
             with self.subTest(review=review, planner=planner):
                 pr["timezone"], mc["timezone"] = review, planner
-                self.assert_blocks(want)
+                for w in want:
+                    self.assert_blocks(w)
+                said = [w for w in common.readiness(self.cfg) if "timezone" in w]
+                self.assertEqual(sorted(said), sorted(want))
+                for s in said:  # never the value configured
+                    for v in (review, planner):
+                        if isinstance(v, str) and v.strip() != "America/New_York":
+                            self.assertNotIn(v.strip(), s)
         pr["timezone"], mc["timezone"] = "America/New_York", "America/New_York"
         self.assertEqual(common.readiness(self.cfg), [])
 
-    def test_render_sign_off_must_be_on(self):
-        self.cfg["approval"]["render_signoff"] = False
-        self.assert_blocks("approval.render_signoff is not on")
+    def test_without_eastern_time_zone_data_it_is_not_ready(self):
+        def none(key):
+            raise LookupError(key)
+        with mock.patch("zoneinfo.ZoneInfo", none):
+            self.assert_blocks("the time zone data for America/New_York isn't on this Mac")
+
+    def test_render_sign_off_must_be_literally_true(self):
+        for v in (False, None, "false", "true", "True", 1, "yes", [True], {"on": True}):
+            with self.subTest(v=v):
+                self.cfg["approval"]["render_signoff"] = v
+                self.assert_blocks("approval.render_signoff is not true")
+        self.cfg["approval"].pop("render_signoff")
+        self.assert_blocks("approval.render_signoff is not true")
+        self.cfg.pop("approval")
+        self.assert_blocks("approval.render_signoff is not true")
+        self.cfg["approval"] = {"render_signoff": True}
+        self.assertEqual(common.readiness(self.cfg), [])
+
+    def test_a_metricool_brand_is_required(self):
+        for v in (None, "", "   ", 0, -3, False, True, [], {}, [SECRET]):
+            with self.subTest(v=v):
+                self.cfg["metricool"]["brand_id"] = v
+                self.assert_blocks("metricool.brand_id is missing")
+        self.cfg["metricool"].pop("brand_id")
+        self.assert_blocks("metricool.brand_id is missing")
+        for v in (SECRET, 4321):
+            self.cfg["metricool"]["brand_id"] = v
+            self.assertEqual(common.readiness(self.cfg), [])
+
+    def test_malformed_sections_are_blockers_by_field_never_a_crash(self):
+        for name in common.READINESS_SECTIONS:
+            for bad in (SECRET, [SECRET], 7, True):
+                with self.subTest(section=name, bad=bad):
+                    keep = copy.deepcopy(self.cfg.get(name))
+                    self.cfg[name] = bad
+                    if name == "production_review":  # package_writes can't be true in it: the gate says writes are off
+                        self.assertIn("production_review isn't a mapping", common.readiness(self.cfg))
+                        self.assertEqual(release.package_write_problems(self.cfg), [release.WRITES_OFF])
+                    else:
+                        self.assert_blocks(f"{name} isn't a mapping")
+                    self.assertNotIn(SECRET, "\n".join(release.package_write_problems(self.cfg)))
+                    ok, text = common.readiness_report(self.cfg, mock.Mock(deterministic=True))
+                    self.assertFalse(ok)
+                    self.assertNotIn(SECRET, text)
+                    self.cfg[name] = keep
+        self.cfg["production_review"]["identities"] = [SECRET]
+        self.assert_blocks("production_review.identities isn't a mapping")
+        for bad in (None, [], SECRET, 7):
+            want = ["the profile isn't a mapping"] if bad is not None else None
+            got = common.readiness(bad)
+            self.assertTrue(got)
+            if want:
+                self.assertEqual(got, want)
+            self.assertEqual(release.package_write_problems(bad), [release.WRITES_OFF])
+            self.assertFalse(common.readiness_report(bad, mock.Mock(deterministic=True))[0])
+
+    def test_an_exception_in_a_check_is_a_blocker_by_field(self):
+        def boom(*_a, **_k):
+            raise RuntimeError(f"{SECRET} at {self.d}")
+        for target, want in (("tool_path", "tools couldn't be checked"), ("notion_ref_uuid", "notion couldn't be checked"),
+                             ("notion_uuid", "production_review couldn't be checked"),
+                             ("_private_folder_problem", "the workspace folders couldn't be checked"),
+                             ("ready_dir", "drive.ready couldn't be checked")):
+            with self.subTest(target=target), mock.patch.object(common, target, boom):
+                self.assert_blocks(want)
+                ok, text = common.readiness_report(self.cfg, mock.Mock(deterministic=True))
+                self.assertFalse(ok)
+                self.assertIn(f"NOT READY: {want}", text)
+                self.assertNotIn(SECRET, text), self.assertNotIn(str(self.d), text)
+        with mock.patch.object(common, "readiness", boom):  # the gate's last guard
+            self.assertEqual(release.package_write_problems(self.cfg), [release.NOT_READY + "readiness couldn't be checked"])
+        planner = mock.Mock()
+        type(planner).deterministic = mock.PropertyMock(side_effect=RuntimeError(SECRET))
+        ok, text = common.readiness_report(self.cfg, planner)
+        self.assertEqual((ok, "planner adapter: none installed" in text), (False, True))
 
     def test_private_output(self):
         for key, what in (("data", "data folder"), ("out", "output folder")):
@@ -219,14 +375,16 @@ class Readiness(unittest.TestCase):
         for k in ("NOTION_TOKEN", "RCLONE_REMOTE", "DRIVE_ROOT"):
             with self.subTest(env=k):
                 keep = self.cfg["env"].pop(k)
-                self.assert_blocks(f"{k} (")
+                self.assert_blocks(f"{k} is missing from local.env")
                 self.cfg["env"][k] = "  "
-                self.assert_blocks(f"{k} (")
+                self.assert_blocks(f"{k} is missing from local.env")
                 self.cfg["env"][k] = keep
         self.cfg["drive"].pop("ready")
-        self.assert_blocks("drive.ready (the Drive ready folder) is missing")
+        self.assert_blocks("drive.ready is missing")
+        self.cfg["drive"]["ready"] = ["Ready"]
+        self.assert_blocks("drive.ready is missing")
         self.cfg["drive"]["ready"] = "Elsewhere"
-        self.assert_blocks("the Drive ready folder (drive.ready under DRIVE_ROOT) isn't on this Mac")
+        self.assert_blocks("drive.ready isn't on this Mac under DRIVE_ROOT")
         self.cfg["drive"]["ready"] = "Ready"
         with mock.patch.dict(os.environ, {"PATH": str(self.d / "nothing")}), \
                 mock.patch.object(common, "READINESS_TOOLS", (("rclone", str(self.d / "none" / "rclone")),
@@ -242,6 +400,9 @@ class Readiness(unittest.TestCase):
         c["notion"] = {k: f"https://{SECRET}/x" for k in c["notion"]}
         c["live"]["candidates_db"] = SECRET
         c["drive"]["ready"] = SECRET
+        c["metricool"]["brand_id"] = f"  {SECRET}  "
+        c["approval"]["render_signoff"] = SECRET
+        c["name"], c["preset"] = f"{SECRET}-profile", f"{SECRET}-preset"
         os.chmod(c["data"], 0o777)
         got = common.readiness(c)
         self.assertGreaterEqual(len(got), 10)
@@ -250,6 +411,12 @@ class Readiness(unittest.TestCase):
         for s in [*got, text, *release.package_write_problems(c)]:
             self.assertNotIn(SECRET, s)
             self.assertNotIn(str(self.d), s)
+        self.cfg = ready_profile(self.d / "named")
+        self.cfg["name"] = "synthetic-profile-name"
+        ok, text = common.readiness_report(self.cfg, mock.Mock(deterministic=True))
+        self.assertTrue(ok)
+        self.assertNotIn("synthetic-profile-name", text)
+        self.assertEqual(text.splitlines()[0], "release package readiness (offline)")
 
     def test_it_reads_only(self):
         """No service call and nothing made or changed: the folders it looks at are as they were."""
@@ -271,10 +438,12 @@ class Readiness(unittest.TestCase):
 class ReadinessCommand(unittest.TestCase):
     """`python3 -B engine/common.py readiness <name>`: on a synthetic pipelines folder, read only."""
 
+    NAME = f"{SECRET}-profile"  # the profile's name is never printed either
+
     def setUp(self):
         self.d = Path(tempfile.mkdtemp())
         start(self, guards() + stub_tools(self.d))
-        pdir = self.d / "pipelines" / "syn"
+        self.pdir = pdir = self.d / "pipelines" / self.NAME
         pdir.mkdir(parents=True)
         prof = ready_profile(self.d / "prof")
         self.ready = self.d / "drive" / "Ready"
@@ -284,11 +453,74 @@ class ReadinessCommand(unittest.TestCase):
         (pdir / "local.env").write_text(f"NOTION_TOKEN={SECRET}\nRCLONE_REMOTE={SECRET}\nDRIVE_ROOT={self.d / 'drive'}\n")
         start(self, [mock.patch.object(common, "ROOT", self.d), mock.patch.object(common, "PIPELINES", self.d / "pipelines")])
 
-    def run_cmd(self, planner=None) -> tuple[int, str]:
-        out = io.StringIO()
-        with mock.patch.object(release, "PLANNER", planner), contextlib.redirect_stdout(out):
-            code = common.readiness_main("syn")
-        return code, out.getvalue()
+    def run_cmd(self, planner=None, name=None) -> tuple[int, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(release, "PLANNER", planner), contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            code = common.readiness_main(name or self.NAME)
+        self.assertEqual(err.getvalue(), "")  # nothing on stderr: no traceback, no message from loading
+        text = out.getvalue()
+        for s in (SECRET, str(self.d), os.path.realpath(self.d), "Traceback", "/tmp/", "/var/", "/Users/", "local.env:"):
+            self.assertNotIn(s, text)
+        return code, text
+
+    def edit(self, change):
+        js = json.loads((self.pdir / "pipeline.json").read_text())
+        change(js)
+        (self.pdir / "pipeline.json").write_text(json.dumps(js))
+
+    def failed_to_load(self, code, text):
+        self.assertEqual(code, 1)
+        self.assertEqual(text, "release package readiness (offline)\n"
+                               f"NOT READY: {common.READINESS_UNREADABLE}\nresult: no package can reach the planner\n")
+
+    def test_a_profile_that_cant_be_loaded_is_a_blocker_without_its_name_preset_or_path(self):
+        self.failed_to_load(*self.run_cmd(mock.Mock(deterministic=True), name=f"{SECRET}-missing"))
+        self.failed_to_load(*self.run_cmd(mock.Mock(deterministic=True), name=f"../{SECRET}"))
+        self.edit(lambda js: js.update(preset=f"{SECRET}-preset"))  # an unknown preset: loading would name it and its path
+        self.failed_to_load(*self.run_cmd(mock.Mock(deterministic=True)))
+        (self.pdir / "pipeline.json").write_text("{" + SECRET)
+        self.failed_to_load(*self.run_cmd(mock.Mock(deterministic=True)))
+        (self.pdir / "pipeline.json").write_text(json.dumps([SECRET]))
+        self.failed_to_load(*self.run_cmd(mock.Mock(deterministic=True)))
+        self.assertFalse((self.d / "workspace").exists())
+
+    def test_a_malformed_section_is_a_blocker_by_field_with_status_1(self):
+        ws = self.d / "workspace" / self.NAME
+        for k in ("data", "out"):
+            (ws / k).mkdir(parents=True, mode=0o700)
+        planner = mock.Mock(deterministic=True)
+        for section in ("notion", "metricool", "approval", "live", "drive"):
+            with self.subTest(section=section):
+                keep = json.loads((self.pdir / "pipeline.json").read_text())
+                self.edit(lambda js: js.update({section: [SECRET]}))
+                code, text = self.run_cmd(planner)
+                self.assertEqual(code, 1)
+                self.assertIn(f"NOT READY: {section} isn't a mapping", text)
+                self.assertIn("result: no package can reach the planner", text)
+                (self.pdir / "pipeline.json").write_text(json.dumps(keep))
+        self.edit(lambda js: js.update(production_review=SECRET))
+        code, text = self.run_cmd(planner)
+        self.assertEqual(code, 1)
+        self.assertIn("NOT READY: production_review isn't a mapping", text)
+        self.assertIn("package writes: off", text)
+        self.assertEqual(planner.method_calls, [])  # the adapter is only looked at, never called
+
+    def test_an_exception_while_checking_is_a_blocker_with_status_1(self):
+        ws = self.d / "workspace" / self.NAME
+        for k in ("data", "out"):
+            (ws / k).mkdir(parents=True, mode=0o700)
+
+        def boom(*_a, **_k):
+            raise RuntimeError(f"{SECRET} {self.d}")
+        with mock.patch.object(common, "tool_path", boom):
+            code, text = self.run_cmd(mock.Mock(deterministic=True))
+        self.assertEqual(code, 1)
+        self.assertIn("NOT READY: tools couldn't be checked", text)
+        with mock.patch.object(common, "readiness_report", boom):  # beyond the checks: still no traceback, status 1
+            code, text = self.run_cmd(mock.Mock(deterministic=True))
+        self.assertEqual((code, text), (1, "release package readiness (offline)\nNOT READY: readiness couldn't be "
+                                           "checked\nresult: no package can reach the planner\n"))
 
     def test_it_creates_nothing_and_prints_no_value(self):
         code, text = self.run_cmd()
@@ -302,20 +534,30 @@ class ReadinessCommand(unittest.TestCase):
         self.assertNotIn(str(self.d), text)
 
     def test_ready_only_with_writes_on_every_check_passed_and_an_adapter(self):
-        ws = self.d / "workspace" / "syn"
+        ws = self.d / "workspace" / self.NAME
         for k in ("data", "out"):
             (ws / k).mkdir(parents=True, mode=0o700)
         code, text = self.run_cmd(None)
         self.assertEqual((code, "every readiness check passed" in text), (1, True))
-        code, text = self.run_cmd(mock.Mock(deterministic=True))
+        adapter = mock.Mock(deterministic=True)
+        code, text = self.run_cmd(adapter)
         self.assertEqual(code, 0, text)
-        self.assertIn("result: packages may be released", text)
-        js = json.loads((self.d / "pipelines" / "syn" / "pipeline.json").read_text())
-        js["production_review"]["package_writes"] = False
-        (self.d / "pipelines" / "syn" / "pipeline.json").write_text(json.dumps(js))
+        self.assertEqual(adapter.method_calls, [])
+        self.assertEqual(text, "release package readiness (offline)\npackage writes: on (production_review.package_writes)\n"
+                               "planner adapter: installed\nevery readiness check passed\n"
+                               "result: packages may be released\n")
+        self.edit(lambda js: js["production_review"].update(package_writes=False))
         code, text = self.run_cmd(mock.Mock(deterministic=True))
         self.assertEqual(code, 1)
         self.assertIn("package writes: off", text)
+        for change, want in ((lambda js: js["metricool"].update(timezone="UTC") or js["production_review"].update(
+                                 timezone="UTC", package_writes=True), "metricool.timezone isn't Eastern Time"),
+                             (lambda js: js["approval"].update(render_signoff="false"), "approval.render_signoff is not true"),
+                             (lambda js: js["metricool"].pop("brand_id"), "metricool.brand_id is missing")):
+            self.edit(change)
+            code, text = self.run_cmd(mock.Mock(deterministic=True))
+            self.assertEqual(code, 1)
+            self.assertIn(f"NOT READY: {want}", text)
 
 
 # ---------- the gate on the actual package path ----------
@@ -485,29 +727,76 @@ class GateOpen(Path_):
         "missing reviewer": (lambda c: c["production_review"]["identities"].pop("reviewer"), "identities.reviewer is missing"),
         "bad mapping": (lambda c: c["notion"].update(calendar_db="collection://cal"), "notion.calendar_db"),
         "missing mapping": (lambda c: c["live"].pop("candidates_db"), "live.candidates_db"),
-        "timezone": (lambda c: c["production_review"].update(timezone="Europe/London"), "isn't production_review.timezone"),
+        "timezone": (lambda c: c["production_review"].update(timezone="Europe/London"),
+                     "production_review.timezone isn't Eastern Time"),
+        "UTC for both": (lambda c: (c["production_review"].update(timezone="UTC"), c["metricool"].update(timezone="UTC")),
+                         "metricool.timezone isn't Eastern Time"),
         "no timezone": (lambda c: c["production_review"].pop("timezone"), "production_review.timezone is missing"),
+        "sign-off string false": (lambda c: c["approval"].update(render_signoff="false"),
+                                  "approval.render_signoff is not true"),
+        "no brand": (lambda c: c["metricool"].update(brand_id=""), "metricool.brand_id is missing"),
+        "uppercase candidates": (lambda c: c["live"].update(candidates_db=c["live"]["candidates_db"].upper()),
+                                 "live.candidates_db isn't usable as production reads it"),
+        "candidates are the calendar": (lambda c: c["live"].update(candidates_db=c["notion"]["calendar_db"]),
+                                        "notion.calendar_db and live.candidates_db name the same Notion database"),
         "shared output": (lambda c: os.chmod(c["out"], 0o755), "output folder can be read or written by other users"),
         "no rclone remote": (lambda c: c["env"].pop("RCLONE_REMOTE"), "RCLONE_REMOTE"),
+        "a check that raises": (lambda c: c.update(_raise=True), "tools couldn't be checked"),
         "writes off": (lambda c: c["production_review"].update(package_writes=False), release.WRITES_OFF),
     }
+    # refused by the card's own checks before the gate: whose words count changed, or the card's time read in UTC is no
+    # longer the package's slot
+    AUTHORITY_FIRST = {"same account", "bad creator id", "missing reviewer", "UTC for both"}
 
     def test_a_readiness_error_blocks_even_with_a_valid_adapter(self):
-        base = copy.deepcopy({k: self.w.cfg[k] for k in ("production_review", "notion", "live", "env")})
+        keys = ("production_review", "notion", "live", "env", "metricool", "approval")
+        base = copy.deepcopy({k: self.w.cfg[k] for k in keys})
+        real_tool_path = common.tool_path
+
+        def tool_path(*a):
+            if self.w.cfg.get("_raise"):
+                raise RuntimeError("a check that raises")
+            return real_tool_path(*a)
+        start(self, [mock.patch.object(common, "tool_path", tool_path)])
         self.signed()
         for name, (brk, want) in self.BREAK.items():
             with self.subTest(name):
-                brk(self.w.cfg)
-                self.assertIn(want, release.package_write_problems(self.w.cfg)[0])
-                self.turn(self.sync)
-                self.nothing_reached_the_planner()
-                self.assertEqual(self.w.model.calls, [])
-                self.assertNotEqual(self.row()[0], "scheduled")
-                for k, v in copy.deepcopy(base).items():
-                    self.w.cfg[k] = v
-                os.chmod(self.w.cfg["out"], 0o700)
+                try:
+                    brk(self.w.cfg)
+                    self.assertIn(want, release.package_write_problems(self.w.cfg)[0])
+                    self.turn(self.sync)
+                    self.nothing_reached_the_planner()
+                    self.assertEqual(self.w.model.calls, [])
+                    self.assertNotEqual(self.row()[0], "scheduled")
+                    if name in self.AUTHORITY_FIRST:  # the sign-off no longer counts: refused before the gate
+                        self.assertEqual(last_release(self.row()[1]), "blocked")
+                    else:  # stopped by the gate itself, which says why
+                        self.assertEqual(last_release(self.row()[1]), "disabled")
+                        self.assertIn(want, self.writes_off()[-1]["details"])
+                finally:
+                    for k, v in copy.deepcopy(base).items():
+                        self.w.cfg[k] = v
+                    self.w.cfg.pop("_raise", None)
+                    os.chmod(self.w.cfg["out"], 0o700)
         self.turn(self.sync)  # put right: released
         self.assertEqual(self.row()[0], "scheduled")
+
+    def test_an_error_inside_readiness_never_reaches_a_given_adapter(self):
+        self.signed()
+        meta, card = self.row()[1], f"https://www.notion.so/{self.pid}"
+
+        def boom(*_a, **_k):
+            raise RuntimeError("readiness broke")
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        for target in ("readiness", "tool_path", "notion_ref_uuid", "_private_folder_problem"):
+            with self.subTest(target=target), mock.patch.object(common, target, boom):
+                given = mock.Mock(deterministic=True)
+                r = release.release_package(self.w.cfg, con, self.key, card, copy.deepcopy(meta), adapter=given)
+                self.assertEqual((r["state"], given.method_calls), ("disabled", []))
+                self.assertTrue(r["problems"][0].startswith(release.NOT_READY))
+                self.assertIn("couldn't be checked", r["problems"][0])
+        self.nothing_reached_the_planner()
 
     def test_without_an_adapter_nothing_is_read_or_written(self):
         self.signed()

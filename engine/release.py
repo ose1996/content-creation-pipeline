@@ -657,10 +657,14 @@ NOT_READY = "this profile isn't ready to release packages: "
 
 
 def package_write_problems(cfg: dict) -> list[str]:
-    """The package write gate: [] only when the profile turned package writes on and passes readiness now."""
-    if common.review_rules(cfg).get("package_writes") is not True:
-        return [WRITES_OFF]
-    why = common.readiness(cfg)
+    """The package write gate: [] only when the profile turned package writes on and passes readiness now. Never raises
+    and never opens on an error: a profile it can't read is shut, by field name (common.readiness)."""
+    try:
+        if not common.package_writes_on(cfg):
+            return [WRITES_OFF]
+        why = common.readiness(cfg)
+    except Exception:  # noqa: BLE001  (readiness itself never raises; this is the last guard)
+        why = ["readiness couldn't be checked"]
     return [NOT_READY + "; ".join(why)] if why else []
 
 
