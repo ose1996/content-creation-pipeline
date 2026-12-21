@@ -247,7 +247,10 @@ REVIEW_DEFAULTS = {  # off unless a profile sets "enabled": true; it changes liv
                              # counts only when Notion says that user wrote it; without an id it is never assumed.
     "package_writes": False,  # a signed-off release package may reach the planner only when this is true AND the
                               # profile passes readiness() at that moment; off, nothing is read from or written to it
-    "timezone": None,         # the timezone the review is run in; readiness() needs it to be READINESS_TIMEZONE, and
+    "supervised_mcp": False,  # OF-004 rev 3: instead of package writes, a signed-off package gets one advisory read-only
+                              # planner check (engine/supervised.py) and a handoff to a person, who schedules it in
+                              # Metricool by hand. Never together with package_writes (both true: nothing goes anywhere)
+    "timezone": None,        # the timezone the review is run in; readiness() needs it to be READINESS_TIMEZONE, and
                               # the planner's (metricool.timezone) to be the same: card times are read in it
 }
 
@@ -451,6 +454,11 @@ def _review_problems(cfg: dict, sec: dict) -> list[str]:
     if len(canon) == 2 and canon["creator"] == canon["reviewer"]:
         out.append("production_review.identities.creator and .reviewer are the same Notion account: the creator's "
                    "sign-off and the reviewer's approval must come from two different accounts")
+    for k in ("package_writes", "supervised_mcp"):
+        if pr.get(k) is not None and type(pr.get(k)) is not bool:
+            out.append(f"production_review.{k} isn't true or false")
+    if modes_conflict(cfg):
+        out.append(MODES_CONFLICT)
     return out
 
 
@@ -587,21 +595,45 @@ def package_writes_on(cfg) -> bool:
     return isinstance(pr, dict) and pr.get("package_writes") is True
 
 
+def supervised_on(cfg) -> bool:
+    """production_review.supervised_mcp is exactly true (OF-004 rev 3). Never raises: anything else is off."""
+    pr = cfg.get("production_review") if isinstance(cfg, dict) else None
+    return isinstance(pr, dict) and pr.get("supervised_mcp") is True
+
+
+MODES_CONFLICT = ("production_review.package_writes and production_review.supervised_mcp are both true: only one of "
+                  "them may be on, so neither is used and nothing reaches the planner")
+
+
+def modes_conflict(cfg) -> bool:
+    return package_writes_on(cfg) and supervised_on(cfg)
+
+
 def readiness_report(cfg, planner=None) -> tuple[bool, str]:
     """(ready, text) for the CLI: each check by field name, never a value (not even the profile's name). planner: the
-    installed adapter, reported as its own line (release.PLANNER). Never raises."""
+    installed adapter, reported as its own line (release.PLANNER). ready means production itself may release packages;
+    the supervised handoff (production_review.supervised_mcp) writes nothing, so it has its own result line and is
+    never "ready" in that sense. Never raises."""
     why = readiness(cfg)
-    on = package_writes_on(cfg)
+    on, sup = package_writes_on(cfg), supervised_on(cfg)
     try:
         has_planner = getattr(planner, "deterministic", False) is True
     except Exception:  # noqa: BLE001
         has_planner = False
     lines = ["release package readiness (offline)",
              f"package writes: {'on' if on else 'off'} (production_review.package_writes)",
+             f"supervised handoff: {'on' if sup else 'off'} (production_review.supervised_mcp)",
              f"planner adapter: {'installed' if has_planner else 'none installed'}"]
     lines += [f"NOT READY: {w}" for w in why] or ["every readiness check passed"]
-    ok = not why and on and has_planner
-    lines.append("result: " + ("packages may be released" if ok else "no package can reach the planner"))
+    ok = not why and on and not sup and has_planner
+    if on and sup:
+        result = "both modes are on, which conflict: no package can reach the planner"
+    elif sup:
+        result = ("supervised handoff only: production makes one read-only planner check and a person schedules in "
+                  "Metricool; production writes nothing" if not why else "no supervised handoff can be prepared")
+    else:
+        result = "packages may be released" if ok else "no package can reach the planner"
+    lines.append("result: " + result)
     return ok, "\n".join(lines)
 
 

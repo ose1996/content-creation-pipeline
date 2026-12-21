@@ -821,6 +821,8 @@ def package_write_problems(cfg: dict) -> list[str]:
     """The package write gate: [] only when the profile turned package writes on and passes readiness now. Never raises
     and never opens on an error: a profile it can't read is shut, by field name (common.readiness)."""
     try:
+        if common.modes_conflict(cfg):
+            return [common.MODES_CONFLICT]
         if not common.package_writes_on(cfg):
             return [WRITES_OFF]
         why = common.readiness(cfg)
@@ -962,12 +964,13 @@ def package_display_problem(cfg: dict, top: list[dict], pk: dict, view: dict | N
     return None, top[i]
 
 
-def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None) -> str | None:
+def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None, seen: dict | None = None) -> str | None:
     """None if the package stands on the card exactly as it was put there (package_display_problem), and the creator's
     exact sign-off line for this very package and the line authorizing its release both stand in the sign-off section,
     each written (and last edited) by the creator's own Notion account (production_review.identities.creator) after
     this package was put on the card. A changed package, another author, an unknown one, an older line or no
-    configured account: not signed off. view: how the package was shown (the publish record's package_view)."""
+    configured account: not signed off. view: how the package was shown (the publish record's package_view).
+    seen: a dict the caller passes in, given the Notion block ids of the two accepted lines (the approval's identity)."""
     who, uid = common.creator(cfg), common.identity(cfg, "creator")
     top = notion_api.children(cfg, notion_api.page_id(card_url))
     blocks = notion_api.section_blocks(cfg, card_url, "Founder sign-off", top)
@@ -994,6 +997,8 @@ def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None
                     "unknown author wrote or edited it)")
         if all((_when(b.get("created_time")) or posted[-1].replace(year=1)) < posted[-1] for b in lines):
             return f"the {what} line was written before this package was put on the card: it has to be typed again"
+        if seen is not None:
+            seen[what] = sorted(str(b.get("id")) for b in lines)
     return None
 
 
@@ -1027,7 +1032,8 @@ def stored_problem(con: sqlite3.Connection, ref: str, pk: dict, m: dict | None =
     return None
 
 
-def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict) -> list[str]:
+def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
+                     seen: dict | None = None) -> list[str]:
     """Everything that says this package may go out, read again now: the decision, the version and its approval, the
     time, the copy and the sign-off. Run before the first write and again right before every one. Identities that can't
     be read stop it first, before the card or anything else is read, and it says those checks weren't made."""
@@ -1075,7 +1081,7 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
                        + ", ".join(n for n in pk["networks"] if copy[n] != pk["copy"][n]))
         zp = size_problem(plan, c, common.creator(cfg))
         out += [zp] if zp else []
-        so = package_signoff(cfg, card_url, pk, meta.get("package_view"))
+        so = package_signoff(cfg, card_url, pk, meta.get("package_view"), seen)
         out += [so] if so else []
     except notion_api.NotionError as e:
         out.append(f"couldn't read the card directly from Notion ({str(e)[:200]})")
@@ -1183,7 +1189,7 @@ LOOKUP_WHY = {"none": "the planner's own record of that operation says it made n
 
 
 def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, adapter=None,
-                    compare=compare_topics, record: list | None = None) -> dict:
+                    compare=compare_topics, record: list | None = None, decision: str | None = None) -> dict:
     """Release one signed-off package through a trusted planner adapter. Same result as release(), plus the states
     "disabled" (the write gate is shut: package_write_problems(); checked before an adapter is even chosen, so none is
     called) and "dependency" (no adapter, or one that doesn't declare the full contract: contract_problem(); checked
@@ -1219,7 +1225,12 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     every entry reads back queued): nothing is taken back, moved or cleaned up. Once an adapter has passed the contract,
     res["report"] (also meta["package_report"]) is a redacted per-platform account: what was confirmed, which outcomes
     are unknown, and the next safe step ("none", "retry_when_checks_pass" or "human_check"); it never carries an
-    exception's text, a value from the profile or anything the adapter said but a UUID."""
+    exception's text, a value from the profile or anything the adapter said but a UUID.
+
+    Supervised mode (production_review.supervised_mcp, OF-004 rev 3; never with package_writes: both on is "disabled"
+    before anything is read): once every check above passes, the state is "supervised" and nothing is written to the
+    planner by anyone but a person. See supervised_package. decision: the card's decision key ("Schedule|<time>"), part
+    of that handoff's identity."""
     text, stored = stored_record(con, ref)
     if record is not None:
         record[:] = [text]
@@ -1237,7 +1248,7 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         meta.clear()
         meta.update(stored)
     base = [text]
-    res = _release_package(cfg, con, ref, card_url, meta, adapter, compare, base)
+    res = _release_package(cfg, con, ref, card_url, meta, adapter, compare, base, decision)
     if record is not None:
         record[:] = [base[0]]  # what was checked: a record changed since (below or later) no longer matches it
     now_text, now = stored_record(con, ref)
@@ -1254,8 +1265,20 @@ RECORD_CHANGED = ("production's record of this post changed while it was being r
                   "wrote it), so this run writes nothing more and leaves the record as it stands")
 
 
+def package_asset_problems(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict) -> list[str]:
+    """[] when the finished file on this Mac is exactly the package's (name and SHA-256) and the Drive file with its ID
+    holds those bytes (drive_check); otherwise why not."""
+    from autoedit import file_sha256
+    out = Path((con.execute("select output from drafts where source_id = ?", (ref,)).fetchone() or [""])[0] or "")
+    common.tally("media hashes")
+    if out.name != pk["file"] or not out.is_file() or file_sha256(out) != pk["sha256"]:
+        return [f"the finished file on this Mac isn't the package's {pk['file']} (SHA-256 {pk['sha256'][:12]}…)"]
+    dp = drive_check(cfg, pk)
+    return [dp] if dp else []
+
+
 def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, adapter, compare,
-                     base: list) -> dict:
+                     base: list, decision: str | None = None) -> dict:
     """release_package's work. base: [the publish record's text as this run last read or wrote it]."""
     pk = meta.get("package")
     res: dict = {"state": "blocked", "problems": [], "nets": {}, "when": datetime.fromisoformat(pk["slot"]) if pk else None}
@@ -1263,14 +1286,21 @@ def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
     if not pk or common.digest({k: v for k, v in pk.items() if k != "digest"}) != pk.get("digest"):
         problems.append("production has no intact package for this post")
         return res
+    if common.modes_conflict(cfg):  # both modes on: neither is used, before anything is read or any adapter chosen
+        problems.append(common.MODES_CONFLICT)
+        res["state"] = "disabled"
+        return res
     from publish import title_problems
     problems += title_problems(pk["copy"])  # never cut short: a title too long for its platform is the reviewer's
     if problems:
         return res
-    problems += package_problems(cfg, con, ref, card_url, meta)
+    seen: dict = {}
+    problems += package_problems(cfg, con, ref, card_url, meta, seen)
     if problems:
         res["state"] = "expired" if problems[-1].startswith(EXPIRED) and len(problems) == 1 else "blocked"
         return res
+    if common.supervised_on(cfg):  # a person schedules it; production only checks and hands it over
+        return supervised_package(cfg, con, ref, card_url, meta, res, decision, seen)
     shut = package_write_problems(cfg)  # the write gate, before any adapter is chosen
     if shut:
         problems += shut
@@ -1283,14 +1313,9 @@ def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
         res["state"] = "dependency"
         return res
     out = Path((con.execute("select output from drafts where source_id = ?", (ref,)).fetchone() or [""])[0] or "")
-    from autoedit import file_sha256
 
     def asset() -> list[str]:
-        common.tally("media hashes")
-        if out.name != pk["file"] or not out.is_file() or file_sha256(out) != pk["sha256"]:
-            return [f"the finished file on this Mac isn't the package's {pk['file']} (SHA-256 {pk['sha256'][:12]}…)"]
-        dp = drive_check(cfg, pk)
-        return [dp] if dp else []
+        return package_asset_problems(cfg, con, ref, pk)
 
     def gate() -> list[str]:  # right before a write: the write gate, the contract, authority, then the bytes here and on Drive
         why = contract_problem(adapter)
@@ -1768,4 +1793,86 @@ def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
             "operation": t["op"][:12] if t["op"] else None,
             "next_step": "human_check" if t["unknown"] else "none" if st == "queued" else "retry_when_checks_pass"}
     res["report"] = meta["package_report"] = report
+    return res
+
+
+# ---------- supervised mode: one advisory planner check, then a person schedules it (OF-004 rev 3) ----------
+#
+# production_review.supervised_mcp, never with package_writes. A signed-off package whose every check passes (the
+# card's authority, sign-off and release authorization, copy and time, read again by code) also needs: the profile
+# ready (common.readiness), its time in Eastern Time, the stored record exactly this run's and its render the
+# package's, no planner entry or operation of production's on record for the post, and the exact bytes here and on
+# Drive. Then one fresh read-only planner check (supervised.planner_check: getScheduledPosts only, advisory, never
+# proof of anything) and, if all of the above still holds after it, one grouped handoff for a person, who uploads the
+# private file and schedules it in Metricool by hand. Production writes nothing to the planner, shares nothing and
+# never records the post as scheduled. The handoff is identified by the decision, the package and the approval (the
+# creator's account and the two accepted sign-off blocks): an unchanged sync makes no second planner check or report.
+
+SUPERVISED_PRIOR = ("production already has planner entries or operations on record for this post (some may be "
+                    "unconfirmed), so it hands nothing over: a person checks the post's entries in Metricool first")
+
+
+def supervised_problems(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, meta: dict) -> list[str]:
+    """What else a supervised handoff needs beyond package_problems: [] or why not, by name, never a value."""
+    why = common.readiness(cfg)
+    if why:
+        return [NOT_READY + "; ".join(why)]
+    if pk.get("timezone") != common.READINESS_TIMEZONE or tz_of(cfg) != common.READINESS_TIMEZONE:
+        return [f"the package's time isn't in Eastern Time ({common.READINESS_TIMEZONE})"]
+    _, stored = stored_record(con, ref)
+    gone = stored_problem(con, ref, pk, stored)
+    if gone:
+        return [gone]
+    if stored != meta:
+        return [RECORD_CHANGED]
+    render = meta.get("render")
+    if not isinstance(render, dict) or any(render.get(k) != pk.get(k) for k in ("version", "file", "drive_id", "sha256",
+                                                                                  "md5", "link")):
+        return ["production's render record isn't exactly the package's render"]
+    if meta.get("metricool") or meta.get("package_report"):
+        return [SUPERVISED_PRIOR]
+    try:
+        n = con.execute("select count(*) from release_ops where ref = ? or package = ?", (ref, pk["digest"])).fetchone()[0]
+    except sqlite3.OperationalError as e:
+        n = 0 if "no such table" in str(e) else None
+    except sqlite3.Error:
+        n = None
+    if n is None:
+        return ["production's record of planner operations couldn't be read, so nothing is handed over"]
+    return [SUPERVISED_PRIOR] if n else []
+
+
+def supervised_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, res: dict,
+                       decision: str | None, seen: dict, check=None) -> dict:
+    """The supervised path, once package_problems passed (seen: the sign-off blocks it accepted). res["state"]:
+    "supervised" with res["supervised"] = {"new", "sig", "result": the sanitized advisory check} (new: this run made the
+    planner check, and meta["supervised"] now holds it for the caller to save and report once), "disabled" (not ready)
+    or "blocked". check: supervised.planner_check, replaceable in tests."""
+    import supervised
+    pk, problems = meta["package"], res["problems"]
+    problems += supervised_problems(cfg, con, ref, pk, meta)
+    if problems:
+        res["state"] = "disabled" if problems[0].startswith(NOT_READY) else "blocked"
+        return res
+    problems += package_asset_problems(cfg, con, ref, pk)
+    if problems:
+        return res
+    sig = common.digest({"decision": decision or "", "package": pk["digest"], "creator": common.identity(cfg, "creator"),
+                         "approval": seen}, 24)
+    prior = meta.get("supervised")
+    if isinstance(prior, dict) and prior.get("sig") == sig:  # handed over already: no second check or report
+        res.update(state="supervised", supervised={"new": False, "sig": sig, "result": prior.get("result")})
+        return res
+    result = (check or supervised.planner_check)(cfg, pk)
+    again: dict = {}  # everything again after the (slow) planner read: a change meanwhile stops the handoff
+    drift = (package_problems(cfg, con, ref, card_url, meta, again) or supervised_problems(cfg, con, ref, pk, meta)
+             or package_asset_problems(cfg, con, ref, pk))
+    if not drift and again != seen:
+        drift = ["the sign-off on the card changed while the planner was being checked"]
+    if drift:
+        problems += [f"after the planner check, this no longer holds, so nothing is handed over: {d}" for d in drift]
+        return res
+    meta["supervised"] = {"sig": sig, "package": pk["digest"][:12], "decision": decision or "", "result": result,
+                          "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    res.update(state="supervised", supervised={"new": True, "sig": sig, "result": result})
     return res

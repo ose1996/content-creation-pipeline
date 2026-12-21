@@ -708,6 +708,7 @@ class ReadinessCommand(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertEqual(adapter.method_calls, [])
         self.assertEqual(text, "release package readiness (offline)\npackage writes: on (production_review.package_writes)\n"
+                               "supervised handoff: off (production_review.supervised_mcp)\n"
                                "planner adapter: installed\nevery readiness check passed\n"
                                "result: packages may be released\n" + NONE_HELD)
         self.edit(lambda js: js["production_review"].update(package_writes=False))

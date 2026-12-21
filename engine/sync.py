@@ -401,6 +401,27 @@ def save_package(con: sqlite3.Connection, ref: str, meta: dict, record: list, st
 PACKAGE_SAVED = "package saved"  # schedule_post's answer once it made a scheduled package's one save, written or not
 
 
+def supervised_handoff(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, meta: dict, key: str,
+                       r: dict, record: list) -> str:
+    """A package release_package handed over (supervised mode, OF-004 rev 3): its advisory check is saved over the
+    record that was checked and, only once saved, one grouped hand-off goes to the log and the card. The post is never
+    marked scheduled and its decision never applied: a person schedules it in Metricool. Already handed over (the same
+    decision, package and sign-off): nothing is saved or reported again. Returns PACKAGE_SAVED: the caller saves
+    nothing more."""
+    sv = r["supervised"]
+    if not sv["new"]:
+        return PACKAGE_SAVED
+    meta.setdefault("release", {})[key] = {"state": "supervised", "nets": {}, "at": now()}
+    if not save_package(con, ref, meta, record):  # someone else wrote the record: theirs stands, nothing is reported
+        common.clip_stage(ref, "release", "conflict")
+        return PACKAGE_SAVED
+    import supervised
+    entry, details, unblock = supervised.handoff(cfg, meta["package"], sv["result"], d.get("Name"))
+    blocked(cfg, ref, entry, details, card=card, for_="creator", unblock=unblock,  # one per hand-off, a new one after
+            key=f"supervised {sv['sig']} {meta['supervised']['at']}")            # a withdrawal reported again
+    return PACKAGE_SAVED
+
+
 def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, meta: dict, key: str,
                   snap: dict, record: list | None = None) -> list | str | None:
     """Carry out Schedule only through the release checks (engine/release.py). Problems are reported once per
@@ -418,9 +439,16 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     own = packaged(cfg, con, ref)  # a live highlight in one pass: exactly its signed-off package, by code only
     if own:
         record = [None] if record is None else record
-        r = release_package(cfg, con, ref, card, meta, record=record)
+        r = release_package(cfg, con, ref, card, meta, record=record, decision=key)
         if r["state"] != "scheduled":  # scheduled counts only once it is saved (below)
             common.clip_stage(ref, "release", r["state"])
+        if r["state"] == "supervised":
+            return supervised_handoff(cfg, con, ref, card, d, meta, key, r, record)
+        if meta.get("supervised"):  # a hand-off was given, and now something doesn't hold: it is withdrawn, said once
+            meta.pop("supervised")
+            meta.pop("release_reported", None)
+            r["problems"].append("the earlier hand-off to schedule it by hand is withdrawn: don't schedule it until "
+                                 "production gives a new one")
     else:
         align_copy(cfg, con, ref, card, meta)
         r = release(cfg, con, ref, card, d, meta)
@@ -453,7 +481,13 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     if meta.get("release_reported") == sig:
         return record if own else None
     meta["release_reported"] = sig
-    if r["state"] == "disabled":  # the package write gate is shut: an activation matter, not something on the card
+    if r["state"] == "disabled" and common.supervised_on(cfg):  # the supervised mode can't be used (or conflicts)
+        blocked(cfg, ref, f"Signed off, but no hand-off can be prepared: {d.get('Name')}",
+                f"Release package {meta['package']['digest'][:12]} isn't handed over to be scheduled by hand: "
+                + "; ".join(r["problems"]) + ". Nothing was read from or written to Metricool.", card=card,
+                for_="creator", unblock="fix the profile so it passes `common.py readiness` with only "
+                                        "production_review.supervised_mcp on, or schedule it by hand from the package.")
+    elif r["state"] == "disabled":  # the package write gate is shut: an activation matter, not something on the card
         blocked(cfg, ref, f"Signed off, but release package writes are off: {d.get('Name')}",
                 f"Every check on the card passed for package {meta['package']['digest'][:12]}. Not scheduled: "
                 + "; ".join(r["problems"]) + ". Nothing was shared, read from or written to Metricool.", card=card,
@@ -492,8 +526,9 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
         emit(cfg, ref, "Held", f"Not scheduled, release checks failed: {d.get('Name')}",
              ("Nothing was written to Metricool" + (f" now; queued earlier and left as they are: {', '.join(earlier)}"
                                                     if own and earlier else "") + ". What failed:\n- ")
-             + "\n- ".join(r["problems"]) + "\nProduction checks "
-             "again every sync and schedules once all of these pass.", card=card, status="Open",
+             + "\n- ".join(r["problems"]) + "\nProduction checks again every sync and "
+             + ("hands it over to be scheduled by hand" if own and common.supervised_on(cfg) else "schedules")
+             + " once all of these pass.", card=card, status="Open",
              for_="creator" if size_q else "reviewer")
     return record if own else None
 
