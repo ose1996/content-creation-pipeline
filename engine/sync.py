@@ -1028,51 +1028,75 @@ def roll_placeholders(cfg: dict, posts: dict, owner: dict, limit: int = 3) -> No
             limit -= 1
 
 
-def went_out(u: str, posts: dict, snap: dict) -> bool:
-    """Has this Metricool entry gone live on every network it was for? Anything that can't be read is never taken as
-    out (an entry or snapshot whose networks aren't all mappings, or whose time isn't a time)."""
-    p = posts.get(u)
-    if p:
-        raw = p.get("networks") if isinstance(p, dict) else None
-        if not isinstance(raw, dict) or len(_nets(p)) != len(raw):
-            return False  # an entry that can't be read is never taken as out
-        nets = raw.values()
-        return bool(nets) and all(str(s.get("status")).upper() == "PUBLISHED" for s in nets)
-    old = snap.get(u)  # left the planner list: out if it had published, or was scheduled and its time passed
-    if not isinstance(old, dict) or not old:
-        return False
-    raw = old.get("networks")
-    if raw is not None and (not isinstance(raw, dict) or len(_nets(old)) != len(raw)):
-        return False
-    if any(str(s.get("status")).upper() == "PUBLISHED" for s in _nets(old).values()):
-        return True
-    try:
-        at = datetime.fromisoformat(str(old.get("date") or "2999-01-01T00:00:00")).replace(tzinfo=None)
-    except ValueError:
-        return False
-    return not old.get("draft") and at <= datetime.now()
+def _published(s) -> bool:
+    st = s.get("status") if isinstance(s, dict) else None
+    return isinstance(st, str) and st.upper() == "PUBLISHED"
 
 
-def cleanup_uuids(meta) -> list[str] | None:
-    """Every planner entry id of a publish record, read unfiltered, for the step that removes its files: one per expected
-    platform ("networks", else the entries it has), or None when the record can't be read as complete. Unlike entries()
-    (which keeps a record's valid entries, for its planner ownership), nothing is left out here: a malformed or missing
-    entry, an unusable or repeated id, or an expected platform without an entry means the post is never taken as live
-    everywhere, so neither the keep timer nor the removal starts."""
+def went_out(u: str, posts: dict, snap: dict, platforms: tuple = ()) -> bool:
+    """Is there positive proof that this Metricool entry went live on every network it was for, each of platforms
+    among them? Read from the planner as it is now, or, only once the entry has left it, from the last snapshot of it.
+    Only a PUBLISHED status counts, network by network: neither the passing of its scheduled time nor another network
+    having published proves a platform went out, and anything that can't be read (an entry or snapshot without
+    networks, with one that isn't a mapping, or without one of platforms) is never taken as out."""
+    src = posts.get(u) if u in posts else snap.get(u)
+    raw = src.get("networks") if isinstance(src, dict) else None
+    if not isinstance(raw, dict) or not raw or not all(isinstance(n, str) and isinstance(s, dict) for n, s in raw.items()):
+        return False
+    return all(_published(s) for s in raw.values()) and all(n in raw for n in platforms)
+
+
+_PLANNER_ID = re.compile(r"[0-9A-Za-z-]+")  # a Metricool uuid as publish reads it from the reply
+
+
+def _cleanup_id(u) -> str | None:
+    """A stored planner entry id exactly as it is kept, when it is one: a string of a Metricool uuid's characters with
+    no padding, so it is the very key its planner ownership (owner[str(uuid)]) and the planner read use. Anything else
+    (padded, empty, a number, a mapping, a flag) is never matched up to a published entry."""
+    return u if isinstance(u, str) and _PLANNER_ID.fullmatch(u) else None
+
+
+def _platform(n) -> bool:
+    return isinstance(n, str) and bool(n) and n == n.strip() and "+" not in n and "*" not in n
+
+
+def cleanup_entries(meta) -> list[tuple[str, tuple[str, ...]]] | None:
+    """Every planner entry of a publish record, read unfiltered, for the step that removes its files: each exact id with
+    the platforms its record ties it to, or None when the record can't be read as complete. Unlike entries() (which
+    keeps a record's valid entries, for its planner ownership), nothing is left out here: a malformed or missing entry,
+    an id that isn't exact or is repeated, an expected platform ("networks", else the platforms the record's entries
+    are kept under) without its own entry, or an entry whose platforms can't be read means the post is never taken as
+    live everywhere, so neither the keep timer nor the removal starts.
+    - per network: the entry kept under a platform is that platform's; one adopted from outside production is kept
+      under "<platform>+<platform>*<id end>" and is tied to each platform named there.
+    - one shared entry for every network (older records): tied to every platform the record lists, and in any case
+      only proved out when every network it shows is published (went_out)."""
     if not isinstance(meta, dict):
         return None
     m = meta.get("metricool")
     if not isinstance(m, dict) or not m:
         return None
-    if not meta.get("per_network"):  # one shared entry for every network (older records)
-        return [str(m["uuid"]).strip()] if _uuid_ok(m.get("uuid")) else None
-    if not all(isinstance(n, str) and n and isinstance(e, dict) and _uuid_ok(e.get("uuid")) for n, e in m.items()):
+    nets = meta.get("networks")
+    if nets is not None and (not isinstance(nets, list) or not all(_platform(n) for n in nets)
+                             or len(set(nets)) != len(nets)):
         return None
-    nets = meta.get("networks") or list(m)  # read as the rest of sync reads it
-    if not isinstance(nets, list) or not all(isinstance(n, str) and n for n in nets) or not set(nets) <= set(m):
-        return None
-    uuids = [str(e["uuid"]).strip() for e in m.values()]
-    return uuids if len(set(uuids)) == len(uuids) else None
+    if not meta.get("per_network"):
+        u = _cleanup_id(m.get("uuid"))
+        return [(u, tuple(nets or ()))] if u else None
+    out = []
+    for k, e in m.items():
+        u = _cleanup_id(e.get("uuid")) if isinstance(e, dict) else None
+        if not u or not isinstance(k, str):
+            return None
+        head, adopted, tail = k.partition("*")
+        plats = tuple(head.split("+")) if adopted else (k,)
+        if (adopted and not tail) or not all(_platform(n) for n in plats):
+            return None
+        out.append((u, plats))
+    expected = nets or [k for k in m if "*" not in k]  # read as the rest of sync reads it
+    if not expected or not set(expected) <= set(m):
+        return None  # each expected platform needs the entry kept under its own name
+    return out if len({u for u, _ in out}) == len(out) else None
 
 
 def _stamp(s) -> datetime | None:
@@ -1100,16 +1124,17 @@ def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) ->
         meta = read_meta(meta_s)
         if meta is None or package_held(cfg, con, ref, meta) or live_route(cfg, con, ref):
             continue  # a release package's file stays where its card says it is; a held one is left as it is
-        uuids = cleanup_uuids(meta)  # every entry, unfiltered: one that can't be read keeps the files
-        if meta.get("ready_cleared") or not uuids or not all(went_out(u, posts, snap) for u in uuids):
-            continue
-        if not meta.get("all_live_at"):  # keep the exact approved export 48 h after the last platform went live
+        ents = cleanup_entries(meta)  # every entry, unfiltered, with its platforms: one that can't be read keeps the files
+        if "ready_cleared" in meta or not ents or not all(went_out(u, posts, snap, plats) for u, plats in ents):
+            continue  # each platform needs its own proof that it went out
+        if "all_live_at" not in meta:  # keep the exact approved export 48 h after the last platform went live
             meta["all_live_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
             continue
-        live_at = _stamp(meta["all_live_at"])
-        if live_at is None or datetime.now(timezone.utc) - live_at < timedelta(hours=READY_KEEP_H):
-            continue  # a stamp that can't be read keeps the files, as they are
+        live_at = _stamp(meta["all_live_at"])  # one that is there but can't be read (empty, no UTC offset) is kept as is
+        now = datetime.now(timezone.utc)
+        if live_at is None or live_at > now or now - live_at < timedelta(hours=READY_KEEP_H):
+            continue  # a stamp that can't be read, or is later than now, keeps the files, as they are
         open_fix = con.execute("select status from scripts where source_id = ?", (ref,)).fetchone()
         if (open_fix and open_fix[0] in ("pending", "held")) or meta.get("correction_open"):
             continue  # a correction or re-upload is open for this post: keep the export until it's resolved
