@@ -41,8 +41,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import creator, pipeline, release_rules, tz_name  # noqa: E402
 from brief import as_prompt  # noqa: E402
-from logbook import (batch_done, blocked, card_for, emit, hold_legacy, link_preview, live_route,  # noqa: E402
-                     trouble, trouble_cleared)
+from logbook import (batch_done, blocked, card_for, emit, hold_legacy, hold_package, link_preview,  # noqa: E402
+                     live_route, package_held, trouble, trouble_cleared)
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
 DRIVE_ID_ATTR = "com.google.drivefs.item-id#S"
@@ -361,11 +361,19 @@ def retry_due(meta: dict, now: datetime | None = None, cfg: dict | None = None) 
 
 
 def pending(con: sqlite3.Connection, cfg: dict | None = None) -> int:
-    """Drafts waiting to go to Metricool: never sent, or a failed send that is due a retry."""
+    """Drafts waiting to go to Metricool: never sent, or a failed send that is due a retry. A release package that
+    production no longer routes as one (package_held) isn't waiting: nothing is done with it here."""
     n = 0
     for sid, st, meta in con.execute("select d.source_id, p.status, p.meta from drafts d left join publish p "
-                                     "on p.source_id = d.source_id where d.status = 'ready'"):
-        m = json.loads(meta or "{}")
+                                     "on p.source_id = d.source_id where d.status = 'ready'").fetchall():
+        if st is not None and cfg is not None and package_held(cfg, con, sid):
+            continue
+        try:
+            m = json.loads(meta or "{}")
+        except ValueError:
+            m = None
+        if not isinstance(m, dict):
+            continue  # a record that can't be read isn't sent from here
         n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st in ("copy", "package") and copy_due(m, cfg=cfg))
     return n
 
@@ -574,16 +582,36 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
     q = ("select d.source_id, d.title, d.output, s.manifest from drafts d left join sources s on s.id = (case when instr(d.source_id,'#') > 0 then substr(d.source_id, 1, instr(d.source_id,'#') - 1) else d.source_id end) "
          "where d.status = 'ready'")
     rows = con.execute(q).fetchall()
+    # release packages production no longer routes as packages (the review switched off or removed, the plan no longer
+    # a live highlight's): one reconciliation blocker each, whatever the profile's switches say now, --only included
+    held = {r[0] for r in rows if package_held(cfg, con, r[0])}
+    for sid in sorted(held):
+        hold_package(cfg, con, sid, "shared, sent to Metricool, retried or packaged")
+    rows = [r for r in rows if r[0] not in held]
+    if held:
+        print(f"HELD_PACKAGES={len(held)}")
     if common.one_pass(cfg):  # live highlights already in Metricool from the old steps: one reconciliation blocker each
         legacy = {r[0] for r in rows if live_route(cfg, con, r[0]) == "legacy"}
         for sid in sorted(legacy):
             hold_legacy(cfg, con, sid, "shared, sent to Metricool, swapped or packaged")
         rows = [r for r in rows if r[0] not in legacy]
     handled = {sid for (sid,) in con.execute("select source_id from publish where status in ('draft', 'scheduled', 'failed', 'gone', 'published')")}
-    failed = {sid: json.loads(m or "{}") for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")}
+    unread = set()
+
+    def meta_of(sid: str, m: str | None) -> dict:
+        try:
+            v = json.loads(m or "{}")
+        except ValueError:
+            v = None
+        if not isinstance(v, dict):  # a record that can't be read is never sent, retried or packaged from here
+            unread.add(sid)
+            return {}
+        return v
+    failed = {sid: meta_of(sid, m) for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")}
     handled -= {sid for sid, m in failed.items() if retry_due(m, cfg=cfg)}
     handled |= {sid for sid, m in con.execute("select source_id, meta from publish where status in ('copy', 'package')")
-                if not copy_due(json.loads(m or "{}"), cfg=cfg)}  # waiting for the reviewer's copy, card read recently
+                if not copy_due(meta_of(sid, m), cfg=cfg)}  # waiting for the reviewer's copy, card read recently
+    handled |= unread
     # Other failures are not retried automatically (avoids repeat attempts every minute); redo with --only.
     rows = [r for r in rows if r[0] == a.only] if a.only else [r for r in rows if r[0] not in handled]
     tz = tz_name(cfg)
@@ -594,11 +622,14 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
         copy = a.ready_dir / out.name
         if not copy.exists():
             continue
-        route = live_route(cfg, con, sid)
         link = drive_link(copy, a.wait)
         if not link:
             print(f"{sid}: waiting for Drive upload")
             continue
+        if package_held(cfg, con, sid):  # again, right before anything is made, shared or written for it
+            hold_package(cfg, con, sid, "shared, sent to Metricool, retried or packaged")
+            continue
+        route = live_route(cfg, con, sid)
         if route == "package":  # a live highlight in one pass: its package, for sign-off; no draft, nothing shared
             what, t0 = "making the release package", time.time()
             try:

@@ -92,6 +92,82 @@ def legacy_live(cfg: dict, con: sqlite3.Connection, ref: str) -> bool:
     return live_route(cfg, con, ref) == "legacy"
 
 
+PACKAGE_MARKS = ("package", "package_view")  # what package_post() writes into a publish record, whole or in part
+
+
+def package_evidence(con: sqlite3.Connection, ref: str, meta: dict | None = None) -> bool:
+    """Whether a post's publish record durably says the production review made it a release package, read from the
+    record alone and never from the profile's current switches: its status is "package" (publish.package_post(), even
+    before a package is complete), or its meta holds package metadata (PACKAGE_MARKS), whole or partial. meta: the
+    record's meta as the caller holds it (it may be ahead of the database). A record that can't be read as a mapping is
+    evidence when its text names a package (fail closed). No publish table or no record: no evidence."""
+    try:
+        row = con.execute("select status, meta from publish where source_id = ?", (ref,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    if row and row[0] == "package":
+        return True
+    if meta is None:
+        if not row:
+            return False
+        try:
+            meta = json.loads(row[1] or "{}")
+        except (ValueError, TypeError):
+            return "package" in str(row[1])
+    if not isinstance(meta, dict):
+        return "package" in json.dumps(meta, default=str)
+    return any(k in meta for k in PACKAGE_MARKS)
+
+
+def package_held(cfg: dict, con: sqlite3.Connection, ref: str, meta: dict | None = None) -> bool:
+    """A post with durable package evidence (package_evidence()) that live_route() doesn't route as a package now: the
+    review was switched off or removed for the profile, the plan is no longer a live highlight's, the route can't be
+    told, or the record can't be read. The one check every older step makes first: such a post is never shared, sent
+    to Metricool, revised, swapped, released, scheduled, unscheduled, moved or cleaned up on those steps, and its
+    record, assets, previews, approvals and planner IDs are left exactly as they are. A package that is routed as one
+    (the review on, its plan a live highlight's) is never held. Posts without package evidence (every other profile's)
+    are not affected."""
+    try:
+        if not package_evidence(con, ref, meta):
+            return False
+    except Exception:  # noqa: BLE001  (evidence that can't be read is held, never ordinary)
+        return True
+    try:
+        return live_route(cfg, con, ref) != "package"
+    except Exception:  # noqa: BLE001  (a route that can't be told is held, never ordinary)
+        return True
+
+
+def hold_package(cfg: dict, con: sqlite3.Connection, ref: str, what: str) -> None:
+    """One reconciliation blocker for a post held by package_held(), whichever step met it first (the same one is
+    never posted twice). It changes nothing else: no record, file, card section or planner entry."""
+    import common
+    try:
+        card = card_for(con, ref)
+    except Exception:  # noqa: BLE001  (a record that can't be read: the blocker goes in the log without the card)
+        card = None
+    if blocked(cfg, ref, "Release package held: production no longer handles it as a package",
+               "This post has a release package from the production review, but production doesn't handle it as one now "
+               "(the review is off for this profile, or the post is no longer a live highlight's). Production doesn't "
+               "share, send, revise, swap copy or video into, release, schedule, unschedule, move or clean up it on the "
+               "ordinary steps. Nothing was changed.", card=card, for_="reviewer", key="package-held",
+               unblock=f"turn the production review back on for it, or {common.reviewer(cfg)} and {common.creator(cfg)} "
+                       "finish or remove it in Metricool by hand; production leaves it exactly as it is."):
+        print(f"{ref}: release package held (production no longer handles it as a package); not {what}")
+
+
+def held_packages(cfg: dict, con: sqlite3.Connection) -> int:
+    """How many publish records package_held() holds now (a count only, for reports: never which ones). No publish
+    table: none. A database that can't be read raises: the caller says it couldn't be counted, never 0."""
+    try:
+        refs = [r for (r,) in con.execute("select source_id from publish")]
+    except sqlite3.OperationalError as e:
+        if "no such table" not in str(e):
+            raise
+        return 0
+    return sum(1 for r in refs if package_held(cfg, con, r))
+
+
 def hold_legacy(cfg: dict, con: sqlite3.Connection, ref: str, what: str) -> None:
     """One reconciliation blocker for a held legacy live highlight (the same one is never posted twice)."""
     import common

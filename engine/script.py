@@ -1508,7 +1508,11 @@ def clear_rejected(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None) -
                        "from scripts s join drafts d on d.source_id = s.source_id "
                        "where d.status = 'ready' and d.output is not null and s.status in ('held', 'pending')").fetchall()
     moved = 0
+    from logbook import hold_package, package_held
     for sid, version, status, page, note, output, title in rows:
+        if package_held(cfg, con, sid):  # a release package production no longer routes as one: its files stay put
+            hold_package(cfg, con, sid, "moved out of the ready folder")
+            continue
         if common.one_pass(cfg) and common.one_pass(cfg, json.loads(con.execute(
                 "select plan from scripts where source_id = ?", (sid,)).fetchone()[0] or "{}")):
             continue  # a live highlight's earlier render stays where its record says; its package is marked instead
@@ -1560,15 +1564,26 @@ def retry_swaps(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, only
     if not ready_dir or not con.execute("select name from sqlite_master where name='publish'").fetchone():
         return
     from revise import swap_into_metricool
-    for psid, pmeta in con.execute("select source_id, meta from publish where status = 'draft' and "
-                                   "json_extract(meta, '$.swap_pending.output') is not null").fetchall():
+    from logbook import hold_legacy, hold_package, live_route, package_held
+    for psid, pmeta in con.execute("select source_id, meta from publish where status = 'draft'").fetchall():
         if only and psid != only:
             continue
-        from logbook import hold_legacy, live_route
+        try:  # read here, not in SQL: one record that isn't JSON stops nobody else's retry
+            pm = json.loads(pmeta or "{}")
+        except ValueError:
+            pm = None
+        sp = pm.get("swap_pending") if isinstance(pm, dict) else None
+        if isinstance(pm, dict) and not (isinstance(sp, dict) and sp.get("output") is not None):
+            continue  # no swap pending
+        if package_held(cfg, con, psid):  # a release package production no longer routes as one: never swapped
+            hold_package(cfg, con, psid, "swapped in Metricool")
+            continue
+        if not isinstance(pm, dict):
+            print(f"{psid}: its publish record can't be read; no Metricool swap retried")
+            continue
         if live_route(cfg, con, psid):  # a live highlight under the production review is never swapped in Metricool
             hold_legacy(cfg, con, psid, "swapped in Metricool")
             continue
-        pm = json.loads(pmeta)
         if (json.loads((con.execute("select meta from drafts where source_id = ?", (psid,)).fetchone() or ["{}"])[0]
                        or "{}") or {}).get("mode") == "voiceover":
             continue  # voiceover posts retry their own swaps (voiceover.queue_for_metricool)
@@ -2184,7 +2199,11 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
         clear_rejected(cfg, con, ready_dir)
     revised += cuts_from_takes(cfg, con, only)
     library = broll_library(cfg)
+    from logbook import hold_package, package_held
     for sid, version, page, plan_s, since, mpath, status in rows:
+        if package_held(cfg, con, sid):  # a release package production no longer routes as one: on these steps its
+            hold_package(cfg, con, sid, "read, revised, rendered or swapped")  # card isn't read and nothing is made
+            continue
         if status == "rendered" and not change_requested(cfg, page, version, fallback=since >= recent):
             continue  # a rendered post: only a change request on its current version matters
         plan, man = json.loads(plan_s), json.loads(Path(mpath).read_text())
@@ -2600,7 +2619,12 @@ def checks_due(con: sqlite3.Connection, cfg: dict) -> int:
 
 
 def new_version_for(cfg: dict, con: sqlite3.Connection, sid: str, reason: str) -> None:
-    """A rendered draft whose brief changed: write the next script version (re-planned from the new brief)."""
+    """A rendered draft whose brief changed: write the next script version (re-planned from the new brief). Never for a
+    release package production no longer routes as one (logbook.package_held), whoever asks: nothing is written."""
+    from logbook import hold_package, package_held
+    if package_held(cfg, con, sid):
+        hold_package(cfg, con, sid, "given a new script version")
+        return
     row = con.execute("select manifest from sources where id = ?", (base_sid(sid),)).fetchone()
     man = json.loads(Path(row[0]).read_text())
     prev = con.execute("select version, plan from scripts where source_id = ?", (sid,)).fetchone()

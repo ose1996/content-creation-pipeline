@@ -25,6 +25,7 @@ import test_production_release as tpr  # noqa: E402  (module only: its test clas
 import common  # noqa: E402
 import logbook  # noqa: E402
 import notion_api  # noqa: E402
+import publish  # noqa: E402
 import release  # noqa: E402
 import sync  # noqa: E402
 
@@ -567,6 +568,7 @@ class ReadinessCommand(unittest.TestCase):
             self.assertIn(f"NOT READY: {want}", text)
 
 
+
 # ---------- the gate on the actual package path ----------
 
 class CountingPlanner(tpr.Planner):
@@ -621,7 +623,9 @@ class Path_(tpr.Post):
     def counts(self) -> dict:
         return {**{k: (v if isinstance(v, int) else len(v)) for k, v in self.planner.tally().items()},
                 "model_calls": len(self.w.model.calls), "notion_writes": len(self.w.notion.writes()),
-                "state": self.row()[0], "log_rows": len(self.w.outbox())}
+                "state": self.row()[0], "log_rows": len(self.w.outbox()),
+                "shared_by_link": len([c for c in self.shell if Path(c[0]).name == "rclone" and c[1] == "link"]),
+                "held_blockers": len([r for r in self.log("Blocked") if r["entry"].startswith("Release package held")])}
 
 
 class GateShut(Path_):
@@ -1253,10 +1257,547 @@ class PackageNoLongerRouted(Path_):
         review_off(self)
         self.assertEqual((held(self.key), held("ctl"), held("nothing")), (True, False, False))
         self.w.cfg["production_review"]["enabled"] = True
-        with mock.patch("sync.live_route", side_effect=RuntimeError("unreadable")):
+        with mock.patch("logbook.live_route", side_effect=RuntimeError("unreadable")):
             self.assertEqual((held(self.key), held("ctl")), (True, False))  # a route that can't be told is held
         self.assertFalse(sync.package_held(self.w.cfg, con, "x", {"metricool": {"tiktok": {"uuid": "u"}}}))
         self.assertFalse(sync.package_held({}, con, "ctl"))  # a profile without the review: its own steps, as before
+
+
+# ---------- OF-003 revision 2: a stored package is held on every older step, not only in sync ----------
+
+DOWN = publish.DRIVE_UNREADABLE  # a failed send the older publish step retries by itself
+HELD_ENTRY = "Release package held"
+NOTE = "Make the title shorter."
+CTL = "ctl_0001#c1"  # an ordinary finished post of the same profile: no package evidence of any kind
+
+
+def set_record(t, status=None, **meta):
+    """The post's publish record rewritten in place: its status, and its meta with these keys set (None removes one)."""
+    con = sqlite3.connect(t.w.cfg["data"] / "studio.db")
+    st, m = t.row()
+    m = {k: v for k, v in {**m, **meta}.items() if v is not None}
+    con.execute("update publish set status = ?, meta = ? where source_id = ?", (status or st, json.dumps(m), t.key))
+    con.commit()
+    con.close()
+
+
+def output_of(t) -> str:
+    con = sqlite3.connect(t.w.cfg["data"] / "studio.db")
+    out = con.execute("select output from drafts where source_id = ?", (t.key,)).fetchone()[0]
+    con.close()
+    return out
+
+
+def released_once(stage):
+    """A stage that needs the package to have gone (partly) to the planner: package writes on while it is made, then
+    back to the class's own setting (writes off is the default)."""
+    def run(t):
+        t.w.cfg["production_review"]["package_writes"] = True
+        try:
+            return stage(t)
+        finally:
+            t.w.cfg["production_review"]["package_writes"] = t.WRITES
+    return run
+
+
+STAGES = {  # what production has stored for the post, whole or partial, when its route goes away
+    "signed off, not released": lambda t: t.signed(),
+    "partly released": released_once(lambda t: PackageNoLongerRouted.partial(t)),
+    "released": released_once(lambda t: PackageNoLongerRouted.released(t)),
+    "made, not signed off": lambda t: t.packaged(),
+    "package view only": lambda t: (t.packaged(), set_record(t, package=None)),
+    "package status only": lambda t: (t.packaged(), set_record(t, package=None, package_view=None, render=None)),
+    "view on a draft record, swap pending": lambda t: (
+        t.packaged(), t.planner.add("old-t", "tiktok", "b" * 64, text="old", draft=True),
+        set_record(t, "draft", package=None, metricool={"tiktok": {"uuid": "old-t"}},
+                   swap_pending={"output": output_of(t), "title": tpr.TITLE, "tries": 1})),
+    "failed send due a retry": lambda t: (
+        t.packaged(), set_record(t, "failed", error=f"{DOWN}: x", tries=1, at="2000-01-01T00:00:00+00:00")),
+}
+
+
+class StoredPackageBase(Path_):
+    """A post whose record durably says it was made a release package (its package, its package view or its package
+    status, whole or partial), after the route that authorized it went away: the review switched off or removed, or
+    its plan no longer a live highlight's. Every older step (publish, forced publish, retries, the card check and its
+    revisions, revise, a manual new version, swaps, cleanup and sync) holds it with one reconciliation blocker: nothing
+    is shared, sent, swapped, revised, rendered, moved, scheduled or written, no model is asked, and its record, files,
+    card sections and planner entries stay exactly as they were. An ordinary post in the same run goes on as before."""
+    WRITES = True
+
+    EDGES = ("publish.share_anyone_with_link", "revise.share_anyone_with_link", "publish.metricool_draft",
+             "publish.package_post", "revise.swap_media", "sync.release", "sync.release_package", "sync.set_schedule",
+             "autoedit.remove_previous", "script.render_plan", "script.post_new_version", "script.supersede",
+             "script.plan_draft", "script.revise_call")
+
+    def setUp(self):
+        super().setUp()
+        TRIPS.clear()
+        self.addCleanup(TRIPS.clear)
+        self.edge_patches = []
+        self.addCleanup(self.edges_off)
+        start(self, [mock.patch("revise.pipeline", lambda n: self.w.cfg)])
+
+    # -- what a held post must keep
+    def edges(self, allow=None) -> dict:
+        """Every older step's action, counted; each fails the test if it is reached for the held post. allow: an
+        ordinary post's own calls that go on as usual (name → function returning False when the call isn't the
+        ordinary post's), counted apart."""
+        got, self.ordinary = {}, []
+        for n in self.EDGES:
+            ok = (allow or {}).get(n)
+
+            def side(*a, _n=n, _ok=ok, **k):
+                r = _ok(*a, **k) if _ok else False
+                if r is False:
+                    raise AssertionError(f"{_n} was called")
+                self.ordinary.append(_n)
+                return r
+            m = mock.Mock(side_effect=side)
+            p = mock.patch(n, m)
+            p.start()
+            self.edge_patches.append(p)
+            got[n] = m
+        return got
+
+    def edges_off(self):
+        while self.edge_patches:
+            self.edge_patches.pop().stop()
+
+    def held_calls(self, edges) -> dict:
+        return {n: m.call_count - self.ordinary.count(n) for n, m in edges.items() if m.call_count - self.ordinary.count(n)}
+
+    def records(self) -> dict:
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        try:
+            return {t: con.execute(f"select * from {t} where source_id = ?", (self.key,)).fetchall()
+                    for t in ("publish", "scripts", "drafts")}
+        finally:
+            con.close()
+
+    def files(self) -> list:
+        return sorted((str(p.relative_to(self.ready)), p.stat().st_size) for p in self.ready.rglob("*") if p.is_file())
+
+    def card(self) -> str:
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        try:
+            return sync.card_for(con, self.key)
+        finally:
+            con.close()
+
+    def about_it(self) -> tuple:
+        """What the log and the card updates say about the post: (rows by type and entry, card property updates)."""
+        from collections import Counter
+        pid = notion_api.page_id(self.card())
+        rows = Counter((r.get("type"), r.get("entry")) for r in self.w.outbox() if r.get("ref") == self.key)
+        ups = Counter(json.dumps(i["props"], sort_keys=True) for i in self.w.outbox()
+                      if "update" in i and notion_api.page_id(i["update"]) == pid)
+        return rows, ups
+
+    def kept(self) -> dict:
+        return {"records": self.records(), "files": self.files(), "card": list(self.w.notion.lines(self.pid)),
+                "planner": (copy.deepcopy(self.planner.posts), list(self.planner.calls), self.planner.reads),
+                "said": self.about_it()}
+
+    def assert_kept(self, before: dict):
+        now = self.kept()
+        for k in ("records", "files", "card", "planner"):
+            self.assertEqual(now[k], before[k], f"the held post's {k} changed")
+        self.assertTrue(Path(output_of(self)).is_file(), "the local render is gone")
+        rows, ups = now["said"][0] - before["said"][0], now["said"][1] - before["said"][1]
+        self.assertEqual(dict(rows), {("Blocked", HELD_ENTRY + ": production no longer handles it as a package"): 1})
+        self.assertEqual({k for u in ups for k in json.loads(u)}, {"Production status"} if ups else set())
+        self.assertTrue(all(json.loads(u)["Production status"] == "Blocked" for u in ups))
+
+    def held(self) -> bool:
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        try:
+            return logbook.package_held(self.w.cfg, con, self.key)
+        finally:
+            con.close()
+
+    # -- every older step, as the watcher and a person would run them
+    def publish_only(self):
+        with mock.patch("sys.argv", ["publish.py", "t", "--ready-dir", str(self.ready), "--only", self.key]):
+            publish.main()
+
+    def revise_only(self):
+        import revise
+        with mock.patch("sys.argv", ["revise.py", "t", "--ready-dir", str(self.ready), "--only", self.key]):
+            revise.main()
+
+    def new_version(self):
+        import script
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        try:
+            script.new_version_for(self.w.cfg, con, self.key, "manual request")
+        finally:
+            con.close()
+
+    def every_step(self, rounds=3):
+        """Publish, forced publish, the card check (its revision, swap retry and cleanup), revise, a manual new version and
+        sync, with Schedule, Hold and Schedule again on the card: three rounds, no model call in any."""
+        steps = (self.publish, self.publish_only, lambda: self.w.run_check(self.ready), self.revise_only, self.new_version,
+                 self.sync)
+        for i, decision in zip(range(rounds), ("Schedule", "Hold", "Schedule")):
+            self.w.notion.set(self.pid, "Publish decision", decision)
+            for s in steps:
+                self.turn(s)
+                self.assertEqual(self.w.model.calls, [], f"round {i + 1}: a model was asked")
+
+    def ask_for_changes(self):
+        """The reviewer asks for changes on the card: what the older card check turns into a revision."""
+        self.w.notion.set(self.pid, "Pre-edit review", "Changes requested")
+        self.w.notion.comment(self.pid, NOTE)
+
+    def through_every_step(self, stage, off):
+        STAGES[stage](self)
+        self.ask_for_changes()
+        off(self)
+        self.assertTrue(self.held())
+        before = self.kept()
+        edges = self.edges()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.every_step()
+        self.assertEqual(self.held_calls(edges), {})
+        self.assert_kept(before)
+        self.assertNotIn("Traceback", out.getvalue())
+        self.assertEqual(TRIPS, [])
+        self.assertFalse([c for c in self.shell if Path(c[0]).name == "rclone" and c[1] == "link"])
+        return before
+
+    # -- the route comes back: the package path again, never a permanent hold
+    def back_on(self, off):
+        if off is plan_not_live:
+            con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+            plan = json.loads(con.execute("select plan from scripts where source_id = ?", (self.key,)).fetchone()[0])
+            con.execute("update scripts set plan = ? where source_id = ?", (json.dumps({**plan, "live": self.live}), self.key))
+            con.commit()
+            con.close()
+        else:
+            self.w.cfg["production_review"] = copy.deepcopy(self.review)
+
+    def remember_route(self):
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.live = json.loads(con.execute("select plan from scripts where source_id = ?", (self.key,)).fetchone()[0])["live"]
+        con.close()
+        self.review = copy.deepcopy(self.w.cfg["production_review"])
+
+
+# Package evidence alongside the old steps' own Metricool state, with no package: ambiguous, so it stays held even with
+# the review back on (live_route calls it legacy). Every other stage is a package routed as one again: never held.
+AMBIGUOUS = {"view on a draft record, swap pending"}
+
+
+def _every_step_test(stage, off_name):
+    def test(self):
+        self.remember_route()
+        self.through_every_step(stage, OFF[off_name])
+        self.back_on(OFF[off_name])
+        if stage in AMBIGUOUS:
+            con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+            self.addCleanup(con.close)
+            self.assertEqual((self.held(), logbook.live_route(self.w.cfg, con, self.key)), (True, "legacy"))
+        else:
+            self.assertFalse(self.held(), "a package routed as one again is held")
+    test.__doc__ = f"{stage}; {off_name}: held on every older step, and routed as a package again once it is back"
+    return test
+
+
+class StoredPackage(StoredPackageBase):
+    """Every stored stage × every way the route goes away, through every older step (package writes on)."""
+
+
+class StoredPackageEveryStepWritesOff(StoredPackage):
+    """The same with package writes off (the default): what holds it is the stored package, never the write gate."""
+    WRITES = False
+
+
+for _stage in STAGES:
+    for _off in OFF:
+        setattr(StoredPackage, f"test_every_step · {_stage} · {_off}", _every_step_test(_stage, _off))
+
+
+class StoredPackageCases(StoredPackageBase):
+    """The single cases: a mixed run, the route changing right before an action, each older step on its own, malformed
+    records, repeated holds and a re-enabled review that still needs a fresh sign-off."""
+
+    def control_post(self) -> str:
+        """An ordinary finished post with approved copy: the older publish step shares it and sends it as unpublished
+        drafts (stand-ins), in the same run as the held post."""
+        w = self.w
+        man = w.d / "ctl-manifest.json"
+        man.write_text(json.dumps({"transcript": {"text": "x", "words": []}}))
+        out = w.cfg["out"] / "ctl_short.mp4"
+        out.write_bytes(b"an ordinary render " * 64)
+        (self.ready / out.name).write_bytes(out.read_bytes())
+        (w.cfg["data"] / "drafts" / "ctl_0001").mkdir(parents=True, exist_ok=True)
+        (w.cfg["data"] / "drafts" / "ctl_0001" / "plan-c1.json").write_text(json.dumps({"approved": True, "copy": {
+            "tiktok": {"title": "Control", "text": "control"}, "youtube": {"title": "Control", "description": "c"}}}))
+        con = sqlite3.connect(w.cfg["data"] / "studio.db")
+        con.execute("insert or replace into sources (id, path, filename, duration_s, manifest) values (?,?,?,?,?)",
+                    ("ctl_0001", str(out), out.name, 10.0, str(man)))
+        con.execute("insert or replace into drafts values (?, 'ready', 'Control', ?, 'x', '{}')", (CTL, str(out)))
+        con.commit()
+        con.close()
+        return out.name
+
+    def ctl_row(self) -> tuple:
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        r = con.execute("select status, meta from publish where source_id = ?", (CTL,)).fetchone()
+        con.close()
+        return (r[0], json.loads(r[1])) if r else (None, {})
+
+    def test_reproduced_review_off_publish_never_shares_or_asks_a_model_for_drafts(self):
+        """The case found offline on the previous commit: a signed-off package, the review then switched off, and the
+        ordinary publish run shared it by link and asked a model to create Metricool drafts. Now: held, with an ordinary
+        post in the same run shared and sent as before."""
+        self.signed()
+        name = self.control_post()
+        review_off(self)
+        before = self.kept()
+        edges = self.edges({"publish.share_anyone_with_link": lambda cfg, copy, *a, **k: None if copy.name == name else False,
+                            "publish.metricool_draft": lambda brand, info, when: {
+                                "uuid": f"ctl-{info['providers'][0]['network']}", "plannerUrl": "https://example.invalid/p",
+                                "reply": ""}})
+        for _ in range(3):
+            self.turn(self.publish, self.publish_only)
+            self.assertEqual(self.w.model.calls, [])
+        self.assertEqual(self.held_calls(edges), {})
+        self.assert_kept(before)
+        st, meta = self.ctl_row()  # the ordinary post: shared once and sent as one draft per platform, as before
+        self.assertEqual((st, sorted(meta["metricool"])), ("draft", ["tiktok", "youtube"]))
+        self.assertEqual(self.ordinary.count("publish.share_anyone_with_link"), 1)
+        self.assertEqual(self.ordinary.count("publish.metricool_draft"), 2)
+
+    def test_the_route_changes_right_before_publish_acts(self):
+        """The review is on when the publish run starts and is switched off while it waits for Drive: the post is
+        looked at again right before anything is made, shared or written for it."""
+        self.signed()
+        self.w.notion.edit_line(self.pid, "The first set is the whole trick.", "Do the first set.", last=False)
+        before = self.kept()
+        real = publish.drive_link
+
+        def link_then_off(copy_, wait):
+            review_off(self)
+            return real(copy_, wait)
+        edges = self.edges()
+        with mock.patch("publish.drive_link", link_then_off):
+            self.turn(self.publish)
+        self.assertEqual(self.held_calls(edges), {})
+        self.assert_kept(before)
+
+    def test_each_older_step_on_its_own(self):
+        """Each step called directly, as a person or another step would, with the review off."""
+        import revise
+        import script
+        self.signed()
+        review_off(self)
+        # a newer version pending (what the cleanup moves a render out for), on a draft record with a swap pending
+        set_record(self, "draft", swap_pending={"output": output_of(self), "title": tpr.TITLE})
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        con.execute("update scripts set status = 'pending' where source_id = ?", (self.key,))
+        con.commit()
+        before = self.kept()
+        edges = self.edges()
+        meta, card = self.row()[1], f"https://www.notion.so/{self.pid}"
+        with mock.patch.object(notion_api, "card", side_effect=AssertionError("the card was read")):
+            self.assertEqual(release.release(self.w.cfg, con, self.key, card, {}, copy.deepcopy(meta))["state"], "held")
+        self.assertEqual(script.clear_rejected(self.w.cfg, con, self.ready), 0)
+        res = {"output": output_of(self), "title": tpr.TITLE}
+        revise.swap_into_metricool(self.w.cfg, con, self.key, res, self.ready)
+        revise.swap_into_metricool(self.w.cfg, con, self.key, res, self.ready, new_copy={"tiktok": {"title": "x", "text": "y"}})
+        script.new_version_for(self.w.cfg, con, self.key, "manual request")
+        script.retry_swaps(self.w.cfg, con, self.ready, self.key)  # its render replaced: would drop the pending swap
+        con.execute("update scripts set status = 'rendered' where source_id = ?", (self.key,))
+        con.commit()
+        script.retry_swaps(self.w.cfg, con, self.ready)  # its render current: would share and swap it
+        con.execute("update scripts set status = 'pending' where source_id = ?", (self.key,))
+        con.commit()
+        sync.align_copy(self.w.cfg, con, self.key, card, copy.deepcopy(meta))
+        con.commit()
+        self.assertEqual(self.held_calls(edges), {})
+        self.assertEqual(self.w.model.calls, [])
+        self.assert_kept(before)  # one blocker in all, from the first step that met it
+
+    def test_publish_pending_doesnt_count_a_held_package(self):
+        self.packaged()
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        self.assertEqual(publish.pending(con, self.w.cfg), 1)  # a package due another read of its card
+        review_off(self)
+        self.assertEqual(publish.pending(con, self.w.cfg), 0)
+        self.w.cfg["production_review"]["enabled"] = True
+        self.assertEqual(publish.pending(con, self.w.cfg), 1)
+
+    MALFORMED = {  # a record whose evidence can't be read: held when it names a package, whatever its status
+        "not JSON, naming a package": ("draft", '{"package": {"digest": '),
+        "a list naming a package": ("failed", json.dumps(["package"])),
+        "a package that isn't a mapping": ("scheduled", json.dumps({"package": "?", "metricool": {"tiktok": {"uuid": "u1"}},
+                                                                   "per_network": True})),
+        "a package view that isn't a mapping": ("draft", json.dumps({"package_view": 7, "swap_pending": {"output": "x"}})),
+    }
+
+    def test_malformed_records_are_held_never_a_crash(self):
+        self.signed()
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        review_off(self)
+        for name, (status, raw) in self.MALFORMED.items():
+            with self.subTest(name):
+                con.execute("update publish set status = ?, meta = ? where source_id = ?", (status, raw, self.key))
+                con.commit()
+                self.assertTrue(logbook.package_held(self.w.cfg, con, self.key))
+                before = self.records()
+                edges = self.edges()
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    for s in (self.publish, self.publish_only, lambda: self.w.run_check(self.ready), self.sync):
+                        self.turn(s)
+                    with mock.patch("sync.read_planner", lambda cfg, days: {}):
+                        REAL_METRICOOL(self.w.cfg, con, {})
+                self.assertEqual(self.held_calls(edges), {})
+                self.assertEqual(self.records(), before)
+                self.assertNotIn("sync FAILED", out.getvalue())
+                self.assertNotIn("Traceback", out.getvalue())
+                self.assertEqual(self.w.model.calls, [])
+        held = [r for r in self.log("Blocked") if r["entry"].startswith(HELD_ENTRY)]
+        self.assertEqual(len(held), 1)  # the same post, held once however its record broke
+        self.assertEqual(TRIPS, [])
+
+    def test_a_malformed_ordinary_record_isnt_held_and_crashes_nothing(self):
+        """A record with no package in it that can't be read: not a package, so not held, and no sync step crashes on
+        it or acts on it as an ordinary post."""
+        self.signed()
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        con.execute("insert into publish values ('other', 'draft', 'x', '{oops')")
+        con.commit()
+        self.assertFalse(logbook.package_held(self.w.cfg, con, "other"))
+        self.assertFalse(sync.planner_needed(self.w.cfg, con))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            with mock.patch("sync.read_planner", lambda cfg, days: {}):
+                REAL_METRICOOL(self.w.cfg, con, {})
+            sync.clear_posted(self.w.cfg, con, {}, {})
+        self.assertEqual(con.execute("select meta from publish where source_id = 'other'").fetchone()[0], "{oops")
+
+    def test_repeated_holds_are_one_blocker_and_a_new_one_after_it_was_settled(self):
+        self.signed()
+        review_off(self)
+        for _ in range(3):
+            self.turn(self.publish, lambda: self.w.run_check(self.ready), self.sync)
+        held = lambda: [r for r in self.log("Blocked") if r["entry"].startswith(HELD_ENTRY)]  # noqa: E731
+        self.assertEqual(len(held()), 1)
+        self.assertEqual(held()[0]["for"], "Dot")
+        self.assertNotIn(self.key, held()[0]["entry"])
+        self.w.cfg["production_review"]["enabled"] = True
+        self.turn(self.sync)
+        if self.WRITES:  # routed as a package again: released by the package path (or stopped at its gate)
+            self.assertEqual(self.row()[0], "scheduled")
+        else:
+            self.assertEqual(last_release(self.row()[1]), "disabled")
+        logbook.unblocked(self.w.cfg, self.key)  # settled; held again later is a new report
+        review_off(self)
+        for _ in range(2):
+            self.turn(self.publish, self.sync)
+        self.assertEqual(len(held()), 2)
+
+    def test_re_enabled_after_a_card_edit_needs_a_fresh_sign_off(self):
+        """While held, a card edit makes no new package and nothing goes out. With the review back on, the edit is a new
+        package that needs its own sign-off: the old one doesn't carry over."""
+        old = self.signed()
+        review_off(self)
+        self.w.notion.edit_line(self.pid, "The first set is the whole trick.", "Do the first set.", last=False)
+        before = self.kept()
+        edges = self.edges()
+        for _ in range(2):
+            self.turn(self.publish, lambda: self.w.run_check(self.ready), self.sync)
+        self.assertEqual(self.held_calls(edges), {})
+        self.assert_kept(before)
+        self.edges_off()
+        self.w.cfg["production_review"]["enabled"] = True
+        self.assertFalse(self.held())
+        self.turn(self.publish)
+        new = self.row()[1]["package"]
+        self.assertNotEqual(new["digest"], old["digest"])
+        self.turn(self.sync)
+        self.assertIn("no sign-off for this package", self.log("Held")[-1]["details"])
+        self.nothing_reached_the_planner()
+        self.sign(new)
+        self.turn(self.sync)
+        if self.WRITES:
+            self.assertEqual(self.row()[0], "scheduled")
+            self.assertEqual(len(self.planner.tally()["schedules"]), len(new["networks"]))
+        else:
+            self.assertEqual(last_release(self.row()[1]), "disabled")
+            self.nothing_reached_the_planner()
+
+    def outside(self, off):
+        """One planner pass in which the held package's entries are changed outside production (rescheduled, edited,
+        a new entry made with its video) alongside an ordinary post's: nothing is posted for, or set on, the held card."""
+        from datetime import datetime, timedelta
+        uuids = released_once(lambda t: PackageNoLongerRouted.released(t))(self)
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        PackageNoLongerRouted.control_row(self, con, "ctl")
+        con.execute("update publish set status = 'draft' where source_id = 'ctl'")
+        con.commit()
+        card = self.card()
+        off(self)
+        before = self.kept()
+        later = (datetime.now() + timedelta(days=9)).strftime("%Y-%m-%dT%H:%M:%S")
+        soon = (datetime.now() + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%S")
+
+        def entry(u, date, text="x", draft=False):
+            return {"date": date, "draft": draft, "networks": {"tiktok": {"status": "PENDING"}},
+                    "media": f"https://static.metricool.com/{u}.mp4", "title": "t", "text": text}
+        snap = {u: entry(u, soon) for u in [*uuids, "ctl-u"]}
+        posts = {uuids[0]: entry(uuids[0], later), uuids[1]: entry(uuids[1], soon, text="edited outside"),
+                 "ctl-u": entry("ctl-u", later), "new-u": {**entry(uuids[0], soon, draft=True)}}
+        emitted, queued = mock.Mock(wraps=sync.emit), mock.Mock(wraps=sync.queue_update)
+        out = io.StringIO()
+        with mock.patch("sync.read_planner", lambda cfg, days: copy.deepcopy(posts)), \
+                mock.patch("sync.set_schedule", side_effect=AssertionError("a planner entry was moved")), \
+                mock.patch("sync.emit", emitted), mock.patch("sync.queue_update", queued), contextlib.redirect_stdout(out):
+            REAL_METRICOOL(self.w.cfg, con, copy.deepcopy(snap))
+        con.commit()
+        self.assertEqual(self.records(), before["records"])
+        self.assertEqual([c for c in emitted.call_args_list if c.args[1] == self.key or c.kwargs.get("card") == card], [])
+        self.assertEqual([c for c in queued.call_args_list if c.args[1] == card], [])
+        self.assertIn(f"{self.key}: release package held; its planner entry", out.getvalue())
+        self.assertEqual(sorted((c.args[1], c.args[2]) for c in emitted.call_args_list),
+                         [("ctl", "Changed outside pipeline")])  # the ordinary post, as before
+        self.assertEqual(TRIPS, [])
+
+    def test_changed_outside_in_a_mixed_batch_review_off(self):
+        self.outside(review_off)
+
+    def test_changed_outside_in_a_mixed_batch_review_removed(self):
+        self.outside(review_removed)
+
+    def test_changed_outside_in_a_mixed_batch_plan_no_longer_live(self):
+        self.outside(plan_not_live)
+
+    def test_a_held_answer_on_the_log_changes_nothing_and_stays_open(self):
+        """Production's question rows answered while the package is held (an unscheduling confirmation, a spacing
+        answer): nothing is recorded from them, and they stay open for when it is a package again."""
+        self.signed()
+        review_off(self)
+        before = self.records()
+        for entry in ("Confirm unscheduling: x", "Check spacing: x"):
+            row = self.w.log_row(entry, ref=self.key, who="Production", reply="Unschedule. Spacing OK")
+            self.turn(self.sync)
+            self.assertEqual(self.records(), before)
+            self.assertEqual(self.w.notion.prop(row, "Status"), "Open")
+            self.assertEqual(self.w.model.calls, [])
+
+
+class StoredPackageWritesOff(StoredPackageCases):
+    """The same, with package writes off (the default): the write gate is never what holds it."""
+    WRITES = False
 
 
 SLOT_ = tpr.SLOT
@@ -1338,7 +1879,9 @@ def counts() -> dict:
                                         t.sign(), t.turn(t.sync)), Probe),  # a new package, signed off again
                 ("reused format", lambda t: (t.reuse(), t.turn(t.sync)), ProbeFormat),
                 ("withdrawal", lambda t: (t.signed(), t.w.notion.set(t.pid, "Publish decision", "Hold"), t.turn(t.sync)),
-                 Probe)):
+                 Probe),
+                ("held, review off", lambda t: (t.signed(), review_off(t), [t.turn(
+                    t.publish, lambda: t.w.run_check(t.ready), t.sync) for _ in range(3)]), Probe)):
             kind.WRITES = writes
             t = kind()
             t.setUp()

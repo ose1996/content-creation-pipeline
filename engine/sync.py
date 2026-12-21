@@ -28,8 +28,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import creator, pipeline, reviewer  # noqa: E402
-from logbook import (blocked, blocking, card_for, emit, hold_legacy, is_blocked, legacy_live, live_route,  # noqa: E402
-                     packaged, status_props, trouble, trouble_cleared, unblocked)
+from logbook import (blocked, blocking, card_for, emit, hold_legacy, hold_package, is_blocked,  # noqa: E402,F401
+                     legacy_live, live_route, package_held, packaged, status_props, trouble, trouble_cleared, unblocked)
 from release import (local_time, read_planner, release, release_package, set_schedule,  # noqa: E402
                      spacing_hours)
 from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
@@ -101,8 +101,8 @@ def planner_needed(cfg: dict, con: sqlite3.Connection) -> bool:
     except sqlite3.OperationalError:
         return False
     for ref, status, meta_s in rows:
-        meta = json.loads(meta_s or "{}")
-        if not any(e.get("uuid") for e in entries(meta).values()) or live_route(cfg, con, ref) == "package" \
+        meta = read_meta(meta_s)
+        if meta is None or not any(e.get("uuid") for e in entries(meta).values()) or live_route(cfg, con, ref) == "package" \
                 or package_held(cfg, con, ref, meta):
             continue
         if status == "gone" or (status == "published" and meta.get("ready_cleared")):
@@ -306,41 +306,19 @@ def ref_for_card(con: sqlite3.Connection, card: str) -> list[str]:
     return refs + [sid for sid, m in vo if sid not in refs and page_id((json.loads(m or "{}") or {}).get("card")) == pid]
 
 
+def read_meta(s) -> dict | None:
+    """A publish record's meta, or None when it can't be read as a mapping: such a record is skipped by the steps that
+    go through every record (it may be a package's, so it is never treated as an ordinary post's), not a crash."""
+    try:
+        m = json.loads(s or "{}")
+    except (ValueError, TypeError):
+        return None
+    return m if isinstance(m, dict) else None
+
+
 def entries(meta: dict) -> dict:
     m = meta.get("metricool") or {}
     return m if meta.get("per_network") else ({"all": m} if m.get("uuid") else {})
-
-
-def package_held(cfg: dict, con: sqlite3.Connection, ref: str, meta: dict | None = None) -> bool:
-    """A post whose publish record carries a release package (meta "package", made under the production review) that
-    live_route() doesn't route as a package now: the review was switched off for the profile, the plan is no longer a
-    live highlight's, or the route can't be told. Such a post never falls through to the ordinary steps: no release,
-    copy swap, unscheduling, placeholder move or ready-folder cleanup, whatever entries it has in the planner. Posts
-    without package metadata (every other profile's) are not affected."""
-    if meta is None:
-        try:
-            row = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
-            meta = json.loads((row or [None])[0] or "{}")
-        except (sqlite3.Error, ValueError, TypeError):
-            return False  # no record to read: nothing was packaged that the ordinary steps could reach
-    if not isinstance(meta, dict) or "package" not in meta:
-        return False
-    try:
-        return live_route(cfg, con, ref) != "package"
-    except Exception:  # noqa: BLE001  (a route that can't be told is held, never ordinary)
-        return True
-
-
-def hold_package(cfg: dict, con: sqlite3.Connection, ref: str, what: str) -> None:
-    """One blocker for a post held by package_held() (the same one is never posted twice)."""
-    if blocked(cfg, ref, "Release package held: production no longer handles it as a package",
-               "This post has a release package from the production review, but production doesn't handle it as one now "
-               "(the review is off for this profile, or the post is no longer a live highlight's). Production doesn't "
-               "release, schedule, unschedule, swap copy into, move or clean up it on the ordinary steps. Nothing was "
-               "changed.", card=card_for(con, ref), for_="reviewer", key="package-held",
-               unblock=f"turn the production review back on for it, or {reviewer(cfg)} and {creator(cfg)} finish or "
-                       "remove it in Metricool by hand; production leaves it exactly as it is."):
-        print(f"{ref}: release package held (production no longer handles it as a package); not {what}")
 
 
 def align_copy(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: dict) -> None:
@@ -393,6 +371,9 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     else:
         align_copy(cfg, con, ref, card, meta)
         r = release(cfg, con, ref, card, d, meta)
+        if r["state"] == "held":  # it carries a package after all (release.release looked again): left as it is
+            hold_package(cfg, con, ref, "released")
+            return
     earlier = sorted({n for x in (meta.get("release") or {}).values() for n, s in (x.get("nets") or {}).items() if s == "queued"})
     when = r["when"]
     for n, st in r["nets"].items():
@@ -515,7 +496,13 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
     key = f"{decision}|{when_s or ''}"
     for ref in ref_for_card(con, d["url"]):
         row = con.execute("select status, meta from publish where source_id = ?", (ref,)).fetchone()
-        meta = json.loads(row[1] or "{}") if row else {}
+        meta = read_meta(row[1]) if row else {}
+        if meta is None:  # a record that can't be read is never acted on as an ordinary post's
+            if package_held(cfg, con, ref):
+                hold_package(cfg, con, ref, f"acted on (Publish decision {decision})")
+            else:
+                print(f"{ref}: its publish record can't be read; Publish decision {decision} not acted on")
+            continue
         if meta.get("decision_applied") == key:
             continue
         card = d["url"].split("?")[0]
@@ -796,6 +783,11 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
         rows = left
     for r in rows:
         ref = (r.get("Ref") or "").strip()
+        if r.get("Who") == "Production" and ref and package_held(cfg, con, ref):
+            # an answer about a held package (a spacing answer, an unscheduling confirmation, a reply to a held script)
+            # changes nothing: the row stays open as it is, and is read as usual once it is a package again
+            print(f"log: reply on {ref} left open: its release package is held")
+            continue
         if r.get("Who") == "Production":  # someone answered production's question
             base, ctag = (ref.split("#")[0], f"-{ref.split('#')[1]}") if "#" in ref else (ref, "")
             if ref and con.execute("select 1 from scripts where source_id = ? and status = 'held'", (ref,)).fetchone():
@@ -919,8 +911,8 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
         return snap
     trouble_cleared(cfg, "metricool", "reading the Metricool planner")
     owner, media_ref = {}, {}  # uuid -> post ref, media -> post ref
-    for ref, meta_s in con.execute("select source_id, meta from publish"):
-        for n, e in entries(json.loads(meta_s or "{}")).items():
+    for ref, meta_s in con.execute("select source_id, meta from publish").fetchall():
+        for n, e in entries(read_meta(meta_s) or {}).items():
             if e.get("uuid"):
                 owner[str(e["uuid"])] = ref
                 if snap.get(str(e["uuid"]), {}).get("media"):
@@ -934,8 +926,14 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
         return held[ref]
     for u, p in posts.items():
         ref = owner.get(u) or media_ref.get(p.get("media")) or ""
-        card = card_for(con, ref) if ref else None
         old = snap.get(u)
+        if is_held(ref):  # a held package's record and card are left exactly as they are, whatever happened to the
+            # entry outside production (made, changed or went out): not adopted, not marked, no notice on its card
+            if not first and old != {k: p.get(k) for k in (old or {})}:
+                print(f"{ref}: release package held; its planner entry {u} changed, and its record and card are left "
+                      "as they are")
+            continue
+        card = card_for(con, ref) if ref else None
         what = f"{p.get('title') or p.get('text')!s} ({', '.join(p.get('networks') or {})})"
         recent = datetime.fromisoformat(p.get("date") or "2000-01-01T00:00:00") > datetime.now() - timedelta(days=3)
         if not first and old is None and u not in owner and (p.get("draft") or recent):
@@ -945,7 +943,7 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
             if ref:  # adopt it so later changes are tracked against this post
                 row = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
                 meta = json.loads(row[0] or "{}")
-                if meta.get("per_network") and not package_held(cfg, con, ref, meta):  # a held package's record stays
+                if meta.get("per_network"):
                     meta["metricool"][f"{'+'.join(p.get('networks') or {})}*{u[-4:]}"] = {"uuid": u}
                     con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
         elif old and (old.get("date") != p.get("date") or old.get("draft") != p.get("draft")
@@ -955,13 +953,6 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                  f"{'draft' if p.get('draft') else 'scheduled'} {p.get('date')}"
                  + ("; text edited" if old.get("text") != p.get("text") else "") + f". uuid {u}.", card=card,
                  prod_status="Changed outside pipeline" if card else None)
-        if is_held(ref):  # a held package's record and card are left exactly as they are, even once it went out
-            if not first and any(str(s.get("status")).upper() == "PUBLISHED" and str(
-                    (((old or {}).get("networks") or {}).get(n) or {}).get("status")).upper() != "PUBLISHED"
-                    for n, s in (p.get("networks") or {}).items()):
-                print(f"{ref}: release package held; its planner entry {u} went out, and its record and card are left "
-                      "as they are")
-            continue
         for n, s in (p.get("networks") or {}).items():
             was = ((old or {}).get("networks") or {}).get(n, {}).get("status")
             if str(s.get("status")).upper() == "PUBLISHED" and str(was).upper() != "PUBLISHED" and not first:
@@ -1038,8 +1029,8 @@ def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) ->
     if not rdir:
         return
     for ref, meta_s in con.execute("select source_id, meta from publish where status = 'published'").fetchall():
-        meta = json.loads(meta_s or "{}")
-        if live_route(cfg, con, ref) or package_held(cfg, con, ref, meta):
+        meta = read_meta(meta_s)
+        if meta is None or package_held(cfg, con, ref, meta) or live_route(cfg, con, ref):
             continue  # a release package's file stays where its card says it is; a held one is left as it is
         uuids = [str(e["uuid"]) for e in entries(meta).values() if e.get("uuid")]
         if meta.get("ready_cleared") or not uuids or not all(went_out(u, posts, snap) for u in uuids):

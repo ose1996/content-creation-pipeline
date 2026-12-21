@@ -34,8 +34,14 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
     new_copy: approved per-platform copy to write in the same update (else the script's approved copy, if any).
 
     "Not found" is only believed when the last Metricool snapshot (engine/sync.py) agrees the draft is gone; if the
-    snapshot still lists it as an unpublished draft, the lookup is wrong, so nothing is marked gone and it's reported."""
-    from logbook import card_for, emit  # noqa: E402
+    snapshot still lists it as an unpublished draft, the lookup is wrong, so nothing is marked gone and it's reported.
+
+    A post carrying a release package that production no longer routes as one (logbook.package_held) is never swapped:
+    nothing is shared, read, written or recorded for it, whoever asked."""
+    from logbook import card_for, emit, hold_package, package_held  # noqa: E402
+    if package_held(cfg, con, sid):
+        hold_package(cfg, con, sid, "swapped in Metricool")
+        return
     mc = cfg.get("metricool") or {}
     row = con.execute("select meta from publish where source_id = ?", (sid,)).fetchone()
     p = json.loads((row or [None])[0] or "{}")
@@ -187,7 +193,11 @@ def main() -> None:
     if a.only:
         rows = [r for r in rows if r[0] == a.only]
     revised = 0
+    from logbook import hold_package, package_held  # noqa: E402
     for sid, dmeta, mpath in rows:
+        if package_held(cfg, con, sid):  # a release package production no longer routes as one: never re-versioned here
+            hold_package(cfg, con, sid, "revised from its brief")
+            continue
         if common.one_pass(cfg):  # a live highlight in one pass has no recording brief: its card is read by script.py
             p = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
             if p and common.one_pass(cfg, json.loads(p[0] or "{}")):

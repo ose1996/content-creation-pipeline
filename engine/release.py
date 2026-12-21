@@ -509,8 +509,12 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
             planner=read_planner, schedule=set_schedule, compare=compare_topics) -> dict:
     """Check everything, then schedule each entry and read it back. Returns
     {"state": "scheduled" | "blocked" | "partial" | "expired" | "spacing", "problems": [...], "nets": {net: status},
-    "when": dt, "spacing": {...} when a closely related post is too near on a platform}."""
-    from logbook import render_record
+    "when": dt, "spacing": {...} when a closely related post is too near on a platform}, or "held" with nothing read
+    or written when the post carries a release package that production no longer routes as one (logbook.package_held:
+    a package is only ever released by release_package)."""
+    from logbook import package_held, render_record
+    if package_held(cfg, con, ref, meta):
+        return {"state": "held", "problems": [], "nets": {}, "when": None}
     problems: list[str] = []
     render = dict(meta.get("render") or {})
     if not render.get("sha256") or not render.get("drive_id"):  # recorded before Dec 10: fill in from the files
