@@ -26,6 +26,9 @@ import common  # noqa: E402
 import logbook  # noqa: E402
 import notion_api  # noqa: E402
 import release  # noqa: E402
+import sync  # noqa: E402
+
+REAL_METRICOOL = sync.metricool  # the fixtures stand in for the planner pass; the maintenance tests run the real one
 
 SECRET = "SYNTHETIC-SECRET-VALUE"  # in every private value of a synthetic profile: it must never be printed
 CAL, CAND, LOG = "c" * 31 + "2", "c" * 31 + "1", "c" * 31 + "3"
@@ -869,6 +872,220 @@ class LegacyWritesOff(LegacyDraft, Path_):
 
 class LegacyWritesOn(LegacyDraft, Path_):
     WRITES = True
+
+
+# ---------- a package made under the review, after the review no longer routes it ----------
+
+LATER = "2099-01-03T18:00:00.000-05:00"
+
+
+def review_off(t):
+    t.w.cfg["production_review"]["enabled"] = False
+
+
+def review_removed(t):
+    t.w.cfg.pop("production_review")
+
+
+def plan_not_live(t):  # the review is still on, but this post's plan is no longer a live highlight's
+    con = sqlite3.connect(t.w.cfg["data"] / "studio.db")
+    plan = json.loads(con.execute("select plan from scripts where source_id = ?", (t.key,)).fetchone()[0])
+    plan.pop("live", None)
+    con.execute("update scripts set plan = ? where source_id = ?", (json.dumps(plan), t.key))
+    con.commit()
+    con.close()
+
+
+OFF = {"review off": review_off, "review removed": review_removed, "plan no longer live": plan_not_live}
+
+
+class PackageNoLongerRouted(Path_):
+    """A post whose publish record carries a release package, with planner UUIDs, after live_route() stops calling it a
+    package (the review switched off or removed, or its plan no longer a live highlight's). Nothing on the ordinary
+    steps reaches it: no release, copy swap, unscheduling, placeholder move, adoption or ready-folder cleanup, and its
+    record is left exactly as it is. Rows without package metadata (every other profile's) keep their own steps."""
+    WRITES = True
+
+    def released(self):
+        self.signed()
+        self.turn(self.sync)
+        st, meta = self.row()
+        self.assertEqual(st, "scheduled")
+        return [str(e["uuid"]) for e in meta["metricool"].values()]
+
+    def partial(self):
+        def on_read():
+            if self.planner.calls == [("create", "tiktok")]:
+                self.w.cfg["production_review"]["package_writes"] = False
+        self.planner.on_read = on_read
+        self.signed()
+        self.turn(self.sync)
+        self.planner.on_read = None
+        self.w.cfg["production_review"]["package_writes"] = True
+        st, meta = self.row()
+        self.assertEqual((st, last_release(meta)), ("package", "partial"))
+        return [str(e["uuid"]) for e in meta["metricool"].values() if e.get("uuid")]
+
+    def unreleased(self):
+        self.signed()
+        return []
+
+    def edges(self) -> dict:
+        """Every ordinary step that could act on it, counted (none may be called)."""
+        names = ("sync.release", "sync.release_package", "sync.set_schedule", "revise.swap_into_metricool",
+                 "autoedit.remove_previous", "publish.share_anyone_with_link", "revise.share_anyone_with_link")
+        got = {}
+        for n in names:
+            p = mock.patch(n, side_effect=AssertionError(f"{n} was called"))
+            got[n] = p.start()
+            self.addCleanup(p.stop)
+        return got
+
+    def held_rows(self) -> list:
+        return [r for r in self.log("Blocked") if r["entry"].startswith("Release package held")]
+
+    def queued_snapshot(self, uuids):
+        """The last planner snapshot says these entries are queued: what the ordinary Hold would unschedule."""
+        (self.w.cfg["data"] / "metricool-snapshot.json").write_text(json.dumps(
+            {u: {"date": "2099-01-02T18:00:00", "draft": False, "networks": {}} for u in uuids}))
+
+    def decisions(self, stage, off):
+        uuids = stage(self)
+        self.assertEqual(bool(uuids), stage is not PackageNoLongerRouted.unreleased)
+        self.queued_snapshot(uuids)
+        before, posts, calls, reads = self.row(), copy.deepcopy(self.planner.posts), list(self.planner.calls), \
+            self.planner.reads
+        off(self)
+        edges = self.edges()
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.assertTrue(sync.package_held(self.w.cfg, con, self.key))
+        con.close()
+        for decision, when in (("Hold", SLOT_), ("Bank", SLOT_), ("Schedule", LATER), ("Schedule", SLOT_), ("Hold", LATER)):
+            self.w.notion.set(self.pid, "Publish decision", decision)
+            self.w.notion.set(self.pid, "Publish time", when)
+            self.turn(self.sync)
+            self.assertEqual(self.row(), before, f"{decision} {when}: the publish record changed")
+        self.assertEqual({n: m.call_count for n, m in edges.items()}, {n: 0 for n in edges})
+        self.assertEqual((self.planner.posts, self.planner.calls, self.planner.reads), (posts, calls, reads))
+        self.assertEqual(len(self.held_rows()), 1)  # reported once
+        self.assertFalse([r for r in self.log("Question") if r["entry"].startswith("Confirm unscheduling")])
+        self.assertFalse([r for r in self.log("Unscheduled")])
+        self.assertEqual(self.w.model.calls, [])
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        meta = copy.deepcopy(before[1])
+        con.execute("update publish set status = 'draft' where source_id = ?", (self.key,))
+        sync.align_copy(self.w.cfg, con, self.key, f"https://www.notion.so/{self.pid}", meta)  # straight in, too
+        self.assertEqual(meta, before[1])
+        con.rollback()
+        con.close()
+
+    def test_released_package_review_off(self):
+        self.decisions(PackageNoLongerRouted.released, review_off)
+
+    def test_released_package_review_removed(self):
+        self.decisions(PackageNoLongerRouted.released, review_removed)
+
+    def test_released_package_plan_no_longer_live(self):
+        self.decisions(PackageNoLongerRouted.released, plan_not_live)
+
+    def test_partly_released_package_review_off(self):
+        self.decisions(PackageNoLongerRouted.partial, review_off)
+
+    def test_partly_released_package_plan_no_longer_live(self):
+        self.decisions(PackageNoLongerRouted.partial, plan_not_live)
+
+    def test_signed_off_unreleased_package_review_off(self):
+        self.decisions(PackageNoLongerRouted.unreleased, review_off)
+
+    def test_a_decision_held_meanwhile_is_acted_on_once_it_is_a_package_again(self):
+        self.signed()
+        review_off(self)
+        with mock.patch("sync.release", side_effect=AssertionError("ordinary release")):
+            self.turn(self.sync)
+        self.nothing_reached_the_planner()
+        self.assertEqual(len(self.held_rows()), 1)
+        self.w.cfg["production_review"]["enabled"] = True
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(len(self.planner.tally()["schedules"]), 2)
+
+    def control_row(self, con, ref="ctl", old=None):
+        """An ordinary post (no package metadata) with one planner draft: the ordinary steps still act on it."""
+        con.execute("insert or replace into publish values (?, 'published', 'x', ?)", (ref, json.dumps(
+            {"metricool": {"tiktok": {"uuid": f"{ref}-u"}}, "per_network": True, "networks": ["tiktok"],
+             **({"all_live_at": old} if old else {})})))
+        con.commit()
+
+    def maintenance(self, off):
+        from datetime import datetime, timedelta, timezone
+        uuids = self.released()
+        old = (datetime.now(timezone.utc) - timedelta(days=5)).isoformat(timespec="seconds")
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        con.execute("update publish set status = 'published' where source_id = ?", (self.key,))
+        con.commit()
+        self.put_meta(all_live_at=old)
+        self.control_row(con, old=old)
+        before = self.row()
+        off(self)
+        soon = (datetime.now() + timedelta(hours=20)).strftime("%Y-%m-%dT%H:%M:%S")
+        media = {u: f"https://static.metricool.com/{u}.mp4" for u in [*uuids, "ctl-u"]}
+        posts = {u: {"date": soon, "draft": True, "networks": {"tiktok": {"status": "PENDING"}}, "media": media[u],
+                     "title": "t", "text": "x"} for u in [*uuids, "ctl-u"]}
+        posts["new-u"] = {**posts[uuids[0]], "media": media[uuids[0]]}  # a planner entry made outside, same video
+        snap = {u: {**posts[u], "date": soon} for u in [*uuids, "ctl-u"]}
+        moved = mock.Mock(return_value={"status": "ok", "date": soon})
+        removed = mock.Mock(return_value=[])
+        with mock.patch("sync.read_planner", lambda cfg, days: copy.deepcopy(posts)), \
+                mock.patch("sync.set_schedule", moved), mock.patch("autoedit.remove_previous", removed), \
+                mock.patch("sync.went_out", lambda *a: True):
+            for s in (snap, {}):
+                REAL_METRICOOL(self.w.cfg, con, copy.deepcopy(s))
+        self.assertEqual([c.args[1] for c in moved.call_args_list], ["ctl-u", "ctl-u"])  # only the ordinary draft
+        self.assertEqual(removed.call_count, 0)
+        self.assertEqual(self.row(), before)  # not adopted, cleared, moved or stamped
+        ctl = json.loads(con.execute("select meta from publish where source_id = 'ctl'").fetchone()[0])
+        self.assertIn("ready_cleared", ctl)  # the ordinary post's cleanup still ran
+        sync.clear_posted(self.w.cfg, con, posts, snap)
+        self.assertEqual(self.row(), before)
+        con.close()
+
+    def test_maintenance_review_off(self):
+        self.maintenance(review_off)
+
+    def test_maintenance_review_removed(self):
+        self.maintenance(review_removed)
+
+    def test_maintenance_plan_no_longer_live(self):
+        self.maintenance(plan_not_live)
+
+    def test_the_periodic_planner_read_isnt_needed_for_a_held_package(self):
+        self.released()
+        plan_not_live(self)  # the review is still on: only then is the planner read skipped when idle
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        self.assertFalse(sync.planner_needed(self.w.cfg, con))
+        self.control_row(con)
+        con.execute("update publish set status = 'draft' where source_id = 'ctl'")
+        con.commit()
+        self.assertTrue(sync.planner_needed(self.w.cfg, con))  # an ordinary post's entries still need it
+
+    def test_which_rows_are_held(self):
+        self.released()
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        self.control_row(con)
+        held = lambda ref: sync.package_held(self.w.cfg, con, ref)  # noqa: E731
+        self.assertEqual((held(self.key), held("ctl"), held("nothing")), (False, False, False))  # a package, as routed
+        review_off(self)
+        self.assertEqual((held(self.key), held("ctl"), held("nothing")), (True, False, False))
+        self.w.cfg["production_review"]["enabled"] = True
+        with mock.patch("sync.live_route", side_effect=RuntimeError("unreadable")):
+            self.assertEqual((held(self.key), held("ctl")), (True, False))  # a route that can't be told is held
+        self.assertFalse(sync.package_held(self.w.cfg, con, "x", {"metricool": {"tiktok": {"uuid": "u"}}}))
+        self.assertFalse(sync.package_held({}, con, "ctl"))  # a profile without the review: its own steps, as before
+
+
+SLOT_ = tpr.SLOT
 
 
 # ---------- a reused format, through to its own package ----------

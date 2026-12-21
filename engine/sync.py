@@ -102,7 +102,8 @@ def planner_needed(cfg: dict, con: sqlite3.Connection) -> bool:
         return False
     for ref, status, meta_s in rows:
         meta = json.loads(meta_s or "{}")
-        if not any(e.get("uuid") for e in entries(meta).values()) or live_route(cfg, con, ref) == "package":
+        if not any(e.get("uuid") for e in entries(meta).values()) or live_route(cfg, con, ref) == "package" \
+                or package_held(cfg, con, ref, meta):
             continue
         if status == "gone" or (status == "published" and meta.get("ready_cleared")):
             continue
@@ -310,6 +311,38 @@ def entries(meta: dict) -> dict:
     return m if meta.get("per_network") else ({"all": m} if m.get("uuid") else {})
 
 
+def package_held(cfg: dict, con: sqlite3.Connection, ref: str, meta: dict | None = None) -> bool:
+    """A post whose publish record carries a release package (meta "package", made under the production review) that
+    live_route() doesn't route as a package now: the review was switched off for the profile, the plan is no longer a
+    live highlight's, or the route can't be told. Such a post never falls through to the ordinary steps: no release,
+    copy swap, unscheduling, placeholder move or ready-folder cleanup, whatever entries it has in the planner. Posts
+    without package metadata (every other profile's) are not affected."""
+    if meta is None:
+        try:
+            row = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
+            meta = json.loads((row or [None])[0] or "{}")
+        except (sqlite3.Error, ValueError, TypeError):
+            return False  # no record to read: nothing was packaged that the ordinary steps could reach
+    if not isinstance(meta, dict) or "package" not in meta:
+        return False
+    try:
+        return live_route(cfg, con, ref) != "package"
+    except Exception:  # noqa: BLE001  (a route that can't be told is held, never ordinary)
+        return True
+
+
+def hold_package(cfg: dict, con: sqlite3.Connection, ref: str, what: str) -> None:
+    """One blocker for a post held by package_held() (the same one is never posted twice)."""
+    if blocked(cfg, ref, "Release package held: production no longer handles it as a package",
+               "This post has a release package from the production review, but production doesn't handle it as one now "
+               "(the review is off for this profile, or the post is no longer a live highlight's). Production doesn't "
+               "release, schedule, unschedule, swap copy into, move or clean up it on the ordinary steps. Nothing was "
+               "changed.", card=card_for(con, ref), for_="reviewer", key="package-held",
+               unblock=f"turn the production review back on for it, or {reviewer(cfg)} and {creator(cfg)} finish or "
+                       "remove it in Metricool by hand; production leaves it exactly as it is."):
+        print(f"{ref}: release package held (production no longer handles it as a package); not {what}")
+
+
 def align_copy(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: dict) -> None:
     """Right before release: when the post's copy comes from the card ("Approved post copy": voiceovers, and scripts
     without copy) and its unpublished Metricool drafts carry other text, put the card's copy into those drafts.
@@ -317,6 +350,8 @@ def align_copy(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: di
     refreshed in place with what the swap recorded."""
     from common import ready_dir
     from publish import card_copy_of
+    if package_held(cfg, con, ref, meta) or live_route(cfg, con, ref):
+        return  # a package's copy is exactly what was signed off, and a held post is left as it is
     row = con.execute("select status from publish where source_id = ?", (ref,)).fetchone()
     if not row or row[0] != "draft":
         return
@@ -345,6 +380,9 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
                   snap: dict) -> None:
     """Carry out Schedule only through the release checks (engine/release.py). Problems are reported once per
     decision and problem; production retries every sync while the approved time is ahead."""
+    if package_held(cfg, con, ref, meta):  # never the ordinary release for a post that carries a package
+        hold_package(cfg, con, ref, "released")
+        return
     if not (cfg.get("approval") or {}).get("render_signoff"):
         print(f"{ref}: release checks need \"approval\": {{\"render_signoff\": true}} in pipeline.json; not scheduled")
         return
@@ -484,6 +522,9 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
         route = live_route(cfg, con, ref)
         if route == "package":
             package_decision(cfg, con, ref, card, d, row, meta, key, snap)
+            continue
+        if package_held(cfg, con, ref, meta):  # its record is left exactly as it is, so the decision is read again
+            hold_package(cfg, con, ref, f"acted on (Publish decision {decision})")  # once it is a package again
             continue
         if route == "legacy":  # nothing on the old steps: no release, no unscheduling, no copy swap
             hold_legacy(cfg, con, ref, f"acted on (Publish decision {decision})")
@@ -898,7 +939,7 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
             if ref:  # adopt it so later changes are tracked against this post
                 row = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
                 meta = json.loads(row[0] or "{}")
-                if meta.get("per_network"):
+                if meta.get("per_network") and not package_held(cfg, con, ref, meta):  # a held package's record stays
                     meta["metricool"][f"{'+'.join(p.get('networks') or {})}*{u[-4:]}"] = {"uuid": u}
                     con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
         elif old and (old.get("date") != p.get("date") or old.get("draft") != p.get("draft")
@@ -932,7 +973,9 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                      f"It was {'a draft' if old.get('draft') else 'scheduled'} for {old.get('date')}. uuid {u}.",
                      card=card_for(con, ref) if ref else None)
     # a package's entries, and a held live highlight's, are never moved by production, not even a draft's placeholder
-    roll_placeholders(cfg, posts, {u: r for u, r in owner.items() if live_route(cfg, con, r) is None})
+    # (nor one whose record carries a package production no longer handles as one: package_held)
+    roll_placeholders(cfg, posts, {u: r for u, r in owner.items()
+                                   if live_route(cfg, con, r) is None and not package_held(cfg, con, r)})
     clear_posted(cfg, con, posts, snap)
     con.commit()
     return {u: {k: p.get(k) for k in ("date", "draft", "networks", "media", "title", "text")} for u, p in posts.items()}
@@ -978,9 +1021,9 @@ def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) ->
     if not rdir:
         return
     for ref, meta_s in con.execute("select source_id, meta from publish where status = 'published'").fetchall():
-        if live_route(cfg, con, ref):
-            continue  # a release package's file stays where its card says it is; a held one is left as it is
         meta = json.loads(meta_s or "{}")
+        if live_route(cfg, con, ref) or package_held(cfg, con, ref, meta):
+            continue  # a release package's file stays where its card says it is; a held one is left as it is
         uuids = [str(e["uuid"]) for e in entries(meta).values() if e.get("uuid")]
         if meta.get("ready_cleared") or not uuids or not all(went_out(u, posts, snap) for u in uuids):
             continue
