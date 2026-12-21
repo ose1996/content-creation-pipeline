@@ -250,6 +250,78 @@ class ResearchCards(Base):
             self.assertEqual(vo.card_script(self.cfg, CARD)["fields"], {"subtitle": "Smith et al., 2024", "result": ""})
 
 
+CHECKIN = {"name": "Physique Check-in", "footage": "physique", "beats": [["setup", "s"]]}
+
+
+class MergedWithCheckIns(Base):
+    """Research templates next to physique check-ins (voiceover.templates.<id>.footage): both kinds of template keep
+    their own rules on the same production path."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["voiceover"]["templates"]["progress-check-v1"] = CHECKIN
+        self.cfg["data"] = Path(self.tmp.name)
+        vo.configure(self.cfg)
+
+    def test_templates_keep_footage_and_research_keys(self):
+        r, c, g = (vo.TEMPLATES[k] for k in ("research-voiceover-v1", "progress-check-v1", "gym-decision-v1"))
+        self.assertEqual((r["footage"], c["footage"], g["footage"]), ("workout", "physique", "workout"))
+        self.assertEqual(r["subtitle"]["heading"], "Citation")
+        self.assertEqual(r["result"]["heading"], "Approved result")
+        self.assertTrue(r["examples_ok"])
+        self.assertEqual((c["subtitle"], c["result"], c["examples_ok"], c["labels"]), (None, None, False, []))
+        self.assertTrue(vo.physique_template("progress-check-v1"))
+        self.assertFalse(vo.physique_template("research-voiceover-v1"))
+
+    def run_plan_takes(self, cards, plans):
+        """plan_takes over one matched take per card; build_plan returns plans[title]. Returns (built, block calls)."""
+        st = {"takes": {f"t{i}": {"original": f"{i}.m4a", "status": "matched", "local": str(Path(self.tmp.name) / "n"),
+                                  "match": {"card": c["url"]}} for i, c in enumerate(cards)}}
+        built, blocks = [], []
+        with mock.patch.object(vo, "library", lambda cfg: LIB), mock.patch.object(vo, "measurements", lambda cfg: {}), \
+                mock.patch.object(vo, "build_plan", lambda cfg, t, c, lib, **k: built.append(c["title"])
+                                  or plans.get(c["title"], {"blockers": []})), \
+                mock.patch.object(vo, "to_markdown", lambda *a: ""), \
+                mock.patch.object(vo, "blocker_on_card", lambda *a: None), \
+                mock.patch.object(vo, "block", lambda cfg, ref, entry, reason, **kw: blocks.append((entry, kw["for_"]))), \
+                mock.patch.object(vo, "log", lambda *a, **kw: None), \
+                mock.patch.object(broll, "library_path", lambda cfg: Path(self.tmp.name) / "none.json"):
+            vo.plan_takes(self.cfg, st, cards, False)
+        return st, built, blocks
+
+    def test_plan_takes_footage_gate_per_template(self):
+        both = ["meal prep", "plated meals and portions"]  # one side filmed (meal prep), one not
+        cards = [{"url": "u-check", "title": "Check-in", "template": "progress-check-v1", "notes_hash": "a",
+                  "lifts": ["cardio"]},  # nothing filmed: a check-in plays over physique footage, never held for it
+                 {"url": "u-res", "title": "Research", "template": "research-voiceover-v1", "notes_hash": "b",
+                  "lifts": both},
+                 {"url": "u-gym", "title": "Gym", "template": "gym-decision-v1", "notes_hash": "c", "lifts": both}]
+        st, built, _ = self.run_plan_takes(cards, {})
+        self.assertEqual(built, ["Check-in", "Research"])
+        self.assertEqual([st["takes"][f"t{i}"]["status"] for i in range(3)], ["planned", "planned", "blocked"])
+        self.assertEqual(st["takes"]["t2"]["footage_gaps"], ["plated meals and portions"])  # other formats: as before
+
+    def test_card_questions_go_to_the_reviewer_other_blockers_to_the_creator(self):
+        q = "the card's \"Citation\" section is empty. What study citation goes under the title?"
+        gap = "physique footage runs out: 3 s of the read has no usable moving physique footage"
+        cards = [{"url": "u-res", "title": "Research", "template": "research-voiceover-v1", "notes_hash": "b",
+                  "lifts": ["pull-up"]},
+                 {"url": "u-check", "title": "Check-in", "template": "progress-check-v1", "notes_hash": "a",
+                  "lifts": []}]
+        st, _, blocks = self.run_plan_takes(cards, {"Research": {"blockers": [q], "questions": [q]},
+                                                    "Check-in": {"blockers": [gap]}})
+        self.assertEqual(blocks, [("Question: Research", "reviewer"), ("Voiceover plan not posted: Check-in", "creator")])
+        self.assertEqual([st["takes"][k]["status"] for k in ("t0", "t1")], ["blocked", "blocked"])
+
+    def test_check_in_plan_has_no_research_text(self):
+        p = self.plan(self.card(template="progress-check-v1", shots="Front and back poses."))
+        self.assertEqual(set(p["overlay"]), {"title", "label", "label_until", "stamp_px"})
+        self.assertNotIn("questions", p)
+        reads = [b for b in p["template"]["beats"] if b["beat"] == "read"]
+        self.assertTrue(reads and all(b.get("over") == "physique" for b in reads), p["template"]["beats"])
+        self.assertFalse(any(x["what"].startswith(("workout", "footage")) for x in p["timeline"]), p["timeline"])
+
+
 class FootageTags(unittest.TestCase):
     def test_tagging_rule_only_when_the_profile_has_scenes(self):
         self.assertEqual(broll.scenes_rule({}), "")
