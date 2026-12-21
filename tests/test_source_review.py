@@ -1,6 +1,10 @@
 """OF-011 source review on synthetic inputs modeled on the pilot. Every file lives in a temporary root."""
 import copy
+import fcntl
+import json
 import os
+import select
+import time
 from pathlib import Path
 import re
 import subprocess
@@ -149,7 +153,9 @@ class Analysis(unittest.TestCase):
         self.assertTrue(words[1]["inaudible"] and "w" not in words[1])
         self.assertEqual({w["role"] for w in words}, {"creator"})
         self.assertEqual(m["transcript"]["label"], "machine transcript, not verified against audio")
-        record = review.decide(list(self.m.values()), [], dict(type="verify", moment="hammer", reviewer="dot"), 200)
+        record = review.decide(list(self.m.values()), [], dict(
+            type="verify", moment="hammer", reviewer="dot", revision=m["revision"],
+            interval=[m["excerpt"]["start"], m["excerpt"]["end"]]), 200)
         label = analyze(self.bundle, [record])["hammer"]["transcript"]["label"]
         self.assertIn("uncertain or withheld spans remain", label)
         self.assertNotIn("exact", label)
@@ -333,8 +339,6 @@ class Media(unittest.TestCase):
             self.bundle["privacy_checks"][0]["range"] = [0, 15]
             self.run_review(action=dict(type="verify", moment="lift", reviewer="dot"))
         self.bundle["privacy_checks"][0]["range"] = [0, 30]
-        verified = self.run_review(action=dict(type="verify", moment="lift", reviewer="dot"))
-        self.assertEqual(verified["moments"][0]["transcript"]["label"], "exact: verified against audio v1")
 
         # Interrupted write: everything stops until reconciled; reconciliation removes only the pending file.
         pending = self.folder / "report.json.pending"
@@ -343,7 +347,7 @@ class Media(unittest.TestCase):
             self.run_review()
         recovered = self.run_review(reconciling=True)
         self.assertEqual(recovered["removed"], ["report.json.pending"])
-        self.assertTrue((self.folder / "decisions.json").exists())
+        self.assertEqual(recovered["moments"][0]["playback"]["file"], clip.name)
 
         # A stale revision gets a new excerpt; the old one is listed and kept until explicitly pruned.
         self.bundle["live"]["candidates"][0]["end"] = 19
@@ -374,6 +378,355 @@ class Media(unittest.TestCase):
         self.assertEqual(small["status"], "blocked")
         self.assertIn("storage", small["reasons"][0].lower())
         self.assertFalse(list(self.folder.glob("*.pending*")))
+
+
+# ---------------------------------------------------------------- regressions for review of 3e64e23
+
+class ReviewFixes(unittest.TestCase):
+    def test_sensitive_audio_needs_explicit_clearance_of_the_whole_excerpt(self):
+        observed = [review.visual.human(0, 200, SHA, "p1", "a1", on_camera=True, focus="him", private_chat=False)]
+
+        def hammer(checks, observations=()):
+            bundle = snapshot()
+            bundle["privacy_checks"] = checks
+            return next(m for m in review.analyze(bundle, SHA, [], observations, tools="fixture")
+                        if m["id"] == "hammer")["playback"]
+
+        visual_only = hammer([dict(range=[0, 200], media=SHA, private_chat=False)])
+        self.assertEqual(visual_only["status"], "blocked")
+        self.assertIn("Sensitive audio not explicitly cleared for [[47.0, 61.0]]", visual_only["reasons"][0])
+        of009 = hammer([], observed)
+        self.assertEqual(len(of009["reasons"]), 1)   # OF-009 cleared the picture, never the audio
+        self.assertIn("Sensitive audio not explicitly cleared", of009["reasons"][0])
+        partial = hammer([dict(range=[0, 55], media=SHA, sensitive_audio=False)], observed)
+        self.assertIn("[[55.0, 61.0]]", partial["reasons"][0])
+        self.assertEqual(hammer([dict(range=[0, 200], media=SHA, sensitive_audio=False)], observed)["status"], "pending")
+
+    def test_malformed_or_unlocatable_holds_fail_closed(self):
+        chat = "Private chat is readable on screen"
+        breaks = [
+            lambda b: b["privacy_checks"].append(dict(range=[5, "x"], media=SHA, private_chat=True)),
+            lambda b: b["privacy_checks"].append(dict(range=[5, 6], media=SHA, private_chat="no")),
+            lambda b: b["privacy_checks"].append(dict(range=[5, 6], media="not-a-hash", private_chat=True)),
+            lambda b: b["privacy_checks"].append(dict(range=[5, 6], media=SHA)),
+            lambda b: b["privacy_checks"].append(dict(range=[5, 260], media="b" * 64, private_chat=True)),
+            lambda b: b.update(privacy_checks={"range": [0, 200]}),
+            lambda b: b.update(sensitive_audio=[[5]]),
+            lambda b: b.update(advisory=[dict(start=None, end=5, automatic=dict(signals=dict(privacy="possible_text")))]),
+            lambda b: b.update(advisory=[dict(start=1, end=5, automatic="possible_text")]),
+            lambda b: b["live"]["banked"].append(dict(id="chat", kind="Insight", start=None, end=68, reason=chat)),
+            lambda b: b["live"]["candidates"][0].update(history=[dict(start=60, end=999, reason=chat)]),
+            lambda b: b["live"]["candidates"][2].update(acted="blocked"),
+            lambda b: b["live"]["candidates"][2].update(acted=dict(why=[1])),
+        ]
+        for n, mutate in enumerate(breaks):
+            bundle = snapshot()
+            mutate(bundle)
+            with self.assertRaisesRegex(ValueError, "Malformed or unlocatable", msg=n):
+                review.analyze(bundle, SHA, [], tools="fixture")
+        quiet = snapshot()
+        quiet["advisory"] = [dict(start=1, end=5, automatic=dict(status="unavailable", reason="tool_unavailable"))]
+        self.assertTrue(review.analyze(quiet, SHA, [], tools="fixture"))
+
+    def test_excerpt_key_binds_current_evidence(self):
+        def keys(bundle, **kw):
+            return {m["id"]: (m["excerpt"]["key"], m["revision"])
+                    for m in review.analyze(bundle, SHA, [], tools="fixture", **kw)}
+
+        base = keys(snapshot())
+        cleared = snapshot()
+        cleared["privacy_checks"].append(dict(range=[8, 9], media=SHA, private_chat=False, sensitive_audio=False))
+        after = keys(cleared)
+        self.assertNotEqual(after["pullup"], base["pullup"])
+        self.assertEqual(after["bench"], base["bench"])
+        changed = snapshot()
+        changed["live"]["candidates"][0]["counts"].append(dict(value=8, by="later note"))
+        self.assertNotEqual(keys(changed)["pullup"][0], base["pullup"][0])
+        self.assertNotEqual(keys(snapshot(), mtools="other")["bench"][0], base["bench"][0])
+
+    def test_verification_requires_displayed_revision_interval_words_and_audio(self):
+        bundle = snapshot()
+        moments = review.analyze(bundle, SHA, [], tools="fixture")
+        m = next(x for x in moments if x["id"] == "hammer")
+        good = dict(type="verify", moment="hammer", reviewer="dot", revision=m["revision"],
+                    interval=[m["excerpt"]["start"], m["excerpt"]["end"]])
+        for change, message in ((dict(revision="0" * 24), "Stale or unknown revision"), (dict(revision=None), "Stale"),
+                                (dict(interval=[47.5, 61]), "exactly the displayed"), (dict(interval=None), "exactly")):
+            with self.assertRaisesRegex(ValueError, message):
+                review.decide(moments, [], dict(good, **change), 200)
+        smith = next(x for x in moments if x["id"] == "smith")
+        with self.assertRaisesRegex(ValueError, "Empty transcript"):
+            review.decide(moments, [], dict(good, moment="smith", revision=smith["revision"],
+                                            interval=[smith["excerpt"]["start"], smith["excerpt"]["end"]]), 200)
+        with self.assertRaisesRegex(ValueError, "deferred"):
+            review.decide(moments, [], dict(good, moment="bench"), 200)
+        record = review.decide(moments, [], good, 200)
+        self.assertEqual(record["interval"], [47, 61])
+        verified = {x["id"]: x for x in review.analyze(bundle, SHA, [record], tools="fixture")}
+        self.assertIn("verified against audio v1", verified["hammer"]["transcript"]["label"])
+        legacy = {k: v for k, v in record.items() if k not in ("revision", "interval")}
+        self.assertTrue(analyze(bundle, [legacy])["hammer"]["transcript"]["label"].startswith("machine"))
+        bundle["manifest"]["transcript"]["words"][2]["w"] = "curl"
+        stale = analyze(bundle, [record])["hammer"]
+        self.assertNotEqual(stale["revision"], m["revision"])
+        self.assertTrue(stale["transcript"]["label"].startswith("machine"))
+        silent = snapshot()
+        silent["manifest"]["has_audio"] = False
+        quiet = review.analyze(silent, SHA, [], tools="fixture")
+        q = next(x for x in quiet if x["id"] == "hammer")
+        with self.assertRaisesRegex(ValueError, "silent"):
+            review.decide(quiet, [], dict(good, revision=q["revision"]), 200)
+
+    def test_page_shows_every_word_time_and_mapped_post_interval(self):
+        bundle = snapshot()
+        bundle["privacy_checks"][0]["range"] = [0, 100]   # squat-talk becomes held, its words withheld
+        moments = review.analyze(bundle, SHA, [], tools="fixture")
+        text = review.page(dict(sid="synthetic", command="cmd", moments=moments)).decode()
+        for m in moments:
+            for w in m["transcript"]["words"]:
+                self.assertIn(f"<td>{review._clock(w['start'])}–{review._clock(w['end'])}</td>", text)
+        self.assertIn("<td>0:50.20–0:50.45</td><td>0:03.20–0:03.45</td>", text)       # garbled opener
+        self.assertIn("<td>0:50.80–0:51.05</td><td>0:03.80–0:04.05</td><td><span class=\"inaudible\">", text)
+        self.assertIn("<td>1:41.00–1:41.25</td><td>0:04.00–0:04.25</td><td><span class=\"withheld\">", text)
+        self.assertNotIn(">Split<", text)
+        self.assertIn("source 0:33.00–0:38.00 · post 0:00.00–0:05.00 · tiktok", text)
+        self.assertIn("source 0:40.00–0:41.00 · post 0:09.00–0:10.00 · tiktok", text)
+        hammer = next(m for m in moments if m["id"] == "hammer")
+        self.assertIn(f"--verify-transcript hammer {hammer['revision']} 47.0 61.0", text)
+
+
+def chrome():
+    path = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    return path if path.is_file() else None
+
+
+class Browser:
+    """Headless Chrome over a CDP pipe: no debugging port, a throwaway profile, sandbox on, network blackholed."""
+
+    def __init__(self, profile):
+        to_chrome, self.writer = os.pipe()
+        self.reader, from_chrome = os.pipe()
+        # Close-on-exec copies above fd 10; only the child's fds 3 and 4 (CDP pipe convention) reach Chrome.
+        high_in = fcntl.fcntl(to_chrome, fcntl.F_DUPFD_CLOEXEC, 10)
+        high_out = fcntl.fcntl(from_chrome, fcntl.F_DUPFD_CLOEXEC, 10)
+
+        def fds():
+            os.dup2(high_in, 3)
+            os.dup2(high_out, 4)
+
+        args = [chrome(), "--headless=new", "--remote-debugging-pipe", f"--user-data-dir={profile}",
+                "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+                "--disable-component-update", "--disable-sync", "--disable-extensions", "--disable-default-apps",
+                "--use-mock-keychain", "--password-store=basic", "--host-resolver-rules=MAP * ~NOTFOUND",
+                "--proxy-server=http://127.0.0.1:9", "--autoplay-policy=no-user-gesture-required", "--mute-audio",
+                "about:blank"]
+        self.proc = subprocess.Popen(args, close_fds=False, preexec_fn=fds, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for fd in (high_in, high_out, to_chrome, from_chrome):
+            os.close(fd)
+        self.buffer, self.n, self.session = b"", 0, None
+        target = self.call("Target.createTarget", url="about:blank")["targetId"]
+        self.session = self.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
+
+    def call(self, method, **params):
+        self.n += 1
+        message = dict(id=self.n, method=method, params=params)
+        if self.session:
+            message["sessionId"] = self.session
+        os.write(self.writer, json.dumps(message).encode() + b"\0")
+        deadline = time.monotonic() + 30
+        while True:
+            while b"\0" in self.buffer:
+                raw, self.buffer = self.buffer.split(b"\0", 1)
+                reply = json.loads(raw)
+                if reply.get("id") == self.n:
+                    if "error" in reply:
+                        raise AssertionError(reply["error"])
+                    return reply["result"]
+            if not select.select([self.reader], [], [], max(0, deadline - time.monotonic()))[0]:
+                raise AssertionError(f"Chrome did not answer {method}")
+            self.buffer += os.read(self.reader, 1 << 20)
+
+    def js(self, expression):
+        result = self.call("Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True)
+        if "exceptionDetails" in result:
+            raise AssertionError(result["exceptionDetails"])
+        return result["result"].get("value")
+
+    def open(self, uri):
+        """Navigate, then wait until the file page itself (not about:blank) has loaded."""
+        self.call("Page.navigate", url=uri)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                if self.js(f"location.href === {json.dumps(uri)} && document.readyState === 'complete'"):
+                    return
+            except AssertionError:
+                pass   # the old document's context was replaced mid-call
+            time.sleep(0.1)
+        raise AssertionError("Page did not load")
+
+    def close(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=20)
+        os.close(self.writer)
+        os.close(self.reader)
+
+
+@unittest.skipUnless(ffmpeg(), "FFmpeg with lavfi is required for the media test")
+class MediaFixes(unittest.TestCase):
+    setUp = Media.setUp
+    run_review = Media.run_review
+
+    def mode(self, path):
+        return stat_mode(path)
+
+    def test_old_page_and_held_media_revoked_without_touching_unrelated_files(self):
+        first = self.run_review()["moments"][0]
+        clip, page = self.folder / first["playback"]["file"], self.folder / "review.html"
+        unrelated = {self.folder / "unrelated.mp4": b"keep", self.folder / "notes.json": b"{}", self.root / "keep.mp4": b"x"}
+        for path, data in unrelated.items():
+            path.write_bytes(data)
+            path.chmod(0o600)
+
+        def held():
+            self.assertFalse(page.exists())
+            self.assertEqual(self.mode(clip), 0o200)
+            self.assertFalse(os.access(clip, os.R_OK))
+
+        # Malformed input: the old page goes and the excerpt is held before the snapshot is even read.
+        self.bundle["privacy_checks"].append(dict(range=[1, "x"], media=self.bundle["source_hash"], private_chat=True))
+        with self.assertRaisesRegex(ValueError, "Malformed"):
+            self.run_review()
+        held()
+        self.bundle["privacy_checks"].pop()
+        self.assertEqual(self.run_review()["moments"][0]["playback"]["file"], clip.name)
+        self.assertEqual(self.mode(clip), 0o600)
+
+        # Changed privacy evidence: the moment is blocked, its old excerpt stays held, nothing new is made.
+        self.bundle["sensitive_audio"] = [[8, 9]]
+        blocked = self.run_review()["moments"][0]
+        self.assertEqual(blocked["playback"]["status"], "blocked")
+        self.assertNotIn("<video", page.read_text())
+        self.assertEqual(self.mode(clip), 0o200)
+        self.assertEqual(sorted(p.name for p in self.folder.glob("excerpt-*.mp4")), [clip.name])
+        del self.bundle["sensitive_audio"]
+        self.assertEqual(self.run_review()["moments"][0]["playback"]["status"], "ready")
+
+        # A verification error on a new revision holds both the old and the failed excerpt.
+        self.bundle["live"]["candidates"][0]["end"] = 19
+        with patch.object(review.media.frame_probe, "probe", side_effect=ValueError("decode_failed")):
+            failed = self.run_review()["moments"][0]["playback"]
+        self.assertEqual(failed["status"], "blocked")
+        self.assertIn("decode_failed", failed["reasons"][0])
+        self.assertEqual(self.mode(clip), 0o200)
+        self.assertEqual(sorted(p.name for p in self.folder.glob("excerpt-*")),
+                         sorted([clip.name, clip.with_suffix(".json").name]))
+
+        # Any failure after excerpts were re-opened holds them again and leaves no page.
+        self.bundle["live"]["candidates"][0]["end"] = 18
+        with patch.object(review, "page", side_effect=RuntimeError("page failed")):
+            with self.assertRaises(RuntimeError):
+                self.run_review()
+        held()
+        for path, data in unrelated.items():
+            self.assertEqual((path.read_bytes(), self.mode(path)), (data, 0o600))
+
+    def test_verification_needs_the_current_playable_audible_revision(self):
+        self.bundle["manifest"]["transcript"]["words"] = [dict(w="Up.", start=12.0, end=12.25)]
+        lift = self.run_review()["moments"][0]
+        good = dict(type="verify", moment="lift", reviewer="dot", revision=lift["revision"],
+                    interval=[lift["excerpt"]["start"], lift["excerpt"]["end"]])
+        with self.assertRaisesRegex(ValueError, "exactly"):
+            self.run_review(action=dict(good, interval=[7.5, 21]))
+        done = self.run_review(action=good)["moments"][0]
+        self.assertEqual(done["transcript"]["label"], "exact: verified against audio v1")
+        self.assertEqual(done["playback"]["status"], "ready")
+        self.bundle["policy"] = "p2"
+        stale = self.run_review()["moments"][0]
+        self.assertTrue(stale["transcript"]["label"].startswith("machine"))
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            self.run_review(action=good)
+        self.bundle["policy"] = "p1"
+        self.bundle["manifest"]["transcript"]["words"] = []
+        empty = self.run_review()["moments"][0]
+        with self.assertRaisesRegex(ValueError, "Empty transcript"):
+            self.run_review(action=dict(good, revision=empty["revision"]))
+
+        # A silent audio track plays but cannot verify words.
+        with footage.render_lock(self.root / "workspace"):
+            subprocess.run([self.ffmpeg, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=160x120:r=30:d=30",
+                            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "30", "-c:v", "libx264",
+                            "-pix_fmt", "yuv420p", "-c:a", "aac", self.source], check=True)
+        sha = footage.autoedit.file_sha256(self.source)
+        self.bundle.update(source_hash=sha, privacy_checks=[dict(range=[0, 30], media=sha, private_chat=False,
+                                                                 sensitive_audio=False)])
+        self.bundle["manifest"]["transcript"]["words"] = [dict(w="Up.", start=12.0, end=12.25)]
+        quiet = self.run_review()["moments"][0]
+        self.assertEqual(quiet["playback"]["checks"]["sync"], "not measurable: no audible activity in the source interval")
+        with self.assertRaisesRegex(ValueError, "no audible"):
+            self.run_review(action=dict(good, revision=quiet["revision"]))
+        self.assertEqual(self.mode(self.folder / quiet["playback"]["file"]), 0o200)
+
+    @unittest.skipUnless(chrome(), "Google Chrome is required for the browser check")
+    def test_chrome_plays_the_page_and_markers_seek_by_click_and_keyboard(self):
+        lift = self.run_review()["moments"][0]
+        self.assertEqual(lift["playback"]["status"], "ready")
+        browser = Browser(self.root / "chrome-profile")
+        self.addCleanup(browser.close)
+        browser.open((self.folder / "review.html").as_uri())
+        loaded = browser.js("""new Promise((ok, fail) => {
+            const start = Date.now();
+            (function wait() {
+              const v = document.querySelector('video');
+              if (v && v.readyState >= 1) return ok([v.duration, v.videoWidth, v.videoHeight]);
+              if (v && v.error) return fail(new Error('media error ' + v.error.code));
+              if (Date.now() - start > 10000) return fail(new Error('no metadata'));
+              setTimeout(wait, 50);
+            })();
+          })""")
+        self.assertAlmostEqual(loaded[0], 14, delta=0.1)
+        self.assertEqual(loaded[1:], [160, 120])
+        clicked = browser.js("""(async () => {
+            const v = document.querySelector('video');
+            const b = [...document.querySelectorAll('button[data-seek]')].find(x => x.textContent.startsWith('First Rep'));
+            const seeked = new Promise(r => v.addEventListener('seeked', r, {once: true}));
+            b.click(); await seeked;
+            return [v.currentTime, document.querySelector('.clock').textContent];
+          })()""")
+        self.assertAlmostEqual(clicked[0], 5.0, delta=0.001)
+        self.assertEqual(clicked[1], "Source 0:12.00 · Excerpt 0:05.00 · Proposed range")
+        browser.js("""(() => {
+            const v = document.querySelector('video');
+            window.keyed = new Promise(r => v.addEventListener('seeked',
+              () => r([v.currentTime, document.querySelector('.clock').textContent]), {once: true}));
+            [...document.querySelectorAll('button[data-seek]')].find(x => x.textContent.startsWith('Last Attempt')).focus();
+          })()""")
+        for kind in ("keyDown", "keyUp"):
+            browser.call("Input.dispatchKeyEvent", type=kind, key="Enter", code="Enter", windowsVirtualKeyCode=13,
+                         **({"text": "\r"} if kind == "keyDown" else {}))
+        keyed = browser.js("window.keyed")
+        self.assertAlmostEqual(keyed[0], 9.0, delta=0.001)
+        self.assertEqual(keyed[1], "Source 0:16.00 · Excerpt 0:09.00 · Proposed range")
+        played = browser.js("""(async () => {
+            const v = document.querySelector('video');
+            v.currentTime = 0.5;
+            await new Promise(r => v.addEventListener('seeked', r, {once: true}));
+            const context = document.querySelector('.clock').textContent;
+            await v.play();
+            await new Promise(r => setTimeout(r, 1500));
+            v.pause();
+            return [v.currentTime, v.webkitAudioDecodedByteCount, v.webkitVideoDecodedByteCount, v.error, context];
+          })()""")
+        self.assertGreater(played[0], 1.2)
+        self.assertGreater(played[1], 0)
+        self.assertGreater(played[2], 0)
+        self.assertIsNone(played[3])
+        self.assertEqual(played[4], "Source 0:07.50 · Excerpt 0:00.50 · Context (outside the proposed range)")
+
+
+def stat_mode(path):
+    return path.stat().st_mode & 0o777
 
 
 if __name__ == "__main__":

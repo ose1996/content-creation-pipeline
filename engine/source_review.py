@@ -282,52 +282,97 @@ def reconcile(store, keep=None):
 
 # ---------------------------------------------------------------- privacy evidence
 
+def _held(what):
+    return ValueError(f"Malformed or unlocatable {what}. All playback held until it is fixed")
+
+
+def _listed(bundle, field):
+    value = bundle.get(field)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise _held(field)
+    return value
+
+
 def privacy_evidence(bundle, sha, observations):
-    """Windows that block playback, and windows a person has checked. Advisory signals never clear."""
+    """Windows that block playback and windows a person has cleared. Any malformed privacy input fails closed.
+
+    Private chat may be cleared by a person's visual check (OF-009 or privacy_checks). Sensitive audio is
+    cleared only by an explicit privacy_checks record with sensitive_audio false. Advisory signals never clear.
+    """
     live, duration = bundle["live"], bundle["live"]["duration_s"]
-    holds, sensitive, checked, possible = [], [], [], []
-    candidates = (live.get("candidates") or []) + (live.get("banked") or [])
-    for c in candidates + [dict(old) for c in candidates for old in c.get("history") or []]:
-        reasons = (c.get("acted") or {}).get("why")
-        if visual.privacy_hold(c) or any(visual.privacy_hold({"reason": r}) for r in reasons or [] if isinstance(r, str)):
+    holds, sensitive, chat_checked, audio_cleared, possible = [], [], [], [], []
+    candidates = []
+    for group in ("candidates", "banked"):
+        for c in _listed(live, group):
+            if not isinstance(c, dict):
+                raise _held(f"live.{group} entry")
+            candidates.append(c)
+            for old in _listed(c, "history"):
+                if not isinstance(old, dict):
+                    raise _held(f"history of {c.get('id')}")
+                candidates.append(old)
+    for c in candidates:
+        acted = c.get("acted")
+        if acted is not None and not isinstance(acted, dict):
+            raise _held(f"acted record on {c.get('id')}")
+        reasons = (acted or {}).get("why")
+        reasons = [reasons] if isinstance(reasons, str) else reasons
+        if reasons is not None and (not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons)):
+            raise _held(f"hold reasons on {c.get('id')}")
+        if visual.privacy_hold(c) or any(visual.privacy_hold({"reason": r}) for r in reasons or []):
             window = _interval([c.get("start"), c.get("end")], duration)
             if window is None:
-                raise ValueError("Cannot locate a recorded privacy hold")
+                raise _held(f"prior privacy hold on {c.get('id')}")
             holds.append(dict(range=window, by=f"prior privacy hold on {c.get('id')}"))
     for record in observations:
         if (visual.human(*record["range"], record["media"], record["policy"], record["analyzer"],
                          on_camera=record["on_camera"], focus=record["focus"],
                          private_chat=record["private_chat"]) != record):
-            raise ValueError("Unrecognized visual observation")
+            raise _held("visual observation")
         if record["media"] != sha:
             continue
         if record["private_chat"]:
             holds.append(dict(range=list(record["range"]), by="OF-009 observation: private chat"))
         elif record["policy"] == bundle["policy"] and record["analyzer"] == bundle["analyzer"]:
-            checked.append(list(record["range"]))
-    for record in bundle.get("privacy_checks") or []:
+            chat_checked.append(list(record["range"]))   # visual only: never clears sensitive audio
+    for record in _listed(bundle, "privacy_checks"):
+        if not isinstance(record, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("media"))):
+            raise _held("privacy check")
         window = _interval(record.get("range"), duration)
-        if window is None or record.get("media") != sha:
+        chat, audio = record.get("private_chat"), record.get("sensitive_audio")
+        if (window is None or chat not in (True, False, None) or audio not in (True, False, None)
+                or (chat is None and audio is None)):
+            raise _held("privacy check")
+        if record["media"] != sha:
             continue
-        if record.get("private_chat") is True:
+        if chat is True:
             holds.append(dict(range=window, by="privacy check: private chat"))
-        if record.get("sensitive_audio") is True:
+        elif chat is False:
+            chat_checked.append(window)
+        if audio is True:
             sensitive.append(dict(range=window, by="privacy check: sensitive audio"))
-        if record.get("private_chat") is False and record.get("sensitive_audio") is False:
-            checked.append(window)
-    for window in bundle.get("sensitive_audio") or []:
+        elif audio is False:
+            audio_cleared.append(window)
+    for window in _listed(bundle, "sensitive_audio"):
         located = _interval(window, duration)
         if located is None:
-            raise ValueError("Cannot locate a sensitive audio window")
+            raise _held("sensitive audio window")
         sensitive.append(dict(range=located, by="sensitive audio"))
-    for item in bundle.get("advisory") or []:
-        signals = ((item.get("automatic") or {}).get("signals") or {})
-        if signals.get("privacy") == "possible_text":
-            window = _interval([item.get("start"), item.get("end")], duration)
-            if window is None:
-                raise ValueError("Cannot locate an advisory privacy signal")
+    for item in _listed(bundle, "advisory"):
+        automatic = item.get("automatic") if isinstance(item, dict) else None
+        signals = automatic.get("signals") if isinstance(automatic, dict) else None
+        window = _interval([item.get("start"), item.get("end")], duration) if isinstance(item, dict) else None
+        if (window is not None and isinstance(automatic, dict) and "signals" not in automatic
+                and automatic.get("status") in ("held", "trusted", "unavailable", "deferred")):
+            continue   # OF-010 made no machine assessment here; human checks still decide
+        if window is None or not isinstance(signals, dict) or not isinstance(signals.get("privacy"), str):
+            raise _held("advisory privacy signal")
+        if signals["privacy"] == "possible_text":
             possible.append(dict(range=window, by="OF-010 advisory: possible on-screen text"))
-    return dict(holds=holds, sensitive=sensitive, checked=checked, possible=possible)
+    return dict(holds=holds, sensitive=sensitive, checked=chat_checked, audio_cleared=audio_cleared,
+                possible=possible)
 
 
 def observations_for(pipeline, cap):
@@ -585,6 +630,10 @@ def _moment(row, cand, checked, ctx, position):
     gaps = _uncovered(window, privacy["checked"])
     if gaps:
         blockers.append(f"Privacy not checked for {gaps} (source seconds)")
+    audio_gaps = _uncovered(window, privacy["audio_cleared"])
+    if audio_gaps:
+        blockers.append(f"Sensitive audio not explicitly cleared for {audio_gaps} (source seconds). "
+                        "Visual checks do not clear audio")
     if window[1] - window[0] > media.MAX_SECONDS:
         blockers.append(f"Excerpt would exceed {media.MAX_SECONDS} s. It is never shortened; review the source")
     if not _interval(rng, duration):
@@ -610,9 +659,20 @@ def _moment(row, cand, checked, ctx, position):
         spoken.append(entry)
     if any(s.get("role") not in ROLES for s in cand.get("speakers") or []):
         flags.append("Unrecognized speaker role shown as unknown. Roles never identify a person")
-    text_digest = digest([[w["start"], w["end"], w.get("w"), w["uncertain"]] for w in spoken])
+    text_digest = digest([[w["start"], w["end"], w.get("w"), w["uncertain"], w["inaudible"], w.get("withheld")]
+                          for w in spoken])
+    # The excerpt key binds the media to the exact evidence that allowed it: recording, interval, audio,
+    # media tools, the moment's inputs and every privacy record touching the excerpt. Any change makes a new key.
+    touching = {name: sorted((item["range"] if isinstance(item, dict) else item for item in group
+                              if _overlap(item["range"] if isinstance(item, dict) else item, window) > 0))
+                for name, group in privacy.items()}
+    has_audio = ctx["has_audio"] is not False
+    key = digest([media.SCHEMA, ctx["sha"], excerpt["start"], excerpt["end"], has_audio, ctx["mtools"],
+                  binding, touching])
+    excerpt["key"] = key
+    revision = digest([key, text_digest])[:24]
     verified = [r for r in ctx["records"] if r["moment"] == mid and r["type"] == "verify"
-                and r["binding"] == binding and r["transcript"] == text_digest]
+                and r["binding"] == binding and r.get("revision") == revision]
     uncertain = [[w["start"], w["end"]] for w in spoken if w["uncertain"]]
     if not verified:
         label = "machine transcript, not verified against audio"
@@ -654,17 +714,19 @@ def _moment(row, cand, checked, ctx, position):
         ranking=cand.get("ranking"), proposals=proposals, range=span, required=required,
         excerpt=excerpt, markers=marker_list, counts=counts, links=linked,
         transcript=dict(label=label, words=spoken, uncertain=uncertain, digest=text_digest),
+        revision=revision, audio=has_audio,
         history=_history(rng, ctx["sha"], ctx["publications"], others, row),
         reasons=reasons, flags=flags, binding=binding, confirm_binding=confirm_binding,
         mapping=row["mapping"],
         playback=dict(status="blocked" if blockers else "deferred" if deferred else "pending", reasons=blockers))
 
 
-def analyze(bundle, sha, records, observations=(), tools=None):
+def analyze(bundle, sha, records, observations=(), tools=None, mtools=None):
     """Pure analysis. No files are read or written here."""
     live, manifest = bundle["live"], bundle["manifest"]
     conf = settings(bundle)
     duration = live["duration_s"]
+    privacy = privacy_evidence(bundle, sha, observations)   # first: malformed holds stop everything
     words = words_of(manifest, conf["uncertain_below"])
     plain = [dict(start=w["start"], end=w["end"], w=w["w"]) for w in words]
     uses = [dict(u, sid=live["sid"]) for u in bundle.get("uses") or [] if u.get("sid", live["sid"]) == live["sid"]]
@@ -679,8 +741,8 @@ def analyze(bundle, sha, records, observations=(), tools=None):
     spans = [dict(id=r["id"], range=[r["start"], r["end"]]) for r in rows if _interval([r["start"], r["end"]], duration)]
     ctx = dict(duration=duration, words=words, settings=conf, sha=sha, sid=live["sid"], hits=hits,
                cue_starts=cue_starts, records=list(records), policy=bundle["policy"], analyzer=bundle["analyzer"],
-               tools=tools or analysis_tools(), words_digest=digest(words),
-               privacy=privacy_evidence(bundle, sha, observations), has_audio=manifest.get("has_audio"),
+               tools=tools or analysis_tools(), mtools=mtools or "unpinned", words_digest=digest(words),
+               privacy=privacy, has_audio=manifest.get("has_audio"),
                publications=bundle.get("publications") or {}, spans=spans, by_id={s["id"]: s for s in spans})
     moments = []
     for position, (_, row) in enumerate(ordered):
@@ -726,6 +788,8 @@ def page(report):
                         f'aria-label="Excerpt of {esc(m["id"])}"></video><p class="clock" aria-live="off"></p>')
         elif play["status"] == "deferred":
             body.append("<p class=blocked>Deferred by the batch limit. Rerun with a higher batch_limit to make this excerpt.</p>")
+        elif play["status"] == "pending":
+            body.append("<p class=blocked>No checked excerpt yet.</p>")
         else:
             body.append("<div class=blocked><strong>Playback blocked</strong><ul>" +
                         "".join(f"<li>{esc(r)}</li>" for r in play["reasons"]) + "</ul></div>")
@@ -755,20 +819,32 @@ def page(report):
                         "<p>Reported counts: " + (", ".join(f"{r['value']} ({esc(r['by'])})" for r in c["reported"])
                                                   or "none") + "</p>")
         t = m["transcript"]
-        words = []
+        rows = []
         for w in t["words"]:
             if w.get("withheld"):
-                words.append('<span class="withheld">[withheld]</span>')
+                text = '<span class="withheld">[withheld]</span>'
             elif w["inaudible"]:
-                words.append(f'<span class="inaudible">[inaudible {_clock(w["start"])}]</span>')
+                text = '<span class="inaudible">[inaudible]</span>'
             else:
-                cls = ' class="uncertain" title="uncertain"' if w["uncertain"] else ""
-                words.append(f'<span{cls}>{esc(w["w"])}</span><span class="role"> {esc(w["role"])}</span>')
-        body.append(f"<h3>Transcript · {esc(t['label'])}</h3><p>{' '.join(words) or 'No timed words.'}</p>")
+                cls = ' class="uncertain"' if w["uncertain"] else ""
+                text = f'<span{cls}>{esc(w["w"])}</span>' + (" (uncertain)" if w["uncertain"] else "")
+            rows.append(f'<tr><td>{_clock(w["start"])}–{_clock(w["end"])}</td>'
+                        f'<td>{_clock(max(0.0, w["start"] - ex["start"]))}–'
+                        f'{_clock(min(total, w["end"] - ex["start"]))}</td>'
+                        f'<td>{text}</td><td class="role">{esc(w["role"])}</td><td>{esc(w["region"])}</td></tr>')
+        body.append(f"<h3>Transcript · {esc(t['label'])}</h3>")
+        body.append("<table><tr><th>Source</th><th>Excerpt</th><th>Word</th><th>Role</th><th>Region</th></tr>"
+                    + "".join(rows) + "</table>" if rows else "<p>No timed words.</p>")
+        body.append(f"<p class=note>Revision {esc(m['revision'])} · excerpt {_clock(ex['start'])}–{_clock(ex['end'])} "
+                    f"({ex['start']}–{ex['end']} s). After listening to this excerpt: "
+                    f"<code>{esc(report['command'])} --verify-transcript {esc(m['id'])} {esc(m['revision'])} "
+                    f"{ex['start']} {ex['end']} --reviewer YOUR_ID</code></p>")
         h = m["history"]
         body.append(f"<h3>History · {esc(h['freshness'])}</h3><ul>" + "".join(
             f"<li>{esc(x['kind'])} · {esc(str(x.get('record')))}"
-            + (f" · {_clock(x['interval'][0])}–{_clock(x['interval'][1])}" if x.get("interval") else "")
+            + (f" · source {_clock(x['interval'][0])}–{_clock(x['interval'][1])}" if x.get("interval") else "")
+            + (f" · post {_clock(x['post_interval'][0])}–{_clock(x['post_interval'][1])}"
+               if x.get("post_interval") else "")
             + "".join(f" · {esc(str(x[k]))}" for k in ("platform", "date", "url") if x.get(k)) + "</li>"
             for x in h["matches"]) + "</ul>")
         for link in m["links"]:
@@ -788,64 +864,139 @@ def page(report):
 
 # ---------------------------------------------------------------- entry points
 
+REVOKED = 0o200   # owner write-only: this tool's mark for a held excerpt. Never readable while held.
+
+
+def _revoke_files(folder):
+    """Unpublish the page and make every readable excerpt unreadable. Nothing is deleted except the page."""
+    for entry in folder.iterdir():
+        meta = entry.lstat()
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid():
+            continue
+        if entry.name == "review.html":
+            entry.unlink()
+        elif (entry.name.startswith("excerpt-") and entry.name.endswith(".mp4")
+              and stat.S_IMODE(meta.st_mode) & 0o444):
+            os.chmod(entry, REVOKED)
+
+
+def revoke(pipeline):
+    """Runs before any input is read, so a malformed snapshot or a failure later never leaves media playable."""
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", pipeline):
+        raise ValueError("Invalid pipeline name")
+    folder = ROOT / "workspace" / pipeline / "data" / "source-review"
+    if not os.path.lexists(folder):
+        return
+    info = folder.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise PermissionError("Unexpected private storage path")
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _revoke_files(folder)
+    finally:
+        os.close(fd)
+
+
+def _grant(folder, key):
+    """Re-open one held excerpt for checking. Files someone else made unreadable stay unreadable."""
+    path = folder / f"excerpt-{key}.mp4"
+    meta = path.lstat() if os.path.lexists(path) else None
+    if meta and stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) == REVOKED:
+        os.chmod(path, 0o600)
+
+
+def _hold(folder, key):
+    path = folder / f"excerpt-{key}.mp4"
+    meta = path.lstat() if os.path.lexists(path) else None
+    if meta and stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) & 0o444:
+        os.chmod(path, REVOKED)
+
+
+def _checked(folder, m, source, budget, sha):
+    """Grant, make or reuse, then verify one excerpt. Anything not confirmed is held again."""
+    key, ex = m["excerpt"]["key"], m["excerpt"]
+    _grant(folder, key)
+    try:
+        return media.excerpt(folder, budget, source, ex["start"], ex["end"], has_audio=m["audio"],
+                             source_hash=sha, key=key)
+    except BaseException:
+        _hold(folder, key)
+        raise
+
+
 def run(bundle, source, pipeline, *, action=None, reconciling=False, prune_stale=False):
-    """One locked pass: optional decision, analysis, excerpts for unblocked moments, private page."""
+    """One locked pass: optional decision, analysis, excerpts for unblocked moments, private page.
+
+    The old page is removed and every excerpt is held before the snapshot is read. Only excerpts verified
+    in this pass for unblocked moments are made readable again, and any later failure holds them again.
+    """
+    revoke(pipeline)
     sha = check_source(bundle, source)
     cap = bundle["max_bytes"]
     observations = observations_for(pipeline, cap)
     tools = analysis_tools()
     with private_store(pipeline, cap, reconciling=reconciling) as store:
-        removed = reconcile(store) if reconciling else []
-        records = load_decisions(store)
-        moments = analyze(bundle, sha, records, observations, tools)
-        mtools = media_tools()
-        has_audio = bundle["manifest"].get("has_audio") is not False
+        try:
+            return _run(bundle, source, pipeline, store, sha, cap, observations, tools, action, reconciling,
+                        prune_stale)
+        except BaseException:
+            _revoke_files(store.path)
+            raise
 
-        def key(m):
-            return digest([media.SCHEMA, sha, m["excerpt"]["start"], m["excerpt"]["end"], has_audio, mtools])
 
-        if action:
-            if action.get("type") == "verify":
-                # Verification against audio needs the checked excerpt for these exact inputs.
-                target = [m for m in moments if m["id"] == action.get("moment")]
-                try:
-                    if len(target) != 1 or target[0]["playback"]["status"] != "pending":
-                        raise media.Unplayable("not playable")
-                    media.reuse(store.path, key(target[0]))
-                except media.Unplayable:
-                    raise ValueError("Play the current excerpt before verifying its transcript") from None
-            records = save_decision(store, records, decide(moments, records, action, bundle["live"]["duration_s"]))
-            moments = analyze(bundle, sha, records, observations, tools)
-        keys = {m["id"]: key(m) for m in moments}
-        if prune_stale:
-            removed += reconcile(store, keep=set(keys.values()))
-        for m in moments:
-            play = m["playback"]
-            if play["status"] != "pending":
-                continue
-            ex = m["excerpt"]
+def _run(bundle, source, pipeline, store, sha, cap, observations, tools, action, reconciling, prune_stale):
+    removed = reconcile(store) if reconciling else []
+    records = load_decisions(store)
+    mtools = media_tools()
+    moments = analyze(bundle, sha, records, observations, tools, mtools)
+    if action:
+        if action.get("type") == "verify":
+            # Verification needs the checked excerpt for these exact inputs, with audible synchronized audio.
+            target = [m for m in moments if m["id"] == action.get("moment")]
+            if len(target) != 1 or target[0]["playback"]["status"] != "pending":
+                raise ValueError("Play the current excerpt before verifying its transcript")
+            key = target[0]["excerpt"]["key"]
+            _grant(store.path, key)
             try:
-                made = media.excerpt(store.path, cap - store.usage() - 262144, source, ex["start"], ex["end"],
-                                     has_audio=has_audio, source_hash=sha, key=keys[m["id"]])
-            except media.Unplayable as exc:
-                m["playback"] = dict(status="blocked", reasons=[str(exc)])
-                continue
-            m["playback"] = dict(status="ready", reasons=[], file=made["file"], sha256=made["sha256"], checks=made["checks"])
-        if _file_hash(source) != sha:
-            raise ValueError("Recording changed during review")
-        live_keys = set(keys.values())
-        stale = sorted(p.name for p in store.path.iterdir() if p.name.startswith("excerpt-")
-                       and p.name.split(".")[0].removeprefix("excerpt-") not in live_keys)
-        report = dict(sid=bundle["live"]["sid"], source_hash=sha, policy=bundle["policy"], analyzer=bundle["analyzer"],
-                      command=f"python3 -B engine/source_review.py {pipeline} SNAPSHOT RECORDING",
-                      moments=moments, stale_files=stale, removed=removed,
-                      metrics=dict(moments=len(moments),
-                                   playable=sum(m["playback"]["status"] == "ready" for m in moments),
-                                   blocked=sum(m["playback"]["status"] == "blocked" for m in moments),
-                                   deferred=sum(m["playback"]["status"] == "deferred" for m in moments)))
-        store.write("report.json", encoded(report))
-        store.write("review.html", page(report))
-        return report
+                made = media.reuse(store.path, key)
+            except media.Unplayable:
+                raise ValueError("Play the current excerpt before verifying its transcript") from None
+            finally:
+                _hold(store.path, key)
+            if made["checks"].get("audio") != "source" or made["checks"].get("sync") != "verified":
+                raise ValueError("The current excerpt has no audible, synchronized source audio. "
+                                 "A silent excerpt cannot verify a transcript")
+        records = save_decision(store, records, decide(moments, records, action, bundle["live"]["duration_s"]))
+        moments = analyze(bundle, sha, records, observations, tools, mtools)
+    keys = {m["id"]: m["excerpt"]["key"] for m in moments}
+    if prune_stale:
+        removed += reconcile(store, keep=set(keys.values()))
+    for m in moments:
+        play = m["playback"]
+        if play["status"] != "pending":
+            continue
+        try:
+            made = _checked(store.path, m, source, cap - store.usage() - 262144, sha)
+        except media.Unplayable as exc:
+            m["playback"] = dict(status="blocked", reasons=[str(exc)])
+            continue
+        m["playback"] = dict(status="ready", reasons=[], file=made["file"], sha256=made["sha256"], checks=made["checks"])
+    if _file_hash(source) != sha:
+        raise ValueError("Recording changed during review")
+    live_keys = set(keys.values())
+    stale = sorted(p.name for p in store.path.iterdir() if p.name.startswith("excerpt-")
+                   and p.name.split(".")[0].removeprefix("excerpt-") not in live_keys)
+    report = dict(sid=bundle["live"]["sid"], source_hash=sha, policy=bundle["policy"], analyzer=bundle["analyzer"],
+                  command=f"python3 -B engine/source_review.py {pipeline} SNAPSHOT RECORDING",
+                  moments=moments, stale_files=stale, removed=removed,
+                  metrics=dict(moments=len(moments),
+                               playable=sum(m["playback"]["status"] == "ready" for m in moments),
+                               blocked=sum(m["playback"]["status"] == "blocked" for m in moments),
+                               deferred=sum(m["playback"]["status"] == "deferred" for m in moments)))
+    store.write("report.json", encoded(report))
+    store.write("review.html", page(report))
+    return report
 
 
 def decide(moments, records, action, duration):
@@ -885,9 +1036,20 @@ def decide(moments, records, action, duration):
             raise ValueError("Correct marker:<name> or attempt:<index>")
         return dict(base, field=field, value=value, binding=m["binding"])
     if kind == "verify":
-        if m["playback"]["status"] == "blocked":
-            raise ValueError("Transcript cannot be verified while playback is blocked")
-        return dict(base, transcript=m["transcript"]["digest"], binding=m["binding"])
+        if m["playback"]["status"] in ("blocked", "deferred"):
+            raise ValueError("Transcript cannot be verified while playback is blocked or deferred")
+        if not m["audio"]:
+            raise ValueError("Recording is silent. A transcript cannot be verified without audio")
+        if action.get("revision") != m["revision"]:
+            raise ValueError("Stale or unknown revision. Verify the revision currently displayed")
+        interval = action.get("interval")
+        if not (isinstance(interval, (list, tuple)) and len(interval) == 2 and all(map(_num, interval))
+                and abs(interval[0] - m["excerpt"]["start"]) < 1e-6 and abs(interval[1] - m["excerpt"]["end"]) < 1e-6):
+            raise ValueError("Interval must be exactly the displayed excerpt")
+        if not any(w.get("w") for w in m["transcript"]["words"]):
+            raise ValueError("Empty transcript. There are no audible transcribed words to verify")
+        return dict(base, revision=m["revision"], interval=[m["excerpt"]["start"], m["excerpt"]["end"]],
+                    transcript=m["transcript"]["digest"], binding=m["binding"])
     raise ValueError("Unknown action")
 
 
@@ -906,7 +1068,7 @@ def main():
     parser.add_argument("recording", type=Path)
     parser.add_argument("--confirm", nargs=3, metavar=("MOMENT", "START", "END"))
     parser.add_argument("--correct", nargs=3, metavar=("MOMENT", "FIELD", "VALUE"))
-    parser.add_argument("--verify-transcript", metavar="MOMENT")
+    parser.add_argument("--verify-transcript", nargs=4, metavar=("MOMENT", "REVISION", "START", "END"))
     parser.add_argument("--reviewer")
     parser.add_argument("--search")
     parser.add_argument("--reconcile", action="store_true")
@@ -918,7 +1080,8 @@ def main():
     elif args.correct:
         action = dict(type="correct", moment=args.correct[0], field=args.correct[1], value=args.correct[2])
     elif args.verify_transcript:
-        action = dict(type="verify", moment=args.verify_transcript)
+        moment, revision, start, end = args.verify_transcript
+        action = dict(type="verify", moment=moment, revision=revision, interval=[float(start), float(end)])
     if action:
         action["reviewer"] = args.reviewer
     bundle = json.loads(args.snapshot.read_bytes())
