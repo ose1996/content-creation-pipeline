@@ -595,6 +595,248 @@ class Interrupted(Supervised):
         self.assertIn(release.RECORD_CHANGED, self.log("Held")[-1]["details"])
 
 
+class ReviewFixes(Supervised):
+    """Rev 3 review fixes: a handoff resets an earlier applied decision; a replacement keeps its predecessor until it is
+    withdrawn or replaced in the log; log evidence that can't be read never counts as delivered or withdrawn."""
+
+    def given(self) -> tuple[dict, str]:
+        pk = self.signed()
+        self.turn(self.sync)
+        self.assertEqual(len(self.handoffs()), 1)
+        return pk, self.sv()["code"]
+
+    def reapprove(self, pk) -> str:
+        rl = release.release_line(self.w.cfg, pk)
+        self.w.notion.write_under(self.pid, "Founder sign-off", [rl], tpr.tpc.OSE)
+        return rl
+
+    def withdrawn_codes(self) -> list:
+        return [r["entry"].split(" ")[1] for r in self.withdrawals()]
+
+    def unreadable(self, name: str):
+        """That file in the data folder exists but can't be read (an OSError), until the patch is stopped."""
+        real = Path.read_text
+
+        def read_text(p, *a, **k):
+            if p.name == name and p.parent == self.w.cfg["data"]:
+                raise PermissionError(13, "Permission denied")
+            return real(p, *a, **k)
+        p = Path(self.w.cfg["data"]) / name
+        if not p.exists():
+            p.write_text("")
+        return mock.patch.object(Path, "read_text", read_text)
+
+    def crash_on_supervised_blocked(self, exc=None):
+        real = sync.blocked
+
+        def stop(*a, **k):
+            if str(k.get("key") or "").startswith("supervised "):
+                raise exc or Crash()
+            return real(*a, **k)
+        return mock.patch.object(sync, "blocked", stop)
+
+    # 1. an applied decision doesn't outlive a handoff given after it
+    def test_hold_schedule_hold_at_the_same_time_withdraws(self):
+        self.signed()
+        self.w.notion.set(self.pid, "Publish decision", "Hold")
+        self.turn(self.sync)
+        held = self.row()[1]["decision_applied"]
+        self.assertTrue(held.startswith("Hold|"), held)
+        self.assertEqual((self.cli.calls, self.handoffs()), ([], []))
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.turn(self.sync)
+        self.assertEqual(len(self.handoffs()), 1)
+        code = self.sv()["code"]
+        self.assertNotIn("decision_applied", self.row()[1])  # the handoff reset it with its own write
+        self.w.notion.set(self.pid, "Publish decision", "Hold")  # exactly the earlier decision and time
+        rows = len(self.rows())
+        self.turn(self.sync)
+        self.assertEqual([r["type"] for r in self.rows()[rows:]], ["Blocked", "Held"])
+        self.assertEqual(self.withdrawn_codes(), [code])
+        self.assertEqual(self.sv()["state"], "withdrawn")
+        self.assertEqual(self.row()[1]["decision_applied"], held)
+        self.quiet(2)
+        self.assertEqual((len(self.cli.calls), len(self.withdrawals())), (1, 1))
+        self.no_write_anywhere()
+
+    # 2. a replacement keeps its predecessor until it is withdrawn or replaced in the log
+    def test_approval_revoked_during_a_replacement_read_withdraws_the_predecessor(self):
+        pk, code = self.given()
+        rl = self.reapprove(pk)
+        self.cli.on_call = lambda: (self.revoke(rl), self.revoke(rl))  # both release lines gone during the read
+        self.turn(self.sync)
+        self.assertEqual((len(self.cli.calls), len(self.handoffs())), (2, 1))
+        self.assertEqual(self.withdrawn_codes(), [code])
+        sv = self.sv()
+        self.assertEqual(sv["state"], "spent")
+        self.assertNotIn("prev", sv)
+        self.cli.on_call = None
+        self.turn(self.sync)  # (the failure itself, now without "after the planner check", is reported once more)
+        self.quiet(2)
+        self.assertEqual((len(self.cli.calls), len(self.withdrawals())), (2, 1))
+        self.no_write_anywhere()
+
+    def test_an_interrupted_replacement_keeps_the_predecessor_then_replaces_it(self):
+        pk, code = self.given()
+        self.reapprove(pk)
+        self.cli.raise_ = Crash()
+        with self.assertRaises(Crash):
+            self.turn(self.sync)
+        sv = self.sv()
+        self.assertEqual(sv["state"], "checking")
+        self.assertEqual([(p["code"], p["state"]) for p in sv["prev"]], [(code, "delivered")])
+        self.cli.raise_ = None
+        self.turn(self.sync)  # same handoff: no second read; it names the predecessor it replaces
+        h = self.handoffs()
+        self.assertEqual((len(self.cli.calls), len(h), self.withdrawals()), (2, 2, []))
+        self.assertIn(f"This replaces hand-off {code}, which no longer applies.", h[-1]["details"])
+        sv = self.sv()
+        self.assertEqual((sv["state"], sv["result"]["reason"]), ("delivered", "interrupted"))
+        self.assertNotIn("prev", sv)  # replaced in the log: no longer owed a withdrawal
+        self.quiet(2)
+        self.no_write_anywhere()
+
+    def test_an_interrupted_replacement_then_hold_withdraws_the_predecessor(self):
+        pk, code = self.given()
+        self.reapprove(pk)
+        self.cli.raise_ = Crash()
+        with self.assertRaises(Crash):
+            self.turn(self.sync)
+        self.cli.raise_ = None
+        self.w.notion.set(self.pid, "Publish decision", "Hold")
+        self.turn(self.sync)
+        self.assertEqual(self.withdrawn_codes(), [code])
+        self.assertIn("Publish decision is now Hold", self.withdrawals()[0]["details"])
+        self.assertNotIn("prev", self.sv())
+        self.quiet(2)
+        self.assertEqual((len(self.cli.calls), len(self.handoffs()), len(self.withdrawals())), (2, 1, 1))
+        self.no_write_anywhere()
+
+    def test_a_replacement_never_delivered_then_cleared_withdraws_only_the_predecessor(self):
+        pk, code = self.given()
+        self.reapprove(pk)
+        with self.crash_on_supervised_blocked(), self.assertRaises(Crash):
+            self.turn(self.sync)
+        sv = self.sv()
+        self.assertEqual((sv["state"], [p["code"] for p in sv["prev"]]), ("pending", [code]))
+        self.w.notion.set(self.pid, "Publish decision", None)
+        self.turn(self.sync)
+        self.assertEqual(self.withdrawn_codes(), [code])  # the new one never reached the log: nothing to take back
+        self.assertEqual(len(self.handoffs()), 1)
+        sv = self.sv()
+        self.assertEqual(sv["state"], "withdrawn")
+        self.assertNotIn("prev", sv)
+        self.quiet(2)
+        self.no_write_anywhere()
+
+    def test_a_cleared_decision_during_a_spent_replacement_claim_withdraws_the_predecessor(self):
+        _, code = self.given()
+        meta = self.row()[1]  # a replacement's claim, spent, as a run stopped before its withdrawals leaves it
+        self.put_meta(supervised={"sig": "s", "state": "spent", "claim": "c", "at": "t",
+                                  "prev": release.predecessors(meta["supervised"])})
+        self.w.notion.set(self.pid, "Publish decision", None)
+        self.turn(self.sync)
+        self.assertEqual(self.withdrawn_codes(), [code])
+        self.assertNotIn("prev", self.sv())
+
+    # 3. log evidence that can't be read is never counted as delivered or withdrawn
+    def test_an_unreadable_sent_outbox_leaves_the_handoff_pending(self):
+        self.signed()
+        with self.crash_on_supervised_blocked(), self.assertRaises(Crash):
+            self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], self.handoffs()), ("pending", []))
+        with self.unreadable("outbox-sent.jsonl"):
+            self.turn(self.sync)
+            self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], self.handoffs(), len(self.cli.calls)), ("pending", [], 1))
+        self.turn(self.sync)  # readable again: delivered once, with the one read's result
+        self.assertEqual((self.sv()["state"], len(self.handoffs()), len(self.cli.calls)), ("delivered", 1, 1))
+        self.quiet(2)
+        self.no_write_anywhere()
+
+    def test_an_unreadable_outbox_with_the_row_in_it_is_not_counted_either_way(self):
+        self.signed()
+        real = sync.save_package
+
+        def stop(con, ref, meta, record, status=None):
+            if (meta.get("supervised") or {}).get("state") == "delivered":
+                raise Crash()
+            return real(con, ref, meta, record, status)
+        with mock.patch.object(sync, "save_package", stop), self.assertRaises(Crash):
+            self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], len(self.handoffs())), ("pending", 1))
+        with self.unreadable("outbox.jsonl"):
+            self.assertIsNone(sync.notice_seen(self.w.cfg, self.key, f"Hand-off {self.sv()['code']}:", "x"))
+        sync.flush(self.w.cfg)  # sent: the row is now only in the sent outbox, which can't be read
+        self.assertEqual((self.w.cfg["data"] / "outbox.jsonl").read_text().strip(), "")
+        with self.unreadable("outbox-sent.jsonl"):
+            self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], len(self.handoffs())), ("pending", 1))  # neither delivered nor sent again
+        self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], len(self.handoffs())), ("delivered", 1))
+        self.quiet(2)
+
+    def test_a_handoff_that_cant_be_written_stays_pending(self):
+        self.signed()
+        with self.crash_on_supervised_blocked(OSError(28, "No space left on device")):
+            self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], self.handoffs()), ("pending", []))
+        self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], len(self.handoffs()), len(self.cli.calls)), ("delivered", 1, 1))
+
+    def test_an_unreadable_archive_leaves_a_withdrawal_owed(self):
+        pk, code = self.given()
+        self.revoke(release.release_line(self.w.cfg, pk))
+        with self.unreadable("outbox-sent.jsonl"):
+            self.turn(self.sync)
+            self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], self.withdrawals()), ("withdrawing", []))
+        self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], self.withdrawn_codes()), ("withdrawn", [code]))
+        self.quiet(2)
+        self.no_write_anywhere()
+
+    def test_an_unreadable_archive_on_hold_retries_the_withdrawal_without_a_second_hold_row(self):
+        _, code = self.given()
+        self.w.notion.set(self.pid, "Publish decision", "Hold")
+        with self.unreadable("outbox-sent.jsonl"):
+            self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], self.withdrawals(), len(self.log("Held"))), ("withdrawing", [], 1))
+        self.assertTrue(self.row()[1]["decision_applied"].startswith("Hold|"))
+        self.turn(self.sync)  # the decision is applied, but the withdrawal it owes is still made, once
+        self.assertEqual((self.sv()["state"], self.withdrawn_codes(), len(self.log("Held"))), ("withdrawn", [code], 1))
+        self.quiet(2)
+        self.no_write_anywhere()
+
+    def test_a_withdrawal_that_cant_be_written_is_retried_once(self):
+        pk, code = self.given()
+        self.revoke(release.release_line(self.w.cfg, pk))
+        real = sync.blocked
+
+        def full(*a, **k):
+            if str(k.get("key") or "").startswith("supervised-withdrawn"):
+                raise OSError(28, "No space left on device")
+            return real(*a, **k)
+        with mock.patch.object(sync, "blocked", full):
+            self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], self.withdrawals()), ("withdrawing", []))
+        self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], self.withdrawn_codes()), ("withdrawn", [code]))
+
+    def test_evidence_that_cant_be_read_is_unknown(self):
+        cfg, ref = self.w.cfg, "ref-x"
+        self.assertIs(sync.notice_seen(cfg, ref, "Hand-off H-1:", "supervised H-1"), False)
+        for name in ("outbox.jsonl", "outbox-sent.jsonl", "blocked.json"):
+            with self.subTest(name), self.unreadable(name):
+                self.assertIsNone(sync.notice_seen(cfg, ref, "Hand-off H-1:", "supervised H-1"))
+        for text in ("{not json", "[]"):
+            with self.subTest(text):
+                (cfg["data"] / "blocked.json").write_text(text)
+                self.assertIsNone(sync.notice_seen(cfg, ref, "Hand-off H-1:", "supervised H-1"))
+        (cfg["data"] / "blocked.json").write_text("{}")
+        self.assertIs(sync.notice_seen(cfg, ref, "Hand-off H-1:", "supervised H-1"), False)
+
+
 class Flags(Supervised):
     def no_sign_off_claim(self, row: dict):
         said = row["entry"] + row["details"]

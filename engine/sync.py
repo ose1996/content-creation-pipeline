@@ -404,16 +404,18 @@ PACKAGE_SAVED = "package saved"  # schedule_post's answer once it made a schedul
 SUPERVISED_LIVE = ("pending", "delivered", "withdrawing")  # a handoff that is, or may be, in the log and not yet withdrawn
 
 
-def notice_seen(cfg: dict, ref: str, prefix: str, key: str) -> bool:
+def notice_seen(cfg: dict, ref: str, prefix: str, key: str) -> bool | None:
     """Whether a supervised notice (a handoff or its withdrawal) already went to the log: a row of ref whose entry starts
     with prefix (it names the handoff's code) in the outbox or the sent outbox, or blocked.json holding its key for ref.
-    That evidence decides, never a retry: a file that can't be read counts as seen, so a notice is never sent twice."""
+    That evidence decides, never a retry. True: seen. False: every file was read (or is absent) and none has it. None:
+    a file that exists couldn't be read (blocked.json also if it isn't a JSON object), so it can't be told: the caller
+    sends nothing and records nothing as delivered or withdrawn, and the next sync looks again."""
     for name in ("outbox.jsonl", "outbox-sent.jsonl"):
         p = cfg["data"] / name
         try:
             text = p.read_text() if p.exists() else ""
         except OSError:
-            return True
+            return None
         for ln in text.splitlines():
             try:
                 row = json.loads(ln)
@@ -421,9 +423,25 @@ def notice_seen(cfg: dict, ref: str, prefix: str, key: str) -> bool:
                 continue
             if isinstance(row, dict) and row.get("ref") == ref and str(row.get("entry") or "").startswith(prefix):
                 return True
-    from logbook import _state
+    p = cfg["data"] / "blocked.json"
+    try:
+        st = json.loads(p.read_text()) if p.exists() else {}
+    except (OSError, ValueError):
+        return None
+    if not isinstance(st, dict):
+        return None
     k = hashlib.sha1(f"{ref}\n{key}".encode()).hexdigest()[:10]
-    return (_state(cfg, "blocked.json").get(ref) or {}).get("key") == k
+    mine = st.get(ref)
+    return isinstance(mine, dict) and mine.get("key") == k
+
+
+def handoffs_owed(sv) -> bool:
+    """Whether meta["supervised"] still has a handoff that is, or may be, in the log and isn't withdrawn: its own
+    (SUPERVISED_LIVE, with a code) or a predecessor it carries ("prev": kept until withdrawn or replaced in the log)."""
+    if not isinstance(sv, dict):
+        return False
+    return bool(sv.get("code") and sv.get("state") in SUPERVISED_LIVE) or any(
+        isinstance(p, dict) and p.get("code") and p.get("state") in SUPERVISED_LIVE for p in sv.get("prev") or [])
 
 
 def supervised_handoff(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, meta: dict, key: str,
@@ -444,12 +462,23 @@ def supervised_handoff(cfg: dict, con: sqlite3.Connection, ref: str, card: str, 
         return PACKAGE_SAVED
     import supervised
     code = sv["code"]
+    seen = notice_seen(cfg, ref, f"Hand-off {code}:", f"supervised {code}")
+    if seen is None:  # can't tell whether it is in the log: left pending, nothing sent, the next sync looks again
+        print(f"{ref}: the log's records can't be read; hand-off {code} left pending")
+        common.clip_stage(ref, "release", "pending")
+        return PACKAGE_SAVED
+    if not seen:
+        entry, details, unblock = supervised.handoff(cfg, meta["package"], sv, d.get("Name"))
+        try:
+            blocked(cfg, ref, entry, details, card=card, for_="creator", unblock=unblock, key=f"supervised {code}")
+        except OSError:  # whether the row was written can't be told: left pending, looked up next sync
+            print(f"{ref}: hand-off {code} couldn't be written to the log; left pending")
+            common.clip_stage(ref, "release", "pending")
+            return PACKAGE_SAVED
     meta.pop("release_reported", None)  # a failure after this handoff is reported afresh, once
     meta.setdefault("release", {})[key] = {"state": "supervised", "nets": {}, "at": now()}
-    if not notice_seen(cfg, ref, f"Hand-off {code}:", f"supervised {code}"):
-        entry, details, unblock = supervised.handoff(cfg, meta["package"], sv, d.get("Name"))
-        blocked(cfg, ref, entry, details, card=card, for_="creator", unblock=unblock, key=f"supervised {code}")
-    meta["supervised"] = dict(sv, state="delivered")
+    # delivered: it names the predecessors it replaces ("replaces"), so they are no longer owed a withdrawal
+    meta["supervised"] = {k: v for k, v in sv.items() if k != "prev"} | {"state": "delivered"}
     if not save_package(con, ref, meta, record):  # the row stands; the next run finds it in the outbox and says no more
         common.clip_stage(ref, "release", "conflict")
     return PACKAGE_SAVED
@@ -457,29 +486,72 @@ def supervised_handoff(cfg: dict, con: sqlite3.Connection, ref: str, card: str, 
 
 def supervised_withdraw(cfg: dict, con: sqlite3.Connection, ref: str, card: str | None, meta: dict, record: list,
                         why: str, name: str | None) -> bool:
-    """A handoff that may be in the log (SUPERVISED_LIVE) and no longer holds is withdrawn: one notice, on the log and
-    in place of the card's reason, saying not to schedule from it. It is marked "withdrawing" over the record first, then
-    the notice goes out unless notice_seen finds it already sent, then it is marked "withdrawn": a run stopped anywhere
-    in between never sends a second one. A pending handoff that never reached the log is just marked withdrawn.
-    Records are saved only over record[0] (save_package): another writer's record stands, and nothing is said. Returns
-    whether a notice is (now or already) out."""
+    """Every handoff that may be in the log and no longer holds (handoffs_owed: the record's own, SUPERVISED_LIVE, and
+    the predecessors it carries until they are withdrawn or replaced in the log) is withdrawn: one notice each, on the
+    log and in place of the card's reason, saying not to schedule from it. Predecessors go first, then the record's own.
+    Each is marked "withdrawing" over the record first, then its notice goes out unless notice_seen finds it already
+    sent, then it is marked "withdrawn" (a predecessor is then dropped): a run stopped anywhere in between never sends a
+    second one. A pending handoff that is known never to have reached the log is just marked withdrawn. Evidence that
+    can't be read (notice_seen None) or a notice that can't be written leaves it "withdrawing", unsettled, for the next
+    sync: never counted as withdrawn. Records are saved only over record[0] (save_package): another writer's record
+    stands, and nothing more is said. Returns whether a notice is (now or already) out."""
     sv = meta.get("supervised")
-    if not isinstance(sv, dict) or sv.get("state") not in SUPERVISED_LIVE or not sv.get("code"):
+    if not handoffs_owed(sv):
         return False
+    why, out = str(why)[:600], False
+    for i in range(len(sv.get("prev") or [])):
+        cur = meta["supervised"]
+        h = (cur.get("prev") or [])[0]  # the first left: each settled one is dropped below
+
+        def put(x: dict, cur=cur) -> None:
+            rest = (cur.get("prev") or [])[1:]
+            left = ([x] if x.get("state") in SUPERVISED_LIVE else []) + rest
+            meta["supervised"] = {k: v for k, v in cur.items() if k != "prev"} | ({"prev": left} if left else {})
+        pk = dict(meta.get("package") or {}, digest=h.get("package") or "unknown")
+        done = _withdraw_one(cfg, con, ref, card, meta, record, h, put, pk, why, name)
+        if done is None:
+            return out
+        out = out or done
+    sv = meta["supervised"]
+    if sv.get("code") and sv.get("state") in SUPERVISED_LIVE:
+        def put_own(x: dict) -> None:
+            meta["supervised"] = x
+        done = _withdraw_one(cfg, con, ref, card, meta, record, sv, put_own, meta.get("package"), why, name)
+        out = out or bool(done)
+    return out
+
+
+def _withdraw_one(cfg: dict, con: sqlite3.Connection, ref: str, card: str | None, meta: dict, record: list, h: dict,
+                  put, pk, why: str, name: str | None) -> bool | None:
+    """One handoff h withdrawn (supervised_withdraw). put(x) puts x in h's place in meta. True: its notice is (now or
+    already) out; False: it never reached the log, nothing to take back; None: not settled (another writer, unreadable
+    evidence or a notice that couldn't be written), left for the next sync."""
+    if not isinstance(h, dict) or not h.get("code") or h.get("state") not in SUPERVISED_LIVE:
+        put(dict(h or {}, state="withdrawn"))
+        return False if save_package(con, ref, meta, record) else None
     import supervised
-    code = sv["code"]
-    if sv["state"] == "pending" and not notice_seen(cfg, ref, f"Hand-off {code}:", f"supervised {code}"):
-        meta["supervised"] = dict(sv, state="withdrawn")  # never delivered: nothing to take back
-        save_package(con, ref, meta, record)
-        return False
-    if sv["state"] != "withdrawing":
-        meta["supervised"] = sv = dict(sv, state="withdrawing", why=str(why)[:600])
+    code = h["code"]
+    if h["state"] == "pending" and notice_seen(cfg, ref, f"Hand-off {code}:", f"supervised {code}") is False:
+        put(dict(h, state="withdrawn"))  # known never delivered: nothing to take back
+        return False if save_package(con, ref, meta, record) else None
+    if h["state"] != "withdrawing":  # delivered, or pending and maybe delivered (unreadable evidence): taken back
+        h = dict(h, state="withdrawing", why=why)
+        put(h)
         if not save_package(con, ref, meta, record):
-            return False
-    if not notice_seen(cfg, ref, f"Hand-off {code} withdrawn", f"supervised-withdrawn {code}"):
-        entry, details, unblock = supervised.withdrawal(meta.get("package"), code, sv.get("why") or str(why), name)
-        blocked(cfg, ref, entry, details, card=card, for_="creator", unblock=unblock, key=f"supervised-withdrawn {code}")
-    meta["supervised"] = dict(sv, state="withdrawn")
+            return None
+    seen = notice_seen(cfg, ref, f"Hand-off {code} withdrawn", f"supervised-withdrawn {code}")
+    if seen is None:
+        print(f"{ref}: the log's records can't be read; the withdrawal of hand-off {code} is left for the next sync")
+        return None
+    if not seen:
+        entry, details, unblock = supervised.withdrawal(pk, code, h.get("why") or why, name)
+        try:
+            blocked(cfg, ref, entry, details, card=card, for_="creator", unblock=unblock,
+                    key=f"supervised-withdrawn {code}")
+        except OSError:  # whether it was written can't be told: still withdrawing, looked up next sync
+            print(f"{ref}: the withdrawal of hand-off {code} couldn't be written to the log; left for the next sync")
+            return None
+    put(dict(h, state="withdrawn"))
     save_package(con, ref, meta, record)
     return True
 
@@ -495,8 +567,7 @@ def withdraw_cleared(cfg: dict, con: sqlite3.Connection, decisions: list) -> Non
         return
     for ref, text in rows:
         meta = read_meta(text)
-        sv = (meta or {}).get("supervised")
-        if not isinstance(sv, dict) or sv.get("state") not in SUPERVISED_LIVE:
+        if not handoffs_owed((meta or {}).get("supervised")):
             continue
         if live_route(cfg, con, ref) != "package" or package_held(cfg, con, ref, meta):
             continue
@@ -663,14 +734,15 @@ def package_decision(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d:
         meta["decision_applied"] = key
     else:
         supervised_withdraw(cfg, con, ref, card, meta, record, f"the card's Publish decision is now {decision}", name)
-        bank = False
-        if decision == "Bank":  # only the reviewer banks; otherwise it is a hold, which stops just as much
-            from script import bank_command
-            bank = bank_command(cfg, card, pk["version"]) is None
-        emit(cfg, ref, "Banked" if bank else "Held", f"{decision}: {name}", "Nothing was scheduled." + (
-            "" if bank or decision != "Bank" else f" Held, not banked: banking needs \"Bank v{pk['version']}\" on the card "
-            f"from {reviewer(cfg)}'s own Notion account."), card=card, prod_status="Banked" if bank else "Held")
-        meta["decision_applied"] = key
+        if meta.get("decision_applied") != key:  # a withdrawal left unsettled and retried: the decision isn't reported again
+            bank = False
+            if decision == "Bank":  # only the reviewer banks; otherwise it is a hold, which stops just as much
+                from script import bank_command
+                bank = bank_command(cfg, card, pk["version"]) is None
+            emit(cfg, ref, "Banked" if bank else "Held", f"{decision}: {name}", "Nothing was scheduled." + (
+                "" if bank or decision != "Bank" else f" Held, not banked: banking needs \"Bank v{pk['version']}\" on the "
+                f"card from {reviewer(cfg)}'s own Notion account."), card=card, prod_status="Banked" if bank else "Held")
+            meta["decision_applied"] = key
     save_package(con, ref, meta, record)  # over the record that was checked, or not at all
 
 
@@ -686,7 +758,9 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
             else:
                 print(f"{ref}: its publish record can't be read; Publish decision {decision} not acted on")
             continue
-        if meta.get("decision_applied") == key:
+        # an applied decision is done, unless a handoff given since still owes a withdrawal (one left unsettled)
+        if meta.get("decision_applied") == key and not (
+                decision != "Schedule" and handoffs_owed(meta.get("supervised")) and live_route(cfg, con, ref) == "package"):
             continue
         card = d["url"].split("?")[0]
         route = live_route(cfg, con, ref)

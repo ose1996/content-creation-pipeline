@@ -1848,6 +1848,17 @@ def supervised_problems(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, 
 
 
 DELIVERED = ("pending", "delivered")  # a handoff that is (or may already be) in the log: withdrawn if it stops holding
+OWED = (*DELIVERED, "withdrawing")  # a handoff that may be in the log and isn't withdrawn yet
+
+
+def predecessors(prior: dict) -> list[dict]:
+    """The handoffs a new claim or handoff must carry (as "prev") until each is withdrawn (sync.supervised_withdraw) or
+    the new handoff, naming them, is delivered (sync.supervised_handoff): those prior already carried, then prior itself
+    if it may be in the log and isn't withdrawn. Only what a withdrawal needs: code, state, package, why."""
+    out = [dict(p) for p in prior.get("prev") or [] if isinstance(p, dict) and p.get("code") and p.get("state") in OWED]
+    if prior.get("code") and prior.get("state") in OWED:
+        out.append({k: prior[k] for k in ("code", "state", "package", "why") if prior.get(k) is not None})
+    return out
 
 
 def _keep(con: sqlite3.Connection, ref: str, meta: dict, base: list) -> bool:
@@ -1881,7 +1892,10 @@ def supervised_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: s
     followed by a second call: the planner is "unavailable" for that handoff. A new handoff is written as "pending",
     with its own code, over that same record before this returns (new: True); the caller delivers it to the log once
     and marks it "delivered" (sync.supervised_handoff). A pending or delivered handoff with the same sig: new False,
-    nothing read or written. check: supervised.planner_check, replaceable in tests."""
+    nothing read or written. Earlier handoffs that may be in the log (predecessors) ride on every claim and new handoff
+    as "prev" until withdrawn or replaced in the log, so an interrupted or failed replacement never loses one. The new
+    handoff's write drops decision_applied: the decision applied before it is acted on again if given again.
+    check: supervised.planner_check, replaceable in tests."""
     import supervised
     pk, problems = meta["package"], res["problems"]
     problems += supervised_problems(cfg, con, ref, pk, meta)
@@ -1897,8 +1911,7 @@ def supervised_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: s
     if prior.get("sig") == sig and prior.get("state") in DELIVERED:  # handed over already: no second check or report
         res.update(state="supervised", supervised={"new": False, "sig": sig, "result": prior.get("result")})
         return res
-    replaces = prior.get("code") if prior.get("state") in (*DELIVERED, "withdrawing") and prior.get("sig") != sig \
-        else None
+    prev = predecessors(prior)  # kept on every claim and handoff until withdrawn or replaced in the log
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     if prior.get("sig") == sig:  # claimed once already for exactly this handoff: never a second call
         common.tally("supervised planner checks not repeated")
@@ -1906,7 +1919,7 @@ def supervised_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: s
         checked_at = None
     else:
         before = meta.get("supervised", None)
-        claim = {"sig": sig, "state": "checking", "claim": secrets.token_hex(6), "at": stamp}
+        claim = {"sig": sig, "state": "checking", "claim": secrets.token_hex(6), "at": stamp, **({"prev": prev} if prev else {})}
         meta["supervised"] = claim
         if not _keep(con, ref, meta, base):  # another run or writer got there first: no call, nothing handed over
             if before is None:
@@ -1931,8 +1944,13 @@ def supervised_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: s
     code = "H-" + common.digest({"sig": sig, "at": stamp, "n": secrets.token_hex(4)}, 8)
     meta["supervised"] = {"sig": sig, "state": "pending", "code": code, "package": pk["digest"][:12],
                           "decision": decision or "", "result": result, "checked_at": checked_at, "at": stamp,
-                          **({"replaces": replaces} if replaces else {})}
+                          **({"prev": prev, "replaces": ", ".join(p["code"] for p in prev)} if prev else {})}
+    # a handoff is a new state of the post: an earlier decision applied (say Hold at this same time) no longer stands
+    # for it, so that decision, given again, is acted on again and withdraws this handoff
+    applied = meta.pop("decision_applied", None)
     if not _keep(con, ref, meta, base):
+        if applied is not None:
+            meta["decision_applied"] = applied
         problems.append(RECORD_CHANGED)
         return res
     res.update(state="supervised", supervised={"new": True, "sig": sig, "result": result})
