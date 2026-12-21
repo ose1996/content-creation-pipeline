@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+<title>{{TITLE}}</title>
+<style>
+body{font:16px/1.45 system-ui,sans-serif;max-width:52rem;margin:auto;padding:1.5rem;color:#172b31;background:#fff}
+h1,h2{letter-spacing:-.02em}section.moment{border-top:2px solid #007365;margin-top:2.5rem;padding-top:.5rem}
+video{width:100%;max-height:28rem;background:#172b31}
+.timeline{display:flex;height:1.9rem;margin:.5rem 0;font-size:13px;border:1px solid #172b31}
+.timeline span{display:flex;align-items:center;justify-content:center;overflow:hidden;white-space:nowrap}
+.timeline .ctx{background:repeating-linear-gradient(45deg,#e4e8ea,#e4e8ea 6px,#f6f7f8 6px,#f6f7f8 12px)}
+.timeline .prop{background:#007365;color:#fff;font-weight:600}
+.clock{font:600 15px ui-monospace,monospace;margin:.4rem 0}
+.clock[data-region=context]{color:#6a4b00}.clock[data-region=proposed]{color:#005246}
+.markers{display:flex;flex-wrap:wrap;gap:.4rem;margin:.5rem 0}
+.markers button,.capture button{font:inherit;font-size:14px;padding:.35rem .6rem;border:1px solid #172b31;border-radius:4px;background:#fff;cursor:pointer}
+.markers button:focus-visible,.capture button:focus-visible,video:focus-visible{outline:3px solid #d97a00;outline-offset:2px}
+.blocked{background:#fbe9e7;border-left:4px solid #b3261e;padding:.6rem .8rem}
+.flags li,.reasons li{margin:.2rem 0}
+.uncertain{background:#fff2c2;text-decoration:underline dotted}
+.withheld,.inaudible{color:#6b6b6b;font-style:italic}
+.role{font-size:12px;color:#455a64;text-transform:uppercase;letter-spacing:.04em}
+table{border-collapse:collapse;font-size:14px}td,th{border:1px solid #c9d1d4;padding:.25rem .5rem;text-align:left}
+output{display:block;font:13px ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:.3rem}
+.note{color:#455a64;font-size:14px}
+</style>
+<body>
+{{BODY}}
+<script>
+(function () {
+  function fmt(t) {
+    var m = Math.floor(t / 60), s = (t - 60 * m).toFixed(2);
+    return m + ":" + (s < 10 ? "0" : "") + s;
+  }
+  var sections = document.querySelectorAll("section.moment");
+  for (var i = 0; i < sections.length; i++) {
+    (function (section) {
+      var video = section.querySelector("video");
+      if (!video) return;
+      var offset = parseFloat(section.getAttribute("data-offset"));
+      var from = parseFloat(section.getAttribute("data-proposed-start"));
+      var to = parseFloat(section.getAttribute("data-proposed-end"));
+      var clock = section.querySelector(".clock");
+      function show() {
+        var t = video.currentTime, region = t >= from && t <= to ? "proposed" : "context";
+        clock.setAttribute("data-region", region);
+        clock.textContent = "Source " + fmt(t + offset) + " · Excerpt " + fmt(t) + " · " +
+          (region === "proposed" ? "Proposed range" : "Context (outside the proposed range)");
+      }
+      video.addEventListener("timeupdate", show);
+      video.addEventListener("seeked", show);
+      var buttons = section.querySelectorAll("button[data-seek]");
+      for (var j = 0; j < buttons.length; j++) {
+        buttons[j].addEventListener("click", function () {
+          video.currentTime = parseFloat(this.getAttribute("data-seek"));
+          show();
+        });
+      }
+      var capture = section.querySelector(".capture button");
+      if (capture) {
+        capture.addEventListener("click", function () {
+          var field = section.querySelector(".capture select").value;
+          var at = (video.currentTime + offset).toFixed(2);
+          section.querySelector(".capture output").textContent =
+            section.getAttribute("data-correct") + " " + field + " " + at + " --reviewer YOUR_ID";
+        });
+      }
+      show();
+    })(sections[i]);
+  }
+})();
+</script>
+</body>
+</html>
