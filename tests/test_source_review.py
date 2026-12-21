@@ -115,7 +115,9 @@ class Analysis(unittest.TestCase):
         self.assertTrue(c["status"].startswith("unresolved"))
         names = [x["name"] for x in m["markers"]]
         self.assertEqual(names, ["setup", "first_rep", "last_attempt", "release", "settle"])
-        self.assertEqual(m["excerpt"], dict(start=7, end=28, before=3, after=3, proposed=[3, 18]))
+        excerpt = dict(m["excerpt"])
+        self.assertRegex(excerpt.pop("key"), r"^[0-9a-f]{64}$")   # cache key: binds the current evidence
+        self.assertEqual(excerpt, dict(start=7, end=28, before=3, after=3, proposed=[3, 18]))
         self.assertEqual(next(x for x in m["markers"] if x["name"] == "last_attempt")["excerpt"], 16)
         with self.assertRaisesRegex(ValueError, "cut"):
             review.decide(list(self.m.values()), [], dict(type="confirm", moment="pullup", range=[10, 22],
@@ -1113,6 +1115,75 @@ class UnverifiedPlayback(unittest.TestCase):
             again = self.run_review()["moments"][0]["playback"]
         self.assertEqual((again["status"], again["file"]), ("ready", clip.name))
         self.assertEqual(stat_mode(clip), 0o600)
+
+
+# ---------------------------------------------------------------- regressions for review of a7da581
+
+class AdvisoryHoldConcerns(unittest.TestCase):
+    """An advisory item records a hold in many places and spellings. Each one blocks, in the core and both margins."""
+    PARTS = (("context before", [47.5, 48]), ("proposed range", [53, 53.5]), ("context after", [59.5, 60]))
+    VARIANTS = [
+        (dict(issues=["Sensitive audio"]), "sensitive audio"),
+        (dict(reason="Possible on-screen text"), "on screen text"),
+        (dict(issues=["possible_text"]), "possible text"),
+        (dict(issues=["sensitive_audio"]), "sensitive audio"),
+        (dict(why=["Text on screen is readable"]), "text on screen"),
+        (dict(reason="private_chat"), "private chat"),
+        (dict(seen=dict(reason="Private-chat visible")), "private chat"),
+        (dict(acted=dict(why=["Sensitive-audio hold"])), "sensitive audio"),
+        (dict(evidence=dict(why="Onscreen text")), "onscreen text"),
+        (dict(visual=dict(status="failed", reason="Readable text in frame")), "readable text"),
+        (dict(sensitive_audio=True), "sensitive audio"),
+        (dict(acted=dict(sensitive_audio=True)), "sensitive audio"),
+        (dict(seen=dict(private_chat=True)), "private chat"),
+        (dict(automatic=dict(status="held", reason="possible_text")), "possible text"),
+        (dict(automatic=dict(status="unavailable", reason="tool_unavailable"), issues=["Privacy hold"]), "privacy"),
+    ]
+
+    def item(self, span, change):
+        return dict(dict(id="adv", start=span[0], end=span[1], issues=[], automatic=dict(status="held")), **change)
+
+    def test_every_recorded_concern_blocks_in_core_and_both_margins(self):
+        for change, concern in self.VARIANTS:
+            for part, span in self.PARTS:
+                bundle = unchecked()
+                bundle["advisory"] = [self.item(span, change)]
+                moments = review.analyze(bundle, SHA, [], tools="fixture")
+                m = next(x for x in moments if x["id"] == "hammer")
+                where = (change, part)
+                self.assertEqual((m["playback"]["status"], m["playback"]["warnings"]), ("blocked", []), where)
+                self.assertTrue(any(r.startswith("Prior privacy hold (prior privacy hold on advisory item adv:")
+                                    and concern in r and r.endswith(f"in the {part}")
+                                    for r in m["playback"]["reasons"]), (where, m["playback"]["reasons"]))
+                self.assertTrue(all(w.get("withheld") and "w" not in w for w in m["transcript"]["words"]), where)
+                with self.assertRaisesRegex(ValueError, "blocked"):
+                    review.decide(moments, [], dict(type="verify", moment="hammer", reviewer="dot",
+                                                    revision=m["revision"],
+                                                    interval=[m["excerpt"]["start"], m["excerpt"]["end"]]), 200)
+
+    def test_held_items_without_a_concern_still_play_unverified(self):
+        for change in (dict(issues=["conflicting timestamps", "missing visual check"]),
+                       dict(reason="prior use", why=["needs human review"]),
+                       dict(visual=dict(status="missing", reason="missing visual check")),
+                       dict(sensitive_audio=False, private_chat=False),
+                       dict(automatic=dict(status="unavailable", reason="no_timed_speech"))):
+            bundle = unchecked()
+            bundle["advisory"] = [self.item([47.5, 60], change)]
+            play = analyze(bundle)["hammer"]["playback"]
+            self.assertEqual(play["status"], "pending", change)
+            self.assertTrue(any(w.startswith(MACHINE) for w in play["warnings"]), change)
+
+    def test_malformed_concern_fields_fail_closed(self):
+        for change in (dict(reason=5), dict(why=[1]), dict(why={"text": "privacy"}), dict(issues=("Sensitive audio",)),
+                       dict(seen="private chat"), dict(acted="held"), dict(evidence=["possible_text"]),
+                       dict(visual=dict(reason=3)), dict(sensitive_audio=1), dict(private_chat="no"),
+                       dict(acted=dict(sensitive_audio="yes")), dict(evidence=dict(why=[None])),
+                       dict(automatic=dict(status="held", reason=1)),
+                       dict(automatic=dict(status="held", issues="possible_text"))):
+            bundle = unchecked()
+            bundle["advisory"] = [self.item([53, 53.5], change)]
+            with self.assertRaisesRegex(ValueError, "Malformed or unlocatable advisory", msg=change):
+                review.analyze(bundle, SHA, [], tools="fixture")
 
 
 if __name__ == "__main__":

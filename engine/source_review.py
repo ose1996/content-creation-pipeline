@@ -391,9 +391,48 @@ def _listed(bundle, field):
     return value
 
 
-def _privacy_concern(text):
-    text = " ".join(text.casefold().replace("’", "'").split())
-    return "private chat" in text or "privacy" in text
+# Phrases and machine codes (private_chat, sensitive_audio, possible_text) that make an advisory item a hold.
+_CONCERN = re.compile(r"\b(?:private chats?|privacy|sensitive audio|possible text|on ?screen text|"
+                      r"text (?:is )?(?:visible |readable )?on ?screen|readable text)\b")
+
+
+def _concerns(text):
+    text = re.sub(r"[_\-‐‑–—/]", " ", text.casefold().replace("’", "'"))
+    return _CONCERN.findall(" ".join(text.split()))
+
+
+def _advisory_concerns(item):
+    """Every privacy concern an advisory item records, whatever its OF-010 status. Malformed fails closed.
+
+    Reads the item, its nested seen, acted, evidence, visual and automatic records: their private_chat and
+    sensitive_audio flags, and every reason, why and issues text. A concern blocks; no field ever clears.
+    """
+    reports = [item]
+    for field in ("seen", "acted", "evidence", "visual", "automatic"):
+        report = item.get(field)
+        if report is None:
+            continue
+        if not isinstance(report, dict):
+            raise _held("advisory privacy signal")
+        reports.append(report)
+    found = ["private chat"] if visual.privacy_hold(item) else []
+    for report in reports:
+        for flag in ("private_chat", "sensitive_audio"):
+            value = report.get(flag)
+            if not _flag(value):
+                raise _held("advisory privacy signal")
+            if value is True:
+                found.append(flag.replace("_", " "))
+        for field in ("reason", "why", "issues"):
+            value = report.get(field)
+            if value is None:
+                continue
+            texts = [value] if isinstance(value, str) and field != "issues" else value   # issues: always a list
+            if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
+                raise _held("advisory privacy signal")
+            for text in texts:
+                found += _concerns(text)
+    return sorted(set(found))
 
 
 def privacy_evidence(bundle, sha, observations):
@@ -472,16 +511,10 @@ def privacy_evidence(bundle, sha, observations):
         if window is None or not isinstance(automatic, dict):
             raise _held("advisory privacy signal")
         # A prior hold travels with the item whatever OF-010 did with it: read every reason it carries.
-        for report in (item, item.get("seen"), item.get("acted"), item.get("evidence")):
-            if isinstance(report, dict) and not _flag(report.get("private_chat")):
-                raise _held("advisory privacy signal")
-        issues, check = item.get("issues", []), item.get("visual")
-        if (not isinstance(issues, list) or not all(isinstance(i, str) for i in issues)
-                or (check is not None and not isinstance(check, dict))):
-            raise _held("advisory privacy signal")
-        notes = [*issues, *[r["reason"] for r in (item, check) if isinstance(r, dict) and isinstance(r.get("reason"), str)]]
-        if visual.privacy_hold(item) or any(_privacy_concern(n) for n in notes):
-            holds.append(dict(range=window, by=f"prior privacy hold on advisory item {item.get('id') or window}"))
+        concerns = _advisory_concerns(item)
+        if concerns:
+            holds.append(dict(range=window, by=f"prior privacy hold on advisory item {item.get('id') or window}: "
+                                               f"{', '.join(concerns)}"))
         status = automatic.get("status")
         if "signals" not in automatic:
             if status in ("held", "trusted", "unavailable", "deferred"):
