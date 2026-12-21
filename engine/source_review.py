@@ -289,9 +289,14 @@ class Store:
         os.unlink(name, dir_fd=self.fd)
 
     def chmod(self, name, mode):
-        """Through a descriptor on the plain file itself, never through a link."""
+        """Through a descriptor on the plain file itself, never through a link.
+
+        A readable file (0600, 0400) is opened read-only; a held 0200 file can only be opened write-only.
+        """
+        meta = self.meta(name)
+        access = os.O_RDONLY if meta and meta.st_mode & stat.S_IRUSR else os.O_WRONLY
         try:
-            fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.fd)
+            fd = os.open(name, access | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.fd)
         except OSError:
             raise PermissionError(f"Linked or inaccessible private entry not changed: {name}") from None
         try:
@@ -974,21 +979,26 @@ def _ours(name):
 def _revoke(store):
     """Unpublish the page and make every readable excerpt unreadable. Nothing else is deleted or changed.
 
-    Safe entries are handled first; a linked or foreign entry under one of these names is left untouched
-    and stops the run.
+    Every safe entry is attempted even if another fails. A linked or foreign entry under one of these
+    names is left untouched; any such entry or failure is reported afterwards and stops the run.
     """
-    unsafe = []
+    unsafe, failed = [], []
     for name, meta in store.entries():
         if not _ours(name):
             continue
         if not _safe(meta):
             unsafe.append(name)
-        elif name == "review.html":
-            store.unlink(name, meta)
-        elif stat.S_IMODE(meta.st_mode) & 0o444:
-            store.chmod(name, REVOKED)
-    if unsafe:
-        raise PermissionError(f"Linked or foreign entries left untouched and playback held: {unsafe}")
+            continue
+        try:
+            if name == "review.html":
+                store.unlink(name, meta)
+            elif stat.S_IMODE(meta.st_mode) & 0o444:
+                store.chmod(name, REVOKED)
+        except OSError as exc:
+            failed.append(f"{name}: {exc}")
+    if unsafe or failed:
+        raise PermissionError(f"Playback held. Linked or foreign entries left untouched: {unsafe}. "
+                              f"Could not revoke: {failed}")
 
 
 def revoke(pipeline):

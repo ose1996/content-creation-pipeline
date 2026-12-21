@@ -881,5 +881,43 @@ class SecondReviewFixes(unittest.TestCase):
             (folder / "excerpt-k.mp4").unlink()
 
 
+# ---------------------------------------------------------------- regression for review of 9b6f1fc
+
+class ReadOnlyClipRevocation(unittest.TestCase):
+    setUp = SecondReviewFixes.setUp
+
+    def clips(self):
+        self.folder.mkdir(parents=True)
+        self.folder.chmod(0o700)
+        for name, mode in (("review.html", 0o600), ("excerpt-a.mp4", 0o400), ("excerpt-b.mp4", 0o600)):
+            (self.folder / name).write_bytes(b"x")
+            (self.folder / name).chmod(mode)
+
+    def test_owner_read_only_clip_and_second_clip_are_both_revoked(self):
+        self.clips()
+        review.revoke("example")
+        self.assertFalse((self.folder / "review.html").exists())
+        self.assertEqual([stat_mode(self.folder / n) for n in ("excerpt-a.mp4", "excerpt-b.mp4")], [0o200, 0o200])
+        with review.private_store("example", 10_000) as store:
+            review._grant(store, "b")   # a held 0200 clip is re-opened write-only
+        self.assertEqual(stat_mode(self.folder / "excerpt-b.mp4"), 0o600)
+
+    def test_one_failure_does_not_stop_the_rest_and_is_reported(self):
+        self.clips()
+        real = review.Store.chmod
+
+        def chmod(store, name, mode):
+            if name == "excerpt-a.mp4":
+                raise PermissionError("simulated")
+            return real(store, name, mode)
+
+        with patch.object(review.Store, "chmod", chmod):
+            with self.assertRaisesRegex(PermissionError, r"Could not revoke: \['excerpt-a.mp4: simulated'\]"):
+                review.revoke("example")
+        self.assertFalse((self.folder / "review.html").exists())
+        self.assertEqual(stat_mode(self.folder / "excerpt-b.mp4"), 0o200)
+        self.assertEqual(stat_mode(self.folder / "excerpt-a.mp4"), 0o400)
+
+
 if __name__ == "__main__":
     unittest.main()
