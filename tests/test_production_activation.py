@@ -2100,6 +2100,194 @@ class PackageEvidence(unittest.TestCase):
         self.assertTrue(logbook.package_evidence(Broken(), "x"))
 
 
+# ---------- ready-folder cleanup: complete, unfiltered planner coverage before the keep timer or a removal ----------
+
+class ReadyFolderCoverage(unittest.TestCase):
+    """sync.clear_posted on a bare synthetic database and a temporary ready folder. The keep timer starts, and the files
+    are removed, only when every planner entry of the record reads as complete (no malformed or missing entry, valid
+    distinct ids, one for every expected platform) and each has gone out everywhere. A record mixing valid and malformed
+    entries keeps its files whether its timer is missing or expired; ordinary records still go on, and entries() still
+    gives a record's valid entries to planner maintenance."""
+
+    NETS = ("tiktok", "youtube")
+
+    def setUp(self):
+        from datetime import datetime, timedelta, timezone
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.rdir = self.tmp / "ready"
+        self.rdir.mkdir()
+        self.cfg = {"data": self.tmp}
+        start(self, [*guards(), mock.patch("common.ready_dir", lambda cfg: self.rdir),
+                     mock.patch("sync.emit", lambda *a, **k: None)])
+        self.con = sqlite3.connect(":memory:")
+        self.addCleanup(self.con.close)
+        self.con.execute("create table publish (source_id text primary key, status text, created_at text, meta text)")
+        self.con.execute("create table drafts (source_id text, output text)")
+        self.con.execute("create table scripts (source_id text, status text, page_url text)")
+        self.expired = (datetime.now(timezone.utc) - timedelta(hours=sync.READY_KEEP_H + 1)).isoformat(timespec="seconds")
+        self.recent = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
+        self.live = {"networks": {"tiktok": {"status": "PUBLISHED"}}}
+        self.n = 0
+
+    def put(self, meta, timer=None):
+        """A published ordinary record with one render in the ready folder; its ref."""
+        self.n += 1
+        ref, tag = f"r{self.n}", f"t{self.n:05d}"
+        (self.rdir / f"2026-12-09_a_{tag}.mp4").write_text("x")
+        self.con.execute("insert into drafts values (?, ?)", (ref, f"/out/2026-12-09_a_{tag}.mp4"))
+        self.con.execute("insert into scripts values (?, 'rendered', null)", (ref,))
+        m = meta if not isinstance(meta, dict) else {**meta, **({"all_live_at": timer} if timer else {})}
+        self.con.execute("insert into publish values (?, 'published', 'x', ?)", (ref, m if isinstance(m, str) else json.dumps(m)))
+        return ref
+
+    def file(self, ref):
+        return self.rdir / f"2026-12-09_a_t{int(ref[1:]):05d}.mp4"
+
+    def meta(self, ref):
+        return self.con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()[0]
+
+    def clear(self, posts, snap=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sync.clear_posted(self.cfg, self.con, posts, snap or {})
+        self.assertNotIn("Traceback", out.getvalue())
+        self.assertEqual(TRIPS, [])
+
+    def per_net(self, ents, nets=NETS):
+        return {"per_network": True, "networks": list(nets), "metricool": ents}
+
+    def valid(self):
+        return self.per_net({"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": "u-yt"}})
+
+    def posts(self, *uuids):
+        return {u: copy.deepcopy(self.live) for u in uuids}
+
+    BAD = {  # every expected platform must have one well-formed entry with its own usable id
+        "mixed string": {"tiktok": {"uuid": "u-tt"}, "youtube": "u-yt"},
+        "mixed list id": {"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": ["u-yt"]}},
+        "mixed empty id": {"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": ""}},
+        "mixed no id": {"tiktok": {"uuid": "u-tt"}, "youtube": {}},
+        "mixed null": {"tiktok": {"uuid": "u-tt"}, "youtube": None},
+        "mixed flag id": {"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": True}},
+        "missing platform": {"tiktok": {"uuid": "u-tt"}},
+        "repeated id": {"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": "u-tt"}},
+        "repeated id, number and text": {"tiktok": {"uuid": 7}, "youtube": {"uuid": "7"}},
+        "extra malformed": {"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": "u-yt"}, "x": ["junk"]},
+    }
+
+    def test_valid_control_starts_its_timer_then_is_removed_once_expired(self):
+        ref = self.put(self.valid())
+        self.clear(self.posts("u-tt", "u-yt"))
+        self.assertTrue(self.file(ref).exists())
+        self.assertIn("all_live_at", json.loads(self.meta(ref)))  # missing timer: started, files kept
+        ref2 = self.put(self.valid(), timer=self.recent)
+        ref3 = self.put(self.valid(), timer=self.expired)
+        self.clear(self.posts("u-tt", "u-yt"))
+        self.assertTrue(self.file(ref2).exists())
+        self.assertFalse(self.file(ref3).exists())
+        self.assertIn("ready_cleared", json.loads(self.meta(ref3)))
+
+    def test_valid_legacy_records_are_still_cleared(self):
+        shared = self.put({"metricool": {"uuid": "u-all"}}, timer=self.expired)  # one entry for every network
+        no_list = self.put({"per_network": True, "metricool": {"tiktok": {"uuid": "u-1"}}}, timer=self.expired)
+        numeric = self.put({"per_network": True, "networks": ["tiktok"], "metricool": {"tiktok": {"uuid": 42}}},
+                           timer=self.expired)
+        self.clear(self.posts("u-all", "u-1", "42"))
+        for ref in (shared, no_list, numeric):
+            with self.subTest(ref=ref):
+                self.assertFalse(self.file(ref).exists())
+
+    def test_incomplete_coverage_starts_no_timer_and_removes_nothing(self):
+        for name, ents in self.BAD.items():
+            for timer in (None, self.expired):
+                with self.subTest(case=name, timer="expired" if timer else "missing"):
+                    ref = self.put(self.per_net(ents), timer=timer)
+                    before = self.meta(ref)
+                    self.clear(self.posts("u-tt", "u-yt", "7"))
+                    self.assertTrue(self.file(ref).exists())
+                    self.assertEqual(self.meta(ref), before)  # no timer started, nothing stamped
+
+    def test_unreadable_records_and_platform_lists_keep_their_files(self):
+        cases = {
+            "metricool a string": {"metricool": "u-tt"},
+            "metricool a string, per network": {"metricool": "u-tt", "per_network": True},
+            "metricool a list": {"metricool": ["u-tt"], "per_network": True},
+            "metricool empty": {"metricool": {}, "per_network": True},
+            "no metricool": {"per_network": True, "networks": ["tiktok"]},
+            "shared entry without an id": {"metricool": {"uuid": None}},
+            "shared entry with a list id": {"metricool": {"uuid": ["u-tt"]}},
+            "networks a string": {"per_network": True, "networks": "tiktok", "metricool": {"tiktok": {"uuid": "u-tt"}}},
+            "networks with a non-name": {"per_network": True, "networks": ["tiktok", 5],
+                                         "metricool": {"tiktok": {"uuid": "u-tt"}}},
+        }
+        for name, meta in cases.items():
+            for timer in (None, self.expired):
+                with self.subTest(case=name, timer="expired" if timer else "missing"):
+                    ref = self.put(meta, timer=timer)
+                    before = self.meta(ref)
+                    self.clear(self.posts("u-tt"))
+                    self.assertTrue(self.file(ref).exists())
+                    self.assertEqual(self.meta(ref), before)
+        for raw in ("not json", "[1, 2]"):
+            with self.subTest(meta=raw):
+                ref = self.put(raw)
+                self.clear(self.posts("u-tt"))
+                self.assertTrue(self.file(ref).exists())
+                self.assertEqual(self.meta(ref), raw)
+
+    def test_every_platform_needs_its_own_proof(self):
+        ref = self.put(self.valid(), timer=self.expired)
+        before = self.meta(ref)
+        pending = {"networks": {"tiktok": {"status": "PENDING"}}}
+        for posts, snap in (({"u-tt": self.live}, {}),  # one platform's entry not seen anywhere
+                            ({"u-tt": self.live, "u-yt": pending}, {}),
+                            ({"u-tt": self.live, "u-yt": {"networks": {"youtube": "PUBLISHED"}}}, {}),
+                            ({"u-tt": self.live}, {"u-yt": {"networks": {"youtube": "PUBLISHED", "x": None}}}),
+                            ({"u-tt": self.live}, {"u-yt": {"networks": "PUBLISHED"}}),
+                            ({"u-tt": self.live}, {"u-yt": {"draft": False, "date": "not a time", "networks": {}}})):
+            with self.subTest(posts=posts, snap=snap):
+                self.clear(copy.deepcopy(posts), copy.deepcopy(snap))
+                self.assertTrue(self.file(ref).exists())
+                self.assertEqual(self.meta(ref), before)
+        self.clear({"u-tt": self.live}, {"u-yt": {"networks": {"youtube": {"status": "PUBLISHED"}}}})  # out, then gone
+        self.assertFalse(self.file(ref).exists())
+
+    def test_a_timer_that_cant_be_read_keeps_the_files(self):
+        for timer in ("not a time", "2026-12-01T00:00:00"):  # unreadable, or without its UTC offset
+            with self.subTest(timer=timer):
+                ref = self.put(self.valid(), timer=timer)
+                before = self.meta(ref)
+                self.clear(self.posts("u-tt", "u-yt"))
+                self.assertTrue(self.file(ref).exists())
+                self.assertEqual(self.meta(ref), before)
+
+    def test_mixed_batch_through_the_planner_pass(self):
+        """The actual maintenance pass (sync.metricool, which ends in clear_posted): the mixed record keeps its files
+        and its valid entry's planner ownership; the valid control in the same pass is cleared."""
+        mixed = self.put(self.per_net(self.BAD["mixed string"]), timer=self.expired)
+        missing = self.put(self.per_net(self.BAD["missing platform"]), timer=self.expired)
+        ctl = self.put(self.per_net({"tiktok": {"uuid": "c-tt"}, "youtube": {"uuid": "c-yt"}}), timer=self.expired)
+        before = {r: self.meta(r) for r in (mixed, missing)}
+        self.assertEqual(sorted(sync.entries(json.loads(before[mixed]))), ["tiktok"])  # its valid entry, still its own
+        posts = {u: {"date": "2026-12-01T10:00:00", "draft": False, "networks": {"tiktok": {"status": "PUBLISHED"}},
+                     "media": f"https://static.metricool.com/{u}.mp4", "title": "t", "text": "x"}
+                 for u in ("u-tt", "u-yt", "c-tt", "c-yt")}
+        cfg = {**self.cfg, "metricool": {"brand_id": "b"}}
+        with mock.patch("sync.read_planner", lambda cfg, days: copy.deepcopy(posts)), \
+                mock.patch("sync.trouble_cleared", lambda *a, **k: None), \
+                mock.patch("sync.set_schedule", side_effect=AssertionError("a planner entry was moved")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            for snap in ({}, copy.deepcopy(posts)):
+                REAL_METRICOOL(cfg, self.con, snap)
+        for r in (mixed, missing):
+            self.assertTrue(self.file(r).exists())
+            self.assertEqual(self.meta(r), before[r])
+        self.assertFalse(self.file(ctl).exists())
+        self.assertIn("ready_cleared", json.loads(self.meta(ctl)))
+        self.assertEqual(TRIPS, [])
+
+
 # ---------- a reused format, through to its own package ----------
 
 TALK_B = "My shoulders feel better since I slowed down every rep. I take three seconds on the way down. Nothing fancy at all."
