@@ -76,7 +76,7 @@ class Store:
             os.fsync(f.fileno())
         os.replace(f.name, dest)
 
-    def media(self, source, plan, tools, proof=False):
+    def media(self, source, plan, tools, *, source_hash, font_hash=None, proof=False):
         spec = {k: plan.get(k) for k in ("ranges", "audio", "captions", "overlays")}
         stem = ("proof-" if proof else "clip-") + key([spec, tools])
         path = self.folder / (stem + ".mp4")
@@ -89,7 +89,8 @@ class Store:
             if path.exists():
                 raise ValueError("Unconfirmed media. Reconcile " + stem)
             with render_lock(ROOT / "workspace"), tempfile.TemporaryDirectory() as tmp:
-                encode_clip(source, spec, path, self.remaining() - 128, Path(tmp))
+                before = source.stat()
+                encode_clip(source, spec, path, self.remaining() - 128, Path(tmp), font_hash)
                 expected = sum(b - a for a, b in spec["ranges"])
                 if proof:
                     problems = autoedit.qa_video(path, expected)
@@ -100,11 +101,16 @@ class Store:
                     if duration is None or abs(expected-duration) > 0.25:
                         raise ValueError("Preview length mismatch. Reconcile " + stem)
                 digest = autoedit.file_sha256(path)
+                # Never certify bytes from a different input under the original key.
+                if autoedit.file_sha256(source) != source_hash or source.stat().st_ctime_ns != before.st_ctime_ns:
+                    raise ValueError("Recording changed during encode. Reconcile " + stem)
+                if proof and font_hash and autoedit.file_sha256(proof_font()) != font_hash:
+                    raise ValueError("Font changed during encode. Reconcile " + stem)
                 self.put(receipt.name, encode({"sha256": digest}))
         return {"file": path.name, "sha256": digest}
 
 
-def encode_clip(source, spec, path, budget, tmp):
+def encode_clip(source, spec, path, budget, tmp, font_hash):
     """Only numeric boundaries enter the graph. Text is literal and read from private files."""
     if budget <= 0:
         raise ValueError("No storage available for media")
@@ -120,7 +126,10 @@ def encode_clip(source, spec, path, budget, tmp):
     graph.append("".join(streams) + f"concat=n={len(streams)}:v=1:a=1[joined][audio]")
     filters = ["fps=30"]
     if spec["overlays"] or spec["captions"]:
-        (tmp / "font.ttf").symlink_to(proof_font())
+        font_bytes = proof_font().read_bytes()
+        if hashlib.sha256(font_bytes).hexdigest() != font_hash:
+            raise ValueError("Font changed before proof generation")
+        (tmp / "font.ttf").write_bytes(font_bytes)
     for lane, y in (("overlays", "0.12*h"), ("captions", "0.8*h")):
         for j, item in enumerate(spec[lane] or []):
             name = f"{lane}{j}.txt"
@@ -247,7 +256,7 @@ def assemble(bundle, source, store, approvals):
         if not item["ready"]:
             continue
         clips[item["id"]] = store.media(source, {"ranges": [[item["start"], item["end"]]],
-                                       "audio": "mute" if manifest.get("has_audio") is False else "source"}, tools)
+                                       "audio": "mute" if manifest.get("has_audio") is False else "source"}, tools, source_hash=sha)
     for item in chosen:
         cid = item["id"]
         preview = clips[cid]
@@ -261,7 +270,8 @@ def assemble(bundle, source, store, approvals):
             if not prior or not any(p == prior for p in old["options"]):
                 raise ValueError("Review this option first")
             frozen = review_packet.authorize(prior, row, plan, approvals[cid], bundle["reviewer"], checks)
-            proofs[current["digest"]] = store.media(source, frozen, tools, proof=True)
+            proofs[current["digest"]] = store.media(
+                source, frozen, tools, source_hash=sha, font_hash=font_hash, proof=True)
         elif current["digest"] in proofs:
             proof = proofs[current["digest"]]
             if autoedit.file_sha256(folder / proof["file"]) != proof["sha256"]:

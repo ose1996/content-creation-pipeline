@@ -97,12 +97,12 @@ class Offline(unittest.TestCase):
                     self.fail()
             self.assertTrue((self.root / "workspace/.render.lock").exists())
         with self.assertRaisesRegex(ValueError, "storage"):
-            store.media(self.video, {}, "tools")
+            store.media(self.video, {}, "tools", source_hash="unused")
         with self.assertRaisesRegex(ValueError, "Unconfirmed"):
             store.limit = 1000
             spec = dict(ranges=None, audio=None, captions=None, overlays=None)
             (self.folder / ("clip-" + footage.key([spec, "other"]) + ".mp4")).touch()
-            store.media(self.video, {}, "other")
+            store.media(self.video, {}, "other", source_hash="unused")
 
     def test_proof_receipt_survives_process_boundary(self):
         # Only the proof map changes on approval. Check persisted state, then
@@ -137,3 +137,48 @@ class Offline(unittest.TestCase):
             (self.folder / proof["proofs"][opt["digest"]]["file"]).write_bytes(b"changed")
             with self.assertRaisesRegex(ValueError, "changed media"):
                 footage.run(bundle, self.video, self.folder, comments)
+
+    def test_input_drift_never_certifies_media(self):
+        font = self.root / "fixture.ttf"
+        font.write_bytes(b"font")
+        self.video.write_bytes(b"original")
+        sha = footage.autoedit.file_sha256(self.video)
+        font_hash = footage.autoedit.file_sha256(font)
+        store = footage.Store(self.folder, 10_000)
+        for target in (self.video, font):
+            def changed(source, spec, path, budget, tmp, pinned_font):
+                target.write_bytes(b"new")
+                path.write_bytes(b"wrong proof")
+
+            def make():
+                return store.media(self.video, dict(ranges=[[0, 1]]), target.name,
+                                   source_hash=sha, font_hash=font_hash, proof=True)
+
+            with patch.object(footage, "proof_font", return_value=font), \
+                    patch.object(footage, "encode_clip", changed), patch.object(footage.autoedit, "qa_video", return_value=[]):
+                with self.assertRaisesRegex(ValueError, "changed during encode"):
+                    make()
+                self.assertFalse(list(self.folder.glob("*.json")))
+                self.video.write_bytes(b"original")
+                font.write_bytes(b"font")
+                with self.assertRaisesRegex(ValueError, "Unconfirmed media"):
+                    make()
+
+    def test_two_range_dialogue_with_pinned_font(self):
+        with footage.render_lock(self.root / "workspace"):
+            subprocess.run([self.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=256x360:r=30",
+                            "-f", "lavfi", "-i", "sine=f=550", "-t", "10", "-c:v", "libx264",
+                            "-c:a", "aac", self.video], check=True)
+        bundle = fixture(footage.autoedit.file_sha256(self.video))
+        bundle["live"].update(duration_s=10, sets={}, candidates=bundle["live"]["candidates"][1:2], banked=[])
+        bundle["manifest"]["transcript"]["words"].pop()
+        bundle["plans"] = {"talk": dict(bundle["plans"]["talk"], ranges=[[5, 7], [8, 10]],
+                                        captions=[dict(text="Ten.", start=2, end=3)], caption_ok=True)}
+        opt = footage.run(bundle, self.video, self.folder)["options"][0]
+        approved = {"talk": dict(account="editor", created_at=datetime.now(timezone.utc).isoformat(),
+                                 text=f"Approve v1 · {opt['code']}", digest=opt["digest"])}
+        state = footage.run(bundle, self.video, self.folder, approved)
+        proof = self.folder / state["proofs"][opt["digest"]]["file"]
+        self.assertAlmostEqual(footage.autoedit.stream_seconds(proof, "a"), 4, delta=0.2)
+        with patch.object(footage, "encode_clip", side_effect=AssertionError):
+            self.assertEqual(state, footage.run(bundle, self.video, self.folder, approved))
