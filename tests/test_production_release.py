@@ -256,6 +256,17 @@ class Package(Post):
         self.assertEqual(len([r for r in self.log("Note") if "sign-off" in r["entry"]]), 1)
         self.assertEqual(next(r for r in self.log("Note") if "sign-off" in r["entry"])["for"], "Ose")
 
+    def test_a_default_package_is_unchanged_by_the_delegated_option(self):
+        pk = self.packaged()  # no delegated_final_signoff: the creator's own lines, the package as it always was
+        self.assertNotIn("signoff", pk)
+        self.assertEqual(pk["digest"], common.digest({k: v for k, v in pk.items() if k != "digest"}))
+        self.assertTrue(release.package_line(self.w.cfg, pk).startswith(f"Ose approved render v{pk['version']} · "))
+        self.assertEqual(release.release_line(self.w.cfg, pk), f"Ose authorizes release of package {pk['digest'][:12]}")
+        self.assertIn("from their own Notion account", "\n".join(self.w.notion.lines(self.pid)))
+        self.w.cfg["production_review"]["delegated_final_signoff"] = False  # set but off: still the default
+        self.turn(self.publish)
+        self.assertEqual(self.row()[1]["package"], pk)
+
     def test_an_unchanged_package_costs_reads_only(self):
         self.packaged()
         self.turn(self.publish, self.sync)

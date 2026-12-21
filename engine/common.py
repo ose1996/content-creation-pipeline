@@ -250,6 +250,11 @@ REVIEW_DEFAULTS = {  # off unless a profile sets "enabled": true; it changes liv
     "supervised_mcp": False,  # OF-004 rev 3: instead of package writes, a signed-off package gets one advisory read-only
                               # planner check (engine/supervised.py) and a handoff to a person, who schedules it in
                               # Metricool by hand. Never together with package_writes (both true: nothing goes anywhere)
+    "delegated_final_signoff": False,  # OF-006 rev 2: the reviewer gives a fresh package's final sign-off and release
+                              # from the one Notion account they share with the creator (identities.creator and .reviewer
+                              # the same id). Only exactly true, with supervised_mcp true, package_writes false, enabled
+                              # true and delegated_final_signoff_profile naming this very profile; otherwise it fails closed
+    "delegated_final_signoff_profile": None,
     "timezone": None,        # the timezone the review is run in; readiness() needs it to be READINESS_TIMEZONE, and
                               # the planner's (metricool.timezone) to be the same: card times are read in it
 }
@@ -395,7 +400,8 @@ def readiness(cfg: dict | None) -> list[str]:
       - every section it reads is a mapping (READINESS_SECTIONS)
       - production_review.enabled is true
       - production_review.identities: the creator and the reviewer each a Notion user id, and two different accounts
-        (compared in Notion's own form, as identity() gives them, so case and hyphens don't make one account two)
+        (compared in Notion's own form, as identity() gives them, so case and hyphens don't make one account two); one
+        shared account only with production_review.delegated_final_signoff set consistently (delegation_problems)
       - every Notion mapping the package path uses is read by production's code as exactly the one id it names
         (READINESS_MAPPINGS); each view is a view of its database (READINESS_TARGETS); the calendar, the log and the
         Live candidates are three databases
@@ -451,7 +457,7 @@ def _review_problems(cfg: dict, sec: dict) -> list[str]:
             out.append(f"production_review.identities.{role} is not a Notion user id")
         else:
             canon[role] = notion_uuid(v)
-    if len(canon) == 2 and canon["creator"] == canon["reviewer"]:
+    if len(canon) == 2 and canon["creator"] == canon["reviewer"] and not delegated(cfg):
         out.append("production_review.identities.creator and .reviewer are the same Notion account: the creator's "
                    "sign-off and the reviewer's approval must come from two different accounts")
     for k in ("package_writes", "supervised_mcp"):
@@ -459,7 +465,7 @@ def _review_problems(cfg: dict, sec: dict) -> list[str]:
             out.append(f"production_review.{k} isn't true or false")
     if modes_conflict(cfg):
         out.append(MODES_CONFLICT)
-    return out
+    return out + delegation_problems(cfg)
 
 
 def _mapping_problems(cfg: dict, sec: dict) -> list[str]:
@@ -609,6 +615,57 @@ def modes_conflict(cfg) -> bool:
     return package_writes_on(cfg) and supervised_on(cfg)
 
 
+DELEGATED = "delegated_final_signoff"
+DELEGATED_PIN = "delegated_final_signoff_profile"
+
+
+def delegation_problems(cfg) -> list[str]:
+    """Why production_review.delegated_final_signoff can't be used as set, by field name only (never a value); [] when
+    it is off (absent or exactly false) or set consistently: exactly true, production_review.enabled true,
+    supervised_mcp true, package_writes set to false, delegated_final_signoff_profile exactly this profile's name (a
+    flag copied into another profile stays shut) and identities.creator and .reviewer one and the same Notion user id
+    (the shared account). Anything else fails closed. Never raises."""
+    pr = cfg.get("production_review") if isinstance(cfg, dict) else None
+    if not isinstance(pr, dict) or pr.get(DELEGATED) is None:
+        return []
+    f = f"production_review.{DELEGATED}"
+    if type(pr[DELEGATED]) is not bool:
+        return [f"{f} isn't true or false"]
+    if pr[DELEGATED] is False:
+        return []
+    out = [f"{f} needs production_review.{k} {'set to false' if want is False else 'true'}"
+           for k, want in (("enabled", True), ("supervised_mcp", True), ("package_writes", False)) if pr.get(k) is not want]
+    pin, name = pr.get(DELEGATED_PIN), cfg.get("name")
+    if not (isinstance(pin, str) and isinstance(name, str) and name and pin == name):
+        out.append(f"production_review.{DELEGATED_PIN} doesn't name this profile")
+    ids = pr.get("identities") if isinstance(pr.get("identities"), dict) else {}
+    c, r = notion_uuid(ids.get("creator")), notion_uuid(ids.get("reviewer"))
+    if not (c and r and c == r):
+        out.append(f"{f} needs production_review.identities.creator and .reviewer to be one and the same Notion user "
+                   "id (the shared account)")
+    return out
+
+
+def delegated(cfg) -> bool:
+    """production_review.delegated_final_signoff is on and set consistently (delegation_problems). Never raises."""
+    try:
+        pr = cfg.get("production_review") if isinstance(cfg, dict) else None
+        return isinstance(pr, dict) and pr.get(DELEGATED) is True and not delegation_problems(cfg)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def signoff_policy(cfg) -> dict | None:
+    """Whose final sign-off a new release package asks for, made part of the package (and so of its digest): None by
+    default (the creator's own account, separate from the reviewer's); with delegated_final_signoff on, the reviewer's
+    final sign-off on the shared account, for this profile and these two people. The same profile gives the same policy
+    on every run; any change in it is another package."""
+    if not delegated(cfg):
+        return None
+    return {"mode": DELEGATED, "profile": cfg["name"], "final": reviewer(cfg), "for": creator(cfg),
+            "account": digest(identity(cfg, "creator"), 16)}
+
+
 def readiness_report(cfg, planner=None) -> tuple[bool, str]:
     """(ready, text) for the CLI: each check by field name, never a value (not even the profile's name). planner: the
     installed adapter, reported as its own line (release.PLANNER). ready means production itself may release packages;
@@ -624,6 +681,9 @@ def readiness_report(cfg, planner=None) -> tuple[bool, str]:
              f"package writes: {'on' if on else 'off'} (production_review.package_writes)",
              f"supervised handoff: {'on' if sup else 'off'} (production_review.supervised_mcp)",
              f"planner adapter: {'installed' if has_planner else 'none installed'}"]
+    pr = cfg.get("production_review") if isinstance(cfg, dict) else None
+    if isinstance(pr, dict) and pr.get(DELEGATED) is not None:  # only shown for a profile that sets it
+        lines.insert(3, f"delegated final sign-off: {'on' if delegated(cfg) else 'off'} (production_review.{DELEGATED})")
     lines += [f"NOT READY: {w}" for w in why] or ["every readiness check passed"]
     ok = not why and on and not sup and has_planner
     if on and sup:

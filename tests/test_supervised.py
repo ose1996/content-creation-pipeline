@@ -542,7 +542,11 @@ class Interrupted(Supervised):
             f"{ref}\nsupervised H-1".encode()).hexdigest()[:10]}})
         self.assertTrue(sync.notice_seen(cfg, ref, "Hand-off H-1:", "supervised H-1"))
         self.assertFalse(sync.notice_seen(cfg, ref, "Hand-off H-2:", "supervised H-2"))
-        (cfg["data"] / "outbox.jsonl").write_text("not json\n" + json.dumps({"ref": ref, "entry": "Hand-off H-2: x"}) + "\n")
+        row = json.dumps({"ref": ref, "entry": "Hand-off H-2: x"}) + "\n"
+        (cfg["data"] / "outbox.jsonl").write_text("not json\n" + row)  # a garbled line: unknown, never seen or not seen
+        self.assertIsNone(sync.notice_seen(cfg, ref, "Hand-off H-2:", "supervised H-2"))
+        self.assertIsNone(sync.notice_seen(cfg, "other", "Hand-off H-2:", "supervised H-2"))
+        (cfg["data"] / "outbox.jsonl").write_text(row)  # repaired
         self.assertTrue(sync.notice_seen(cfg, ref, "Hand-off H-2:", "supervised H-2"))
         self.assertFalse(sync.notice_seen(cfg, "other", "Hand-off H-2:", "supervised H-2"))
 
@@ -835,6 +839,257 @@ class ReviewFixes(Supervised):
                 self.assertIsNone(sync.notice_seen(cfg, ref, "Hand-off H-1:", "supervised H-1"))
         (cfg["data"] / "blocked.json").write_text("{}")
         self.assertIs(sync.notice_seen(cfg, ref, "Hand-off H-1:", "supervised H-1"), False)
+
+
+class MalformedEvidence(Supervised):
+    """OF-004: a nonempty line in the outbox or the sent outbox that isn't one whole JSON object makes the log's evidence
+    unknown (never delivered or withdrawn, even past a positive match); repaired, it is reconciled once."""
+    ROW = json.dumps({"ref": "ref-x", "entry": "Hand-off H-1: advisory, verify first: x"})
+    given, withdrawn_codes = ReviewFixes.given, ReviewFixes.withdrawn_codes
+    crash_on_supervised_blocked = ReviewFixes.crash_on_supervised_blocked
+
+    def test_each_malformed_line_is_unknown_until_repaired(self):
+        cfg = self.w.cfg
+        for name in ("outbox.jsonl", "outbox-sent.jsonl"):
+            for label, text in (("truncated last row", self.ROW + "\n" + self.ROW[:25]),
+                                ("garbled row after the match", self.ROW + "\nnot json at all\n"),
+                                ("garbled row before the match", "{\"ref\": \n" + self.ROW + "\n"),
+                                ("a row that isn't an object", "[1, 2]\n" + self.ROW + "\n"),
+                                ("undecodable bytes", None)):
+                with self.subTest(name=name, case=label):
+                    for n in ("outbox.jsonl", "outbox-sent.jsonl"):
+                        (cfg["data"] / n).write_text("")
+                    p = cfg["data"] / name
+                    p.write_bytes(text.encode() if text is not None else self.ROW.encode() + b"\n\xff\xfe\n")
+                    self.assertIsNone(sync.notice_seen(cfg, "ref-x", "Hand-off H-1:", "supervised H-1"))
+                    p.write_text(self.ROW + "\n\n")  # repaired (blank lines are fine)
+                    self.assertIs(sync.notice_seen(cfg, "ref-x", "Hand-off H-1:", "supervised H-1"), True)
+                    p.write_text("")
+                    self.assertIs(sync.notice_seen(cfg, "ref-x", "Hand-off H-1:", "supervised H-1"), False)
+
+    def test_a_truncated_archive_leaves_the_handoff_pending_then_delivers_it_once(self):
+        self.signed()
+        with self.crash_on_supervised_blocked(), self.assertRaises(Crash):
+            self.turn(self.sync)
+        sent = self.w.cfg["data"] / "outbox-sent.jsonl"
+        cut = '{"ref": "' + self.key + '", "entry": "Hand-off'  # a row cut off as it was written
+        sent.write_text((sent.read_text() if sent.exists() else "") + cut)
+        self.turn(self.sync)
+        self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], len(self.cli.calls)), ("pending", 1))  # (the log can't be read meanwhile)
+        sent.write_text(sent.read_text().replace(cut, ""))  # repaired: only the cut row taken out
+        self.assertEqual(self.handoffs(), [])  # nothing was sent while the evidence was unknown
+        self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], len(self.handoffs()), len(self.cli.calls)), ("delivered", 1, 1))
+        self.quiet(2)
+        self.no_write_anywhere()
+
+    def test_a_garbled_archive_row_after_the_handoff_leaves_a_withdrawal_owed(self):
+        pk, code = self.given()
+        self.revoke(release.release_line(self.w.cfg, pk))
+        sync.flush(self.w.cfg)
+        sent = self.w.cfg["data"] / "outbox-sent.jsonl"
+        sent.write_text(sent.read_text() + "{garbled\n")
+        self.turn(self.sync)
+        self.turn(self.sync)
+        self.assertEqual(self.sv()["state"], "withdrawing")
+        sent.write_text(sent.read_text().replace("{garbled\n", ""))
+        self.assertEqual(self.withdrawals(), [])  # nothing was sent while the evidence was unknown
+        self.turn(self.sync)
+        self.assertEqual((self.sv()["state"], self.withdrawn_codes()), ("withdrawn", [code]))
+        self.quiet(2)
+        self.no_write_anywhere()
+
+
+class Delegated(Supervised):
+    """OF-006 rev 2: production_review.delegated_final_signoff. The reviewer gives a fresh package's final sign-off and
+    release from the one Notion account shared with the creator (both identities that one id), only in supervised mode
+    with package writes explicitly off and the flag pinned to this profile. Here the synthetic Dot account is the shared
+    one (the plan's approval in setUp was written from it too)."""
+
+    def setUp(self):
+        super().setUp()
+        self.w.cfg["production_review"].update(identities={"creator": tpr.DOT_ID, "reviewer": tpr.DOT_ID},
+                                               package_writes=False, delegated_final_signoff=True,
+                                               delegated_final_signoff_profile=self.w.cfg["name"])
+
+    def shared_sign(self, pk, release_too=True, user=tpr.tpc.DOT):
+        self.sign(pk, user=user, release_too=release_too)
+
+    def shared_signed(self) -> dict:
+        pk = self.packaged()
+        self.shared_sign(pk)
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        return pk
+
+    def held(self) -> str:
+        return self.log("Held")[-1]["details"]
+
+    def test_a_fresh_package_signed_on_the_shared_account_is_handed_over_once(self):
+        self.assertEqual(common.readiness(self.w.cfg), [])
+        pk = self.shared_signed()
+        self.assertEqual(pk["signoff"], common.signoff_policy(self.w.cfg))
+        self.assertEqual((pk["signoff"]["final"], pk["signoff"]["for"], pk["signoff"]["profile"]), ("Dot", "Ose", "t"))
+        self.assertNotIn(tpr.DOT_ID, json.dumps(pk))  # the account only as a digest
+        d12 = pk["digest"][:12]
+        self.assertEqual(release.package_line(self.w.cfg, pk),
+                         f"Dot gives final sign-off for Ose on the shared Notion account: render v{pk['version']} · "
+                         f"{pk['file']} · Drive file ID {pk['drive_id']} · package {d12}")
+        self.assertEqual(release.release_line(self.w.cfg, pk),
+                         f"Dot authorizes release of package {d12} for Ose on the shared Notion account")
+        how = [x for x in self.w.notion.lines(self.pid) if " types both lines under the heading" in x]
+        self.assertEqual(len(how), 1)
+        self.assertTrue(how[0].startswith("Dot types both lines"), how)
+        self.assertIn("from the Notion account shared with Ose (Notion shows only that shared account", how[0])
+        self.assertNotIn("their own Notion account", how[0])
+        self.turn(self.sync)
+        h = self.handoffs()
+        self.assertEqual((len(self.cli.calls), len(h)), (1, 1))
+        self.assertIn("the final sign-off and release lines given on the shared Notion account", h[0]["details"])
+        self.assertNotIn("the creator's sign-off", h[0]["details"])
+        for want in STEPS:
+            self.assertIn(want, h[0]["details"])
+        self.quiet(2)
+        self.no_write_anywhere()
+
+    def test_the_digest_is_stable_across_reruns_and_binds_policy_and_time(self):
+        pk = self.packaged()
+        for _ in range(2):
+            self.turn(self.publish)
+            self.assertEqual(self.row()[1]["package"]["digest"], pk["digest"])
+        self.assertEqual(len(self.heads()), 1)
+        render = {k: pk[k] for k in ("version", "file", "drive_id", "sha256", "md5", "link")}
+        again = release.make_package(self.w.cfg, pk["ref"], render, pk["networks"], pk["copy"], pk["slot"])
+        self.assertEqual(again, pk)
+        moved = release.make_package(self.w.cfg, pk["ref"], render, pk["networks"], pk["copy"], "2099-01-02T19:00")
+        self.assertNotEqual(moved["digest"], pk["digest"])
+        cfg = copy.deepcopy(self.w.cfg)
+        cfg["production_review"]["delegated_final_signoff"] = False
+        plain = release.make_package(cfg, pk["ref"], render, pk["networks"], pk["copy"], pk["slot"])
+        self.assertNotIn("signoff", plain)
+        self.assertNotEqual(plain["digest"], pk["digest"])
+
+    def test_forged_or_partial_lines_reach_nothing(self):
+        cases = {
+            "release line missing": (lambda pk: self.shared_sign(pk, release_too=False),
+                                     "no release authorization for this package"),
+            "written by another account": (lambda pk: self.shared_sign(pk, user=tpr.tpc.OSE),
+                                           "wasn't written by the Notion account Dot shares with Ose"),
+            "written by the integration": (lambda pk: self.shared_sign(pk, user=tpr.tpc.BOT),
+                                           "wasn't written by the Notion account Dot shares with Ose"),
+            "the creator's own wording": (
+                lambda pk: self.w.notion.write_under(self.pid, "Founder sign-off", [
+                    f"Ose approved render v{pk['version']} · {pk['file']} · Drive file ID {pk['drive_id']} · package "
+                    f"{pk['digest'][:12]}", f"Ose authorizes release of package {pk['digest'][:12]}"], tpr.tpc.DOT),
+                "names package"),
+            "personal authorship claimed": (
+                lambda pk: (self.shared_sign(pk), self.w.notion.write_under(
+                    self.pid, "Founder sign-off", [f"Dot personally authorizes release of package {pk['digest'][:12]}"],
+                    tpr.tpc.DOT)), "names package"),
+            "another person named": (
+                lambda pk: self.w.notion.write_under(self.pid, "Founder sign-off", [
+                    release.package_line(self.w.cfg, pk).replace("Dot gives", "Sam gives"),
+                    release.release_line(self.w.cfg, pk)], tpr.tpc.DOT), "names package"),
+            "another render's line": (
+                lambda pk: self.w.notion.write_under(self.pid, "Founder sign-off", [
+                    f"Dot gives final sign-off for Ose on the shared Notion account: render v9 · {pk['file']} · Drive file "
+                    f"ID {pk['drive_id']}", release.release_line(self.w.cfg, pk)], tpr.tpc.DOT), "doesn't match it exactly"),
+        }
+        for name, (spoil, want) in cases.items():
+            with self.subTest(name):
+                self.setUp_again()
+                pk = self.packaged()
+                spoil(pk)
+                self.w.notion.set(self.pid, "Publish decision", "Schedule")
+                self.turn(self.sync)
+                self.assertEqual((self.cli.calls, self.handoffs()), ([], []))
+                self.assertIn(want, self.held())
+                self.no_write_anywhere()
+
+    def test_no_schedule_no_handoff(self):
+        pk = self.packaged()
+        self.shared_sign(pk)
+        self.turn(self.sync)
+        self.assertEqual((self.cli.calls, self.handoffs()), ([], []))
+        self.no_write_anywhere()
+
+    def test_an_old_packages_approval_never_counts_for_the_delegated_one(self):
+        pr = self.w.cfg["production_review"]
+        pr.update(delegated_final_signoff=False, identities={"creator": tpr.OSE_ID, "reviewer": tpr.DOT_ID})
+        old = self.packaged()  # the default package, signed by the creator's own account
+        self.assertNotIn("signoff", old)
+        self.sign(old)
+        pr.update(delegated_final_signoff=True, identities={"creator": tpr.DOT_ID, "reviewer": tpr.DOT_ID})
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.turn(self.sync)  # the old package and its lines: refused before anything else is read
+        self.assertEqual((self.cli.calls, self.handoffs()), ([], []))
+        self.assertIn(release.POLICY_CHANGED, self.held())
+        self.turn(self.publish)  # a fresh package for the delegated sign-off
+        new = self.row()[1]["package"]
+        self.assertNotEqual(new["digest"], old["digest"])
+        self.assertEqual(new["signoff"], common.signoff_policy(self.w.cfg))
+        self.turn(self.sync)
+        self.assertEqual((self.cli.calls, self.handoffs()), ([], []))
+        self.assertIn("no line \"Dot gives final sign-off for Ose on the shared Notion account", self.held())
+        self.shared_sign(new)
+        self.turn(self.sync)
+        self.assertEqual((len(self.cli.calls), len(self.handoffs())), (1, 1))  # the creator's old lines stay as history
+        self.no_write_anywhere()
+
+    def test_policy_drift_after_the_handoff_withdraws_it(self):
+        for name, drift in (("flag off", lambda pr, cfg: pr.update(delegated_final_signoff=False)),
+                            ("reviewer renamed", lambda pr, cfg: cfg["people"].update(reviewer="Sam")),
+                            ("another shared account", lambda pr, cfg: pr.update(
+                                identities={"creator": tpr.OSE_ID, "reviewer": tpr.OSE_ID}))):
+            with self.subTest(name):
+                self.setUp_again()
+                self.shared_signed()
+                self.turn(self.sync)
+                code = self.sv()["code"]
+                drift(self.w.cfg["production_review"], self.w.cfg)
+                self.turn(self.sync)
+                w = self.withdrawals()
+                self.assertEqual(len(w), 1)
+                self.assertTrue(w[0]["entry"].startswith(f"Hand-off {code} withdrawn"))
+                self.assertIn(release.POLICY_CHANGED, w[0]["details"])
+                self.assertEqual(len(self.cli.calls), 1)
+                self.no_write_anywhere()
+
+    def test_inconsistent_configuration_fails_closed_before_the_card_is_read(self):
+        breaks = {
+            "flag as text": (lambda pr, c: pr.update(delegated_final_signoff="true"), "isn't true or false"),
+            "flag as 1": (lambda pr, c: pr.update(delegated_final_signoff=1), "isn't true or false"),
+            "copied to another profile": (lambda pr, c: c.update(name="other"), "doesn't name this profile"),
+            "no pin": (lambda pr, c: pr.pop("delegated_final_signoff_profile"), "doesn't name this profile"),
+            "package writes unset": (lambda pr, c: pr.pop("package_writes"), "package_writes set to false"),
+            "package writes on": (lambda pr, c: pr.update(package_writes=True), "package_writes set to false"),
+            "supervised off": (lambda pr, c: pr.update(supervised_mcp=False), "supervised_mcp true"),
+            "review off": (lambda pr, c: pr.update(enabled=False), "enabled true"),
+            "two accounts": (lambda pr, c: pr["identities"].update(creator=tpr.OSE_ID), "one and the same Notion user id"),
+            "malformed id": (lambda pr, c: pr["identities"].update(creator="dot-user", reviewer="dot-user"),
+                             "one and the same Notion user id"),
+        }
+        for name, (brk, want) in breaks.items():
+            with self.subTest(name):
+                self.setUp_again()
+                self.shared_signed()
+                brk(self.w.cfg["production_review"], self.w.cfg)
+                got = common.delegation_problems(self.w.cfg)
+                self.assertTrue(any(want in p for p in got), got)
+                self.assertFalse(common.delegated(self.w.cfg))
+                self.assertIsNone(common.signoff_policy(self.w.cfg))
+                self.assertTrue(any(want in p for p in common.readiness(self.w.cfg)))
+                con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+                with mock.patch.object(release.notion_api, "children", side_effect=AssertionError("card read")):
+                    probs = release.package_problems(self.w.cfg, con, self.key, f"https://www.notion.so/{self.pid}",
+                                                     self.row()[1])
+                con.close()
+                self.assertEqual(len(probs), 1)
+                self.assertTrue(probs[0].startswith(release.UNCHECKED), probs)
+                self.turn(self.sync)
+                self.assertEqual((self.cli.calls, self.handoffs()), ([], []))
+                self.no_write_anywhere()
+                self.assertNotIn(tpr.DOT_ID, "\n".join(got))  # by field name, never a value
 
 
 class Flags(Supervised):

@@ -128,6 +128,29 @@ class Readiness(unittest.TestCase):
                     self.cfg["production_review"]["package_writes"] = v
                 self.assertEqual(release.package_write_problems(self.cfg), [release.WRITES_OFF])
 
+    def test_one_shared_account_only_with_the_delegated_final_signoff_pinned_here(self):
+        pr = self.cfg["production_review"]
+        pr["identities"]["reviewer"] = tpr.OSE_ID.upper()  # by default two accounts, always
+        self.assert_blocks("are the same Notion account")
+        self.assertIsNone(common.signoff_policy(self.cfg))
+        self.assertNotIn("delegated final sign-off", common.readiness_report(self.cfg)[1])
+        pr.update(package_writes=False, supervised_mcp=True, delegated_final_signoff=True,
+                  delegated_final_signoff_profile="synthetic")
+        self.assertEqual(common.readiness(self.cfg), [])
+        self.assertTrue(common.delegated(self.cfg))
+        self.assertIn("delegated final sign-off: on (production_review.delegated_final_signoff)",
+                      common.readiness_report(self.cfg)[1])
+        self.assertEqual(common.signoff_policy(self.cfg), common.signoff_policy(copy.deepcopy(self.cfg)))  # stable
+        copied = dict(self.cfg, name="another")  # the same flags copied into another profile stay shut
+        self.assertIn("production_review.delegated_final_signoff_profile doesn't name this profile",
+                      common.readiness(copied))
+        self.assertIn("are the same Notion account", "\n".join(common.readiness(copied)))
+        self.assertFalse(common.delegated(copied))
+        pr["identities"]["reviewer"] = tpr.DOT_ID  # two accounts with the flag on: inconsistent, shut
+        self.assertFalse(common.delegated(self.cfg))
+        self.assertTrue(any("one and the same Notion user id" in w for w in common.readiness(self.cfg)))
+        self.assertNotIn("synthetic", "\n".join(common.readiness(copied)))
+
     def test_the_review_switched_off(self):
         self.cfg["production_review"]["enabled"] = False
         self.assert_blocks("production_review.enabled is not true")

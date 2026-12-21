@@ -408,21 +408,30 @@ def notice_seen(cfg: dict, ref: str, prefix: str, key: str) -> bool | None:
     """Whether a supervised notice (a handoff or its withdrawal) already went to the log: a row of ref whose entry starts
     with prefix (it names the handoff's code) in the outbox or the sent outbox, or blocked.json holding its key for ref.
     That evidence decides, never a retry. True: seen. False: every file was read (or is absent) and none has it. None:
-    a file that exists couldn't be read (blocked.json also if it isn't a JSON object), so it can't be told: the caller
-    sends nothing and records nothing as delivered or withdrawn, and the next sync looks again."""
+    a file that exists couldn't be read (blocked.json also if it isn't a JSON object), or a nonempty line in the outbox
+    or the sent outbox isn't one whole JSON object (a truncated last row included, wherever it is, even after a match),
+    so it can't be told: the caller sends nothing and records nothing as delivered or withdrawn, and the next sync
+    looks again, once the file is repaired."""
+    found = False
     for name in ("outbox.jsonl", "outbox-sent.jsonl"):
         p = cfg["data"] / name
         try:
             text = p.read_text() if p.exists() else ""
-        except OSError:
+        except (OSError, ValueError):
             return None
         for ln in text.splitlines():
+            if not ln.strip():
+                continue
             try:
                 row = json.loads(ln)
             except ValueError:
-                continue
-            if isinstance(row, dict) and row.get("ref") == ref and str(row.get("entry") or "").startswith(prefix):
-                return True
+                return None
+            if not isinstance(row, dict):
+                return None
+            if row.get("ref") == ref and str(row.get("entry") or "").startswith(prefix):
+                found = True
+    if found:
+        return True
     p = cfg["data"] / "blocked.json"
     try:
         st = json.loads(p.read_text()) if p.exists() else {}

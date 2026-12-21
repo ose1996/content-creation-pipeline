@@ -336,10 +336,12 @@ def handoff(cfg: dict, pk: dict, sv: dict, name: str | None) -> tuple[str, str, 
     from publish import NET_LABEL
     code, at, d12 = sv["code"], _at(pk), pk["digest"][:12]
     nets = ", ".join(NET_LABEL.get(n, n) for n in pk["networks"])
+    signed = ("the final sign-off and release lines given on the shared Notion account" if pk.get("signoff")
+              else "the creator's sign-off and release lines")  # a delegated package (OF-006 rev 2): no one's authorship
     mandatory = (  # first, and whole on the card (CARD) and in the row (DETAILS): only the advisory part is shortened
         f"ADVISORY ONLY: no permission, standing or otherwise. Hand-off {code}, package {d12}.\n"
-        f"First, a person confirms now on the card: Publish decision still Schedule at {at}; the creator's sign-off "
-        f"and release lines for {d12} still stand; no later log row withdraws or replaces {code}. If anything differs, "
+        f"First, a person confirms now on the card: Publish decision still Schedule at {at}; {signed} "
+        f"for {d12} still stand; no later log row withdraws or replaces {code}. If anything differs, "
         "stop.\n"
         "Only then, by hand in Metricool:\n"
         f"1. Look at every entry on {nets} near that time, drafts included. If one already has this video or copy, "

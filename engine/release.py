@@ -185,12 +185,18 @@ def _drive_check(cfg: dict, render: dict) -> str | None:
 # ---------- sign-off ----------
 LINE = re.compile(r"^\s*(?P<who>.+?)\s+approved render v(?P<v>\d+)\s*·\s*(?P<file>[^·]+?)\s*·\s*Drive file ID\s+"
                   r"(?P<id>[A-Za-z0-9_-]{20,})\s*(?:·.*)?$")
+SHARED = "on the shared Notion account"  # what a delegated line says of where it was given: never who typed it
+FINAL_LINE = re.compile(r"^\s*(?P<who>.+?)\s+gives final sign-off for\s+(?P<for>.+?)\s+" + SHARED + r":\s+render v(?P<v>\d+)"
+                        r"\s*·\s*(?P<file>[^·]+?)\s*·\s*Drive file ID\s+(?P<id>[A-Za-z0-9_-]{20,})\s*(?:·.*)?$")
 
 
-def signoff_problem(cfg: dict, card_url: str, render: dict, lines: list[str] | None = None) -> str | None:
+def signoff_problem(cfg: dict, card_url: str, render: dict, lines: list[str] | None = None,
+                    final: dict | None = None) -> str | None:
     """None if the card's Founder sign-off section holds the creator's exact line for this render and nothing that
     contradicts it. Older renders' lines are history and ignored; anything else about this render fails closed.
-    lines: the section, when it's at hand already."""
+    lines: the section, when it's at hand already. final: a delegated package's sign-off policy (its "signoff"): then
+    the exact line is the reviewer's final sign-off on the shared account (FINAL_LINE), and the creator's own exact lines
+    for this render are history (they never count for such a package)."""
     who = cfg.get("speaker") or "the creator"
     lines = notion_api.section_lines(cfg, card_url, "Founder sign-off") if lines is None else lines
     if lines is None:
@@ -198,16 +204,24 @@ def signoff_problem(cfg: dict, card_url: str, render: dict, lines: list[str] | N
     v, f, i = str(render.get("version")), render.get("file"), render.get("drive_id")
     exact, other = [], []
     for ln in (x.strip() for x in lines if x.strip()):
-        m = LINE.match(ln)
+        m = LINE.match(ln) or (FINAL_LINE.match(ln) if final else None)
         about = (m and (m["v"] == v or m["file"] == f or m["id"] == i)) or (f and f in ln) or (i and i in ln)
         if not about:
             continue  # an earlier render, or not a sign-off line
-        if m and m["who"].strip() == who and m["v"] == v and m["file"] == f and m["id"] == i:
+        same = m and m["v"] == v and m["file"] == f and m["id"] == i
+        if same and m.re is LINE and m["who"].strip() == who:
+            if not final:  # with a delegated package, the creator's own line is history: never counted, never a conflict
+                exact.append(ln)
+        elif same and final and m.re is FINAL_LINE and (m["who"].strip(), m["for"].strip()) == (final.get("final"),
+                                                                                                final.get("for")):
             exact.append(ln)
         else:
             other.append(ln)
     if other:
         return "the Founder sign-off section has a line about this render that doesn't match it exactly: " + other[0][:200]
+    if not exact and final:
+        return (f"no line \"{final.get('final')} gives final sign-off for {final.get('for')} {SHARED}: render v{v} · {f} · "
+                f"Drive file ID {i}\" in the Founder sign-off section")
     if not exact:
         return (f"no line \"{who} approved render v{v} · {f} · Drive file ID {i}\" in the Founder sign-off section")
     return None
@@ -848,12 +862,20 @@ def slot_problem(cfg: dict, raw: str | None) -> str | None:
 
 def make_package(cfg: dict, ref: str, render: dict, nets: list[str], copy: dict, slot: str) -> dict:
     """render: {"version", "file", "drive_id", "sha256", "md5", "link"}; slot: planner-local, to the minute."""
+    pol = common.signoff_policy(cfg)  # only a delegated profile's packages carry one: the default package is unchanged
     pk = {"ref": ref, **{k: render.get(k) for k in ("version", "file", "drive_id", "sha256", "md5", "link")},
-          "networks": sorted(nets), "copy": {n: copy[n] for n in sorted(nets)}, "slot": slot, "timezone": tz_of(cfg)}
+          "networks": sorted(nets), "copy": {n: copy[n] for n in sorted(nets)}, "slot": slot, "timezone": tz_of(cfg),
+          **({"signoff": pol} if pol else {})}
     return {**pk, "digest": common.digest(pk)}
 
 
 def package_line(cfg: dict, pk: dict) -> str:
+    """The exact line that signs off this package: the creator's own, or for a delegated package (its "signoff") the
+    reviewer's final sign-off on the shared account, which says where it was given and claims no one's authorship."""
+    pol = pk.get("signoff")
+    if pol:
+        return (f"{pol['final']} gives final sign-off for {pol['for']} {SHARED}: render v{pk['version']} · {pk['file']} · "
+                f"Drive file ID {pk['drive_id']} · package {pk['digest'][:12]}")
     return (f"{cfg.get('speaker') or 'the creator'} approved render v{pk['version']} · {pk['file']} · Drive file ID "
             f"{pk['drive_id']} · package {pk['digest'][:12]}")
 
@@ -862,13 +884,13 @@ def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> li
     """The package as it stands on the card. The copy and the sign-off line are quotes under a top-level heading, so
     nothing production writes here is ever read as approved copy or as a sign-off."""
     from publish import NET_LABEL
-    when = datetime.fromisoformat(pk["slot"]).replace(tzinfo=ZoneInfo(pk["timezone"]))
+    when, pol = datetime.fromisoformat(pk["slot"]).replace(tzinfo=ZoneInfo(pk["timezone"])), pk.get("signoff")
 
     def b(t, text):
         return {"object": "block", "type": t, t: {"rich_text": notion_api.rt(text)}}
     out = [b("heading_1", f"Release package v{pk['version']} · {pk['digest'][:12]}"),
-           b("paragraph", f"For {common.creator(cfg)}: this is exactly what would go out. If the video, any copy or the time "
-                          "changes, a new package is made and needs a new sign-off."
+           b("paragraph", f"For {pol['final'] if pol else common.creator(cfg)}: this is exactly what would go out. If the "
+                          "video, any copy or the time changes, a new package is made and needs a new sign-off."
                           + (f" Replaces package {replaces}." if replaces else "")),
            b("bulleted_list_item", f"Private preview (not shared by link): {pk['link']}"),
            b("bulleted_list_item", f"File: {pk['file']} · Drive file ID {pk['drive_id']} · SHA-256 {pk['sha256']}"),
@@ -880,14 +902,20 @@ def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> li
         out.append(b("heading_2", f"Copy for {NET_LABEL.get(n, n)}, as approved"))
         out += [b("quote", f"{k.capitalize()}: {', '.join(v) if isinstance(v, list) else v}")
                 for k in ("title", "text", "description", "tags") if (v := c.get(k))]
+    how = (f"{pol['final']} types both lines under the heading \"Founder sign-off\" on this card, from the Notion account "
+           f"shared with {pol['for']} (Notion shows only that shared account, never who typed them): the first is the final "
+           "sign-off of this exact package, the second authorizes its release." if pol else
+           f"{common.creator(cfg)} types both lines under the heading \"Founder sign-off\" on this card, from their own "
+           "Notion account: the first signs off this exact package, the second authorizes its release.")
     return out + [b("heading_2", "To sign off and release"),
-                  b("paragraph", f"{common.creator(cfg)} types both lines under the heading \"Founder sign-off\" on this card, "
-                                 "from their own Notion account: the first signs off this exact package, the second "
-                                 "authorizes its release. Then the Publish decision Schedule releases it:"),
+                  b("paragraph", how + " Then the Publish decision Schedule releases it:"),
                   b("quote", package_line(cfg, pk)), b("quote", release_line(cfg, pk))]
 
 
 def release_line(cfg: dict, pk: dict) -> str:
+    pol = pk.get("signoff")
+    if pol:
+        return f"{pol['final']} authorizes release of package {pk['digest'][:12]} for {pol['for']} {SHARED}"
     return f"{cfg.get('speaker') or 'the creator'} authorizes release of package {pk['digest'][:12]}"
 
 
@@ -970,15 +998,29 @@ def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None
     each written (and last edited) by the creator's own Notion account (production_review.identities.creator) after
     this package was put on the card. A changed package, another author, an unknown one, an older line or no
     configured account: not signed off. view: how the package was shown (the publish record's package_view).
-    seen: a dict the caller passes in, given the Notion block ids of the two accepted lines (the approval's identity)."""
-    who, uid = common.creator(cfg), common.identity(cfg, "creator")
+    seen: a dict the caller passes in, given the Notion block ids of the two accepted lines (the approval's identity).
+    A delegated package (its "signoff", OF-006 rev 2): the two lines are the reviewer's final sign-off and release on
+    the shared account (identities.creator and .reviewer the same id), and any other line naming this package fails."""
+    who, uid, pol = common.creator(cfg), common.identity(cfg, "creator"), pk.get("signoff")
     top = notion_api.children(cfg, notion_api.page_id(card_url))
     blocks = notion_api.section_blocks(cfg, card_url, "Founder sign-off", top)
     if blocks is None:
         return "the card has no \"Founder sign-off\" section"
-    bad = signoff_problem(cfg, card_url, pk, [notion_api.block_text(b) for b in blocks])
+    texts, acct = [notion_api.block_text(b) for b in blocks], f"{who}'s own Notion account"
+    if pol:
+        acct = f"the Notion account {pol['final']} shares with {pol['for']}"
+        d12, wanted = pk["digest"][:12], (package_line(cfg, pk), release_line(cfg, pk))
+        odd = [t for t in texts if d12 in t and norm(t) not in wanted]
+        if odd:
+            return (f"a line in the Founder sign-off section names package {d12} but isn't exactly its final sign-off or "
+                    "release line: " + odd[0][:200])
+    bad = signoff_problem(cfg, card_url, pk, texts, pol)
     if bad:
         return bad
+    if pol:
+        if not uid or uid != common.identity(cfg, "reviewer"):
+            return ("production_review.identities.creator and .reviewer aren't one shared Notion account, so no final "
+                    "sign-off can be verified as given on it")
     if not uid:
         return (f"no Notion account is set for {who} (production_review.identities.creator), so no sign-off can be "
                 f"verified as {who}'s")
@@ -993,7 +1035,7 @@ def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None
         if not lines:
             return f"no {what} for this package. The line is: {want}"
         if any(not notion_api.by_person(b, uid) for b in lines):
-            return (f"the {what} line for this package wasn't written by {who}'s own Notion account (another or an "
+            return (f"the {what} line for this package wasn't written by {acct} (another or an "
                     "unknown author wrote or edited it)")
         if all((_when(b.get("created_time")) or posted[-1].replace(year=1)) < posted[-1] for b in lines):
             return f"the {what} line was written before this package was put on the card: it has to be typed again"
@@ -1003,6 +1045,9 @@ def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None
 
 
 REPLACED = "production's record of this post no longer holds this package"
+POLICY_CHANGED = ("this package was made under another sign-off policy than the profile's now (production_review."
+                  "delegated_final_signoff, the people or the shared account changed), so no sign-off of it counts: a new "
+                  "package is made for a new sign-off")
 
 
 def stored_record(con: sqlite3.Connection, ref: str) -> tuple[str | None, dict | None]:
@@ -1039,10 +1084,12 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
     be read stop it first, before the card or anything else is read, and it says those checks weren't made."""
     from publish import package_copy
     from script import approval_problem, plan_code
-    bad_ids = common.identity_problems(cfg)
+    bad_ids = common.identity_problems(cfg) + common.delegation_problems(cfg)
     if bad_ids:
         return [UNCHECKED + "; ".join(bad_ids)]
     pk, out = meta["package"], []
+    if pk.get("signoff") != common.signoff_policy(cfg):  # made for another sign-off policy: none of its lines count now
+        return [POLICY_CHANGED]
     gone = stored_problem(con, ref, pk)  # the record as it stands on disk now, never the copy this run started from
     if gone:
         return [gone]

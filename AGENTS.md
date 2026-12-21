@@ -48,6 +48,11 @@ orchestrator: codex
   review. If independent review is unavailable, tell Ose at once and leave it pending; nobody reviews their own work.
 - Ose alone approves release: merge, push to the main branch, deployment or a watcher restart.
 
+## Tests
+- For Claude and Codex alike, lead or worker: run no tests at session start. Finish the feature first, then run only
+  the tests the change affects, and review the final diff and that test evidence together.
+- No full suite and no repeated runs unless asked. Run tests in temporary directories that are cleaned up automatically.
+
 ## Changing the lead
 1. Ose authorizes the switch. The outgoing lead pauses workers and checkpoints reservations, dirty files, approvals,
    pending reviews and each worker's last SHA.
