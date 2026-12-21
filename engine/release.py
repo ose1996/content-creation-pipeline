@@ -654,6 +654,8 @@ NO_PLANNER = ("production has no code-only access to the Metricool planner, so i
 WRITES_OFF = ("release package writes are off for this profile (production_review.package_writes isn't true), so nothing "
               "goes to the planner")
 NOT_READY = "this profile isn't ready to release packages: "
+UNCHECKED = ("none of this package's checks were made (not the card's decision, approval, sign-off or release "
+             "authorization), because whose words count can't be read from the profile: ")
 
 
 def package_write_problems(cfg: dict) -> list[str]:
@@ -838,9 +840,13 @@ def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None
 
 def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict) -> list[str]:
     """Everything that says this package may go out, read again now: the decision, the version and its approval, the
-    time, the copy and the sign-off. Run before the first write and again right before every one."""
+    time, the copy and the sign-off. Run before the first write and again right before every one. Identities that can't
+    be read stop it first, before the card or anything else is read, and it says those checks weren't made."""
     from publish import package_copy
     from script import approval_problem, plan_code
+    bad_ids = common.identity_problems(cfg)
+    if bad_ids:
+        return [UNCHECKED + "; ".join(bad_ids)]
     pk, out = meta["package"], []
     row = con.execute("select version, status, plan, markdown from scripts where source_id = ?", (ref,)).fetchone()
     if not row or row[0] != pk["version"] or row[1] != "rendered":

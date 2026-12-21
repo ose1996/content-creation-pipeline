@@ -282,11 +282,35 @@ def notion_ref_uuid(v) -> str | None:
     return notion_uuid(m[1]) if m else None
 
 
+IDENTITY_ROLES = ("creator", "reviewer")
+
+
+def identity_problems(cfg) -> list[str]:
+    """Why production_review.identities can't be read as {role: text} at all, by field name only; [] when it can (an
+    absent section, mapping or role is readable: it is simply not set). Checked before anything consumes the
+    identities, so a malformed profile is refused by name instead of read in part. Never raises."""
+    pr = cfg.get("production_review") if isinstance(cfg, dict) else None
+    if pr is None:
+        return []
+    if not isinstance(pr, dict):
+        return ["production_review isn't a mapping"]
+    ids = pr.get("identities")
+    if ids is None:
+        return []
+    if not isinstance(ids, dict):
+        return ["production_review.identities isn't a mapping"]
+    return [f"production_review.identities.{role} isn't text" for role in IDENTITY_ROLES
+            if ids.get(role) is not None and not isinstance(ids.get(role), str)]
+
+
 def identity(cfg: dict | None, role: str) -> str | None:
     """The Notion user id of the profile's creator or reviewer (production_review.identities), or None. A Notion id is
     given in Notion's own form (notion_uuid), whatever its case or hyphens in the profile, so it compares with what
-    Notion reports; anything else is returned as written and never passes readiness()."""
-    v = (review_rules(cfg).get("identities") or {}).get(role)
+    Notion reports; anything else is returned as written and never passes readiness(). Identities that can't be read
+    (identity_problems) give None, never a guess or an error: no one's words are taken as that person's."""
+    if not isinstance(cfg, dict) or identity_problems(cfg):
+        return None
+    v = ((cfg.get("production_review") or {}).get("identities") or {}).get(role)
     return (notion_uuid(v) or v.strip()) if isinstance(v, str) and v.strip() else None
 
 

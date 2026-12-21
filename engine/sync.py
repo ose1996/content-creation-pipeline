@@ -926,6 +926,12 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                 if snap.get(str(e["uuid"]), {}).get("media"):
                     media_ref[snap[str(e["uuid"])]["media"]] = ref
     first = not snap
+    held: dict = {}
+
+    def is_held(ref: str) -> bool:  # package_held(), once per post in this pass
+        if ref not in held:
+            held[ref] = bool(ref) and package_held(cfg, con, ref)
+        return held[ref]
     for u, p in posts.items():
         ref = owner.get(u) or media_ref.get(p.get("media")) or ""
         card = card_for(con, ref) if ref else None
@@ -949,6 +955,13 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                  f"{'draft' if p.get('draft') else 'scheduled'} {p.get('date')}"
                  + ("; text edited" if old.get("text") != p.get("text") else "") + f". uuid {u}.", card=card,
                  prod_status="Changed outside pipeline" if card else None)
+        if is_held(ref):  # a held package's record and card are left exactly as they are, even once it went out
+            if not first and any(str(s.get("status")).upper() == "PUBLISHED" and str(
+                    (((old or {}).get("networks") or {}).get(n) or {}).get("status")).upper() != "PUBLISHED"
+                    for n, s in (p.get("networks") or {}).items()):
+                print(f"{ref}: release package held; its planner entry {u} went out, and its record and card are left "
+                      "as they are")
+            continue
         for n, s in (p.get("networks") or {}).items():
             was = ((old or {}).get("networks") or {}).get(n, {}).get("status")
             if str(s.get("status")).upper() == "PUBLISHED" and str(was).upper() != "PUBLISHED" and not first:
@@ -963,6 +976,10 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                                                     for s in (old.get("networks") or {}).values()):
             when = datetime.fromisoformat(old.get("date") or "2000-01-01T00:00:00")
             ref = owner.get(u, "")
+            if is_held(ref):  # nothing is posted for, or marked on, a held package: not even that it left the planner
+                print(f"{ref}: release package held; its planner entry {u} left the planner, and its record and card are "
+                      "left as they are")
+                continue
             if not old.get("draft") and when <= datetime.now():  # went out on time, then left the planner list
                 emit(cfg, ref or "unknown", "Published", f"Went out (left Metricool after its time): {old.get('title')}",
                      f"Was scheduled for {old.get('date')} on {', '.join(old.get('networks') or {})}; Metricool no longer "
