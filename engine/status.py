@@ -317,6 +317,7 @@ def _age(since: float | None, now: float) -> int | None:
 def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
     """Who acts next, from local records only. Fixed words for failures: no raw errors, media or transcripts."""
     import dot_cleanup
+    import dot_drive
     import dot_requests
     import logbook
     import watcher_health
@@ -332,6 +333,18 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
     owners = {"ose": ose, "dot": dot, "production": "Production", "technical": "Technical queue", "none": "Nobody"}
     bucket = {"needs_ose": "needs", "trouble": "trouble", "waiting_dot": "waiting", "delivered": "waiting",
               "done": "done", "queued": "working", "retry": "working", "confirming": "working", "held": "trouble"}
+
+    def proof(r) -> str:
+        """What is known of a delivery: checked by production is never shown as confirmed by the reviewer."""
+        got = (r.get("evidence") or {}).get("delivery")
+        if not got:
+            return ""
+        if r.get("confirmed_at"):
+            return f"Playback confirmed by {dot}"
+        if got.get("adapter") == "drive":
+            return f"Verified in Drive, not yet confirmed by {dot}"
+        return f"In the local test folder, not yet confirmed by {dot}"
+
     for r in recs:
         done = dot_requests.seconds(r.get("done_at"))
         stuck = (r.get("unsent") or r.get("unread")) and r["tries"] >= r.get("max_tries", 0)
@@ -339,14 +352,15 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
                       "title": f"{r['id']}: {r['kind'] if r['kind'] in dot_requests.OPERATIONS else 'request'}",
                       "owner": owners.get(r["owner"], "Production"), "next": r["next_action"], "result": r["result"],
                       "age": _age(dot_requests.seconds(r.get("received")), done or now),
-                      "attempt": local(r.get("next_try")), "revision": r["revision"],
+                      "attempt": local(r.get("next_try")), "revision": r["revision"], "proof": proof(r),
                       "link": "https://app.notion.com/p/" + dot_requests.page_id(r["row"]),
                       "timeline": [{"when": local(e["at"]), "what": e["step"], "note": e["note"],
                                     "revision": e["revision"]} for e in r["timeline"][-30:]]})
 
     def plain_item(key, bucket_, title, owner, next_, since=None, link="", result=""):
         items.append({"id": key, "bucket": bucket_, "title": title, "owner": owner, "next": next_, "result": result,
-                      "age": _age(since, now), "attempt": "", "revision": None, "link": link, "timeline": []})
+                      "age": _age(since, now), "attempt": "", "revision": None, "link": link, "timeline": [],
+                      "proof": ""})
 
     for pid, v in (health.get("decisions") or {}).items():
         plain_item("decision-" + pid, "needs", v.get("entry") or "Decision in the Production log", ose,
@@ -392,6 +406,8 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
             "reviews": {"posts": sum(1 for p in posts if p.get("_waiting")),
                         "candidates": sum(1 for x in lives_ for c in x["candidates"] if c["open"])},
             "baseline": base, "cleanup": dot_cleanup.last(cfg),
+            "remote": dot_drive.inventory(cfg), "inventory": cfg.get("_inventory"),
+            "test_alert": health.get("test_alert"),
             "metrics": {"ack_min": mean("received", "ack_at"), "delivery_min": mean("received", "delivered_at"),
                         "unresolved": sum(1 for r in recs if r["state"] != "done"),
                         **watcher_health.metrics(health)}}
@@ -508,7 +524,7 @@ td{border:0;padding:2px 0}}
 <div id=alarm role=alert hidden></div>
 <main>
 <section id=board hidden><div class=counts id=counts></div><div id=items></div><ul class=beat id=sources></ul>
-<small id=totals></small><br><small id=cleanup></small></section>
+<small id=totals></small><br><small id=cleanup></small><br><small id=remote></small></section>
 <section class=panel><h2>Right now</h2><div id=now></div><ul class=beat id=beat></ul></section>
 <section class=panel><h2>Claude usage</h2><div class=use id=use></div><table id=steps></table>
 <small>Every headless Claude call the watcher makes, as Claude Code reports it. Cost is Claude Code's API-price estimate,
@@ -550,6 +566,7 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
         `<details class=item data-id="${esc(x.id)}"${opened.has(x.id) ? " open" : ""}><summary><b>${esc(x.title)}</b> ` +
         `<small>${esc(x.owner)}${x.age === null ? "" : " · " + ago(x.age).replace(" ago", "")}` +
         `${x.attempt ? " · next try " + esc(x.attempt) : ""}</small></summary>` +
+        (x.proof ? `<div><b>${esc(x.proof)}</b></div>` : "") +
         `<div>Next: ${esc(x.next)}${x.result ? " · Latest: " + esc(x.result) : ""}` +
         `${safe(x.link) ? ` · <a href="${esc(safe(x.link))}">Notion row</a>` : ""}</div>` +
         `<ul class=l>${x.timeline.map(t => `<li><small>${esc(t.when)} · revision ${esc(t.revision)}</small> ${esc(t.what)}` +
@@ -572,6 +589,12 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
       ? "Cleanup: record unavailable." : `Cleanup (${c.mode}) ${c.at}: removed ${c.removed} file(s), ${c.bytes} bytes; ` +
         `${c.eligible} eligible, ${c.errors} error(s). Kept: ` +
         (Object.entries(c.skipped).map(([k, v]) => `${v} ${k}`).join(", ") || "none") + ".";
+    const r = b.remote || [], inv = b.inventory, t = b.test_alert;
+    document.getElementById("remote").textContent = `Drive copies recorded: ` +
+      (r.map(x => `${x.name} (${x.bytes} bytes, ${x.state}${x.verified_at ? " " + x.verified_at : ""})`).join("; ") || "none") +
+      `. Cleanup never removes them.` +
+      (inv ? ` Dry run: ${inv.eligible} local file(s), ${inv.eligible_bytes} bytes eligible; ${inv.listed} listed. Nothing removed.` : "") +
+      (t ? ` Test notification ${t.accepted ? "accepted by macOS" : "failed"}.` : "");
   };
   window.showStatus = d => {
     at = d.at || 0;

@@ -30,10 +30,23 @@ names = [d.get("inbox"), d.get("ready"), d.get("lives") if c.get("live") else No
 print("\n".join(n for n in names if n))
 PY
 }
+# the pinned Drive delivery folder (dot_requests.playback.destination, "adapter": "drive"): listed by its ID
+delivery_folder() {
+  python3 - "$ROOT/pipelines/$NAME/pipeline.json" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1]))
+d = c.get("dot_requests") or {}
+p = d.get("playback") or {}
+x = p.get("destination") or {}
+if d.get("enabled") is True and p.get("enabled") is True and x.get("adapter") == "drive":
+    print(x.get("folder_id") or "missing-folder-id")
+PY
+}
 check_drive() {
   remote=$(sed -nE 's/^RCLONE_REMOTE=["'\'']?([^"'\'']*)["'\'']?$/\1/p' "$ROOT/pipelines/$NAME/local.env" 2>/dev/null | tail -1)
   folders=$(drive_folders)
-  [ -n "$folders" ] || return 0
+  delivery=$(delivery_folder)
+  [ -n "$folders$delivery" ] || return 0
   if [ -z "$remote" ]; then
     echo "RCLONE_REMOTE isn't set in pipelines/$NAME/local.env. Under launchd the watcher can't list Drive folders"
     echo "on this Mac, so it reads them through rclone. Set it to the rclone remote for this Drive (rclone config)."
@@ -41,9 +54,17 @@ check_drive() {
   fi
   rcl=$(command -v rclone || echo /usr/local/bin/rclone); bad=0
   while IFS= read -r f; do
+    [ -n "$f" ] || continue
     if "$rcl" lsf --max-depth 1 "$remote:$f" >/dev/null 2>&1; then echo "  ok   $f"
     else echo "  FAIL $f: rclone can't list $remote:$f (missing folder, or rclone not signed in)"; bad=1; fi
   done <<< "$folders"
+  if [ -n "$delivery" ]; then
+    mkdir -p "$ROOT/workspace/$NAME/data"
+    errors="$ROOT/workspace/$NAME/data/drive-check.err"
+    if "$rcl" lsf --max-depth 1 "$remote:" --drive-root-folder-id "$delivery" >/dev/null 2>"$errors"; then
+      echo "  ok   delivery folder (by ID)"
+    else echo "  FAIL delivery folder: rclone can't list it by ID (details: $errors)"; bad=1; fi
+  fi
   return $bad
 }
 echo "Drive folders (read through rclone):"

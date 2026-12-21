@@ -40,7 +40,7 @@
   }
  },
  "dot_requests": {
-  "note": "Off. Routine requests from the Production log, answered on the same row (docs/dot-requests.md). channel.log_database pins the log's database ID; only rows created on or after since, or listed in opt_in_rows, are processed; operations lists what is allowed; sources maps each approved recording ID to {sha256, aliases}. playback delivers only to a pinned owner-only local test folder.",
+  "note": "Off. Routine requests from the Production log, answered on the same row (docs/dot-requests.md). channel.log_database pins the log's database ID; only rows created on or after since, or listed in opt_in_rows, are processed; operations lists what is allowed; sources maps each approved recording ID to {sha256, aliases}. playback delivers only to a pinned owner-only local test folder (adapter local-test) or, for one preauthorized row, to one owner-only Drive folder (adapter drive: folder_id, folder_name, owner, expires, grant {row, source, sha256, interval}; docs/dot-pilot.md).",
   "enabled": false,
   "since": "",
   "opt_in_rows": [],

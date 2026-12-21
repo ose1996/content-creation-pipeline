@@ -1,9 +1,10 @@
 """One private excerpt for a playback request, delivered to a pinned owner-only destination.
 
 The excerpt is made by the OF-011 helper (source_review_media): exact requested bounds, original audio, length, audio
-and sync checked, under the render lock. The only delivery adapter is "local-test", a folder on this Mac; there is no
-public link, no sharing change and no other route. Every file made here is recorded for dot_cleanup.py; a delivery
-never removes anything but its own scratch and proven interrupted writes, and a full cap is a blocker."""
+and sync checked, under the render lock. It goes to "local-test", a folder on this Mac, or to "drive", one approved
+owner-only Drive folder for one preauthorized row (dot_drive.py). There is no public link, no sharing change and no
+other route. Every local file made here is recorded for dot_cleanup.py; a delivery never removes anything but its own
+scratch and proven interrupted writes, and a full cap is a blocker. Copies in Drive are never removed."""
 from __future__ import annotations
 
 import hashlib
@@ -16,6 +17,7 @@ from pathlib import Path
 import autoedit
 import common
 import dot_cleanup
+import dot_drive
 import footage
 import source_review_media as media
 from dot_requests import Blocked, Busy, now_s, seconds
@@ -67,7 +69,17 @@ def local_test(cfg: dict, dest: dict) -> Path:
     return path
 
 
-ADAPTERS = {"local-test": local_test}
+ADAPTERS = {"local-test": local_test}   # folders on this Mac: the only ones cleanup may ever remove a copy from
+
+
+def confirm(cfg: dict, delivery: dict) -> None:
+    """Right before the row is told about a delivery: it is still what was verified, on the same route."""
+    if delivery.get("adapter") != "drive":
+        return
+    dest = _rules(cfg).get("destination") or {}
+    if _rules(cfg).get("enabled") is not True or dest.get("adapter") != "drive":
+        raise Blocked("route")
+    dot_drive.Route(cfg, dest).confirm(delivery)
 
 
 def _used(folder: Path) -> int:
@@ -177,19 +189,24 @@ def make(cfg: dict, store: Path, work: Path, source: Path, start: float, end: fl
 
 
 def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, request: str | None = None,
-            gate=lambda: None) -> dict:
-    """gate: called right before delivery; it raises when the request may no longer be delivered."""
+            gate=lambda: None, row: str | None = None) -> dict:
+    """gate: called right before delivery; it raises when the request may no longer be delivered. row: the log row
+    asking, which the Drive route requires to be the preauthorized one."""
     rules = _rules(cfg)
     if rules.get("enabled") is not True:
         raise Blocked("route")
     dest = rules.get("destination") or {}
-    adapter = ADAPTERS.get(dest.get("adapter"))
-    if not adapter:
+    adapter, route = ADAPTERS.get(dest.get("adapter")), None
+    if dest.get("adapter") == "drive":
+        route = dot_drive.Route(cfg, dest)
+    elif not adapter:
         raise Blocked("route")
-    folder = adapter(cfg, dest)
+    folder = adapter(cfg, dest) if adapter else None
     pinned = str(entry.get("sha256") or "")
     if len(pinned) != 64:
         raise Blocked("source-approval")
+    if route:
+        route.authorize(row, sid, pinned, start, end)
     source, man = recording(cfg, sid, entry)
     duration = float(man.get("duration_s") or 0)
     if not 0 <= start < end <= duration + 0.05:
@@ -198,7 +215,8 @@ def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, reque
         raise OutOfBounds(f"An excerpt is at most {media.MAX_SECONDS} s and is never shortened. Give a shorter one.")
     cap = int(rules.get("max_bytes") or 0)
     floor = float((cfg.get("alerts") or {}).get("min_free_gb", 2)) * 1e9
-    if cap <= 0 or shutil.disk_usage(cfg["data"]).free < floor or shutil.disk_usage(folder).free < floor:
+    if cap <= 0 or shutil.disk_usage(cfg["data"]).free < floor \
+            or (folder and shutil.disk_usage(folder).free < floor):
         raise Blocked("storage")
     store = cfg["data"] / "dot-playback"
     store.mkdir(mode=0o700, exist_ok=True)
@@ -207,6 +225,8 @@ def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, reque
     if autoedit.file_sha256(source) != pinned:
         raise Blocked("source-changed")
     has_audio = bool(man.get("has_audio", True))
+    if route:
+        route.preflight()  # fails closed before anything is encoded
     key = footage.key([media.SCHEMA, pinned, start, end, has_audio])
     with dot_cleanup.scratch(cfg, request) as work:
         ok, _ = common.people_clear(cfg, str(source), start, end)
@@ -218,6 +238,10 @@ def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, reque
                     request=request)
         name = f"dot-{hashlib.sha256(key.encode()).hexdigest()[:16]}.mp4"
         gate()
-        upload(cfg, store / made["file"], made["sha256"], folder, name, cap, request)
+        if route:
+            sent = route.put(store / made["file"], made["sha256"], name, cap, request)
+        else:
+            upload(cfg, store / made["file"], made["sha256"], folder, name, cap, request)
+            sent = {}
     return {"file": name, "sha256": made["sha256"], "seconds": made["checks"]["seconds"], "checks": made["checks"],
-            "source_sha256": pinned, "interval": [start, end], "adapter": dest["adapter"]}
+            "source_sha256": pinned, "interval": [start, end], "adapter": dest["adapter"], **sent}

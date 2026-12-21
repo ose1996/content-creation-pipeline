@@ -55,6 +55,14 @@ BLOCKERS = {
                     "restore the pinned destination folder"),
     "expired": ("ose", "Access to the private delivery destination has expired", "renew the destination access"),
     "route": ("ose", "There is no approved private delivery route", "approve a delivery route"),
+    "grant": ("ose", "This row, recording and interval aren't preauthorized for Drive delivery",
+              "authorize exactly this delivery in the profile"),
+    "sharing": ("ose", "The approved account, folder or file isn't provably owner-only",
+                "restore owner-only access in Drive"),
+    "collision": ("ose", "Another file in the delivery folder already uses the excerpt's name",
+                  "look at it in Drive; nothing is replaced or removed"),
+    "remote-changed": ("ose", "The copy sent to Drive changed or is gone", "check it in Drive"),
+    "drive-unavailable": ("technical", "Drive couldn't be reached to confirm the delivery", "production checks again"),
     "source-approval": ("ose", "The recording isn't on the approved source list",
                         "add it to the profile's approved sources if it may be used"),
     "source-changed": ("ose", "The recording no longer matches its approved hash", "check the original recording"),
@@ -255,6 +263,13 @@ def digest(row: dict) -> str:
     return hashlib.sha256(json.dumps([row["entry"], row["details"], row["reply_user"], row["ref"]]).encode()).hexdigest()
 
 
+def interval(text: str) -> list[float] | None:
+    """[start, end] in seconds of "HH:MM:SS-HH:MM:SS"; None when it isn't that or the end isn't after the start."""
+    m = INTERVAL.match(text.strip())
+    t = [int(m[i]) * 3600 + int(m[i + 1]) * 60 + float(m[i + 2]) for i in (1, 4)] if m else None
+    return t if t and t[0] < t[1] else None
+
+
 def parse(cfg: dict, row: dict) -> dict:
     """The explicit fields of a row. A later Reply overrides the request; conflicting values in one place are a
     problem, never a guess."""
@@ -291,13 +306,9 @@ def parse(cfg: dict, row: dict) -> dict:
             out["problems"].append(f"{k.title()} isn't a plain ID")
             out[k] = None
     if out["interval"] is not None:
-        m = INTERVAL.match(out["interval"])
-        t = [int(m[i]) * 3600 + int(m[i + 1]) * 60 + float(m[i + 2]) for i in (1, 4)] if m else None
-        if not t or not t[0] < t[1]:
+        out["interval"] = interval(out["interval"])
+        if out["interval"] is None:
             out["problems"].append("Interval must be HH:MM:SS-HH:MM:SS with the end after the start")
-            out["interval"] = None
-        else:
-            out["interval"] = t
     return out
 
 
@@ -626,12 +637,12 @@ def outcome(rec: dict, state: str, owner: str, next_action: str) -> None:
     rec.update(state=state, owner=owner, next_action=next_action, next_try=None)
 
 
-def reply(cfg: dict, rec: dict, text: str, to: str, status: str = "Open") -> None:
-    """Queue words for the request's own row (sent by send())."""
+def reply(cfg: dict, rec: dict, text: str, to: str, status: str = "Open", verify: dict | None = None) -> None:
+    """Queue words for the request's own row (sent by send()). verify: a delivery to check again right before."""
     rec["replies"] += 1
     who = {"dot": common.reviewer(cfg), "ose": common.creator(cfg), "production": "Production"}[to]
     rec["pending_reply"] = {"op": f"[{rec['id']}.r{rec['revision']}.{rec['replies']}]", "text": text[:1700],
-                            "for": who, "status": status}
+                            "for": who, "status": status, **({"verify": verify} if verify else {})}
 
 
 def block(cfg: dict, rec: dict, category: str) -> None:
@@ -697,7 +708,7 @@ def playback(cfg: dict, rec: dict) -> None:
             raise Changed()
 
     try:
-        got = dot_playback.deliver(cfg, sid, source, *p["interval"], request=rec["id"], gate=gate)
+        got = dot_playback.deliver(cfg, sid, source, *p["interval"], request=rec["id"], gate=gate, row=rec["row"])
     except dot_playback.OutOfBounds as e:
         ask(cfg, rec, str(e))
         return
@@ -708,12 +719,19 @@ def playback(cfg: dict, rec: dict) -> None:
                         "Give another interval.", "dot")
         return
     rec["evidence"]["delivery"] = got
-    rec.update(delivered_at=stamp(), blocker=None, result="Excerpt delivered, playback not yet confirmed")
+    remote = got["adapter"] == "drive"
+    rec.update(delivered_at=stamp(), result="Excerpt delivered, playback not yet confirmed")
+    if not remote:  # a Drive blocker is cleared only once the verified reply is on the row, so it is told once
+        rec["blocker"] = None
     outcome(rec, "delivered", "dot", f"{common.reviewer(cfg)} plays it and writes \"Playback confirmed\"")
-    a, b = p["interval"]
-    reply(cfg, rec, f"Private excerpt of {sid} {clock(a)}-{clock(b)} ({got['seconds']:g} s, original audio, "
-                    f"{got['checks']['sync']} sync): {got['file']} in the approved private destination. Play it, then "
-                    "write \"Playback confirmed\" in Reply.", "dot")
+    reply(cfg, rec, delivered_words(sid, p["interval"], got), "dot", verify=got if remote else None)
+
+
+def delivered_words(sid: str, span: list[float], got: dict) -> str:
+    where = (f"verified owner-only in Drive: {got['link']}" if got["adapter"] == "drive"
+             else f"{got['file']} in the approved private destination")
+    return (f"Private excerpt of {sid} {clock(span[0])}-{clock(span[1])} ({got['seconds']:g} s, original audio, "
+            f"{got['checks']['sync']} sync): {where}. Play it, then write \"Playback confirmed\" in Reply.")
 
 
 # ---------- sending, retrying, the run ----------
@@ -721,6 +739,8 @@ def playback(cfg: dict, rec: dict) -> None:
 def sent(cfg: dict, rec: dict) -> None:
     """The queued words are on the row."""
     rec["for_set"] = rec["pending_reply"]["for"]
+    if rec["pending_reply"].get("verify"):
+        rec["blocker"] = None
     rec["pending_reply"], rec["tries"] = None, 0
     rec.pop("unsent", None)
     rec["ack_at"] = rec["ack_at"] or stamp()
@@ -736,6 +756,16 @@ def send(cfg: dict, rec: dict) -> bool:
     if pr["op"] not in row["reply"]:
         if refusal(cfg, rec, row) or digest(row) != rec["digest"]:
             return False
+        if pr.get("verify"):
+            import dot_playback
+            try:
+                dot_playback.confirm(cfg, pr["verify"])
+            except Blocked:  # the link is not sent; the delivery is checked again from the start
+                rec["pending_reply"] = None
+                rec["evidence"].pop("delivery", None)
+                rec["delivered_at"] = None
+                rec.update(state="retry", owner="production", next_action="check the delivery again")
+                raise
         lines = [f"{OURS}: {x}" for x in pr["text"].splitlines() if x.strip()]
         lines[-1] += f" {pr['op']}"
         whole = "\n".join(x for x in [row["reply"].rstrip(), *lines] if x)

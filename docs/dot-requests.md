@@ -46,7 +46,7 @@ Only these fields are read. Other text is never interpreted and a request row ne
 - Before any work and before any delivery or write, retries included, the row is read again: it must be in the pinned channel, Open, still carry the request line, be new or opted in, and be addressed to production (or to whoever production last handed it to). Removing the line withdraws the request; anything else holds it. A request row that doesn't qualify is left alone: it is never passed to the older model-based responder or to the live-highlight prompts.
 - The channel is the pinned log database; it must match `notion.log_open_view`, and each row's parent is checked. Dot shares the creator's Notion account, so a row can't prove who wrote it. That is why the operations are this narrow.
 - Only rows created on or after `since`, or listed in `opt_in_rows`, are processed. At rollout, `python3 -B engine/dot_requests.py <pipeline> inventory` lists the existing open rows locally and changes none. `… baseline` counts the rows posted before `baseline_before` (default `since`) by their final decision (banked by the reviewer or by production, carded, undecided), duplicate banked ranges apart, and newer discoveries separately. It acts on none. A row closed by an explicit Bank is never pointed to Keep or Rework.
-- `local-test` is the only delivery adapter: a folder you own with mode 0700, holding a file `.dot-destination` whose content is `pin`, outside Drive and iCloud. There is no link, upload or sharing route. Any other adapter is reported as "no approved private delivery route".
+- Two delivery adapters. `local-test`: a folder you own with mode 0700, holding a file `.dot-destination` whose content is `pin`, outside Drive and iCloud. `drive`: one owner-only Drive folder for one preauthorized row (below). There is no public link and no sharing change. Any other adapter is reported as "no approved private delivery route".
 - The excerpt keeps the recording's own audio, is checked for length and sync, and is made under the render lock (a render in progress just delays it). `broll.locker_room_exclusion` applies to it; that check is a model call.
 - Storage: `max_bytes` caps both `workspace/<name>/data/dot-playback/` and the destination. A delivery never deletes to make room.
 
@@ -65,17 +65,24 @@ Only these fields are read. Other text is never interpreted and a request row ne
 
 `watch.sh` runs it at most hourly, only when no render, writer or request run holds its lock; it never removes another's lock. The status page shows the last run. `python3 -B engine/dot_cleanup.py <pipeline> inventory` and `dry-run` only read. Turning deletion on for a real pipeline needs its own authorization of that exact scope.
 
-## Delivery adapter for a pilot (design, not built)
+## Delivery to one Drive folder
 
-`local-test` stays the only registered adapter, so any other name is refused. A restricted remote adapter, for example one pinned Drive folder through rclone, would be added to `dot_playback.ADAPTERS` only after the pilot's destination and identity are approved, and would have to:
+Off unless the destination says so. It needs `RCLONE_REMOTE` (a `drive` remote with a sign-in token; a shared drive or service account is refused).
 
-1. **Verify** before every delivery: the folder's ID equals the pinned ID; its permissions list only the approved identities, with no link or domain sharing; the access hasn't expired.
-2. **Put exclusively:** upload under the content-derived name; if the name exists with another checksum, stop.
-3. **Read back:** size, checksum and permissions of the uploaded file, before the row is told anything.
-4. **Never** change permissions or sharing, create a public link, or delete remotely.
-5. Report every failure as one of the fixed blocker categories, and keep "uploaded" apart from "playback confirmed".
+```json
+"destination": {"adapter": "drive", "folder_id": "<folder ID>", "folder_name": "<its exact name>",
+ "owner": "<the one approved Google account>", "expires": "2027-01-01T00:00:00+00:00",
+ "grant": {"row": "<log row ID>", "source": "src_…", "sha256": "<recording hash>", "interval": "00:27:12-00:28:25"}}
+```
 
-It needs a way to check permissions that rclone listing alone may not give; that has to be settled in the pilot scope. Remote files are outside cleanup.
+- Only the `grant`'s row, recording, hash and interval are delivered. Anything else is "not preauthorized".
+- Before anything is encoded, after the upload and again before the reply: the signed-in account is `owner`; the folder has that ID and name; folder and file are owned by `owner` with exactly one permission, the owner's. Link, domain, group, a second person, an expiry, a shared drive, a shortcut, trash or an unreadable list all stop it. `expires` is required.
+- The folder is listed through rclone by ID. Permissions and the upload use the Drive API with rclone's token, which stays in memory and is never printed or logged.
+- The file's ID is generated and saved (`data/dot-drive.json`) before the upload, so a repeated or interrupted run finds that file again. Size and checksums are read back. A different file under the same name, a changed copy, or a delivered copy that is gone stops it: nothing is overwritten, re-shared, moved or deleted.
+- `max_bytes` caps the folder's total size. The copy in Drive is outside cleanup; how long it is kept is decided by a person.
+- The row gets `https://drive.google.com/file/d/<ID>/view` only after verification. The board says "Verified in Drive" until the reviewer writes `Playback confirmed`.
+
+`engine/install-watcher.sh` also checks that rclone can list the folder by ID (errors go to `data/drive-check.err`). For a single existing row, use [dot-pilot.md](dot-pilot.md) instead of changing a profile.
 
 ## How it runs
 

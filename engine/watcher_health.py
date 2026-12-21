@@ -188,6 +188,20 @@ def notify_mac(title: str, message: str) -> bool:
     return r.returncode == 0
 
 
+def test_alert(cfg: dict, send=None, now: float | None = None) -> bool:
+    """One fixed notification to see that this Mac shows them. True: macOS accepted it, not that anyone saw it."""
+    if not enabled(cfg):
+        return False
+    send = send or notify_mac
+    try:
+        ok = bool(send(str(cfg.get("display_name") or cfg.get("name")), "Test alert: private delivery check."))
+    except Exception:  # noqa: BLE001
+        ok = False
+    with state(cfg) as st:
+        st["test_alert"] = {"at": time.time() if now is None else now, "accepted": ok}
+    return ok
+
+
 def check(cfg: dict, monitor: bool = False, now: float | None = None, send=None) -> list[dict]:
     """Evaluate and alert. Returns the alerts sent by this call."""
     if not enabled(cfg):

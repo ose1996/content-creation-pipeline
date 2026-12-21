@@ -6,7 +6,7 @@ still matches its entry is ever removed, a folder only when empty; anything else
 outside the owned folders, belonging to an unfinished request) is left and counted. Recorded scratch and proven
 interrupted writes are removed on any run. An excerpt whose clip and receipt were both stored is committed: a missing
 partner never makes it an interrupted write. Finished copies are removed only with "dot_requests": {"cleanup": {"enabled": true, "max_bytes_per_run": N}},
-after retention_days. Nothing remote is touched.
+after retention_days. Nothing remote is touched: copies sent to Drive are listed as kept and are never eligible.
 
 Usage: python3 engine/dot_cleanup.py <pipeline> inventory|dry-run|run
 """
@@ -287,6 +287,9 @@ def inventory(cfg: dict, now: float | None = None) -> list[dict]:
     out = [{"name": Path(p).name, "kind": e["kind"], "bytes": e["size"],
             "status": judge(cfg, Path(p), e, doc["files"], recs, roots, now) or "eligible"}
            for p, e in doc["files"].items()]
+    import dot_drive
+    out += [{"name": x["name"], "kind": "remote", "bytes": x["bytes"], "status": "remote copy, never removed"}
+            for x in dot_drive.inventory(cfg)]
     return out + [{"name": p.name, "kind": "other", "bytes": os.lstat(p).st_size,
                    "status": "not made by this workflow"} for p in untracked(doc, roots)]
 
