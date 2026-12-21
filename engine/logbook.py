@@ -99,24 +99,34 @@ def package_evidence(con: sqlite3.Connection, ref: str, meta: dict | None = None
     """Whether a post's publish record durably says the production review made it a release package, read from the
     record alone and never from the profile's current switches: its status is "package" (publish.package_post(), even
     before a package is complete), or its meta holds package metadata (PACKAGE_MARKS), whole or partial. meta: the
-    record's meta as the caller holds it (it may be ahead of the database). A record that can't be read as a mapping is
-    evidence when its text names a package (fail closed). No publish table or no record: no evidence."""
+    record's meta as the caller holds it (it may be ahead of the database, or behind it): evidence in either one counts,
+    so a caller's empty or stale meta never hides a package marker the database holds. A record that can't be read as a
+    mapping is evidence when its text names a package (fail closed). A database that can't be read (any error but a
+    missing publish table) is evidence (fail closed). No publish table and no marker in meta, or no record: none."""
+    def marked(m) -> bool:
+        if isinstance(m, dict):
+            return any(k in m for k in PACKAGE_MARKS)
+        return "package" in json.dumps(m, default=str)
+
+    if meta is not None and marked(meta):
+        return True
     try:
         row = con.execute("select status, meta from publish where source_id = ?", (ref,)).fetchone()
-    except sqlite3.Error:
-        row = None
-    if row and row[0] == "package":
-        return True
-    if meta is None:
-        if not row:
+    except sqlite3.OperationalError as e:
+        if "no such table" in str(e):
             return False
-        try:
-            meta = json.loads(row[1] or "{}")
-        except (ValueError, TypeError):
-            return "package" in str(row[1])
-    if not isinstance(meta, dict):
-        return "package" in json.dumps(meta, default=str)
-    return any(k in meta for k in PACKAGE_MARKS)
+        return True
+    except Exception:  # noqa: BLE001  (a record that can't be read is evidence, never ordinary)
+        return True
+    if not row:
+        return False
+    if row[0] == "package":
+        return True
+    try:
+        stored = json.loads(row[1] or "{}")
+    except (ValueError, TypeError):
+        return "package" in str(row[1])
+    return marked(stored)
 
 
 def package_held(cfg: dict, con: sqlite3.Connection, ref: str, meta: dict | None = None) -> bool:
