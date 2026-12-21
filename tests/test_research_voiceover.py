@@ -1,0 +1,270 @@
+"""Research voiceovers: the citation under the title during the hook, an optional approved result timed to what the
+creator says, non-lift footage tags, comparisons shown with the filmed side, and other formats left exactly as they
+were. Offline: the audio, Notion and the people check are stubbed."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "engine"))
+import broll  # noqa: E402
+import common  # noqa: E402
+import inventory  # noqa: E402
+import voiceover as vo  # noqa: E402
+
+CARD = "https://app.notion.com/p/Research-" + "b2c3d4e5" * 4
+RESEARCH = {"name": "Research Voiceover", "labels": ["Research Voiceover"],
+            "beats": [["claim", "c"], ["tested", "t"], ["found", "f"], ["takeaway", "w"]],
+            "subtitle": {"heading": "Citation", "until": "hook", "required": True, "max_chars": 70},
+            "result": {"heading": "Approved result", "show_s": 4, "max_chars": 90, "label": "Study result"},
+            "examples_ok": True}
+CLASSES = {"meal prep": [r"meal[- ]?prep\w*"], "plated meals and portions": [r"\bportions?\b", r"\bmeals?\b"],
+           "cardio": [r"\bcardio\b", r"treadmill"], "pull-up": [r"pull[- ]?ups?"], "row": [r"\brows?\b"]}
+
+
+def profile():
+    return {"signoff": "See you on the journey, guys", "min_clip_s": 4.0, "people": {"creator": "Sam"},
+            "broll": {"scenes": {"meal prep": "", "plated meals and portions": "", "cardio": ""}},
+            "voiceover": {"footage": {"classes": CLASSES},
+                          "opener": {"physique": True},
+                          "templates": {"research-voiceover-v1": RESEARCH,
+                                        "gym-decision-v1": {"name": "Gym Decision + Proof",
+                                                            "beats": [["setup", "s"]]}}}}
+
+
+LIFT_SAY = ("A new study says slower pull-ups build more back muscle. They tested lifters doing pull-ups with a three "
+            "second lowering for twelve weeks and the slow group gained 3.4 percent more lat thickness than the fast "
+            "group so now I lower every rep for three seconds and stop a rep before my form breaks. "
+            "See you on the journey, guys.")
+FOOD_SAY = ("A new study says meal prep beats eating out for fat loss. They compared people who did meal prep on "
+            "Sunday with people who bought portions every day and the meal prep group lost 2.1 kilograms more over "
+            "eight weeks so I cook every meal on Sunday and weigh the rice and chicken before it goes in the boxes. "
+            "See you on the journey, guys.")
+
+LIB = [
+    {"file": "IMG_0279.MOV", "exercise": "pull-up (cable tower bar)", "captured": "2026-12-09",
+     "segments": [{"in": 12.0, "out": 44.0, "kind": "full set"}]},
+    {"file": "IMG_0300.MOV", "exercise": "pull-up (assisted)", "captured": "2026-12-10",
+     "segments": [{"in": 5.0, "out": 25.0, "kind": "full set"}]},
+    {"file": "IMG_0401.MOV", "exercise": "meal prep: rice and chicken into containers", "captured": "2026-12-11",
+     "segments": [{"in": 0.0, "out": 30.0, "kind": "portioning into boxes"}]},
+    {"file": "IMG_0402.MOV", "exercise": "meal prep: cooking chicken", "captured": "2026-12-11",
+     "segments": [{"in": 3.0, "out": 33.0, "kind": "chicken in the pan"}]},
+    {"file": "IMG_0285.MOV", "shirtless": True, "captured": "2026-12-12", "segments": [{"in": 0.0, "out": 12.0}]},
+]
+
+
+def words(say):
+    out, t = [], 1.0
+    for w in say.split():
+        out.append({"w": w, "start": round(t, 2), "end": round(t + 0.3, 2)})
+        t += 0.6
+    return out
+
+
+class Base(unittest.TestCase):
+    say = LIFT_SAY
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        (d / "t.json").write_text(json.dumps({"words": words(self.say)}))
+        self.cfg = profile()
+        vo.configure(self.cfg)
+        self.take = {"id": "vo_r", "original": "r.m4a", "kind": "voice memo", "sha": "s", "narration": "n.wav",
+                     "duration_s": words(self.say)[-1]["end"] + 2.0, "transcript": str(d / "t.json"),
+                     "local": str(d / "n.wav"), "match": {"card": CARD, "hook_at_word": 0}}
+        ear = lambda narr, after, limit, word: (round(min(after, limit - 0.05), 3), True)  # noqa: E731
+        for p in (mock.patch.object(vo, "ear_end", ear), mock.patch.object(vo, "label_cfg", lambda c: {}),
+                  mock.patch.object(common, "clear_start", lambda cfg, clip, ranges, length, used, why: ranges[0][0]),
+                  mock.patch.object(common, "people_clear", lambda cfg, clip, a, b: (True, ""))):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        vo.configure({})
+
+    def card(self, citation="Smith et al., J Strength Cond Res, 2024", result="", template="research-voiceover-v1",
+             shots="Pull-up sets."):
+        fields = {"subtitle": citation, "result": result} if template == "research-voiceover-v1" else {}
+        return {"url": CARD, "title": "Slow Pull-Ups Build More Back", "notes_hash": "h", "hook": "", "template": template,
+                "shots": shots, "lifts": vo.families(shots), **({"fields": fields} if fields else {})}
+
+    def plan(self, card=None, lib=LIB):
+        return vo.build_plan(self.cfg, self.take, card or self.card(), lib)
+
+
+class LiftResearchPlan(Base):
+    def test_citation_under_the_title_until_the_cut(self):
+        p = self.plan(self.card(result="Slow lowering: +3.4% lat thickness in 12 weeks"))
+        self.assertEqual(p["blockers"], [])
+        o = p["overlay"]
+        self.assertEqual(o["subtitle"], "Smith et al., J Strength Cond Res, 2024")
+        self.assertEqual(o["subtitle_until"], p["hook"]["cut_at"])
+        self.assertEqual(p["timeline"][0]["clip"], "IMG_0285.MOV")  # the physique opener, as on every voiceover
+        self.assertTrue(o["label"] is not None)
+        self.assertTrue(all(x["clip"] in ("IMG_0279.MOV", "IMG_0300.MOV") for x in p["timeline"][1:]))
+        self.assertNotIn("Smith", " ".join(c["w"] for c in p["captions"]))  # separate from the spoken captions
+
+    def test_result_at_the_spoken_number_word_for_word(self):
+        res = "Slow lowering: +3.4% lat thickness in 12 weeks"
+        p = self.plan(self.card(result=res))
+        r = p["overlay"]["result"]
+        said = next(w for w in words(self.say) if w["w"] == "3.4")
+        self.assertAlmostEqual(r["from"] + p["voice"]["from"], said["start"], places=2)
+        self.assertEqual(r["lines"], ["Study result", res])  # labelled, wording untouched
+        self.assertLessEqual(r["to"] - r["from"], 4.0)
+
+    def test_result_that_names_the_study_needs_no_label(self):
+        res = "Study: slow group +3.4% lat thickness"
+        self.assertEqual(self.plan(self.card(result=res))["overlay"]["result"]["lines"], [res])
+
+    def test_blank_result_renders_without_an_overlay(self):
+        p = self.plan(self.card(result=""))
+        self.assertEqual(p["blockers"], [])
+        self.assertNotIn("result", p["overlay"])
+        props = {"hook": {}}
+        vo.text_props(p["overlay"], props)
+        self.assertNotIn("dataCard", props)
+        self.assertEqual(props["hook"]["subtitleUntil"], p["hook"]["cut_at"])
+
+    def test_number_said_twice_is_a_question_not_a_guess(self):
+        p = self.plan(self.card(result="3 seconds down, 12 weeks: +3.4%"))  # "three" is said twice
+        self.assertNotIn("result", p["overlay"])
+        q = p["questions"]
+        self.assertEqual(len(q), 1)
+        self.assertIn("2 times", q[0])
+        self.assertIn("Show when he says", q[0])
+
+    def test_number_never_said_is_a_question(self):
+        q = self.plan(self.card(result="+9.9% lat thickness"))["questions"]
+        self.assertIn("nowhere", q[0])
+
+    def test_show_when_line_sets_the_timing(self):
+        p = self.plan(self.card(result="3 seconds down, 12 weeks: +3.4%\nShow when he says: the slow group"))
+        r = p["overlay"]["result"]
+        said = next(w for w in words(self.say) if w["w"] == "slow" and w["start"] > 5)
+        self.assertAlmostEqual(r["from"] + p["voice"]["from"], said["start"] - 0.6, places=2)  # "the"
+        self.assertNotIn("Show when", " ".join(r["lines"]))
+
+    def test_missing_citation_is_one_question_for_the_reviewer(self):
+        p = self.plan(self.card(citation=""))
+        self.assertEqual(p["questions"], p["blockers"])
+        self.assertIn("\"Citation\" section is empty", p["questions"][0])
+
+    def test_citation_too_long_is_a_question(self):
+        q = self.plan(self.card(citation="x" * 90))["questions"]
+        self.assertIn("short form", q[0])
+
+    def test_render_props(self):
+        p = self.plan(self.card(result="Slow lowering: +3.4% lat thickness in 12 weeks"))
+        props = {"hook": {"title": "T"}}
+        vo.text_props(p["overlay"], props)
+        self.assertEqual(props["hook"]["subtitle"], p["overlay"]["subtitle"])
+        self.assertEqual(props["hook"]["subtitleUntil"], p["hook"]["cut_at"])
+        self.assertEqual(props["dataCard"], {**{k: p["overlay"]["result"][k] for k in ("lines", "from", "to")},
+                                             "underTitle": True})
+
+    def test_plan_page_shows_both(self):
+        p = self.plan(self.card(result="Slow lowering: +3.4% lat thickness in 12 weeks"))
+        md = vo.to_markdown(p, 1, self.cfg)
+        self.assertIn("Subtitle under the title: \"Smith et al.", md)
+        self.assertIn("(the cut to the demonstration)", md)
+        self.assertIn("Result overlay", md)
+        self.assertIn("Sam says", md)
+
+
+class NutritionResearchPlan(Base):
+    say = FOOD_SAY
+
+    def food_card(self, **kw):
+        return dict(self.card(shots="Meal prep footage; portions.", **kw), title="Meal Prep Beats Eating Out")
+
+    def test_meal_prep_footage_and_the_unfilmed_side_as_an_example(self):
+        p = self.plan(self.food_card(result="Meal prep group: −2.1 kg more in 8 weeks"))
+        self.assertEqual(p["blockers"], [])
+        foot = [x for x in p["timeline"][1:]]
+        self.assertTrue(foot and all(x["clip"] in ("IMG_0401.MOV", "IMG_0402.MOV") for x in foot), foot)
+        self.assertTrue(all(x["what"].startswith("footage:") for x in foot))
+        self.assertTrue(any("as an example" in n for n in p["notes"]), p["notes"])
+        r = p["overlay"]["result"]
+        said = next(w for w in words(self.say) if w["w"] == "2.1")
+        self.assertAlmostEqual(r["from"] + p["voice"]["from"], said["start"], places=2)
+
+    def test_footage_gaps_need_only_one_filmed_side(self):
+        lifts = ["meal prep", "plated meals and portions"]
+        self.assertEqual(vo.footage_gaps(lifts, LIB, examples_ok=True), [])
+        self.assertEqual(vo.footage_gaps(lifts, LIB), ["plated meals and portions"])  # other formats: as before
+        self.assertEqual(vo.footage_gaps(["cardio"], LIB, examples_ok=True), ["cardio"])
+
+    def test_no_honest_footage_blocks(self):
+        lib = [c for c in LIB if not c["file"].startswith("IMG_040")]  # only pull-up footage: never a stand-in for food
+        p = self.plan(self.food_card(), lib=lib)
+        self.assertFalse(any(x["clip"].startswith("IMG_02") and x["clip"] != "IMG_0285.MOV" for x in p["timeline"]))
+        self.assertTrue(any("footage runs out" in b for b in p["blockers"]), p["blockers"])
+
+
+class OtherFormatsUnchanged(Base):
+    def test_existing_template_has_no_subtitle_or_result(self):
+        p = self.plan(self.card(template="gym-decision-v1"))
+        self.assertEqual(set(p["overlay"]), {"title", "label", "label_until", "stamp_px"})
+        self.assertNotIn("questions", p)
+        props = {"hook": {}}
+        vo.text_props(p["overlay"], props)
+        self.assertEqual(props, {"hook": {}})
+        self.assertNotIn("Subtitle", vo.to_markdown(p, 1, self.cfg))
+
+    def test_card_without_fields_keeps_its_notes_hash(self):
+        secs = [{"heading": "", "paras": [{"text": "gym-decision-v1 · pull-up sets", "bold": False}]},
+                {"heading": "Shot notes", "paras": [{"text": "IMG_0279 full set", "bold": False}]}]
+        with mock.patch.object(vo.notion_api, "sections", lambda cfg, page: secs):
+            c = vo.card_script(self.cfg, CARD)
+        import hashlib
+        self.assertEqual(c["notes_hash"], hashlib.sha1(json.dumps(
+            ["gym-decision-v1", ["gym-decision-v1 · pull-up sets", "IMG_0279 full set"]]).encode()).hexdigest()[:10])
+        self.assertNotIn("fields", c)
+
+
+class ResearchCards(Base):
+    def test_label_and_sections_are_read(self):
+        secs = [{"heading": "", "paras": [{"text": "Research Voiceover · slow pull-ups", "bold": False}]},
+                {"heading": "Citation", "paras": [{"text": "Smith et al., 2024", "bold": False}]},
+                {"heading": "Approved result:", "paras": [{"text": "+3.4% lat thickness", "bold": False}]},
+                {"heading": "Footage for Production", "paras": [{"text": "IMG_0279", "bold": False}]}]
+        with mock.patch.object(vo.notion_api, "sections", lambda cfg, page: secs):
+            c = vo.card_script(self.cfg, CARD)
+        self.assertEqual(c["template"], "research-voiceover-v1")
+        self.assertEqual(c["fields"], {"subtitle": "Smith et al., 2024", "result": "+3.4% lat thickness"})
+        self.assertNotIn("Smith", c["shots"])
+        secs[1]["paras"][0]["text"] = "Smith et al., 2025"  # an edited citation re-plans the card
+        with mock.patch.object(vo.notion_api, "sections", lambda cfg, page: secs):
+            self.assertNotEqual(vo.card_script(self.cfg, CARD)["notes_hash"], c["notes_hash"])
+
+    def test_blank_result_section(self):
+        secs = [{"heading": "", "paras": [{"text": "research-voiceover-v1", "bold": False}]},
+                {"heading": "Citation", "paras": [{"text": "Smith et al., 2024", "bold": False}]}]
+        with mock.patch.object(vo.notion_api, "sections", lambda cfg, page: secs):
+            self.assertEqual(vo.card_script(self.cfg, CARD)["fields"], {"subtitle": "Smith et al., 2024", "result": ""})
+
+
+class FootageTags(unittest.TestCase):
+    def test_tagging_rule_only_when_the_profile_has_scenes(self):
+        self.assertEqual(broll.scenes_rule({}), "")
+        rule = broll.scenes_rule({"meal prep": "portioning meals", "cardio": ""})
+        self.assertIn("meal prep (portioning meals); cardio", rule)
+        self.assertTrue(rule.endswith("\n"))
+
+    def test_inventory_reads_scene_footage_as_footage(self):
+        ents = [{"exercise": "meal prep: rice into boxes", "segments": [{"in": 0, "out": 24, "kind": "boxes"}]},
+                {"exercise": "pull-up", "segments": [{"in": 12, "out": 44, "kind": "full set"}]}]
+        txt = inventory.lifting_analysis(ents, ("meal prep",))
+        self.assertIn("Footage: meal prep: rice into boxes.\nUsable: 0:00.0–0:24.0.", txt)
+        self.assertIn("Lifting: pull-up.", txt)
+        self.assertEqual(inventory.lifting_analysis(ents[1:]), inventory.lifting_analysis(ents[1:], ("meal prep",)))
+
+
+if __name__ == "__main__":
+    unittest.main()
