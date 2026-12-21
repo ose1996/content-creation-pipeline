@@ -2390,6 +2390,33 @@ class ReadyFolderCoverage(unittest.TestCase):
         with self.subTest(case="valid control, from the snapshot"):
             self.cleared(listed, {}, {"u-all": self.out("tiktok", "youtube")})
 
+    def test_blank_padded_or_malformed_network_keys_prove_nothing(self):
+        """Every network an entry (or its last snapshot) shows must be a plain platform name: a blank, padded or
+        malformed key is never proof, even on a shared legacy row without a platform list, in either timer state."""
+        keys = ("", " ", "tiktok ", " tiktok", "\ttiktok", "tiktok\n", "tiktok+youtube", "tiktok*", "*")
+        unlisted = {"metricool": {"uuid": "u-all"}}
+        listed = {**unlisted, "networks": ["tiktok", "youtube"]}
+        for key in keys:
+            alone = {"networks": {key: {"status": "PUBLISHED"}}}
+            beside = {"networks": {"tiktok": {"status": "PUBLISHED"}, "youtube": {"status": "PUBLISHED"},
+                                   key: {"status": "PUBLISHED"}}}
+            for name, meta, entry in (("shared, unlisted, only that key", unlisted, alone),
+                                      ("shared, unlisted, beside published platforms", unlisted, beside),
+                                      ("shared, listed, beside published platforms", listed, beside)):
+                with self.subTest(key=key, case=name):
+                    self.kept(meta, {"u-all": entry})
+                with self.subTest(key=key, case=name, source="snapshot"):
+                    self.kept(meta, {}, {"u-all": entry})
+            yt = {"networks": {"youtube": {"status": "PUBLISHED"}, key: {"status": "PUBLISHED"}}}
+            with self.subTest(key=key, case="per network, beside its own platform"):
+                self.kept(self.valid(), {**self.posts("u-tt"), "u-yt": yt})
+            with self.subTest(key=key, case="per network, beside its own platform", source="snapshot"):
+                self.kept(self.valid(), self.posts("u-tt"), {"u-yt": yt})
+        with self.subTest(case="valid control, shared and unlisted"):
+            self.cleared(unlisted, {"u-all": self.out("tiktok", "youtube")})
+        with self.subTest(case="valid control, shared and unlisted, from the snapshot"):
+            self.cleared(unlisted, {}, {"u-all": self.out("tiktok")})
+
     def test_an_adopted_entry_keeps_its_platform(self):
         """An entry adopted from outside production ("<platforms>*<id end>") is tied to the platforms in its key."""
         meta = self.per_net({"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": "u-yt"}, "youtube*u-ad": {"uuid": "u-ad"}})
