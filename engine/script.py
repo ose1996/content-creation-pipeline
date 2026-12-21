@@ -2188,6 +2188,18 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                        f"where (s.status = 'pending' or ({RENDERED_ANY_SQL}) or ({HELD_WATCH_SQL}))"
                        + (" and s.source_id = ?" if only else ""), (only,) if only else ()).fetchall()
     rendered = revised = held = banked = 0
+    from logbook import hold_package, package_held
+    kept = []
+    for r in rows:  # a release package production no longer routes as one is held before any step reads it, live or not
+        try:
+            is_held = package_held(cfg, con, r[0])
+        except Exception:  # noqa: BLE001  (a hold that can't be told is a hold, never ordinary)
+            is_held = True
+        if is_held:
+            hold_package(cfg, con, r[0], "read, revised, rendered or swapped")
+        else:
+            kept.append(r)
+    rows = kept
     if common.one_pass(cfg):  # live highlights are read and answered by code; every other post stays on the steps below
         live_rows = [r for r in rows if common.one_pass(cfg, json.loads(r[3]))]
         rows = [r for r in rows if r not in live_rows]
