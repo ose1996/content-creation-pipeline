@@ -1,6 +1,7 @@
 """OF-003 activation readiness, offline: the readiness check (common.readiness) and the default-off release package write
 gate (release.package_write_problems), on synthetic profiles and through the actual package path (publish → sign-off →
-sync → release_package). Every external edge is guarded: a socket, a process other than the stand-in Drive commands,
+sync → release_package), including OF-006's pinned log database and data source pair (notion.log_pins). Every external
+edge is guarded: a socket, a process other than the stand-in Drive commands,
 a model call or a request other than to the in-memory Notion fails the test.
 
   python3 -B tests/test_production_activation.py --counts    prints each scenario's counters as JSON, then exits
@@ -560,6 +561,7 @@ class Readiness(unittest.TestCase):
         c["production_review"]["timezone"] = SECRET
         c["metricool"]["timezone"] = SECRET
         c["notion"] = {k: f"https://{SECRET}/x" for k in c["notion"]}
+        c["notion"]["log_pins"] = {"database": SECRET, "data_source": f" {SECRET} ", SECRET: SECRET}
         c["live"]["candidates_db"] = SECRET
         c["drive"]["ready"] = SECRET
         c["metricool"]["brand_id"] = f"  {SECRET}  "
@@ -720,6 +722,33 @@ class ReadinessCommand(unittest.TestCase):
             code, text = self.run_cmd(mock.Mock(deterministic=True))
             self.assertEqual(code, 1)
             self.assertIn(f"NOT READY: {want}", text)
+
+    def test_a_pinned_log_pair_is_read_from_the_profile_as_written(self):
+        """notion.log_pins in pipeline.json, loaded as production loads it: the exact pair passes; drift or a malformed
+        pin is a blocker by field, with status 1 and no id printed."""
+        ws = self.d / "workspace" / self.NAME
+        for k in ("data", "out"):
+            (ws / k).mkdir(parents=True, mode=0o700)
+        self.edit(lambda js: pin_log(js))
+        code, text = self.run_cmd(mock.Mock(deterministic=True))
+        self.assertEqual(code, 0, text)
+        self.assertIn("every readiness check passed", text)
+        for change, want in ((lambda js: js["notion"].update(log=f"collection://{'e' * 32}"),
+                              "notion.log isn't notion.log_pins.data_source"),
+                             (lambda js: js["notion"].update(log_open_view=f"https://www.notion.so/{'e' * 32}?v=1"),
+                              "notion.log_open_view doesn't target notion.log_pins.database"),
+                             (lambda js: js["notion"]["log_pins"].update(database=LOG.upper()),
+                              "notion.log_pins.database isn't one lowercase Notion id"),
+                             (lambda js: js["notion"].update(log_pins=[LOG, SRC]), "notion.log_pins isn't a mapping"),
+                             (lambda js: js["notion"].pop("log_pins"), "notion.log_open_view doesn't target notion.log")):
+            with self.subTest(want=want):
+                self.edit(lambda js: pin_log(js))
+                self.edit(change)
+                code, text = self.run_cmd(mock.Mock(deterministic=True))
+                self.assertEqual(code, 1)
+                self.assertIn(f"NOT READY: {want}", text)
+                for v in (LOG, SRC, "e" * 32):
+                    self.assertNotIn(v, text.lower())
 
     def test_held_packages_are_a_count_only_read_without_changing_anything(self):
         """The command counts the release packages production holds for reconciliation (logbook.package_held) from the
@@ -1022,6 +1051,37 @@ class GateOpen(Path_):
         self.assertEqual(self.planner.calls, [("create", "tiktok")])
         self.assertIn("data folder can be read or written by other users", self.log("Held")[-1]["details"])
         os.chmod(self.w.cfg["data"], 0o700)
+
+
+class GateOpenPinnedLog(GateOpen):
+    """GateOpen again on the actual package path, with the log read through its own data source id (distinct from its
+    database's, as Notion gives them) and that pair pinned in notion.log_pins (OF-006). Drift on either side, or a
+    malformed pin, shuts the gate before anything reaches the planner."""
+
+    def setUp(self):
+        super().setUp()
+        pin_log(self.w.cfg, database=tpc.LOG_DB, source=SRC)
+        self.assertNotEqual(tpc.LOG_DB, SRC)
+        self.assertEqual(release.package_write_problems(self.w.cfg), [])
+
+    BREAK = {**GateOpen.BREAK,
+             "log source drifted": (lambda c: c["notion"].update(log=f"collection://{'e' * 32}"),
+                                    "notion.log isn't notion.log_pins.data_source"),
+             "log view drifted": (lambda c: c["notion"].update(log_open_view=f"https://www.notion.so/{'e' * 32}?v=1"),
+                                  "notion.log_open_view doesn't target notion.log_pins.database"),
+             "pins swapped": (lambda c: c["notion"].update(log_pins={"database": SRC, "data_source": tpc.LOG_DB}),
+                              "notion.log_open_view doesn't target notion.log_pins.database"),
+             "pin malformed": (lambda c: c["notion"]["log_pins"].update(data_source=SRC.upper()),
+                               "notion.log_pins.data_source isn't one lowercase Notion id"),
+             "pins not a mapping": (lambda c: c["notion"].update(log_pins=SRC), "notion.log_pins isn't a mapping"),
+             "pins one id": (lambda c: c["notion"]["log_pins"].update(data_source=tpc.LOG_DB),
+                             "notion.log_pins.database and .data_source are the same id"),
+             "pins removed": (lambda c: c["notion"].pop("log_pins"), "notion.log_open_view doesn't target notion.log")}
+
+    def test_a_pin_drifting_after_a_create_stops_before_the_next_write(self):
+        st, meta = self.shut_after_first_create(lambda c: c["notion"].update(log=f"collection://{'e' * 32}"))
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertIn("notion.log isn't notion.log_pins.data_source", self.log("Held")[-1]["details"])
 
 
 class MalformedIdentities(Path_):
