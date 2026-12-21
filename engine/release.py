@@ -1300,7 +1300,7 @@ def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
         res["state"] = "expired" if problems[-1].startswith(EXPIRED) and len(problems) == 1 else "blocked"
         return res
     if common.supervised_on(cfg):  # a person schedules it; production only checks and hands it over
-        return supervised_package(cfg, con, ref, card_url, meta, res, decision, seen)
+        return supervised_package(cfg, con, ref, card_url, meta, res, decision, seen, base)
     shut = package_write_problems(cfg)  # the write gate, before any adapter is chosen
     if shut:
         problems += shut
@@ -1802,11 +1802,16 @@ def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
 # card's authority, sign-off and release authorization, copy and time, read again by code) also needs: the profile
 # ready (common.readiness), its time in Eastern Time, the stored record exactly this run's and its render the
 # package's, no planner entry or operation of production's on record for the post, and the exact bytes here and on
-# Drive. Then one fresh read-only planner check (supervised.planner_check: getScheduledPosts only, advisory, never
-# proof of anything) and, if all of the above still holds after it, one grouped handoff for a person, who uploads the
-# private file and schedules it in Metricool by hand. Production writes nothing to the planner, shares nothing and
-# never records the post as scheduled. The handoff is identified by the decision, the package and the approval (the
-# creator's account and the two accepted sign-off blocks): an unchanged sync makes no second planner check or report.
+# Drive. Then at most one fresh read-only planner check (supervised.planner_check: getScheduledPosts only, advisory,
+# never proof of anything), claimed on the record before it is made, and, if all of the above still holds after it,
+# one grouped, advisory handoff for a person, who verifies it all again and only then uploads the private file and
+# schedules it in Metricool by hand. Production writes nothing to the planner, shares nothing and never records the
+# post as scheduled. The handoff is identified by the decision, the package and the approval (the creator's account
+# and the two accepted sign-off blocks): an unchanged sync makes no second planner check or report, a run stopped
+# anywhere never makes a second check, and a handoff that stops holding is withdrawn (engine/sync.py).
+#
+# meta["supervised"]["state"]: "checking" (claimed, read under way or interrupted), "spent" (read, but it no longer
+# held), "pending" (handed over, not yet known to be in the log), "delivered", "withdrawing", "withdrawn".
 
 SUPERVISED_PRIOR = ("production already has planner entries or operations on record for this post (some may be "
                     "unconfirmed), so it hands nothing over: a person checks the post's entries in Metricool first")
@@ -1842,12 +1847,41 @@ def supervised_problems(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, 
     return [SUPERVISED_PRIOR] if n else []
 
 
+DELIVERED = ("pending", "delivered")  # a handoff that is (or may already be) in the log: withdrawn if it stops holding
+
+
+def _keep(con: sqlite3.Connection, ref: str, meta: dict, base: list) -> bool:
+    """meta written only over the exact text in base[0] (this run's last read or write), in one statement: True when
+    written (base[0] is then the new text); otherwise another writer got there first and nothing is written."""
+    text = json.dumps(meta)
+    try:
+        con.commit()
+        n = con.execute("update publish set meta = ? where source_id = ? and meta = ?", (text, ref, base[0])).rowcount
+        con.commit()
+    except sqlite3.Error:
+        con.rollback()
+        n = 0
+    if n == 1:
+        base[0] = text
+        return True
+    common.tally("publish record conflicts")
+    return False
+
+
 def supervised_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, res: dict,
-                       decision: str | None, seen: dict, check=None) -> dict:
-    """The supervised path, once package_problems passed (seen: the sign-off blocks it accepted). res["state"]:
-    "supervised" with res["supervised"] = {"new", "sig", "result": the sanitized advisory check} (new: this run made the
-    planner check, and meta["supervised"] now holds it for the caller to save and report once), "disabled" (not ready)
-    or "blocked". check: supervised.planner_check, replaceable in tests."""
+                       decision: str | None, seen: dict, base: list, check=None) -> dict:
+    """The supervised path, once package_problems passed (seen: the sign-off blocks it accepted; base: [the record's
+    text as this run last read or wrote it]). res["state"]: "supervised" with res["supervised"] = {"new", "sig",
+    "result"}, "disabled" (not ready) or "blocked".
+
+    The handoff's identity (sig) is the decision, the package and the approval. At most one planner check is ever made
+    for one sig, across runs and connections: before the call, a claim (meta["supervised"] state "checking") is written
+    over the exact record checked (_keep), and a claim that can't be written makes no call. A claim found later for the
+    same sig (an interrupted run: "checking"; a check whose result didn't hold: "spent"; a withdrawn handoff) is never
+    followed by a second call: the planner is "unavailable" for that handoff. A new handoff is written as "pending",
+    with its own code, over that same record before this returns (new: True); the caller delivers it to the log once
+    and marks it "delivered" (sync.supervised_handoff). A pending or delivered handoff with the same sig: new False,
+    nothing read or written. check: supervised.planner_check, replaceable in tests."""
     import supervised
     pk, problems = meta["package"], res["problems"]
     problems += supervised_problems(cfg, con, ref, pk, meta)
@@ -1859,20 +1893,47 @@ def supervised_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: s
         return res
     sig = common.digest({"decision": decision or "", "package": pk["digest"], "creator": common.identity(cfg, "creator"),
                          "approval": seen}, 24)
-    prior = meta.get("supervised")
-    if isinstance(prior, dict) and prior.get("sig") == sig:  # handed over already: no second check or report
+    prior = meta.get("supervised") if isinstance(meta.get("supervised"), dict) else {}
+    if prior.get("sig") == sig and prior.get("state") in DELIVERED:  # handed over already: no second check or report
         res.update(state="supervised", supervised={"new": False, "sig": sig, "result": prior.get("result")})
         return res
-    result = (check or supervised.planner_check)(cfg, pk)
-    again: dict = {}  # everything again after the (slow) planner read: a change meanwhile stops the handoff
-    drift = (package_problems(cfg, con, ref, card_url, meta, again) or supervised_problems(cfg, con, ref, pk, meta)
-             or package_asset_problems(cfg, con, ref, pk))
-    if not drift and again != seen:
-        drift = ["the sign-off on the card changed while the planner was being checked"]
-    if drift:
-        problems += [f"after the planner check, this no longer holds, so nothing is handed over: {d}" for d in drift]
+    replaces = prior.get("code") if prior.get("state") in (*DELIVERED, "withdrawing") and prior.get("sig") != sig \
+        else None
+    stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if prior.get("sig") == sig:  # claimed once already for exactly this handoff: never a second call
+        common.tally("supervised planner checks not repeated")
+        result = supervised.unavailable("interrupted" if prior.get("state") == "checking" else "already_checked")
+        checked_at = None
+    else:
+        before = meta.get("supervised", None)
+        claim = {"sig": sig, "state": "checking", "claim": secrets.token_hex(6), "at": stamp}
+        meta["supervised"] = claim
+        if not _keep(con, ref, meta, base):  # another run or writer got there first: no call, nothing handed over
+            if before is None:
+                meta.pop("supervised")
+            else:
+                meta["supervised"] = before
+            problems.append(RECORD_CHANGED)
+            return res
+        result = (check or supervised.planner_check)(cfg, pk)
+        checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        again: dict = {}  # everything again after the (slow) planner read: a change meanwhile stops the handoff
+        drift = (package_problems(cfg, con, ref, card_url, meta, again) or supervised_problems(cfg, con, ref, pk, meta)
+                 or package_asset_problems(cfg, con, ref, pk))
+        if not drift and again != seen:
+            drift = ["the sign-off on the card changed while the planner was being checked"]
+        if drift:
+            if meta.get("supervised") == claim:  # this claim is spent: its sig is never checked again
+                meta["supervised"] = dict(claim, state="spent")
+                _keep(con, ref, meta, base)
+            problems += [f"after the planner check, this no longer holds, so nothing is handed over: {d}" for d in drift]
+            return res
+    code = "H-" + common.digest({"sig": sig, "at": stamp, "n": secrets.token_hex(4)}, 8)
+    meta["supervised"] = {"sig": sig, "state": "pending", "code": code, "package": pk["digest"][:12],
+                          "decision": decision or "", "result": result, "checked_at": checked_at, "at": stamp,
+                          **({"replaces": replaces} if replaces else {})}
+    if not _keep(con, ref, meta, base):
+        problems.append(RECORD_CHANGED)
         return res
-    meta["supervised"] = {"sig": sig, "package": pk["digest"][:12], "decision": decision or "", "result": result,
-                          "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     res.update(state="supervised", supervised={"new": True, "sig": sig, "result": result})
     return res

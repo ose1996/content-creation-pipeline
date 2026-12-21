@@ -401,25 +401,109 @@ def save_package(con: sqlite3.Connection, ref: str, meta: dict, record: list, st
 PACKAGE_SAVED = "package saved"  # schedule_post's answer once it made a scheduled package's one save, written or not
 
 
+SUPERVISED_LIVE = ("pending", "delivered", "withdrawing")  # a handoff that is, or may be, in the log and not yet withdrawn
+
+
+def notice_seen(cfg: dict, ref: str, prefix: str, key: str) -> bool:
+    """Whether a supervised notice (a handoff or its withdrawal) already went to the log: a row of ref whose entry starts
+    with prefix (it names the handoff's code) in the outbox or the sent outbox, or blocked.json holding its key for ref.
+    That evidence decides, never a retry: a file that can't be read counts as seen, so a notice is never sent twice."""
+    for name in ("outbox.jsonl", "outbox-sent.jsonl"):
+        p = cfg["data"] / name
+        try:
+            text = p.read_text() if p.exists() else ""
+        except OSError:
+            return True
+        for ln in text.splitlines():
+            try:
+                row = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("ref") == ref and str(row.get("entry") or "").startswith(prefix):
+                return True
+    from logbook import _state
+    k = hashlib.sha1(f"{ref}\n{key}".encode()).hexdigest()[:10]
+    return (_state(cfg, "blocked.json").get(ref) or {}).get("key") == k
+
+
 def supervised_handoff(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, meta: dict, key: str,
                        r: dict, record: list) -> str:
-    """A package release_package handed over (supervised mode, OF-004 rev 3): its advisory check is saved over the
-    record that was checked and, only once saved, one grouped hand-off goes to the log and the card. The post is never
-    marked scheduled and its decision never applied: a person schedules it in Metricool. Already handed over (the same
-    decision, package and sign-off): nothing is saved or reported again. Returns PACKAGE_SAVED: the caller saves
-    nothing more."""
-    sv = r["supervised"]
-    if not sv["new"]:
+    """A package release_package handed over (supervised mode, OF-004 rev 3). release_package already wrote the
+    handoff as "pending", with its code, over the record it checked; here it goes to the log and the card once, and is
+    marked "delivered" over that same record. A pending one found again (a run stopped between the two) is delivered
+    only if the outbox, the sent outbox and blocked.json show no row for its code (notice_seen), and is then marked
+    delivered: never a second row. The post is never marked scheduled and its decision never applied: a person
+    schedules it in Metricool. Already delivered: nothing is saved or reported again. Returns PACKAGE_SAVED: the
+    caller saves nothing more."""
+    sv = meta.get("supervised")
+    if not isinstance(sv, dict) or sv.get("state") != "pending":
         return PACKAGE_SAVED
-    meta.setdefault("release", {})[key] = {"state": "supervised", "nets": {}, "at": now()}
-    if not save_package(con, ref, meta, record):  # someone else wrote the record: theirs stands, nothing is reported
+    from release import stored_record
+    if stored_record(con, ref)[0] != record[0]:  # someone else wrote the record since: theirs stands, nothing is said
         common.clip_stage(ref, "release", "conflict")
         return PACKAGE_SAVED
     import supervised
-    entry, details, unblock = supervised.handoff(cfg, meta["package"], sv["result"], d.get("Name"))
-    blocked(cfg, ref, entry, details, card=card, for_="creator", unblock=unblock,  # one per hand-off, a new one after
-            key=f"supervised {sv['sig']} {meta['supervised']['at']}")            # a withdrawal reported again
+    code = sv["code"]
+    meta.pop("release_reported", None)  # a failure after this handoff is reported afresh, once
+    meta.setdefault("release", {})[key] = {"state": "supervised", "nets": {}, "at": now()}
+    if not notice_seen(cfg, ref, f"Hand-off {code}:", f"supervised {code}"):
+        entry, details, unblock = supervised.handoff(cfg, meta["package"], sv, d.get("Name"))
+        blocked(cfg, ref, entry, details, card=card, for_="creator", unblock=unblock, key=f"supervised {code}")
+    meta["supervised"] = dict(sv, state="delivered")
+    if not save_package(con, ref, meta, record):  # the row stands; the next run finds it in the outbox and says no more
+        common.clip_stage(ref, "release", "conflict")
     return PACKAGE_SAVED
+
+
+def supervised_withdraw(cfg: dict, con: sqlite3.Connection, ref: str, card: str | None, meta: dict, record: list,
+                        why: str, name: str | None) -> bool:
+    """A handoff that may be in the log (SUPERVISED_LIVE) and no longer holds is withdrawn: one notice, on the log and
+    in place of the card's reason, saying not to schedule from it. It is marked "withdrawing" over the record first, then
+    the notice goes out unless notice_seen finds it already sent, then it is marked "withdrawn": a run stopped anywhere
+    in between never sends a second one. A pending handoff that never reached the log is just marked withdrawn.
+    Records are saved only over record[0] (save_package): another writer's record stands, and nothing is said. Returns
+    whether a notice is (now or already) out."""
+    sv = meta.get("supervised")
+    if not isinstance(sv, dict) or sv.get("state") not in SUPERVISED_LIVE or not sv.get("code"):
+        return False
+    import supervised
+    code = sv["code"]
+    if sv["state"] == "pending" and not notice_seen(cfg, ref, f"Hand-off {code}:", f"supervised {code}"):
+        meta["supervised"] = dict(sv, state="withdrawn")  # never delivered: nothing to take back
+        save_package(con, ref, meta, record)
+        return False
+    if sv["state"] != "withdrawing":
+        meta["supervised"] = sv = dict(sv, state="withdrawing", why=str(why)[:600])
+        if not save_package(con, ref, meta, record):
+            return False
+    if not notice_seen(cfg, ref, f"Hand-off {code} withdrawn", f"supervised-withdrawn {code}"):
+        entry, details, unblock = supervised.withdrawal(meta.get("package"), code, sv.get("why") or str(why), name)
+        blocked(cfg, ref, entry, details, card=card, for_="creator", unblock=unblock, key=f"supervised-withdrawn {code}")
+    meta["supervised"] = dict(sv, state="withdrawn")
+    save_package(con, ref, meta, record)
+    return True
+
+
+def withdraw_cleared(cfg: dict, con: sqlite3.Connection, decisions: list) -> None:
+    """A handoff whose card no longer has a Publish decision at all (cleared, so it isn't among decisions) is withdrawn
+    (supervised_withdraw). A card that still has one is left to apply_decision. A held package's record is left as it
+    is (package_held)."""
+    listed = {page_id(d.get("url") or "") for d in decisions if isinstance(d, dict) and d.get("Publish decision")}
+    try:
+        rows = con.execute("select source_id, meta from publish").fetchall()
+    except sqlite3.OperationalError:
+        return
+    for ref, text in rows:
+        meta = read_meta(text)
+        sv = (meta or {}).get("supervised")
+        if not isinstance(sv, dict) or sv.get("state") not in SUPERVISED_LIVE:
+            continue
+        if live_route(cfg, con, ref) != "package" or package_held(cfg, con, ref, meta):
+            continue
+        card = card_for(con, ref)
+        if card and page_id(card) in listed:
+            continue
+        supervised_withdraw(cfg, con, ref, card, meta, [text], "the card's Publish decision was cleared", None)
 
 
 def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, meta: dict, key: str,
@@ -444,11 +528,9 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
             common.clip_stage(ref, "release", r["state"])
         if r["state"] == "supervised":
             return supervised_handoff(cfg, con, ref, card, d, meta, key, r, record)
-        if meta.get("supervised"):  # a hand-off was given, and now something doesn't hold: it is withdrawn, said once
-            meta.pop("supervised")
-            meta.pop("release_reported", None)
-            r["problems"].append("the earlier hand-off to schedule it by hand is withdrawn: don't schedule it until "
-                                 "production gives a new one")
+        # a hand-off was given, and now something doesn't hold: it is withdrawn in its own notice, once. The failure
+        # itself is reported below as usual, once per decision and problem (never with the withdrawal in it)
+        supervised_withdraw(cfg, con, ref, card, meta, record, "; ".join(r["problems"]) or r["state"], d.get("Name"))
     else:
         align_copy(cfg, con, ref, card, meta)
         r = release(cfg, con, ref, card, d, meta)
@@ -482,11 +564,14 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
         return record if own else None
     meta["release_reported"] = sig
     if r["state"] == "disabled" and common.supervised_on(cfg):  # the supervised mode can't be used (or conflicts)
-        blocked(cfg, ref, f"Signed off, but no hand-off can be prepared: {d.get('Name')}",
-                f"Release package {meta['package']['digest'][:12]} isn't handed over to be scheduled by hand: "
-                + "; ".join(r["problems"]) + ". Nothing was read from or written to Metricool.", card=card,
-                for_="creator", unblock="fix the profile so it passes `common.py readiness` with only "
-                                        "production_review.supervised_mcp on, or schedule it by hand from the package.")
+        # never "signed off" (with both modes on the card isn't even read) and never a way to schedule it anyway
+        blocked(cfg, ref, f"No hand-off: the supervised mode can't be used now: {d.get('Name')}",
+                f"Production didn't hand release package {meta['package']['digest'][:12]} over"
+                + (" and didn't run the card's checks" if common.modes_conflict(cfg) else "") + ": "
+                + "; ".join(r["problems"]) + ". Nothing was read from or written to Metricool. This row isn't a "
+                "sign-off result and gives no permission to schedule anything.", card=card, for_="creator",
+                unblock="the profile is fixed so `common.py readiness` passes with only production_review.supervised_mcp "
+                        "on; production then checks everything again by itself. Nobody schedules from this row.")
     elif r["state"] == "disabled":  # the package write gate is shut: an activation matter, not something on the card
         blocked(cfg, ref, f"Signed off, but release package writes are off: {d.get('Name')}",
                 f"Every check on the card passed for package {meta['package']['digest'][:12]}. Not scheduled: "
@@ -577,6 +662,7 @@ def package_decision(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d:
                 unblock="change or remove it in Metricool by hand, or put the card back.", key=key)
         meta["decision_applied"] = key
     else:
+        supervised_withdraw(cfg, con, ref, card, meta, record, f"the card's Publish decision is now {decision}", name)
         bank = False
         if decision == "Bank":  # only the reviewer banks; otherwise it is a hold, which stops just as much
             from script import bank_command
@@ -1000,6 +1086,8 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 print(f"log: '{r.get('Entry')}' left open: records don't fully answer it")
     for d in res.get("decisions") or [] if not NO_METRICOOL else []:
         apply_decision(cfg, con, d, snap)
+    if common.one_pass(cfg):  # a supervised handoff whose card's decision was cleared is withdrawn (writes no planner)
+        withdraw_cleared(cfg, con, res.get("decisions") or [])
 
 
 # ---------- 3. metricool ----------
