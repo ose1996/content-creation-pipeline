@@ -43,11 +43,38 @@ Only these fields are read. Other text is never interpreted and a request row ne
 }
 ```
 
+- Before any work and before any delivery or write, retries included, the row is read again: it must be in the pinned channel, Open, still carry the request line, be new or opted in, and be addressed to production (or to whoever production last handed it to). Removing the line withdraws the request; anything else holds it. A request row that doesn't qualify is left alone: it is never passed to the older model-based responder or to the live-highlight prompts.
 - The channel is the pinned log database; it must match `notion.log_open_view`, and each row's parent is checked. Dot shares the creator's Notion account, so a row can't prove who wrote it. That is why the operations are this narrow.
-- Only rows created on or after `since`, or listed in `opt_in_rows`, are processed. At rollout, `python3 -B engine/dot_requests.py <pipeline> inventory` lists the existing open rows locally and changes none. `… baseline` counts the not-proposed rows, duplicate ranges and undecided suggestions without acting on any.
+- Only rows created on or after `since`, or listed in `opt_in_rows`, are processed. At rollout, `python3 -B engine/dot_requests.py <pipeline> inventory` lists the existing open rows locally and changes none. `… baseline` counts the rows posted before `baseline_before` (default `since`) by their final decision (banked by the reviewer or by production, carded, undecided), duplicate banked ranges apart, and newer discoveries separately. It acts on none. A row closed by an explicit Bank is never pointed to Keep or Rework.
 - `local-test` is the only delivery adapter: a folder you own with mode 0700, holding a file `.dot-destination` whose content is `pin`, outside Drive and iCloud. There is no link, upload or sharing route. Any other adapter is reported as "no approved private delivery route".
 - The excerpt keeps the recording's own audio, is checked for length and sync, and is made under the render lock (a render in progress just delays it). `broll.locker_room_exclusion` applies to it; that check is a model call.
-- Storage: `max_bytes` caps both `workspace/<name>/data/dot-playback/` and the destination. Nothing is ever deleted. Removing excerpts, or a leftover `.pending` file, is a person's job and needs its own authorization.
+- Storage: `max_bytes` caps both `workspace/<name>/data/dot-playback/` and the destination. A delivery never deletes to make room.
+
+## Cleanup
+
+```json
+"cleanup": {"enabled": false, "retention_days": 14, "max_bytes_per_run": 0}
+```
+
+`data/dot-cleanup.json` records every file this handler creates, with its identity. Only a file that still matches its entry can be removed.
+
+- Always (even with `enabled` false): the handler's own scratch folders (`data/dot-scratch/`) and interrupted writes it can prove it made.
+- Only when `enabled` is true, up to `max_bytes_per_run`: excerpts and delivered copies whose requests are all finished for `retention_days`, unchanged, unlinked and unshared.
+- Never: anything unrecorded or ambiguous, originals, files in use by an open or unconfirmed request, or anything remote. Low disk doesn't change what is eligible.
+
+`watch.sh` runs it at most hourly, only when no render, writer or request run holds its lock; it never removes another's lock. The status page shows the last run. `python3 -B engine/dot_cleanup.py <pipeline> inventory` and `dry-run` only read. Turning deletion on for a real pipeline needs its own authorization of that exact scope.
+
+## Delivery adapter for a pilot (design, not built)
+
+`local-test` stays the only registered adapter, so any other name is refused. A restricted remote adapter, for example one pinned Drive folder through rclone, would be added to `dot_playback.ADAPTERS` only after the pilot's destination and identity are approved, and would have to:
+
+1. **Verify** before every delivery: the folder's ID equals the pinned ID; its permissions list only the approved identities, with no link or domain sharing; the access hasn't expired.
+2. **Put exclusively:** upload under the content-derived name; if the name exists with another checksum, stop.
+3. **Read back:** size, checksum and permissions of the uploaded file, before the row is told anything.
+4. **Never** change permissions or sharing, create a public link, or delete remotely.
+5. Report every failure as one of the fixed blocker categories, and keep "uploaded" apart from "playback confirmed".
+
+It needs a way to check permissions that rclone listing alone may not give; that has to be settled in the pilot scope. Remote files are outside cleanup.
 
 ## How it runs
 
@@ -63,6 +90,8 @@ Only these fields are read. Other text is never interpreted and a request row ne
 engine/install-health.sh <pipeline>            # install: separate approval
 engine/install-health.sh <pipeline> --remove
 ```
+
+Each sent alert is kept with how it ended. The board counts alerts sent, founder interventions (incidents whose row a person closed or took off the creator's queue) and alerts marked false. Nothing guesses that one was false: `engine/watcher_health.py <pipeline> history` lists them and `false-alert <id>` marks one.
 
 It waits `grace_min` after it starts or after the Mac sleeps before calling the watcher silent. It detects a watcher that no longer runs, not one that is running but stuck.
 

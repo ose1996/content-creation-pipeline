@@ -46,6 +46,7 @@ notify() {
 
 # The reviewer's requests (engine/dot_requests.py) run before the render lock is taken: an excerpt takes that lock itself.
 [ "${P_DOT:-0}" = 1 ] && python3 "$ROOT/engine/dot_requests.py" "$NAME" run >> "$LOG" 2>&1
+[ "${P_DOT:-0}" = 1 ] && python3 "$ROOT/engine/dot_cleanup.py" "$NAME" run >> "$LOG" 2>&1  # hourly; its own locks
 [ "${P_ALERTS:-0}" = 1 ] && python3 "$ROOT/engine/watcher_health.py" "$NAME" check >> "$LOG" 2>&1
 
 # ---- what is waiting? (cheap checks first, no lock needed) ----

@@ -49,6 +49,12 @@
   },
   "operations": [],
   "sources": {},
+  "cleanup": {
+   "note": "Files this handler made. Scratch and interrupted writes are always reconciled. Finished copies are removed only when enabled, after retention_days, up to max_bytes_per_run each run.",
+   "enabled": false,
+   "retention_days": 14,
+   "max_bytes_per_run": 0
+  },
   "playback": {
    "enabled": false,
    "destination": {

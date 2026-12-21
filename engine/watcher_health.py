@@ -6,7 +6,7 @@ materially. Everything else stays on the status page. No service calls and nothi
 watch.sh runs `check` every minute; engine/install-health.sh can install a second job that runs `check --monitor`,
 which is what notices a watcher that has stopped.
 
-Usage: python3 engine/watcher_health.py <pipeline> check [--monitor] | failure <message>
+Usage: python3 engine/watcher_health.py <pipeline> check [--monitor] | failure <message> | history | false-alert <id>
 """
 from __future__ import annotations
 
@@ -88,6 +88,41 @@ def note_failure(cfg: dict, message: str, now: float | None = None) -> None:
             f = {"first": now, "count": 0, "text": text}
         f.update(last=now, count=f["count"] + 1)
         fails[key] = f
+
+
+def resolution(cfg: dict, key: str) -> str:
+    """How an alerted incident ended, from records only. "founder": a person closed its row or took it off the
+    creator's queue. "recovered": it stopped; who or what fixed it isn't recorded."""
+    if key.startswith("decision:"):
+        return "founder"
+    if key.startswith("request:") and any(r["id"] == key[8:] and r.get("closed_by_hand")
+                                          for r in dot_requests.records(cfg)):
+        return "founder"
+    return "recovered"
+
+
+def _close(st: dict, key: str, now: float, how: str) -> None:
+    for h in st.get("history") or []:
+        if h["key"] == key and "cleared_at" not in h:
+            h.update(cleared_at=now, resolution=how)
+
+
+def metrics(st: dict) -> dict:
+    """alerts_sent; interventions: alerted incidents a person resolved; false_alerts: the ones marked false by hand
+    (nothing infers that)."""
+    history = st.get("history") or []
+    return {"alerts_sent": st.get("sent", 0),
+            "interventions": sum(h.get("resolution") == "founder" and not h.get("false") for h in history),
+            "false_alerts": sum(bool(h.get("false")) for h in history)}
+
+
+def mark_false(cfg: dict, alert_id: str) -> bool:
+    """The creator says one sent alert was unnecessary."""
+    with state(cfg) as st:
+        found = [h for h in st.get("history") or [] if h["id"] == alert_id]
+        for h in found:
+            h["false"] = True
+    return bool(found)
 
 
 def trouble_items(cfg: dict) -> list[dict]:
@@ -176,6 +211,7 @@ def check(cfg: dict, monitor: bool = False, now: float | None = None, send=None)
         for key in list(alerts):
             # the watcher's own run proves it is back; the monitor concludes nothing during a grace period
             if key not in live and not (key == "watcher" and monitor and now < st.get("grace_until", 0)):
+                _close(st, key, now, resolution(cfg, key))
                 del alerts[key]
         for i in found:
             if not i["needs"]:
@@ -189,6 +225,9 @@ def check(cfg: dict, monitor: bool = False, now: float | None = None, send=None)
                 ok = False
             alerts[i["key"]] = {"digest": i["digest"], "at": now, "delivered": ok, "message": i["message"]}
             if ok:
+                _close(st, i["key"], now, "changed")
+                st["history"] = [*(st.get("history") or []),
+                                 {"id": f"{i['key']}@{int(now)}", "key": i["key"], "at": now}][-500:]
                 st["sent"] = st.get("sent", 0) + 1
                 sent.append(i)
         st["incidents"] = found
@@ -196,12 +235,18 @@ def check(cfg: dict, monitor: bool = False, now: float | None = None, send=None)
 
 
 def main() -> None:
-    if len(sys.argv) < 3 or sys.argv[2] not in ("check", "failure"):
+    if len(sys.argv) < 3 or sys.argv[2] not in ("check", "failure", "history", "false-alert"):
         sys.exit(__doc__)
     cfg = common.pipeline(sys.argv[1])
     if not enabled(cfg):
         return
-    if sys.argv[2] == "failure":
+    if sys.argv[2] == "history":
+        for h in snapshot(cfg).get("history") or []:
+            print(h["id"], h.get("resolution", "open"), "marked false" if h.get("false") else "")
+    elif sys.argv[2] == "false-alert":
+        if not mark_false(cfg, " ".join(sys.argv[3:])):
+            sys.exit("no such alert; see `history`")
+    elif sys.argv[2] == "failure":
         note_failure(cfg, " ".join(sys.argv[3:]))
     else:
         check(cfg, monitor="--monitor" in sys.argv[3:])

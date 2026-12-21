@@ -919,8 +919,10 @@ def utc_z(start: str | None) -> str | None:
     return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
-def log_rows(cfg: dict) -> list[dict]:
-    """The open Production log rows (Status = Open, oldest first), read by code."""
+def log_rows(cfg: dict, requests: bool = False) -> list[dict]:
+    """The open Production log rows (Status = Open, oldest first), read by code. Rows of the request handler
+    (dot_requests.py) are left out unless requests: no other step or model reads them."""
+    import dot_requests
     import notion_api
     log = []
     for p in notion_api.query(cfg, page_id(cfg["notion"]["log_open_view"].split("?")[0]),
@@ -938,6 +940,9 @@ def log_rows(cfg: dict) -> list[dict]:
             r["edited_by"] = (p.get("last_edited_by") or {}).get("id")
             r["created"] = p.get("created_time")
         log.append(r)
+    if not requests and dot_requests.enabled(cfg):
+        known = dot_requests.request_rows(cfg)
+        log = [r for r in log if dot_requests.page_id(r["url"]) not in known and not dot_requests.is_request(cfg, r)]
     return log
 
 
@@ -954,7 +959,8 @@ def read_views(cfg: dict) -> dict:
         v = notion_api.prop(p, k)
         return v if isinstance(v, str) else None
 
-    log, decisions = log_rows(cfg), []
+    import dot_requests
+    log, decisions = log_rows(cfg, requests=True) if dot_requests.enabled(cfg) else log_rows(cfg), []
     for p in notion_api.query(cfg, page_id(nc["decisions_view"].split("?")[0]),
                               {"filter": {"property": "Publish decision", "select": {"is_not_empty": True}}}):
         if p.get("archived") or p.get("in_trash"):

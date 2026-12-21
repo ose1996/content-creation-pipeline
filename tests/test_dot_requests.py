@@ -112,11 +112,11 @@ class Intake(Base):
         self.assertEqual(dr.run(self.cfg), 0)
         self.assertFalse((self.cfg["data"] / "dot-requests.db").exists())
 
-    def test_free_text_old_rows_and_other_channels_are_left_to_the_other_steps(self):
-        for row in (dict(entry="Please publish the pull-up clip"), dict(created="2026-11-01T00:00:00.000Z"),
-                    dict(parent="f" * 32)):
-            r = self.notion.add(**row)
-            self.assertEqual(dr.intake(self.cfg, [r]), [r], row)
+    def test_free_text_is_left_to_the_other_steps_but_unqualified_requests_are_not(self):
+        r = self.notion.add(entry="Please publish the pull-up clip")
+        self.assertEqual(dr.intake(self.cfg, [r]), [r])
+        for row in (dict(created="2026-11-01T00:00:00.000Z"), dict(parent="f" * 32)):
+            self.assertEqual(dr.intake(self.cfg, [self.notion.add(**row)]), [], row)
         self.assertEqual(dr.records(self.cfg), [])
 
     def test_an_old_row_can_be_opted_in(self):
@@ -170,8 +170,8 @@ class Answers(Base):
         self.assertIn("explicitly banked by the reviewer", self.reply())
 
     def test_baseline_counts_duplicates_apart(self):
-        self.assertEqual(dr.baseline(self.cfg),
-                         {"banked": 3, "duplicate_ranges": 1, "distinct": 2, "undecided_suggestions": 1})
+        n = dr.baseline(self.cfg)
+        self.assertEqual((n["rows"], n["banked"], n["duplicate_ranges"], n["new_discoveries"]), (2, 2, 0, 3))
         self.assertEqual(self.notion.writes, [])
 
     def test_missing_detail_is_asked_on_the_row_and_the_follow_up_is_a_new_revision(self):

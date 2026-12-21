@@ -316,6 +316,7 @@ def _age(since: float | None, now: float) -> int | None:
 
 def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
     """Who acts next, from local records only. Fixed words for failures: no raw errors, media or transcripts."""
+    import dot_cleanup
     import dot_requests
     import logbook
     import watcher_health
@@ -330,10 +331,10 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
     health = watcher_health.snapshot(cfg)
     owners = {"ose": ose, "dot": dot, "production": "Production", "technical": "Technical queue", "none": "Nobody"}
     bucket = {"needs_ose": "needs", "trouble": "trouble", "waiting_dot": "waiting", "delivered": "waiting",
-              "done": "done", "queued": "working", "retry": "working", "confirming": "working"}
+              "done": "done", "queued": "working", "retry": "working", "confirming": "working", "held": "trouble"}
     for r in recs:
         done = dot_requests.seconds(r.get("done_at"))
-        stuck = r.get("unsent") and r["tries"] >= r.get("max_tries", 0)
+        stuck = (r.get("unsent") or r.get("unread")) and r["tries"] >= r.get("max_tries", 0)
         items.append({"id": r["id"], "bucket": "trouble" if stuck else bucket.get(r["state"], "trouble"),
                       "title": f"{r['id']}: {r['kind'] if r['kind'] in dot_requests.OPERATIONS else 'request'}",
                       "owner": owners.get(r["owner"], "Production"), "next": r["next_action"], "result": r["result"],
@@ -390,10 +391,10 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
             "items": items, "sources": sources,
             "reviews": {"posts": sum(1 for p in posts if p.get("_waiting")),
                         "candidates": sum(1 for x in lives_ for c in x["candidates"] if c["open"])},
-            "baseline": base,
+            "baseline": base, "cleanup": dot_cleanup.last(cfg),
             "metrics": {"ack_min": mean("received", "ack_at"), "delivery_min": mean("received", "delivered_at"),
                         "unresolved": sum(1 for r in recs if r["state"] != "done"),
-                        "alerts_sent": health.get("sent", 0)}}
+                        **watcher_health.metrics(health)}}
 
 
 def dashboard_on(cfg: dict) -> bool:
@@ -507,7 +508,7 @@ td{border:0;padding:2px 0}}
 <div id=alarm role=alert hidden></div>
 <main>
 <section id=board hidden><div class=counts id=counts></div><div id=items></div><ul class=beat id=sources></ul>
-<small id=totals></small></section>
+<small id=totals></small><br><small id=cleanup></small></section>
 <section class=panel><h2>Right now</h2><div id=now></div><ul class=beat id=beat></ul></section>
 <section class=panel><h2>Claude usage</h2><div class=use id=use></div><table id=steps></table>
 <small>Every headless Claude call the watcher makes, as Claude Code reports it. Cost is Claude Code's API-price estimate,
@@ -562,9 +563,15 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
     const m = b.metrics, n = v => v === null ? "not measured" : v + " min";
     document.getElementById("totals").textContent = `Waiting for review: ${b.reviews.posts} post(s), ` +
       `${b.reviews.candidates} candidate(s). Unresolved requests: ${m.unresolved}. Average acknowledgement ${n(m.ack_min)}, ` +
-      `delivery ${n(m.delivery_min)}. Notifications sent: ${m.alerts_sent}.` + (b.baseline && b.baseline.banked
-        ? ` Not proposed: ${b.baseline.banked} rows (${b.baseline.duplicate_ranges} duplicate ranges); ` +
-          `${b.baseline.undecided_suggestions} undecided suggestions.` : "");
+      `delivery ${n(m.delivery_min)}. Notifications sent: ${m.alerts_sent}. Founder interventions recorded: ` +
+      `${m.interventions}. Alerts marked false: ${m.false_alerts}.` + (b.baseline && b.baseline.rows
+        ? ` Baseline: ${b.baseline.banked} banked of ${b.baseline.rows} (${b.baseline.duplicate_ranges} duplicate ranges); ` +
+          `${b.baseline.undecided_proposals} undecided proposals; ${b.baseline.new_discoveries} new discoveries.` : "");
+    const c = b.cleanup;
+    document.getElementById("cleanup").textContent = !c ? "Cleanup: no run recorded." : c.unavailable
+      ? "Cleanup: record unavailable." : `Cleanup (${c.mode}) ${c.at}: removed ${c.removed} file(s), ${c.bytes} bytes; ` +
+        `${c.eligible} eligible, ${c.errors} error(s). Kept: ` +
+        (Object.entries(c.skipped).map(([k, v]) => `${v} ${k}`).join(", ") || "none") + ".";
   };
   window.showStatus = d => {
     at = d.at || 0;

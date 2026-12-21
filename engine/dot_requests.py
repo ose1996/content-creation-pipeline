@@ -87,6 +87,10 @@ class Busy(Exception):
     """Another owner holds the render lock: not a failure and no retry is used up."""
 
 
+class Changed(Exception):
+    """The row or its authorization changed while the work was under way: nothing is delivered."""
+
+
 def settings(cfg: dict) -> dict:
     s = cfg.get("dot_requests")
     return s if isinstance(s, dict) else {}
@@ -217,7 +221,7 @@ def read_row(cfg: dict, pid: str) -> dict:
 
     reply = text("Reply")
     return {"entry": text("Entry"), "details": text("Details"), "reply": reply, "status": text("Status"),
-            "who": text("Who"), "ref": text("Ref"),
+            "who": text("Who"), "ref": text("Ref"), "for": text("For"),
             "reply_user": "\n".join(x for x in reply.splitlines() if not x.lstrip().startswith(OURS)).strip(),
             "created": p.get("created_time"), "parent": page_id((p.get("parent") or {}).get("database_id")),
             "gone": bool(p.get("archived") or p.get("in_trash"))}
@@ -229,7 +233,22 @@ def marker(cfg: dict) -> re.Pattern:
 
 
 def is_request(cfg: dict, row: dict) -> bool:
-    return any(marker(cfg).match(str(row.get(k) or "")) for k in ("Entry", "Details", "entry", "details"))
+    """A request line anywhere in the title or the details (a sync row's keys or a read row's)."""
+    rx = marker(cfg)
+    return any(rx.match(line) for k in ("Entry", "Details", "entry", "details")
+               for line in str(row.get(k) or "").replace("\\", "").splitlines())
+
+
+def request_rows(cfg: dict) -> set[str]:
+    """The rows that are already tracked requests."""
+    p = cfg["data"] / "dot-requests.db"
+    if not p.exists():
+        return set()
+    con = sqlite3.connect(p, timeout=30)
+    try:
+        return {r for (r,) in con.execute("select row from requests")}
+    finally:
+        con.close()
 
 
 def digest(row: dict) -> str:
@@ -291,6 +310,24 @@ def opted(cfg: dict, pid: str, row: dict) -> bool:
     return since is not None and made is not None and made >= since
 
 
+def refusal(cfg: dict, rec: dict, row: dict) -> tuple[str, str] | None:
+    """Why this row may not be worked on or delivered to now; None when it may. Checked before every piece of work
+    and every write, retries included. "closed": the request is over. "held": it waits for its authorization."""
+    if not channel(cfg) or row["parent"] != channel(cfg):
+        return "held", "The row isn't in the authorized channel"
+    if row["gone"] or row["status"] == "Done":
+        return "closed", "Closed in the log"
+    if not is_request(cfg, row):
+        return "closed", "Withdrawn: the request line was removed"
+    if row["status"] != "Open":
+        return "held", "The row isn't Open"
+    if not opted(cfg, rec["row"], row):
+        return "held", "The row isn't new or opted in"
+    if row["for"] not in {"Production", "Everyone", rec.get("for_set")}:
+        return "held", "The row isn't addressed to production"
+    return None
+
+
 def new_record(cfg: dict, pid: str, row: dict) -> dict:
     p = parse(cfg, row)
     at = stamp()
@@ -307,6 +344,7 @@ def observe(cfg: dict, con: sqlite3.Connection, rec: dict, row: dict) -> None:
     if (row["gone"] or row["status"] == "Done") and rec["state"] != "done":
         if rec["evidence"].get("delivery") and parse(cfg, row)["confirm"]:
             rec["confirmed_at"] = stamp()
+        rec["closed_by_hand"] = rec["state"] == "needs_ose"
         rec.update(state="done", owner="none", next_action="none", blocker=None, pending_reply=None,
                    done_at=stamp())
         save(con, rec, "closed in the log")
@@ -330,35 +368,36 @@ def observe(cfg: dict, con: sqlite3.Connection, rec: dict, row: dict) -> None:
 
 
 def intake(cfg: dict, rows: list[dict]) -> list[dict]:
-    """Record the requests among the inbox's rows; returns the rows every other step still handles. A request row
-    is never passed on, also when it can't be read now (it is picked up on a later sync)."""
-    if not enabled(cfg) or not channel(cfg):
+    """Record the requests among the inbox's rows; returns the rows every other step still handles. A request row or
+    a tracked one is never passed on, whether or not it may be processed."""
+    if not enabled(cfg):
         return rows
-    rest = []
+    known = request_rows(cfg)
+    mine_, rest = [], []
+    for r in rows:
+        (mine_ if page_id(r.get("url")) in known or is_request(cfg, r) else rest).append(r)
+    if not mine_ or not channel(cfg):
+        return rest
     with lock(cfg) as mine:
+        if not mine:
+            return rest
         con = database(cfg)
         try:
-            for r in rows:
+            for r in mine_:
                 pid = page_id(r.get("url"))
-                known = tracked(con, pid) if pid else None
-                if not pid or r.get("Who") == "Production" or not (known or is_request(cfg, r)):
-                    rest.append(r)
-                    continue
-                if not mine:
+                if not pid:
                     continue
                 try:
                     row = read_row(cfg, pid)
                 except Exception:  # noqa: BLE001  (read again next sync)
                     continue
-                if row["parent"] != channel(cfg):
-                    rest.append(r)
-                elif known:
-                    observe(cfg, con, known, row)
-                elif opted(cfg, pid, row):
+                rec = tracked(con, pid)
+                if rec:
+                    if row["parent"] == channel(cfg):  # recorded only; work() decides what may happen
+                        observe(cfg, con, rec, row)
+                elif refusal(cfg, {"row": pid}, row) is None:
                     save(con, new_record(cfg, pid, row), "received")
                     print("log: a request was recorded")
-                else:
-                    rest.append(r)
         finally:
             con.close()
     return rest
@@ -433,8 +472,9 @@ def facts(cfg: dict, p: dict) -> str:
         out.append(f"voiceover take {key}: {take.get('status')} v{take.get('version') or '-'}")
     lv = live_of(cfg, key)
     if lv:
+        closed = sum(disposition(c, b).startswith("banked") for c, b in _candidates(lv))
         out.append(f"recording {key}: {lv.get('status')}, {len(lv.get('candidates') or [])} proposed, "
-                   f"{len(lv.get('banked') or [])} not proposed")
+                   f"{len(lv.get('banked') or [])} not proposed, {closed} banked in the latest decisions")
     if not out:
         return f"Recorded facts for {key}: none on this Mac."
     return "Recorded facts: " + "; ".join(out[:20]) + "."
@@ -454,6 +494,19 @@ def _cards(c: dict) -> list[str]:
     return list(dict.fromkeys(x.split("?")[0] for x in found if isinstance(x, str) and x.startswith("https://")))
 
 
+def disposition(c: dict, listed: bool) -> str:
+    """The final decision recorded for a candidate: "banked" (by the reviewer), "banked by production", "card" or
+    "undecided". The latest handled decision wins; a rework reopens it. listed: production didn't propose it."""
+    handled = [h for h in (c.get("handled") or {}).values() if isinstance(h, dict)]
+    if handled:
+        result = sorted(handled, key=lambda h: str(h.get("at") or ""))[-1].get("result")
+        return result if result in ("banked", "banked by production", "card") else "undecided"
+    act = (c.get("acted") or {}).get("result")
+    if act in ("banked", "card"):
+        return act
+    return "banked by production" if listed or c.get("reason") else "undecided"
+
+
 def references(cfg: dict, p: dict) -> str:
     if not p["source"]:
         raise Ask("Which recording? Add a line \"Source: <ID>\".")
@@ -465,7 +518,9 @@ def references(cfg: dict, p: dict) -> str:
     for c, banked in _candidates(lv):
         if p["candidate"] and c.get("id") != p["candidate"]:
             continue
-        bits = [f"{c.get('id')} {clock(c.get('start'))}-{clock(c.get('end'))}", "not proposed" if banked else "proposed"]
+        said = {"banked": "banked", "banked by production": "not proposed", "card": "has a card",
+                "undecided": "proposed"}[disposition(c, banked)]
+        bits = [f"{c.get('id')} {clock(c.get('start'))}-{clock(c.get('end'))}", said]
         bits += [x for x in [_row_link(lv, c.get("id")), *_cards(c)] if x]
         lines.append(" · ".join(bits))
     if not lines:
@@ -488,13 +543,13 @@ def reconsider(cfg: dict, p: dict) -> str:
         raise Ask(f"Candidate {p['candidate']} isn't recorded exactly once for {sid}. Which candidate ID?")
     c, banked = found[0]
     reason = str(c.get("reason") or "").strip()[:300]
-    handled = [h.get("result") for h in (c.get("handled") or {}).values()]
-    if "banked" in handled or (c.get("acted") or {}).get("result") == "banked":
+    final = disposition(c, banked)
+    if final == "banked":
         status = "explicitly banked by the reviewer"
-    elif "banked by production" in handled:
-        status = "banked by production after a Keep"
+    elif final == "banked by production":
+        status = "banked by production after a Keep" if c.get("handled") else "not proposed by production"
     else:
-        status = "not proposed by production" if banked else "proposed"
+        status = "already has a card" if final == "card" else "proposed, awaiting a decision"
     over = []
     for o, _ in _candidates(lv):
         try:
@@ -510,7 +565,9 @@ def reconsider(cfg: dict, p: dict) -> str:
              f"Prior use: {', '.join(cards) if cards else 'no card recorded; publication history is not known here'}",
              f"Evidence gaps: {', '.join(gaps[:6]) or 'none recorded'}"]
     row = _row_link(lv, p["candidate"])
-    if row and lv.get("status") == "batched" and not cards:
+    if final == "banked":
+        lines.append("An explicit Bank closed this row; it isn't reopened from here.")
+    elif row and lv.get("status") == "batched" and not cards and final != "card":
         lines.append(f"To have it looked at again, set Keep or Rework with a Why on {row}. Nothing is revived from here.")
     else:
         lines.append("This row can't reopen it" + (": it already has a card." if cards else
@@ -533,22 +590,34 @@ def evidence_gaps(cfg: dict, sid: str, lv: dict, cid: str) -> list[str]:
 
 
 def baseline(cfg: dict) -> dict:
-    """The historical not-proposed rows, counted: duplicate ranges and undecided proposals apart. Read-only; nothing
-    is acted on."""
-    lives = (_json(cfg["data"] / "live.json").get("lives") or {}).values()
-    banked = duplicates = suggestions = 0
-    for lv in lives:
-        seen = set()
-        for c, b in _candidates(lv):
-            if not b:
-                suggestions += not c.get("handled")
+    """The historical rows by their final decision, with duplicate banked ranges apart, and newer discoveries counted
+    separately from undecided proposals. Historical: posted before "baseline_before" (default "since"). New: not yet
+    posted, without a row, or posted after it. Read-only; nothing is acted on."""
+    s = settings(cfg)
+    cutoff = seconds(s.get("baseline_before") or s.get("since"))
+    n = dict.fromkeys(("rows", "banked", "banked_explicitly", "banked_by_production", "carded",
+                       "undecided_proposals", "duplicate_ranges", "distinct_banked", "new_discoveries"), 0)
+    for lv in (_json(cfg["data"] / "live.json").get("lives") or {}).values():
+        made, posted, seen = seconds(lv.get("batched")), lv.get("rows") or {}, set()
+        for c, listed in _candidates(lv):
+            if lv.get("status") != "batched" or (posted and c.get("id") not in posted) \
+                    or (cutoff is not None and made is not None and made >= cutoff):
+                n["new_discoveries"] += 1
                 continue
-            banked += 1
-            rng = (c.get("start"), c.get("end"))
-            duplicates += rng in seen
-            seen.add(rng)
-    return {"banked": banked, "duplicate_ranges": duplicates, "distinct": banked - duplicates,
-            "undecided_suggestions": suggestions}
+            n["rows"] += 1
+            final = disposition(c, listed)
+            if final == "card":
+                n["carded"] += 1
+            elif final == "undecided":
+                n["undecided_proposals"] += 1
+            else:
+                n["banked"] += 1
+                n["banked_explicitly" if final == "banked" else "banked_by_production"] += 1
+                rng = (c.get("start"), c.get("end"))
+                n["duplicate_ranges"] += rng in seen
+                seen.add(rng)
+    n["distinct_banked"] = n["banked"] - n["duplicate_ranges"]
+    return n
 
 
 # ---------- answering ----------
@@ -621,8 +690,14 @@ def playback(cfg: dict, rec: dict) -> None:
         ask(cfg, rec, "Which recording and interval? Add \"Source: <ID>\" and \"Interval: HH:MM:SS-HH:MM:SS\".")
         return
     sid, source = approved_source(cfg, p["source"])
+
+    def gate():  # right before anything is delivered
+        row = read_row(cfg, rec["row"])
+        if refusal(cfg, rec, row) or digest(row) != rec["digest"]:
+            raise Changed()
+
     try:
-        got = dot_playback.deliver(cfg, sid, source, *p["interval"])
+        got = dot_playback.deliver(cfg, sid, source, *p["interval"], request=rec["id"], gate=gate)
     except dot_playback.OutOfBounds as e:
         ask(cfg, rec, str(e))
         return
@@ -643,16 +718,23 @@ def playback(cfg: dict, rec: dict) -> None:
 
 # ---------- sending, retrying, the run ----------
 
+def sent(cfg: dict, rec: dict) -> None:
+    """The queued words are on the row."""
+    rec["for_set"] = rec["pending_reply"]["for"]
+    rec["pending_reply"], rec["tries"] = None, 0
+    rec.pop("unsent", None)
+    rec["ack_at"] = rec["ack_at"] or stamp()
+    logbook.beat(cfg, "reply-write")
+
+
 def send(cfg: dict, rec: dict) -> bool:
     """The queued reply onto the request's row. The row is read first and read back after: words already there are
-    never written twice, and nothing is written over a row that changed since the answer was worked out."""
+    never written twice, and nothing is written over a row that changed or is no longer authorized."""
     import notion_api
     pr = rec["pending_reply"]
     row = read_row(cfg, rec["row"])
-    if row["parent"] != channel(cfg):
-        raise Blocked("permission")
     if pr["op"] not in row["reply"]:
-        if digest(row) != rec["digest"]:
+        if refusal(cfg, rec, row) or digest(row) != rec["digest"]:
             return False
         lines = [f"{OURS}: {x}" for x in pr["text"].splitlines() if x.strip()]
         lines[-1] += f" {pr['op']}"
@@ -665,10 +747,7 @@ def send(cfg: dict, rec: dict) -> bool:
             pass  # it may have arrived: the read below decides
         if pr["op"] not in read_row(cfg, rec["row"])["reply"]:
             raise Blocked("delivery-unconfirmed", retry=True)
-    rec["pending_reply"], rec["tries"] = None, 0
-    rec.pop("unsent", None)
-    rec["ack_at"] = rec["ack_at"] or stamp()
-    logbook.beat(cfg, "reply-write")
+    sent(cfg, rec)
     return True
 
 
@@ -683,19 +762,58 @@ def failed(cfg: dict, rec: dict, e: BaseException, now: float) -> str:
     return category
 
 
+ANSWERABLE = ("queued", "retry", "confirming", "needs_ose", "trouble")
+
+
+def admit(cfg: dict, con: sqlite3.Connection, rec: dict, row: dict, now: float) -> bool:
+    """Apply refusal() to the record: close it, hold it, or let the work go on."""
+    if rec["pending_reply"] and rec["pending_reply"]["op"] in row["reply"]:  # it arrived; only the answer was lost
+        sent(cfg, rec)
+        save(con, rec, "replied")
+    no = refusal(cfg, rec, row)
+    if no is None:
+        if rec["state"] == "held":
+            rec.update(rec.pop("held_from"))
+        return True
+    kind, words = no
+    if kind == "closed":
+        if rec["state"] != "done" or rec["pending_reply"]:
+            rec.update(state="done", owner="none", next_action="none", pending_reply=None, blocker=None,
+                       done_at=rec["done_at"] or stamp(), result=words, digest=digest(row))
+            save(con, rec, "closed", words)
+    elif rec["state"] != "done" or rec["pending_reply"]:
+        rec["next_try"] = stamp(now + 60 * POLL_MIN)
+        fresh = rec["state"] != "held"
+        if fresh:
+            rec["held_from"] = {k: rec[k] for k in ("state", "owner", "next_action", "result")}
+            rec.update(state="held", owner="technical", next_action="restore the row or the profile's authorization",
+                       result=words)
+        save(con, rec, "held" if fresh else None, words)
+    return False
+
+
 def work(cfg: dict, con: sqlite3.Connection, rec: dict, now: float) -> None:
     due = seconds(rec.get("next_try"))
     if due is not None and now < due:
         return
-    active = ("queued", "retry", "confirming", "needs_ose", "trouble")
-    if rec["state"] not in active and not rec["pending_reply"]:
+    if rec["state"] not in (*ANSWERABLE, "held") and not rec["pending_reply"]:
         polled = seconds(rec.get("polled"))
         if rec["state"] == "done" or (polled is not None and now - polled < POLL_MIN * 60):
             return
     try:  # the row as it is now: what is answered is its current revision
         row = read_row(cfg, rec["row"])
+    except Exception as e:  # noqa: BLE001  (the request's state stands: a failed read never redoes finished work)
+        category = failed(cfg, rec, e, now)
+        rec["unread"] = True
+        save(con, rec, "row not read", BLOCKERS[category][1])
+        return
+    if rec.pop("unread", None):
+        rec["tries"] = 0
+    try:
         observe(cfg, con, rec, row)
-        if rec["pending_reply"] is None and rec["state"] in active:  # an unsent answer is sent, never worked out anew
+        if not admit(cfg, con, rec, row, now):
+            return
+        if rec["pending_reply"] is None and rec["state"] in ANSWERABLE:  # an unsent answer is sent, never redone
             before = (rec["state"], rec["result"])
             answer(cfg, rec)
             rec["tries"], rec["next_try"] = 0, None
@@ -705,6 +823,8 @@ def work(cfg: dict, con: sqlite3.Connection, rec: dict, now: float) -> None:
             save(con, rec, rec["state"] if changed else None, rec["result"])
         if rec["pending_reply"] and send(cfg, rec):
             save(con, rec, "replied")
+    except Changed:
+        save(con, rec, "changed before delivery")
     except Busy:
         rec.update(state="retry", owner="production", next_action="waits for the render in progress",
                    next_try=stamp(now + 60))

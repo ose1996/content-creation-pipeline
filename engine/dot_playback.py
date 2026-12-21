@@ -2,7 +2,8 @@
 
 The excerpt is made by the OF-011 helper (source_review_media): exact requested bounds, original audio, length, audio
 and sync checked, under the render lock. The only delivery adapter is "local-test", a folder on this Mac; there is no
-public link, no sharing change and no other route. Nothing is ever deleted: a full cap is a blocker."""
+public link, no sharing change and no other route. Every file made here is recorded for dot_cleanup.py; a delivery
+never removes anything but its own scratch and proven interrupted writes, and a full cap is a blocker."""
 from __future__ import annotations
 
 import hashlib
@@ -14,6 +15,7 @@ from pathlib import Path
 
 import autoedit
 import common
+import dot_cleanup
 import footage
 import source_review_media as media
 from dot_requests import Blocked, Busy, now_s, seconds
@@ -80,29 +82,37 @@ def _plain_private(path: Path) -> bool:
     return stat.S_ISREG(m.st_mode) and m.st_uid == os.getuid() and m.st_nlink == 1 and not m.st_mode & 0o077
 
 
-def upload(excerpt: Path, digest: str, folder: Path, name: str, cap: int) -> None:
-    """Copy under a pending name, then rename; read back. An interrupted copy of the same file is written again, a
-    delivered one is reused, and a different file under its name is left alone."""
+def upload(cfg: dict, excerpt: Path, digest: str, folder: Path, name: str, cap: int, request: str | None) -> None:
+    """Copy to a new pending file, then rename; read back. A pending file is only ever created, never opened again:
+    one that is there is removed if the manifest proves it is this workflow's interrupted write, else left alone. A
+    delivered copy is reused and a different file under its name is left alone."""
     target, pending = folder / name, folder / f".{name}.pending"
-    if target.exists() or target.is_symlink():
+    if os.path.lexists(target):
         if _plain_private(target) and autoedit.file_sha256(target) == digest:
+            dot_cleanup.refer(cfg, target, request)
             return
         raise Blocked("interrupted")
-    have = os.lstat(pending).st_size if pending.exists() else 0
-    if _used(folder) - have + excerpt.stat().st_size > cap:
+    if os.path.lexists(pending) and not dot_cleanup.reconcile(cfg, pending):
+        raise Blocked("interrupted")
+    if _used(folder) + excerpt.stat().st_size > cap:
         raise Blocked("storage")
     try:
-        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     except OSError as e:
-        if e.errno == 28:
-            raise Blocked("storage") from None
-        raise Blocked("destination") from None
-    with os.fdopen(fd, "wb") as out, open(excerpt, "rb") as src:
-        os.fchmod(out.fileno(), 0o600)
-        shutil.copyfileobj(src, out, 1 << 20)
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(pending, target)
+        raise Blocked("storage" if e.errno == 28 else "destination") from None
+    try:
+        with os.fdopen(fd, "wb") as out, open(excerpt, "rb") as src:
+            dot_cleanup.record(cfg, pending, "pending", request, meta=os.fstat(out.fileno()))
+            os.fchmod(out.fileno(), 0o600)
+            shutil.copyfileobj(src, out, 1 << 20)
+            out.flush()
+            os.fsync(out.fileno())
+            dot_cleanup.record(cfg, target, "copy", request, meta=os.fstat(out.fileno()), sha256=digest)
+        os.replace(pending, target)
+    except BaseException:
+        dot_cleanup.reconcile(cfg, pending)
+        raise
+    dot_cleanup.forget(cfg, pending)
     if not _plain_private(target) or autoedit.file_sha256(target) != digest:
         raise Blocked("interrupted")
 
@@ -126,7 +136,43 @@ def recording(cfg: dict, sid: str, entry: dict) -> tuple[Path, dict]:
     return path, man
 
 
-def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float) -> dict:
+def make(cfg: dict, store: Path, work: Path, source: Path, start: float, end: float, *, cap: int, has_audio: bool,
+         pinned: str, key: str, request: str | None) -> dict:
+    """The excerpt in the store: a confirmed one is reused, otherwise it is made in scratch and moved in."""
+    stem = f"excerpt-{key}"
+    kept = [store / f"{stem}.mp4", store / f"{stem}.json"]
+    try:
+        if all(os.path.lexists(p) for p in kept):
+            made = media.reuse(store, key)
+            for p in kept:
+                dot_cleanup.refer(cfg, p, request)
+            return made
+        for p in [*kept, store / f"{stem}.pending.mp4", store / f"{stem}.json.pending"]:
+            if os.path.lexists(p) and not dot_cleanup.reconcile(cfg, p):
+                raise Blocked("interrupted")
+        made = media.excerpt(work, cap - _used(store), source, start, end, has_audio=has_audio, source_hash=pinned,
+                             key=key)
+        for p in kept:
+            new = work / p.name
+            dot_cleanup.record(cfg, p, "excerpt", request, meta=os.lstat(new), sha256=autoedit.file_sha256(new))
+            os.replace(new, p)
+        return made
+    except media.LockHeld:
+        raise Busy() from None
+    except media.Unplayable as e:
+        text = str(e)
+        if "storage" in text.lower():
+            raise Blocked("storage") from None
+        if "Reconcile" in text or "Unconfirmed" in text:
+            raise Blocked("interrupted") from None
+        raise Blocked("media", retry=True) from None
+    except OSError as e:
+        raise Blocked("storage" if e.errno == 28 else "error", retry=True) from None
+
+
+def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, request: str | None = None,
+            gate=lambda: None) -> dict:
+    """gate: called right before delivery; it raises when the request may no longer be delivered."""
     rules = _rules(cfg)
     if rules.get("enabled") is not True:
         raise Blocked("route")
@@ -154,28 +200,18 @@ def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float) -> dict:
         raise Blocked("permission")
     if autoedit.file_sha256(source) != pinned:
         raise Blocked("source-changed")
-    ok, _ = common.people_clear(cfg, str(source), start, end)
-    if ok is False:
-        raise Excluded()
-    if ok is not True:
-        raise Blocked("unverified", retry=True)
     has_audio = bool(man.get("has_audio", True))
     key = footage.key([media.SCHEMA, pinned, start, end, has_audio])
-    try:
-        made = media.excerpt(store, cap - _used(store), source, start, end, has_audio=has_audio, source_hash=pinned,
-                             key=key)
-    except media.LockHeld:
-        raise Busy() from None
-    except media.Unplayable as e:
-        text = str(e)
-        if "storage" in text.lower():
-            raise Blocked("storage") from None
-        if "Reconcile" in text or "Unconfirmed" in text:
-            raise Blocked("interrupted") from None
-        raise Blocked("media", retry=True) from None
-    except OSError as e:
-        raise Blocked("storage" if e.errno == 28 else "error", retry=True) from None
-    name = f"dot-{hashlib.sha256(key.encode()).hexdigest()[:16]}.mp4"
-    upload(store / made["file"], made["sha256"], folder, name, cap)
+    with dot_cleanup.scratch(cfg, request) as work:
+        ok, _ = common.people_clear(cfg, str(source), start, end)
+        if ok is False:
+            raise Excluded()
+        if ok is not True:
+            raise Blocked("unverified", retry=True)
+        made = make(cfg, store, work, source, start, end, cap=cap, has_audio=has_audio, pinned=pinned, key=key,
+                    request=request)
+        name = f"dot-{hashlib.sha256(key.encode()).hexdigest()[:16]}.mp4"
+        gate()
+        upload(cfg, store / made["file"], made["sha256"], folder, name, cap, request)
     return {"file": name, "sha256": made["sha256"], "seconds": made["checks"]["seconds"], "checks": made["checks"],
             "source_sha256": pinned, "interval": [start, end], "adapter": dest["adapter"]}
