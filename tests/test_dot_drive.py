@@ -238,6 +238,37 @@ class Adapter(unittest.TestCase):
                 self.clip, self.sha, "dot-a.mp4", 10_000, "dr-1", gate=gate))
         return [m for m, _ in self.drive.calls if m != "GET"]
 
+    def test_my_drive_owner_with_an_inherited_writer_detail_is_accepted(self):
+        detail = [{"permissionType": "file", "role": "writer", "inherited": True},
+                  {"permissionType": "file", "role": "owner", "inherited": False}]
+        self.drive.perms[FOLDER][0]["permissionDetails"] = detail
+        got = self.put()
+        self.drive.perms[got["file_id"]][0]["permissionDetails"] = list(reversed(detail))
+        self.assertEqual(self.put()["file_id"], got["file_id"])
+        self.assertEqual(self.drive.uploads, 1)
+
+    def test_inheritance_beyond_the_same_owners_writer_access_is_refused(self):
+        owner = {"permissionType": "file", "role": "owner", "inherited": False}
+        writer = {"permissionType": "file", "role": "writer", "inherited": True}
+        cases = {
+            "no direct ownership": [writer],
+            "inherited ownership": [dict(writer, role="owner")],
+            "inherited reader": [dict(writer, role="reader"), owner],
+            "inherited organizer": [dict(writer, role="organizer"), owner],
+            "shared drive member": [dict(writer, permissionType="member"), owner],
+            "two direct owners": [owner, dict(owner)],
+            "unknown field": [writer, dict(owner, via="group")],
+            "not a list": {"role": "owner"},
+        }
+        for name, details in cases.items():
+            with self.subTest(name):
+                self.drive.perms[FOLDER] = [dict(owner_only(), permissionDetails=details)]
+                self.blocked("sharing")
+        self.drive.perms[FOLDER] = [dict(owner_only(), permissionDetails=[writer, owner]),
+                                    {"id": "p2", "type": "user", "role": "writer", "emailAddress": "x@example.test"}]
+        self.blocked("sharing")  # a second principal is still refused beside the accepted shape
+        self.assertEqual(self.drive.uploads, 0)
+
     def test_expiry_crossing_before_the_post_sends_nothing(self):
         self.assertEqual((self.crossing(1), self.drive.uploads), ([], 0))
 

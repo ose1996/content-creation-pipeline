@@ -240,8 +240,25 @@ class Route:
                 or str(p.get("emailAddress") or "").casefold() != self.owner \
                 or any(p.get(k) for k in ("domain", "allowFileDiscovery", "expirationTime", "deleted", "pendingOwner",
                                           "view")) \
-                or any(d.get("inherited") or d.get("role") != "owner" for d in p.get("permissionDetails") or []):
+                or not self._details(p.get("permissionDetails")):
             raise Blocked("sharing")
+
+    @staticmethod
+    def _details(details) -> bool:
+        """How the one owner's access arises. My Drive shows this same person's inherited writer access next to the
+        direct ownership; that is accepted, nothing else is: no other kind, role or field, and the ownership must be
+        direct and single. The permission is the approved account's own, so inherited access is never anyone else's."""
+        if details is None:
+            return True
+        if not isinstance(details, list) or not all(isinstance(d, dict) for d in details):
+            return False
+        direct = [d for d in details if d.get("inherited") is False]
+        return (len(direct) == 1 and direct[0].get("role") == "owner"
+                and all(set(d) <= {"permissionType", "role", "inherited", "inheritedFrom"}
+                        and d.get("permissionType") == "file"
+                        and (d.get("role") == "owner" if d.get("inherited") is False
+                             else d.get("inherited") is True and d.get("role") == "writer")
+                        for d in details)) or not details
 
     def folder(self) -> None:
         meta = self.meta(self.folder_id)
