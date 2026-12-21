@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Cleanup of the files the request handler itself made: excerpts, delivered copies, scratch and interrupted writes.
 
-A manifest (data/dot-cleanup.json) records each file's path and identity as it is created. Only a file that still
-matches its entry is ever removed; anything else (not recorded, changed, linked, shared, outside the owned folders,
-belonging to an unfinished request) is left and counted. Scratch and proven interrupted writes are removed on any
-run. Finished copies are removed only with "dot_requests": {"cleanup": {"enabled": true, "max_bytes_per_run": N}},
+A manifest (data/dot-cleanup.json) records each file's and folder's path and identity as it is created. Only one that
+still matches its entry is ever removed, a folder only when empty; anything else (not recorded, changed, linked, shared,
+outside the owned folders, belonging to an unfinished request) is left and counted. Recorded scratch and proven
+interrupted writes are removed on any run. An excerpt whose clip and receipt were both stored is committed: a missing
+partner never makes it an interrupted write. Finished copies are removed only with "dot_requests": {"cleanup": {"enabled": true, "max_bytes_per_run": N}},
 after retention_days. Nothing remote is touched.
 
 Usage: python3 engine/dot_cleanup.py <pipeline> inventory|dry-run|run
@@ -28,7 +29,7 @@ import footage  # noqa: E402
 
 DEFAULTS = {"enabled": False, "retention_days": 14, "max_bytes_per_run": 0}
 EVERY_S = 3600          # how often the watcher's call does a run
-TEMPORARY = ("scratch", "pending")
+TEMPORARY = ("scratch", "temp", "pending")   # plus an "incomplete" excerpt that has no partner
 
 
 def rules(cfg: dict) -> dict:
@@ -87,6 +88,16 @@ def forget(cfg: dict, path: Path) -> None:
         save(cfg, doc)
 
 
+def commit(cfg: dict, paths: list[Path]) -> None:
+    """Both files of an excerpt are stored: from here they are only removed as finished files."""
+    doc = load(cfg)
+    for p in paths:
+        e = doc["files"].get(str(p))
+        if e and e["kind"] == "incomplete":
+            e["kind"] = "excerpt"
+    save(cfg, doc)
+
+
 # ---------- removing, through the parent folder's descriptor and never through a link ----------
 
 def _plain(path: Path) -> bool:
@@ -113,57 +124,73 @@ def remove_file(path: Path, e: dict) -> int | None:
         os.close(fd)
 
 
-def _empty(fd: int) -> int:
-    """Remove the plain single-name files and folders under an open scratch folder. Links are left."""
-    total = 0
-    for name in os.listdir(fd):
-        m = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if m.st_uid != os.getuid():
-            continue
-        if stat.S_ISDIR(m.st_mode):
-            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            try:
-                total += _empty(child)
-            finally:
-                os.close(child)
-            with contextlib.suppress(OSError):
-                os.rmdir(name, dir_fd=fd)
-        elif stat.S_ISREG(m.st_mode) and m.st_nlink == 1:
-            os.unlink(name, dir_fd=fd)
-            total += m.st_size
-    return total
-
-
-def remove_scratch(path: Path, e: dict) -> int | None:
-    """Remove a recorded scratch folder. None when it isn't that folder or something in it had to stay."""
+def remove_folder(path: Path, e: dict) -> int | None:
+    """Remove a recorded folder that is empty. None when it isn't that folder or anything is still in it."""
     if not _plain(path):
         return None
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        if not _same(os.fstat(fd), e):
+        m = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISDIR(m.st_mode) or not _same(m, e):
             return None
-        total = _empty(fd)
-        if os.listdir(fd):
-            return None
+        try:
+            os.rmdir(path.name, dir_fd=fd)
+        except OSError:
+            if os.listdir(path):
+                return None
+            raise
+        return 0
     finally:
         os.close(fd)
-    os.rmdir(path)
-    return total
+
+
+def remove(path: Path, e: dict) -> int | None:
+    return (remove_folder if stat.S_ISDIR(os.lstat(path).st_mode) else remove_file)(path, e)
+
+
+def twin(path: Path, roots: dict) -> Path | None:
+    """The other file of a stored excerpt: the clip's receipt, or the receipt's clip."""
+    if path.parent != roots["store"] or not path.name.startswith("excerpt-") or ".pending" in path.name \
+            or path.suffix not in (".mp4", ".json"):
+        return None
+    return path.with_suffix(".json" if path.suffix == ".mp4" else ".mp4")
 
 
 def reconcile(cfg: dict, path: Path) -> bool:
-    """An interrupted write of this workflow's own, proven by its manifest entry: removed. Anything else is left."""
+    """An interrupted write of this workflow's own, proven by its manifest entry: removed. That is a pending upload, or
+    an unchanged excerpt file that was never committed. A committed file is never an interrupted write."""
     e = load(cfg)["files"].get(str(path))
-    if not e or e["kind"] not in ("pending", "excerpt") or not os.path.lexists(path) or remove_file(path, e) is None:
+    if not e or e["kind"] not in ("pending", "incomplete") or not os.path.lexists(path):
+        return False
+    if e["kind"] == "incomplete":
+        m = os.lstat(path)
+        if not stat.S_ISREG(m.st_mode) or m.st_mode & 0o077 or m.st_size != e["size"] \
+                or autoedit.file_sha256(path) != e["sha256"] \
+                or any((r.get("evidence") or {}).get("delivery", {}).get("sha256") == e["sha256"]
+                       for r in dot_requests.records(cfg)):
+            return False
+    if remove_file(path, e) is None:
         return False
     forget(cfg, path)
     return True
 
 
+def _sweep(cfg: dict, work: Path) -> None:
+    """Remove what is recorded in one scratch folder, deepest first, then the folder if nothing else is in it."""
+    doc = load(cfg)
+    mine = [p for p in map(Path, doc["files"]) if p == work or work in p.parents]
+    for path in sorted(mine, key=lambda p: len(p.parts), reverse=True):
+        e = doc["files"][str(path)]
+        if not os.path.lexists(path) or remove(path, e) is not None:
+            del doc["files"][str(path)]
+    save(cfg, doc)
+
+
 @contextlib.contextmanager
 def scratch(cfg: dict, request: str | None):
-    """A recorded private folder for one delivery; every temporary file made inside goes there. Removed on the way
-    out, success or not; after a crash the next cleanup run removes it."""
+    """A recorded private folder for one delivery; every temporary file made inside goes there. On the way out, success
+    or not, the recorded files are removed; after a crash the next cleanup run removes them. Anything unrecorded stays,
+    and so does the folder holding it."""
     root = cfg["data"] / "dot-scratch"
     root.mkdir(mode=0o700, exist_ok=True)
     m = os.lstat(root)
@@ -181,8 +208,7 @@ def scratch(cfg: dict, request: str | None):
     finally:
         tempfile.tempdir = before
         with contextlib.suppress(OSError, ValueError):  # left recorded: the next cleanup run takes it
-            if remove_scratch(work, load(cfg)["files"][str(work)]) is not None:
-                forget(cfg, work)
+            _sweep(cfg, work)
 
 
 # ---------- the run ----------
@@ -199,37 +225,50 @@ def folders(cfg: dict) -> dict:
     return out
 
 
-def judge(cfg: dict, path: Path, e: dict, recs: dict, roots: dict, now: float) -> str | None:
-    """None when the entry may be removed now; otherwise why it stays ("missing": it is already gone)."""
+def judge(cfg: dict, path: Path, e: dict, files: dict, recs: dict, roots: dict, now: float,
+          pair: bool = True) -> str | None:
+    """None when the entry may be removed now; otherwise why it stays ("missing": it is already gone). pair: an
+    excerpt's clip and receipt go only when both may."""
+    temporary_folder = e["kind"] in ("scratch", "temp")
+    inside = roots["scratch"] in path.parents
     if not os.path.lexists(path):
-        return "missing" if path.parent in roots.values() else "destination not verified"
-    allowed = [roots["scratch"]] if e["kind"] == "scratch" else [roots["store"], roots["destination"]]
-    if path.parent not in allowed or not _plain(path):
+        return "missing" if path.parent in roots.values() or (temporary_folder and inside) else "destination not verified"
+    allowed = inside if temporary_folder else path.parent in (roots["store"], roots["destination"])
+    if not allowed or not _plain(path):
         return "destination not verified" if roots["destination"] is None else "outside the owned folders"
     m = os.lstat(path)
     if not _same(m, e):
         return "identity changed"
+    if temporary_folder and stat.S_ISDIR(m.st_mode):
+        return "holds unknown files" if any(str(path / n) not in files for n in os.listdir(path)) else None
     if e["kind"] == "scratch":
-        return None if stat.S_ISDIR(m.st_mode) else "identity changed"
+        return "identity changed"
     if not stat.S_ISREG(m.st_mode) or m.st_nlink != 1:
         return "linked or shared"
-    if e["kind"] == "pending":
+    if e["kind"] in ("temp", "pending"):
         return None
     if m.st_mode & 0o077:
         return "shared with others"
-    refs = e.get("requests") or []
-    if not refs or any(r not in recs for r in refs):
-        return "unknown request"
-    if any(recs[r]["state"] != "done" or not recs[r].get("done_at") for r in refs):
-        return "request still open"
+    other = twin(path, roots)
+    there = other is not None and os.path.lexists(other)
     if any(r["state"] != "done" and (r.get("evidence") or {}).get("delivery", {}).get("sha256") == e["sha256"]
            for r in recs.values()):
         return "in use by an open request"
-    keep = float(rules(cfg)["retention_days"]) * 86400
-    if now - max(dot_requests.seconds(recs[r]["done_at"]) for r in refs) < keep:
-        return "inside retention"
+    if e["kind"] != "incomplete" or there:  # committed, or both files are there
+        refs = e.get("requests") or []
+        if not refs or any(r not in recs for r in refs):
+            return "unknown request"
+        if any(recs[r]["state"] != "done" or not recs[r].get("done_at") for r in refs):
+            return "request still open"
+        keep = float(rules(cfg)["retention_days"]) * 86400
+        if now - max(dot_requests.seconds(recs[r]["done_at"]) for r in refs) < keep:
+            return "inside retention"
     if m.st_size != e["size"] or autoedit.file_sha256(path) != e["sha256"]:
         return "content changed"
+    if pair and there:
+        if str(other) not in files:
+            return "partner not made by this workflow"
+        return judge(cfg, other, files[str(other)], files, recs, roots, now, pair=False)
     return None
 
 
@@ -246,7 +285,8 @@ def inventory(cfg: dict, now: float | None = None) -> list[dict]:
     doc, roots = load(cfg), folders(cfg)
     recs = {r["id"]: r for r in dot_requests.records(cfg)}
     out = [{"name": Path(p).name, "kind": e["kind"], "bytes": e["size"],
-            "status": judge(cfg, Path(p), e, recs, roots, now) or "eligible"} for p, e in doc["files"].items()]
+            "status": judge(cfg, Path(p), e, doc["files"], recs, roots, now) or "eligible"}
+           for p, e in doc["files"].items()]
     return out + [{"name": p.name, "kind": "other", "bytes": os.lstat(p).st_size,
                    "status": "not made by this workflow"} for p in untracked(doc, roots)]
 
@@ -300,26 +340,29 @@ def run(cfg: dict, now: float | None = None) -> dict | None:
         def skip(why):
             res["skipped"][why] = res["skipped"].get(why, 0) + 1
 
-        for name, e in list(doc["files"].items()):
-            path = Path(name)
+        deepest_first = sorted(doc["files"], key=lambda p: len(Path(p).parts), reverse=True)
+        for name in deepest_first:
+            path, e = Path(name), doc["files"][name]
             try:
-                why = judge(cfg, path, e, recs, roots, now)
+                why = judge(cfg, path, e, doc["files"], recs, roots, now)
                 if why == "missing":  # removed before the manifest could say so
                     del doc["files"][name]
                     continue
                 if why:
                     skip(why)
                     continue
-                temporary = e["kind"] in TEMPORARY
+                other = twin(path, roots)
+                there = other is not None and os.path.lexists(other)
+                temporary = e["kind"] in TEMPORARY or (e["kind"] == "incomplete" and not there)
                 if not temporary:
                     res["eligible"] += 1
                     res["eligible_bytes"] += e["size"]
                     if not live:
                         continue
-                    if used + e["size"] > cap:
+                    if used + e["size"] + (doc["files"][str(other)]["size"] if there else 0) > cap:
                         skip("over the run cap")
                         continue
-                n = (remove_scratch if e["kind"] == "scratch" else remove_file)(path, e)
+                n = remove(path, e)
                 if n is None:
                     skip("could not be proven")
                     continue

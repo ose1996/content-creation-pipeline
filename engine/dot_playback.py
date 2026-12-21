@@ -138,7 +138,8 @@ def recording(cfg: dict, sid: str, entry: dict) -> tuple[Path, dict]:
 
 def make(cfg: dict, store: Path, work: Path, source: Path, start: float, end: float, *, cap: int, has_audio: bool,
          pinned: str, key: str, request: str | None) -> dict:
-    """The excerpt in the store: a confirmed one is reused, otherwise it is made in scratch and moved in."""
+    """The excerpt in the store: a confirmed one is reused, otherwise it is made in scratch and moved in. Only an
+    excerpt that was never committed is redone; a committed file whose partner is missing or wrong stays for a person."""
     stem = f"excerpt-{key}"
     kept = [store / f"{stem}.mp4", store / f"{stem}.json"]
     try:
@@ -146,16 +147,21 @@ def make(cfg: dict, store: Path, work: Path, source: Path, start: float, end: fl
             made = media.reuse(store, key)
             for p in kept:
                 dot_cleanup.refer(cfg, p, request)
+            dot_cleanup.commit(cfg, kept)
             return made
         for p in [*kept, store / f"{stem}.pending.mp4", store / f"{stem}.json.pending"]:
             if os.path.lexists(p) and not dot_cleanup.reconcile(cfg, p):
+                for k in kept:  # this request waits on them: they are retained while it is open
+                    dot_cleanup.refer(cfg, k, request)
                 raise Blocked("interrupted")
         made = media.excerpt(work, cap - _used(store), source, start, end, has_audio=has_audio, source_hash=pinned,
-                             key=key)
+                             key=key, created=lambda p, meta: dot_cleanup.record(cfg, p, "temp", request, meta=meta))
         for p in kept:
             new = work / p.name
-            dot_cleanup.record(cfg, p, "excerpt", request, meta=os.lstat(new), sha256=autoedit.file_sha256(new))
+            dot_cleanup.record(cfg, p, "incomplete", request, meta=os.lstat(new), sha256=autoedit.file_sha256(new))
             os.replace(new, p)
+            dot_cleanup.forget(cfg, new)
+        dot_cleanup.commit(cfg, kept)
         return made
     except media.LockHeld:
         raise Busy() from None

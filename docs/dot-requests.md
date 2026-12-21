@@ -56,9 +56,10 @@ Only these fields are read. Other text is never interpreted and a request row ne
 "cleanup": {"enabled": false, "retention_days": 14, "max_bytes_per_run": 0}
 ```
 
-`data/dot-cleanup.json` records every file this handler creates, with its identity. Only a file that still matches its entry can be removed.
+`data/dot-cleanup.json` records every file and folder this handler creates, one by one, with its identity. Only one that still matches its entry can be removed, and a folder only when it is empty. There is no recursive deletion: anything unrecorded inside a scratch folder stays, keeps its folder, and is counted as "holds unknown files".
 
-- Always (even with `enabled` false): the handler's own scratch folders (`data/dot-scratch/`) and interrupted writes it can prove it made.
+- Always (even with `enabled` false): recorded scratch files and empty scratch folders (`data/dot-scratch/`) and interrupted writes it can prove it made. After a crash, temporary files a library made unrecorded (the locker-room check's frame sheets) stay for a person.
+- An excerpt is "committed" once both the clip and its receipt are stored. Before that, an unchanged half is an interrupted write and is redone. After that, a missing or changed partner never makes it one: delivery stops with "interrupted", and the file is kept while any request that waits on it is open. Clip and receipt are removed only together, both passing every check below; one left alone is checked the same way.
 - Only when `enabled` is true, up to `max_bytes_per_run`: excerpts and delivered copies whose requests are all finished for `retention_days`, unchanged, unlinked and unshared.
 - Never: anything unrecorded or ambiguous, originals, files in use by an open or unconfirmed request, or anything remote. Low disk doesn't change what is eligible.
 

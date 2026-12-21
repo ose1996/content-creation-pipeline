@@ -329,19 +329,87 @@ class Cleanup(Base):
                 raise RuntimeError("synthetic")
         self.assertFalse(work.exists())
         self.assertNotEqual(tempfile.tempdir, str(work))
-        outside = self.root / "keep.txt"
-        outside.write_text("keep")
         crashed = self.cfg["data"] / "dot-scratch" / "run-crashed"
         (crashed / "deep").mkdir(parents=True)
         (crashed / "deep" / "part").write_bytes(b"12345")
         dot_cleanup.record(self.cfg, crashed, "scratch", "dr-done")
-        res = dot_cleanup.run(self.cfg)  # deletion of finished copies is off
-        self.assertEqual((res["removed"], res["bytes"], crashed.exists()), (1, 5, False))
-        crashed.mkdir()
-        os.symlink(outside, crashed / "link")
-        dot_cleanup.record(self.cfg, crashed, "scratch", "dr-done")
+        res = dot_cleanup.run(self.cfg)
+        self.assertEqual((res["removed"], (crashed / "deep" / "part").read_bytes()), (0, b"12345"))
+
+    def crashed_scratch(self):
+        """A scratch folder as a dead process leaves it: three recorded entries of its own."""
+        root = self.cfg["data"] / "dot-scratch"
+        root.mkdir(mode=0o700)
+        run = root / "run-crashed"
+        run.mkdir(mode=0o700)
+        dot_cleanup.record(self.cfg, run, "scratch", "dr-done")
+        for name in ("tmp-empty", "tmp-mixed"):
+            (run / name).mkdir()
+            dot_cleanup.record(self.cfg, run / name, "temp", "dr-done")
+        (run / "part.mp4").write_bytes(b"12345")
+        dot_cleanup.record(self.cfg, run / "part.mp4", "temp", "dr-done")
+        return run
+
+    def test_unrelated_files_and_folders_survive_a_crash(self):
+        run = self.crashed_scratch()
+        (run / "replaced").write_bytes(b"mine")
+        dot_cleanup.record(self.cfg, run / "replaced", "temp", "dr-done")
+        (run / "new").write_bytes(b"theirs")
+        os.replace(run / "new", run / "replaced")
+        unrelated = [run / "note.txt", run / "theirs" / "deep.bin", run / "tmp-mixed" / "other"]
+        (run / "theirs").mkdir()
+        (run / "empty-theirs").mkdir()
+        for p in unrelated:
+            p.write_bytes(b"keep")
+        for _ in range(2):
+            res = dot_cleanup.run(self.cfg)  # deletion is off
+            self.assertEqual(res["errors"], 0, res)
+        self.assertEqual([p.read_bytes() for p in [*unrelated, run / "replaced"]], [b"keep"] * 3 + [b"theirs"])
+        self.assertTrue((run / "empty-theirs").is_dir())
+        self.assertFalse((run / "part.mp4").exists() or (run / "tmp-empty").exists())
+        self.assertEqual(res["skipped"], {"holds unknown files": 2, "identity changed": 1})
+
+    def test_a_crashed_folder_holding_only_recorded_entries_is_removed(self):
+        run = self.crashed_scratch()
+        res = dot_cleanup.run(self.cfg)
+        self.assertEqual((res["removed"], res["bytes"], run.exists()), (4, 5, False), res)
+
+    def test_unrelated_files_survive_a_normal_exit(self):
+        with dot_cleanup.scratch(self.cfg, "dr-done") as work:
+            (work / "mine").write_bytes(b"m")
+            dot_cleanup.record(self.cfg, work / "mine", "temp", "dr-done")
+            (work / "theirs").write_bytes(b"t")
+        self.assertEqual(sorted(p.name for p in work.iterdir()), ["theirs"])
+
+    def test_a_clip_left_without_its_receipt_is_removed_only_when_inactive_expired_and_unchanged(self):
+        self.request("dr-open", "queued")
+        self.request("dr-new", "done", 1)
+        old = self.file("excerpt-a.mp4")
+        active = self.file("excerpt-b.mp4")
+        dot_cleanup.refer(self.cfg, active, "dr-open")
+        changed = self.file("excerpt-c.mp4")
+        changed.write_bytes(b"y" * 100)
+        fresh = self.file("excerpt-d.mp4", "dr-new")
+        clips = [old, active, changed, fresh]
+        self.assertEqual([dot_cleanup.reconcile(self.cfg, p) for p in clips], [False] * 4)
         self.assertEqual(dot_cleanup.run(self.cfg)["removed"], 0)
-        self.assertEqual(outside.read_text(), "keep")
+        self.assertEqual([p.exists() for p in clips], [True] * 4)
+        self.allow()
+        self.assertEqual(dot_cleanup.run(self.cfg)["removed"], 1)
+        self.assertEqual([p.exists() for p in clips], [False, True, True, True])
+
+    def test_a_clip_and_its_receipt_go_only_together(self):
+        pairs = {k: [self.file(f"excerpt-{k}.mp4", body=k.encode() * 100),
+                     self.file(f"excerpt-{k}.json", body=b"r" * 100)] for k in "pqs"}
+        pairs["p"][0].write_bytes(b"z" * 100)
+        self.request("dr-user", "delivered",
+                     evidence={"delivery": {"sha256": hashlib.sha256(b"q" * 100).hexdigest()}})
+        self.allow(cap=150)  # s is eligible but the two don't fit together
+        self.assertEqual(dot_cleanup.run(self.cfg)["removed"], 0)
+        self.allow()
+        self.assertEqual(dot_cleanup.run(self.cfg)["removed"], 2)
+        self.assertEqual({k: [p.exists() for p in v] for k, v in pairs.items()},
+                         {"p": [True, True], "q": [True, True], "s": [False, False]})
 
     def test_the_status_page_shows_the_recorded_run_only(self):
         self.file("a.mp4")
@@ -429,6 +497,96 @@ class Delivery(Base):
             if state:
                 dr.run(self.cfg, now=dr.now_s() + 3600)
                 self.assertEqual((self.record()["state"], self.delivered()), (state, []), change)
+
+    def stored(self, suffix):
+        return sorted((self.cfg["data"] / "dot-playback").glob(f"*{suffix}"))
+
+    def another(self, pid, interval="00:00:10-00:00:20"):
+        """A second request for an interval, run; its record."""
+        self.ask(pid=pid, entry="Dot request: playback", details=f"Source: L2\nInterval: {interval}")
+        dr.run(self.cfg)
+        return {r["row"]: r for r in dr.records(self.cfg)}[pid]
+
+    def close_all(self):
+        for row in self.notion.rows.values():
+            row["Status"] = "Done"
+        dr.run(self.cfg, now=dr.now_s() + 2 * 3600)
+        self.assertEqual({r["state"] for r in dr.records(self.cfg)}, {"done"})
+
+    def test_a_clip_without_its_receipt_is_kept_and_never_redone(self):
+        dr.run(self.cfg)
+        (clip,), (receipt,) = self.stored(".mp4"), self.stored(".json")
+        body = clip.read_bytes()
+        receipt.unlink()
+        later = dr.now_s() + 30 * DAY
+        rec = self.another(OTHER)
+        self.assertEqual(rec["blocker"]["category"], "interrupted")
+        self.assertFalse(dot_cleanup.reconcile(self.cfg, clip))
+        self.assertEqual(dot_cleanup.run(self.cfg, now=later)["removed"], 0)  # both requests open
+        self.notion.rows[ROW]["Status"] = "Done"
+        dr.run(self.cfg, now=dr.now_s() + 3600)
+        dot_cleanup.run(self.cfg, now=later)  # the request waiting on the clip is still open
+        self.assertEqual(clip.read_bytes(), body)
+        self.close_all()
+        dot_cleanup.run(self.cfg)  # inside retention
+        self.assertEqual(clip.read_bytes(), body)
+        dot_cleanup.run(self.cfg, now=later)
+        self.assertFalse(clip.exists())
+
+    def test_a_changed_clip_and_a_lone_receipt_are_kept(self):
+        dr.run(self.cfg)
+        (clip,), (receipt,) = self.stored(".mp4"), self.stored(".json")
+        kept = receipt.read_bytes()
+        clip.write_bytes(b"changed")
+        for n, breakit in enumerate((lambda: None, receipt.unlink)):
+            breakit()
+            rec = self.another("4339a9fc328e81a9aec5e1e7ba5d1%03d" % n)
+            self.assertEqual((rec["blocker"]["category"], clip.read_bytes()), ("interrupted", b"changed"))
+        self.close_all()
+        dot_cleanup.run(self.cfg, now=dr.now_s() + 30 * DAY)
+        self.assertEqual(clip.read_bytes(), b"changed")
+        clip.unlink()
+        receipt.write_bytes(kept)
+        receipt.chmod(0o600)
+        rec = self.another("4339a9fc328e81a9aec5e1e7ba5d1999")
+        self.assertEqual((rec["blocker"]["category"], receipt.read_bytes(), clip.exists()),
+                         ("interrupted", kept, False))
+
+    def test_a_half_stored_excerpt_is_redone_unless_it_changed(self):
+        real = os.replace
+
+        def cut(a, b, *args, **kwargs):
+            if Path(b).parent.name == "dot-playback" and str(b).endswith(".json"):
+                raise OSError(errno.EIO, "synthetic")
+            return real(a, b, *args, **kwargs)
+
+        with mock.patch.object(os, "replace", cut):
+            dr.run(self.cfg)
+        self.assertEqual((self.record()["state"], len(self.stored(".mp4")), self.stored(".json"), self.scratch_left()),
+                         ("retry", 1, [], []))
+        dr.run(self.cfg, now=dr.now_s() + 3600)
+        self.assertEqual(self.record()["state"], "delivered")
+        first = self.stored(".mp4")
+        with mock.patch.object(os, "replace", cut):
+            self.another(OTHER, "00:00:30-00:00:40")
+        (half,) = [p for p in self.stored(".mp4") if p not in first]
+        half.write_bytes(b"changed")
+        dr.run(self.cfg, now=dr.now_s() + 3600)
+        rec = {r["row"]: r for r in dr.records(self.cfg)}[OTHER]
+        self.assertEqual((rec["blocker"]["category"], half.read_bytes()), ("interrupted", b"changed"))
+
+    def test_the_encoder_output_is_recorded_while_it_is_being_checked(self):
+        real, seen = media.verify, []
+
+        def check(source, path, *args):
+            entry = dot_cleanup.load(self.cfg)["files"].get(str(path)) or {}
+            seen.append((entry.get("kind"), entry.get("ino") == path.stat().st_ino))
+            return real(source, path, *args)
+
+        with mock.patch.object(media, "verify", check):
+            dr.run(self.cfg)
+        self.assertEqual((seen, self.record()["state"]), ([("temp", True)], "delivered"))
+        self.assertEqual({e["kind"] for e in dot_cleanup.load(self.cfg)["files"].values()}, {"excerpt", "copy"})
 
     def test_a_hard_linked_pending_file_is_never_truncated_or_changed(self):
         outside = self.root / "outside.txt"

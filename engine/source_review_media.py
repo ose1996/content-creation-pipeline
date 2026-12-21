@@ -100,8 +100,26 @@ def reuse(folder, key):
     return dict(file=media.name, sha256=doc["sha256"], checks=doc["checks"])
 
 
-def excerpt(folder, budget, source, start, end, *, has_audio, source_hash, key):
-    """Make or reuse one excerpt inside the caller's locked owner-only directory."""
+class _Created:
+    """The encoder's output path: reports the new file's identity as soon as it exists."""
+
+    def __init__(self, path, created):
+        self.path, self.name, self.created = path, path.name, created
+
+    def open(self, mode):
+        f = self.path.open(mode)
+        try:
+            self.created(self.path, os.fstat(f.fileno()))
+        except BaseException:
+            f.close()
+            raise
+        return f
+
+
+def excerpt(folder, budget, source, start, end, *, has_audio, source_hash, key, created=None):
+    """Make or reuse one excerpt inside the caller's locked owner-only directory. created(path, stat): told of every
+    file and folder made here, a rename's new name before the rename, so a caller can prove what is its own."""
+    note = created or (lambda path, meta: None)
     stem = f"excerpt-{key}"
     media, receipt = folder / f"{stem}.mp4", folder / f"{stem}.json"
     pending, pending_receipt = folder / f"{stem}.pending.mp4", folder / f"{stem}.json.pending"
@@ -119,9 +137,11 @@ def excerpt(folder, budget, source, start, end, *, has_audio, source_hash, key):
         raise LockHeld("Another process holds the render lock. Excerpt not made") from None
     try:
         with tempfile.TemporaryDirectory() as tmp:
+            note(Path(tmp), os.lstat(tmp))
             before = source.stat()
             try:
-                footage.encode_clip(source, spec, pending, budget - 4096, Path(tmp), None)
+                output = _Created(pending, created) if created else pending
+                footage.encode_clip(source, spec, output, budget - 4096, Path(tmp), None)
                 os.chmod(pending, 0o600)
                 checks = verify(source, pending, start, end, has_audio)
                 if (autoedit.file_sha256(source) != source_hash
@@ -138,11 +158,14 @@ def excerpt(folder, budget, source, start, end, *, has_audio, source_hash, key):
         if len(data) > budget - os.path.getsize(pending):
             pending.unlink()
             raise Unplayable("Storage limit reached before the excerpt receipt")
+        note(media, os.lstat(pending))
         os.replace(pending, media)
         with os.fdopen(os.open(pending_receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            note(pending_receipt, os.fstat(f.fileno()))
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
+        note(receipt, os.lstat(pending_receipt))
         os.replace(pending_receipt, receipt)
     finally:
         lock.__exit__(None, None, None)
