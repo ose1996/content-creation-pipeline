@@ -366,15 +366,22 @@ def pending(con: sqlite3.Connection, cfg: dict | None = None) -> int:
     n = 0
     for sid, st, meta in con.execute("select d.source_id, p.status, p.meta from drafts d left join publish p "
                                      "on p.source_id = d.source_id where d.status = 'ready'").fetchall():
-        if st is not None and cfg is not None and package_held(cfg, con, sid):
-            continue
+        if st is not None and cfg is not None:
+            try:
+                if package_held(cfg, con, sid):
+                    continue
+            except Exception:  # noqa: BLE001  (a hold that can't be told is a hold, never waiting)
+                continue
         try:
             m = json.loads(meta or "{}")
         except ValueError:
             m = None
         if not isinstance(m, dict):
             continue  # a record that can't be read isn't sent from here
-        n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st in ("copy", "package") and copy_due(m, cfg=cfg))
+        try:
+            n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st in ("copy", "package") and copy_due(m, cfg=cfg))
+        except (ValueError, TypeError, AttributeError):
+            continue  # a field that can't be read (a malformed time) isn't sent from here
     return n
 
 
@@ -607,11 +614,25 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
             unread.add(sid)
             return {}
         return v
-    failed = {sid: meta_of(sid, m) for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")}
-    handled -= {sid for sid, m in failed.items() if retry_due(m, cfg=cfg)}
+
+    def held_rec(sid: str) -> bool:  # held records are left out before any of their fields (timestamps) are read
+        try:
+            return sid in held or package_held(cfg, con, sid)
+        except Exception:  # noqa: BLE001  (a hold that can't be told is a hold, never ordinary)
+            return True
+
+    def due(fn, sid: str, m: dict) -> bool:  # a field that can't be read (a malformed time) is never due: not sent
+        try:
+            return fn(m, cfg=cfg)
+        except (ValueError, TypeError, AttributeError):
+            unread.add(sid)
+            return False
+    failed = {sid: meta_of(sid, m) for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")
+              if not held_rec(sid)}
+    handled -= {sid for sid, m in failed.items() if due(retry_due, sid, m)}
     handled |= {sid for sid, m in con.execute("select source_id, meta from publish where status in ('copy', 'package')")
-                if not copy_due(meta_of(sid, m), cfg=cfg)}  # waiting for the reviewer's copy, card read recently
-    handled |= unread
+                if held_rec(sid) or not due(copy_due, sid, meta_of(sid, m))}  # waiting for the reviewer's copy
+    handled |= unread | held
     # Other failures are not retried automatically (avoids repeat attempts every minute); redo with --only.
     rows = [r for r in rows if r[0] == a.only] if a.only else [r for r in rows if r[0] not in handled]
     tz = tz_name(cfg)
