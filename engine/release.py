@@ -971,15 +971,14 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                     compare=compare_topics) -> dict:
     """Release one signed-off package through the planner adapter. Same result as release(), plus the states "disabled"
     (the write gate is shut: package_write_problems(); checked before an adapter is even chosen, so none is called) and
-    "dependency" (no adapter). Everything is checked before the first write. Right before EACH create and EACH schedule
-    (the write gate included), after any
-    slow planner or media read, the card's authority (decision, version, approval, time, copy, sign-off and release
-    authorization), the local file's bytes and the Drive file are all checked again; after each write the entry is
-    read back and all of that is checked once more, after the last write too. Every planner read right before a write
-    must still hold each of the package's entries already verified, by UUID and in the state verified (draft or
-    queued); one missing or changed, or an empty read, is a stop. The first thing that doesn't hold stops
-    the rest, and what was already done is reported as it is (partial, even if every entry reads back queued): nothing
-    is taken back, moved or cleaned up."""
+    "dependency" (no adapter). Everything is checked before the first write. Right before EACH create and EACH schedule,
+    after any slow planner or media read, the write gate, the card's authority (decision, version, approval, time, copy,
+    sign-off and release authorization), the local file's bytes and the Drive file are all checked again; after each
+    write the entry is read back and all of that is checked once more, after the last write too. Every planner read
+    right before a write must still hold each of the package's entries already verified, by UUID and in the state
+    verified (draft or queued); one missing or changed, or an empty read, is a stop. The first thing that doesn't hold
+    stops the rest, and what was already done is reported as it is (partial, even if every entry reads back queued):
+    nothing is taken back, moved or cleaned up."""
     pk = meta.get("package")
     res: dict = {"state": "blocked", "problems": [], "nets": {}, "when": datetime.fromisoformat(pk["slot"]) if pk else None}
     problems = res["problems"]
