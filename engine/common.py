@@ -258,7 +258,8 @@ REVIEW_DEFAULTS = {  # off unless a profile sets "enabled": true; it changes liv
     "automatic_release": False,  # OF-007 v1: a NEW package made with this on says so in its own text and digest, and once
                               # signed off and released production itself uploads a separate Drive copy and schedules it
                               # (engine/metricool_auto.py). Only exactly true, with supervised_mcp true, package_writes
-                              # false, enabled true and automatic_release_profile naming this very profile; else shut
+                              # false, enabled true, automatic_release_profile naming this very profile and the delegated
+                              # final sign-off on and valid (never a creator-only sign-off); else shut
     "automatic_release_profile": None,
     "timezone": None,       # the timezone the review is run in; readiness() needs it to be READINESS_TIMEZONE, and
                               # the planner's (metricool.timezone) to be the same: card times are read in it
@@ -667,8 +668,9 @@ AUTOMATIC = "automatic"  # a package's "release" when it was made for automatic 
 
 def automatic_problems(cfg) -> list[str]:
     """Why production_review.automatic_release can't be used as set, by field name only; [] when it is off (absent or
-    exactly false) or set consistently: exactly true, enabled true, supervised_mcp true, package_writes set to false and
-    automatic_release_profile exactly this profile's name (a flag copied into another profile stays shut). Never raises."""
+    exactly false) or set consistently: exactly true, enabled true, supervised_mcp true, package_writes set to false,
+    automatic_release_profile exactly this profile's name (a flag copied into another profile stays shut) and
+    delegated_final_signoff on and valid (delegated(): never a creator-only sign-off). Never raises."""
     pr = cfg.get("production_review") if isinstance(cfg, dict) else None
     if not isinstance(pr, dict) or pr.get(AUTO) is None:
         return []
@@ -682,6 +684,9 @@ def automatic_problems(cfg) -> list[str]:
     pin, name = pr.get(AUTO_PIN), cfg.get("name")
     if not (isinstance(pin, str) and isinstance(name, str) and name and pin == name):
         out.append(f"production_review.{AUTO_PIN} doesn't name this profile")
+    if not delegated(cfg):  # never on the creator's own sign-off alone: only the delegated, shared-account policy
+        out.append(f"{f} needs production_review.{DELEGATED} on and set consistently (the delegated final sign-off on "
+                   "the shared account); a creator-only sign-off is never released automatically")
     return out
 
 

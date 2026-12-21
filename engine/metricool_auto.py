@@ -1,24 +1,28 @@
 """OF-007 v1: automatic upload and scheduling of a signed-off release package (production_review.automatic_release).
 
 Only a package made with automatic release on (its "release" is common.AUTOMATIC: in its digest, its text on the card
-and its release line) and only once release.package_problems passed (the card's Schedule decision, the fresh Eastern Time
-slot ahead of the lead time, the version and its approval, the exact copy, the final sign-off and release lines). Then,
-once per package and never again, whatever happens:
+and its release line) under the profile's valid delegated final sign-off policy, carried exactly by the package
+(signoff_problem: never a creator-only sign-off), and only once release.package_problems passed (the card's Schedule
+decision, the fresh Eastern Time slot ahead of the lead time, the version and its approval, the exact copy, the final
+sign-off and release lines). Then, once per package and never again, whatever happens:
   1. checks the rest (supervised_problems: readiness, Eastern Time, the record and render exactly the package's, nothing
      of production's in the planner for this post), no earlier hand-off, release attempt or planner operation for the
      post, and the exact bytes here and on Drive. Nothing has happened yet: a failure here is reported and read again.
   2. claims the release durably in studio.db (auto_release), over the exact publish record its checks were made on.
      From here every outcome is final: a later run never sends, copies or reads again for this package; anything
      that didn't end in a verified schedule is reported once for a person to reconcile.
-  3. one fresh strict read-only read of the planner (supervised.strict_read: pinned server, exact brand, timezone and
-     dates, one complete page). Anything unclear, an entry with this copy, or one queued or published on these
-     platforms near the time stops it before anything is sent.
-  4. every check again, then a separate copy of the Drive file (rclone copyto, server side: the original is never
-     changed or shared) into a new random folder, its bytes and ID verified, and only that copy shared as anyone with
-     the link can view (rclone link).
-  5. per platform, every check again, then one createScheduledPost (draft false, autoPublish true, at the slot) through
-     an isolated Claude Code call (create()), then a fresh strict read must show exactly one entry for it: that
-     platform only, the package's bytes (SHA-256), its exact copy, queued at the slot. Its UUID is taken only from it.
+  3. a fresh strict read-only read of the planner (planner_problem over supervised.strict_read: pinned server, exact
+     brand, timezone and dates, one complete page). Anything unclear, an entry with this copy or title, or one queued
+     or published on these platforms near the time stops it before anything is copied or sent.
+  4. every check again (the read is slow), then a separate copy of the Drive file (rclone copyto, server side: the
+     original is never changed or shared) into a new random folder, its bytes and ID verified, and only that copy
+     shared as anyone with the link can view (rclone link).
+  5. per platform, after the upload and every earlier send: the same fresh strict read again (only the entries this
+     release itself verified, by uuid and platform, are left out), so a duplicate or conflict that appeared meanwhile
+     stops it unsent; then every check again, then one createScheduledPost (draft false, autoPublish true, at the
+     slot) through an isolated Claude Code call (create()), then a fresh strict read must show exactly one entry for
+     it: that platform only, the package's bytes (SHA-256), its exact copy, queued at the slot. Its UUID is taken only
+     from it.
   6. every check again; only then is the post "scheduled" (the caller saves that over the checked record).
 run() is the whole release. Nothing here updates or deletes a planner entry, retries a send, or puts a link, a file ID
 or a reply in any log (a stopped release names only the copy's random Drive folder, for the person reconciling it).
@@ -291,6 +295,64 @@ def _row(con: sqlite3.Connection, package: str) -> dict | None:
     return {"state": r[0], "detail": detail if isinstance(detail, dict) else {}}
 
 
+CREATOR_ONLY = ("this package wasn't made for the delegated final sign-off on the shared account (production_review."
+                "delegated_final_signoff), or its sign-off policy isn't the profile's now, so production never releases "
+                "it automatically: a creator-only sign-off is never enough for that")
+
+
+def signoff_problem(cfg: dict, pk: dict) -> str | None:
+    """CREATOR_ONLY unless the profile's delegated policy is on and valid and the package carries exactly that policy
+    (its mode the delegated one); None then. An automatic release never rests on a creator-only sign-off. Never raises."""
+    try:
+        pol, have = common.signoff_policy(cfg), pk.get("signoff")
+        ok = (common.delegated(cfg) and isinstance(pol, dict) and pol.get("mode") == common.DELEGATED
+              and isinstance(have, dict) and have == pol)
+    except Exception:  # noqa: BLE001
+        ok = False
+    return None if ok else CREATOR_ONLY
+
+
+def planner_problem(cfg: dict, pk: dict, own: dict) -> str | None:
+    """None only when one fresh strict read-only read of the planner is complete and plain, and shows nothing on the
+    package's platforms with this copy or title, nothing queued or published there near the time and nothing unclear.
+    own: {platform: uuid} of the entries this release already verified; an entry is left out only when it has exactly
+    such a uuid, only once, and is on exactly that one platform (anything else, a duplicate on a platform already sent
+    included, still stops it). Otherwise why, in plain words. Run before the Drive copy and again right before every
+    send. Never raises."""
+    why, text = supervised.strict_read(cfg, pk)
+    if why:
+        return f"the planner couldn't be read strictly ({supervised.REASONS.get(why, why)})"
+    try:
+        got = json.loads(text)
+        if not (isinstance(got, dict) and isinstance(got.get("data"), list) and supervised.complete(got)
+                and all(isinstance(p, dict) for p in got["data"])):
+            raise ValueError
+        pairs = list(zip(got["data"], release.condense(got["data"])))
+    except Exception:  # noqa: BLE001
+        return "the planner's answer couldn't be used (it isn't one complete, readable page)"
+    by_uuid = {u: n for n, u in own.items()}
+    rest, kept, left_out = [], [], []
+    for raw, p in pairs:
+        u = raw.get("uuid")
+        nets = p.get("networks")
+        if isinstance(u, str) and u in by_uuid and isinstance(nets, dict) and set(nets) == {by_uuid[u]}:
+            left_out.append(u)
+            continue
+        rest.append(raw)
+        kept.append((u, p))
+    if len(left_out) != len(set(left_out)):
+        return "an entry this release verified reads back more than once, so the planner can't be told plainly"
+    seen = supervised.assess(cfg, pk, json.dumps({"data": rest}))
+    if seen.get("status") != "checked":
+        return f"the planner's answer couldn't be used ({supervised.REASONS.get(seen.get('reason'), 'unreadable')})"
+    same = sum(len(matches(kept, pk, n)) for n in pk["networks"])
+    if seen["overlaps"] or seen["unclear"] or seen["more"] or same:
+        return ("the planner already has entries (other than this release's own verified ones) on these platforms with "
+                "this copy or title, queued or published near this time, or that can't be read plainly, so nothing more "
+                "was sent")
+    return None
+
+
 def prior_problems(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, meta: dict) -> list[str]:
     """What an automatic release needs beyond package_problems: supervised_problems (readiness, Eastern Time, the
     record and render exactly the package's, nothing of production's in the planner or its operations for the post),
@@ -301,6 +363,9 @@ def prior_problems(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, meta:
         return out
     if pk.get("release") != common.AUTOMATIC or not common.automatic_on(cfg):
         return [release.MODE_CHANGED]
+    why = signoff_problem(cfg, pk)
+    if why:
+        return [why]
     if meta.get("supervised"):
         return ["a hand-off was given for this post before (a person may have scheduled it from it), so production "
                 "releases nothing for it automatically: a person checks Metricool and schedules it by hand"]
@@ -428,17 +493,10 @@ def run(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
         problems.append(f"{release.RECORD_CHANGED}, or another run claimed this automatic release first")
         return res
     common.tally("automatic releases claimed")
-    why, text = supervised.strict_read(cfg, pk)  # step 3: one fresh strict read, before anything is sent
+    why = planner_problem(cfg, pk, {})  # step 3: a fresh strict read, before anything is copied
     if why:
-        return stop([f"the planner couldn't be read strictly first ({supervised.REASONS.get(why, why)})"])
-    seen_now, got = supervised.assess(cfg, pk, text), entries(text)
-    if seen_now.get("status") != "checked" or got is None:
-        return stop([f"the planner's answer couldn't be used ({supervised.REASONS.get(seen_now.get('reason'), 'unreadable')})"])
-    same = sum(len(matches(got, pk, n)) for n in pk["networks"])
-    if seen_now["overlaps"] or seen_now["unclear"] or seen_now["more"] or same:
-        return stop(["the planner already has entries on these platforms with this copy or title, queued or published "
-                     "near this time, or that can't be read plainly, so nothing was sent"])
-    why = gate()
+        return stop([why])
+    why = gate()  # the read is slow: everything again after it
     if why:
         return stop(["after the planner read, this no longer holds: " + "; ".join(why)])
     folder = f"{FOLDER}/{secrets.token_hex(16)}"
@@ -451,6 +509,11 @@ def run(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
         return stop(["production's record of this release couldn't be moved on after the Drive copy"])
     media = f"https://drive.google.com/file/d/{fid}/view"
     for n in pk["networks"]:
+        # after the upload and every earlier send: the planner again (only the entries this release verified are left
+        # out), then, the read being slow, every check again right before the send
+        why = planner_problem(cfg, pk, {m: e["uuid"] for m, e in uuids.items()})
+        if why:
+            return stop([f"{n}: right before scheduling it, {why}"])
         why = gate()
         if why:
             return stop([f"{n}: right before scheduling it, this no longer holds: " + "; ".join(why)])

@@ -104,6 +104,7 @@ class Auto(ts.Supervised):
             delegated_final_signoff=True, delegated_final_signoff_profile=self.w.cfg["name"],
             automatic_release=True, automatic_release_profile=self.w.cfg["name"])
         self.writer, self.shas, self.drive_fail = Writer(self), {}, None
+        self.during_copy = self.during_send = None  # run once: while Drive copies, while Metricool makes the first entry
         self.cli.posts = []
         tpa.start(self, [mock.patch.object(ma, "spawn", self.writer),
                          mock.patch.object(release, "media_sha256", lambda url, cache: self.shas.get(url))])
@@ -112,6 +113,8 @@ class Auto(ts.Supervised):
         """Drive as before, plus the copy: copyto into the automatic release folder, its stat and its link only."""
         if Path(cmd[0]).name == "rclone" and (cmd[1] in ("copyto", "link") or cmd[1:3] == ["lsjson", "--stat"]):
             self.shell.append(cmd)
+            if cmd[1] == "copyto" and self.during_copy:
+                self.during_copy()
             if self.drive_fail and self.drive_fail[0] == cmd[1]:
                 if isinstance(self.drive_fail[1], BaseException):
                     raise self.drive_fail[1]
@@ -135,6 +138,9 @@ class Auto(ts.Supervised):
                                "autoPublish": info["autoPublish"], "providers": [{"network": net, "status": "PENDING"}],
                                "text": info["text"], "media": [url],
                                **{k: info[k] for k in ("tiktokData", "youtubeData") if k in info}})
+        if self.during_send:
+            act, self.during_send = self.during_send, None
+            act()
 
     def go(self) -> dict:
         self.pk = self.packaged()
@@ -186,7 +192,8 @@ class Success(Auto):
         self.turn(self.sync)
         st, meta = self.row()
         self.assertEqual((st, tpa.last_release(meta)), ("scheduled", "scheduled"))
-        self.assertEqual(len(self.cli.calls), 3)  # one strict read first, then one read back per platform
+        # one strict read first, then per platform one right before its send and one read back
+        self.assertEqual(len(self.cli.calls), 5)
         self.assertEqual((len(self.writer.calls), self.writer.decisions), (2, [True, True]))
         self.assertEqual(sorted(meta["metricool"]), ["tiktok", "youtube"])
         self.assertEqual({n: e["uuid"] for n, e in meta["metricool"].items()},
@@ -313,7 +320,7 @@ class Refused(Auto):
                                                           pk["copy"]["tiktok"]["text"]))
                 self.turn(self.sync)
                 self.assertEqual((len(self.writer.calls), self.copies()), (0, []))
-                self.assert_manual_once("already has entries on these platforms", "Nothing was scheduled in Metricool")
+                self.assert_manual_once("already has entries", "Nothing was scheduled in Metricool")
 
     def test_a_drive_copy_that_fails_sends_nothing(self):
         for step in ("copyto", "lsjson", "link"):
@@ -340,22 +347,64 @@ class Refused(Auto):
                 self.assertIn("after the planner read, this no longer holds", self.manual()[0]["details"])
 
     def test_a_change_between_platforms_stops_the_second(self):
-        self.go()
-        n = [0]
+        # reads: 1 first, 2 right before tiktok's send, 3 tiktok's read back, 4 right before youtube's send
+        for at in (3, 4):  # 4: during that slow read itself, so only the checks made after it can catch it
+            with self.subTest(read=at):
+                self.setUp_again()
+                self.go()
+                n = [0]
 
-        def on_read():
-            n[0] += 1
-            if n[0] == 2:  # the first platform's read back: the sign-off is then taken back
-                self.revoke(release.release_line(self.w.cfg, self.pk))
-        self.cli.on_call = on_read
-        self.turn(self.sync)
-        self.assertEqual(len(self.writer.calls), 1)
-        meta = self.row()[1]
-        self.assertEqual(meta["package_report"]["networks"],
-                         {"tiktok": {"state": "queued", "next_step": "human_check"},
-                          "youtube": {"state": "not sent", "next_step": "human_check"}})
-        self.assertEqual(meta["metricool"]["tiktok"]["uuid"], "auto-tiktok-0")
-        self.assertIn("youtube: right before scheduling it, this no longer holds", self.manual()[0]["details"])
+                def on_read(at=at):
+                    n[0] += 1
+                    if n[0] == at:  # the sign-off is then taken back
+                        self.revoke(release.release_line(self.w.cfg, self.pk))
+                self.cli.on_call = on_read
+                self.turn(self.sync)
+                self.assertEqual(len(self.writer.calls), 1)
+                meta = self.row()[1]
+                self.assertEqual(meta["package_report"]["networks"],
+                                 {"tiktok": {"state": "queued", "next_step": "human_check"},
+                                  "youtube": {"state": "not sent", "next_step": "human_check"}})
+                self.assertEqual(meta["metricool"]["tiktok"]["uuid"], "auto-tiktok-0")
+                self.assertIn("youtube: right before scheduling it, this no longer holds", self.manual()[0]["details"])
+
+    def test_a_duplicate_that_appears_during_the_upload_is_never_sent(self):
+        for name, post in (("a draft with tiktok's copy", lambda pk: ts.raw_post(
+                                "dup1", "tiktok", "2099-01-05T12:00:00", True, pk["copy"]["tiktok"]["text"])),
+                           ("youtube's copy queued elsewhere", lambda pk: ts.raw_post(
+                                "dup2", "youtube", "2099-01-03T09:00:00", False, pk["copy"]["youtube"]["description"])),
+                           ("queued near the time", lambda pk: ts.raw_post("n2", "youtube", "2099-01-02T18:30:00", False))):
+            with self.subTest(name):
+                self.setUp_again()
+                pk = self.go()
+                self.during_copy = lambda: self.cli.posts.append(post(pk))
+                self.turn(self.sync)
+                self.assertEqual((len(self.copies()), self.writer.calls), (1, []))  # after the upload, nothing sent
+                self.assertEqual([p["uuid"] for p in self.cli.posts], [post(pk)["uuid"]])
+                self.assertEqual(self.row()[1]["package_report"]["networks"]["tiktok"]["state"], "not sent")
+                self.assert_manual_once("tiktok: right before scheduling it, the planner already has entries",
+                                        "Nothing was scheduled in Metricool")
+
+    def test_a_duplicate_that_appears_during_the_first_send_is_never_sent(self):
+        for name, post, words in (
+                ("youtube's copy", lambda pk: ts.raw_post(
+                    "dup3", "youtube", "2099-01-03T09:00:00", True, pk["copy"]["youtube"]["description"]),
+                 "youtube: right before scheduling it, the planner already has entries"),
+                ("another queued near the time on the platform just sent", lambda pk: ts.raw_post(
+                    "n3", "tiktok", "2099-01-02T18:45:00", False),
+                 "youtube: right before scheduling it, the planner already has entries"),
+                ("a second entry with the copy just sent", lambda pk: ts.raw_post(
+                    "dup4", "tiktok", "2099-01-02T18:00:00", False, pk["copy"]["tiktok"]["text"]),
+                 "2 entries with its copy or title read back")):
+            with self.subTest(name):
+                self.setUp_again()
+                pk = self.go()
+                self.during_send = lambda: self.cli.posts.append(post(pk))
+                self.turn(self.sync)
+                self.assertEqual(len(self.writer.calls), 1)  # the second platform is never sent
+                self.assertEqual([p["uuid"] for p in self.cli.posts if p["uuid"].startswith("auto-")], ["auto-tiktok-0"])
+                self.assertEqual(self.row()[1]["package_report"]["networks"]["youtube"]["state"], "not sent")
+                self.assert_manual_once(words)
 
     def test_an_interrupted_release_is_never_resumed(self):
         self.go()
@@ -371,6 +420,32 @@ class Refused(Auto):
 
 
 class Excluded(Auto):
+    def test_a_creator_only_profile_makes_no_automatic_package(self):
+        self.w.cfg["production_review"]["delegated_final_signoff"] = False  # automatic_release still true
+        self.assertFalse(common.automatic_on(self.w.cfg))
+        self.fill()
+        self.turn(self.publish)
+        pk = self.row()[1].get("package")
+        self.assertTrue(pk is None or "release" not in pk, pk)
+        if pk:
+            self.sign(pk)
+            self.w.notion.set(self.pid, "Publish decision", "Schedule")
+            self.turn(self.sync)
+        self.assertEqual((self.writer.calls, self.copies()), ([], []))
+        self.assertNotEqual(self.row()[0], "scheduled")
+
+    def test_a_creator_only_package_is_never_released_automatically(self):
+        pk = self.go()
+        bare = {k: v for k, v in pk.items() if k not in ("signoff", "digest")}
+        bare["digest"] = common.digest(bare)
+        self.assertEqual(ma.signoff_problem(self.w.cfg, bare), ma.CREATOR_ONLY)
+        self.put_meta(package=bare)
+        self.sign(bare)
+        self.turn(self.sync)
+        self.assertEqual((self.writer.calls, self.copies()), ([], []))
+        self.assertNotEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.manual(), [])  # nothing was claimed
+
     def test_an_older_package_is_never_released_automatically(self):
         self.w.cfg["production_review"]["automatic_release"] = False
         pk = self.packaged()
@@ -414,7 +489,9 @@ class Flags(unittest.TestCase):
         tpa.start(self, tpa.guards() + tpa.stub_tools(self.d))
         self.cfg = tpa.ready_profile(self.d)
         self.cfg["production_review"].update(package_writes=False, supervised_mcp=True, automatic_release=True,
-                                             automatic_release_profile="synthetic")
+                                             automatic_release_profile="synthetic", delegated_final_signoff=True,
+                                             delegated_final_signoff_profile="synthetic",
+                                             identities={"creator": tpr.DOT_ID, "reviewer": tpr.DOT_ID})
 
     def test_on_only_when_set_consistently(self):
         self.assertEqual((common.automatic_problems(self.cfg), common.readiness(self.cfg)), ([], []))
@@ -426,7 +503,15 @@ class Flags(unittest.TestCase):
                 ("no pin", lambda: pr.pop("automatic_release_profile"), "doesn't name this profile"),
                 ("another profile", lambda: pr.update(automatic_release_profile="other"), "doesn't name this profile"),
                 ("supervised off", lambda: pr.update(supervised_mcp=False), "needs production_review.supervised_mcp true"),
-                ("writes on", lambda: pr.update(package_writes=True), "package_writes set to false")):
+                ("writes on", lambda: pr.update(package_writes=True), "package_writes set to false"),
+                ("creator-only: delegation off", lambda: pr.update(delegated_final_signoff=False),
+                 "needs production_review.delegated_final_signoff on"),
+                ("creator-only: delegation absent", lambda: pr.pop("delegated_final_signoff"),
+                 "needs production_review.delegated_final_signoff on"),
+                ("delegation pinned elsewhere", lambda: pr.update(delegated_final_signoff_profile="other"),
+                 "needs production_review.delegated_final_signoff on"),
+                ("separate accounts", lambda: pr.update(identities={"creator": tpr.OSE_ID, "reviewer": tpr.DOT_ID}),
+                 "needs production_review.delegated_final_signoff on")):
             with self.subTest(name):
                 keep = copy.deepcopy(pr)
                 change()
@@ -435,6 +520,18 @@ class Flags(unittest.TestCase):
                 self.assertTrue(any(want in w for w in common.readiness(self.cfg)), common.readiness(self.cfg))
                 pr.clear()
                 pr.update(keep)
+
+    def test_the_package_must_carry_the_delegated_policy_exactly(self):
+        pol = common.signoff_policy(self.cfg)
+        self.assertEqual(pol["mode"], common.DELEGATED)
+        self.assertIsNone(ma.signoff_problem(self.cfg, {"signoff": dict(pol)}))
+        for name, pk in (("creator-only (none)", {}), ("not a mapping", {"signoff": "delegated"}),
+                         ("another final signer", {"signoff": {**pol, "final": "someone else"}}),
+                         ("another mode", {"signoff": {**pol, "mode": "creator"}})):
+            with self.subTest(name):
+                self.assertEqual(ma.signoff_problem(self.cfg, pk), ma.CREATOR_ONLY)
+        self.cfg["production_review"]["delegated_final_signoff"] = False  # the profile itself creator-only now
+        self.assertEqual(ma.signoff_problem(self.cfg, {"signoff": dict(pol)}), ma.CREATOR_ONLY)
 
     def test_defaults_are_unchanged(self):
         pr = self.cfg["production_review"]
