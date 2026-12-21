@@ -120,3 +120,23 @@ class Store(unittest.TestCase):
         self.path.symlink_to(self.folder / "original")
         with self.assertRaises(ValueError):
             visual.load(self.folder, CAP)
+
+
+class LegacyHolds(unittest.TestCase):
+    def test_private_chat_banked_without_seen(self):
+        native = "private chat is readable on screen"
+        for fields in (dict(reason=native), dict(acted={"why": native}), dict(private_chat=True),
+                       dict(seen={"private_chat": True})):
+            row = dict(ROW, **fields)
+            self.assertTrue(visual.privacy_hold(row))
+            self.assertEqual(status(row, record()), "failed")
+
+    def test_focus_holds_despite_positive_checks(self):
+        for fields in (dict(on_camera=False), dict(focus="other"),
+                       dict(reason="he isn't the focus on camera there"),
+                       dict(reason="he isn't the focus on camera here (someone else is the subject, or he's only "
+                                   "listening or out of frame)"),
+                       dict(acted={"why": "they aren't the focus on camera there"})):
+            row = dict(ROW, seen=SEEN, **fields)
+            self.assertFalse(visual.privacy_hold(row))
+            self.assertEqual(status(row, record()), "failed")

@@ -55,6 +55,28 @@ def _validate(record):
     return key
 
 
+def _reports(candidate):
+    yield candidate
+    for field in ("seen", "acted", "evidence"):
+        report = candidate.get(field)
+        if isinstance(report, dict):
+            yield report
+
+
+def _reasons(report):
+    for field in ("reason", "why"):
+        text = report.get(field)
+        if isinstance(text, str):
+            yield " ".join(text.casefold().replace("’", "'").split())
+
+
+def privacy_hold(candidate):
+    """Recognize native live.py bank reasons even when no seen record was stored."""
+    return any(report.get("private_chat") is True or
+               any("private chat is readable on screen" in reason for reason in _reasons(report))
+               for report in _reports(candidate))
+
+
 def evaluate(candidate, source_hash, policy, analyzer, observations):
     """Classify one visual check, never the candidate's eligibility or approval."""
     def result(status, reason):
@@ -65,16 +87,19 @@ def evaluate(candidate, source_hash, policy, analyzer, observations):
     except ValueError as exc:
         return result("unknown", str(exc))
 
-    if candidate.get("private_chat") is True:
+    if privacy_hold(candidate):
         return result("failed", "Readable private chat reported. Hold for privacy review.")
+    for report in _reports(candidate):
+        if (report.get("on_camera") is False or report.get("focus") == "other"
+                or any("the focus on camera here" in reason or "the focus on camera there" in reason
+                       for reason in _reasons(report))):
+            return result("failed", "Historical visibility concern. Hold for review.")
     seen = candidate.get("seen")
     passed = failed = stale = unknown = False
     if seen is not None:
         if not isinstance(seen, dict):
             return result("unknown", "Unrecognized historical evidence")
         failed = seen.get("ok") is False
-        if seen.get("private_chat") is True or seen.get("focus") == "other" or seen.get("on_camera") is False:
-            return result("failed", "Historical privacy or visibility concern. Hold for review.")
         try:
             prior = _key(seen.get("range"), seen.get("media"), seen.get("policy"), seen.get("analyzer"))
         except ValueError:
