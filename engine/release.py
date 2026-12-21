@@ -751,22 +751,30 @@ def planner_snapshot(cfg: dict, got) -> dict | None:
         return None
 
 
+PLANNER_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?")
+PLANNER_NET = re.compile(r"[a-z][a-z0-9_]{0,31}")  # a platform as production names it: lower case, nothing around it
+
+
 def _time_ok(s) -> bool:
+    """A real date AND time of day, written out in full (a date alone, or a date with its time missing, is not one)."""
     try:
-        return isinstance(s, str) and bool(s) and bool(datetime.fromisoformat(s.replace("Z", "+00:00")))
+        return (isinstance(s, str) and bool(PLANNER_TIME.fullmatch(s))
+                and bool(datetime.fromisoformat(s.replace("Z", "+00:00"))))
     except ValueError:
         return False
 
 
 def scheduling_ok(e: dict) -> bool:
     """Whether an entry says plainly where and when it goes out, as condense() gives it: its platforms (a mapping, at
-    least one), whether it is a draft (true or false, never text or a number), its two flags each true, false or not
-    given (never contradicting the draft field), and its time (a real date and time; required unless it is a draft).
+    least one, each named canonically: lower case with no spaces, so "TikTok" or "tiktok " never hides an entry from
+    spacing on "tiktok"), whether it is a draft (true or false, never text or a number), its two flags each true, false
+    or not given (never contradicting the draft field), and its time (a full date and time of day, never a date alone;
+    required unless it is a draft).
     Spacing reads every entry by these fields, so one that can't be read this way makes the whole read unreadable: a
     neighbour is never left out of spacing because its fields were missing or malformed."""
     nets = e.get("networks")
-    if not isinstance(nets, dict) or not nets or not all(isinstance(n, str) and n and isinstance(v, dict)
-                                                          for n, v in nets.items()):
+    if not isinstance(nets, dict) or not nets or not all(isinstance(n, str) and PLANNER_NET.fullmatch(n)
+                                                          and isinstance(v, dict) for n, v in nets.items()):
         return False
     draft, fl = e.get("draft"), e.get("flags")
     if type(draft) is not bool or not isinstance(fl, dict):
@@ -781,12 +789,24 @@ def scheduling_ok(e: dict) -> bool:
 
 
 def neighbour_problem(posts: dict, own: set, nets: list[str]) -> str | None:
-    """Why spacing can't be judged on this read, or None: an entry other than the package's own, on one of its platforms,
-    that doesn't say whether it is a draft (its flag unknown). Only its UUID is named."""
+    """Why spacing can't be judged on this read, or None: an entry other than the package's own whose platforms aren't
+    named canonically (it can't be placed on one), or one on the package's platforms that doesn't say whether it is a
+    draft (its flag unknown) or, when it isn't one, its full date and time. Only its UUID is named."""
     for u, p in sorted(posts.items()):
-        if u not in own and set(p.get("networks") or {}) & set(nets) and type((p.get("flags") or {}).get("draft")) is not bool:
+        if u in own:
+            continue
+        pn = p.get("networks")
+        if not isinstance(pn, dict) or not all(isinstance(x, str) and PLANNER_NET.fullmatch(x) for x in pn):
+            return (f"the planner doesn't name entry {u}'s platforms plainly, so the spacing around this time can't be "
+                    "checked")
+        if not set(pn) & set(nets):
+            continue
+        if type((p.get("flags") or {}).get("draft")) is not bool:
             return (f"the planner doesn't say whether entry {u} on the same platform is a draft, so the spacing around this "
                     "time can't be checked")
+        if not p.get("draft") and not _time_ok(p.get("date")):
+            return (f"the planner doesn't give entry {u} on the same platform a full date and time, so the spacing around "
+                    "this time can't be checked")
     return None
 
 
@@ -1203,8 +1223,11 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         meta.update(stored)
         return {"state": "blocked", "problems": [f"{REPLACED}: another package replaced it, so nothing is written"],
                 "nets": {}, "when": None}
-    if stored is not None and any(stored.get(k) != meta.get(k) for k in RECORD_KEYS):
-        meta.clear()  # same package, but another run recorded more since this copy was read: carry on from the record
+    if stored is not None and stored != meta:
+        # same package, but the record on disk differs from this copy in any field (another run recorded more, or a
+        # reviewer's clearance such as spacing_ok was revoked since): carry on from the complete record, never from the
+        # caller's copy, so nothing this run writes puts an older field back
+        meta.clear()
         meta.update(stored)
     base = [text]
     res = _release_package(cfg, con, ref, card_url, meta, adapter, compare, base)
@@ -1218,7 +1241,6 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     return res
 
 
-RECORD_KEYS = ("package", "package_view", "render", "metricool", "per_network", "networks")
 RECORD_CHANGED = ("production's record of this post changed while it was being released (another run or a new package "
                   "wrote it), so this run writes nothing more and leaves the record as it stands")
 
@@ -1348,16 +1370,20 @@ def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
     def claim(op: str, n: str, kind: str, state: str = "claimed", uuid: str | None = None,
               version: str | None = None) -> str | None:
         """The operation, on disk before its request goes out: one row per key, so of two runs (on two connections) only
-        one ever claims it, and only while the stored publish record still holds this package unsuperseded (read inside
-        the same write transaction, so no other connection can replace it in between). None when claimed; otherwise why
-        this run doesn't send it."""
+        one ever claims it, and only while the stored publish record is still exactly the text this run last read or
+        wrote (base: the record its authority, entries and display evidence were checked on) and holds this package
+        unsuperseded, read inside the same write transaction, so no other connection can change it in between. The same
+        package digest with another entry UUID or without its display evidence is a changed record too. None when
+        claimed; otherwise why this run doesn't send it."""
         try:
             con.commit()
             con.execute("begin immediate")
-            gone = stored_problem(con, ref, pk)
-            if gone:
+            now_text, now = stored_record(con, ref)
+            gone = stored_problem(con, ref, pk, now)
+            if gone or now_text != base[0]:
                 con.rollback()
-                return gone
+                common.tally("publish record conflicts")
+                return gone or RECORD_CHANGED
             con.execute("insert into release_ops (op, ref, package, net, kind, state, owner, uuid, version, at, updated) "
                         "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (op, ref, pk["digest"], n, kind, state, run, uuid, version, stamp(), stamp()))
@@ -1734,5 +1760,3 @@ def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
             "next_step": "human_check" if t["unknown"] else "none" if st == "queued" else "retry_when_checks_pass"}
     res["report"] = meta["package_report"] = report
     return res
-
-

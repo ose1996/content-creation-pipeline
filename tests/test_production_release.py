@@ -1568,7 +1568,8 @@ class Snapshot(unittest.TestCase):
     def test_a_complete_read_passes(self):
         self.assertEqual(release.planner_snapshot(self.CFG, self.good()), {"u1": self.ENTRY})
         self.assertEqual(release.planner_snapshot(self.CFG, {**self.good(), "entries": {}}), {})  # empty, but complete
-        for fine in ({"date": "2099-01-02T22:00:00Z"}, {"date": "2099-01-02T17:00:00-05:00"},
+        for fine in ({"date": "2099-01-02T22:00:00Z"}, {"date": "2099-01-02T17:00:00-05:00"}, {"date": "2099-01-02T17:00"},
+                     {"date": "2099-01-02T17:00:00.000-05:00"}, {"networks": {"youtube": {}, "tiktok": {}}},
                      {"draft": True, "flags": {"draft": True, "autoPublish": False}, "date": None},
                      {"flags": {"draft": None, "autoPublish": None}}, {"flags": {}}, {"autoPublish": None}):
             with self.subTest(fine):  # flags the planner doesn't give stay unknown for the entry's own checks
@@ -1588,6 +1589,16 @@ class Snapshot(unittest.TestCase):
             "an invalid time": {"date": "not a time"}, "a time that is a number": {"date": 1767398400},
             "an impossible date": {"date": "2099-02-30T17:00:00"},
             "a draft with an invalid time": {"draft": True, "flags": {"draft": True}, "date": "soon"},
+            # rev 2 review, finding 3: a date without its time, and platforms not named canonically
+            "a date alone": {"date": "2099-01-02"}, "a date alone with a zone": {"date": "2099-01-02Z"},
+            "a date with its time missing": {"date": "2099-01-02T"}, "an hour alone": {"date": "2099-01-02T17"},
+            "a compact time": {"date": "20990102T170000"}, "a space for the T": {"date": "2099-01-02 17:00:00"},
+            "a draft dated with a date alone": {"draft": True, "flags": {"draft": True}, "date": "2099-01-02"},
+            "a platform with a trailing space": {"networks": {"tiktok ": {}}},
+            "a platform with a leading space": {"networks": {" tiktok": {}}},
+            "a platform in mixed case": {"networks": {"TikTok": {}}}, "a platform in capitals": {"networks": {"TIKTOK": {}}},
+            "one good platform and one odd": {"networks": {"tiktok": {}, "YouTube": {}}},
+            "a platform that isn't text": {"networks": {1: {}}},
         }
         for name, change in cases.items():
             with self.subTest(name):
@@ -1615,6 +1626,24 @@ class Snapshot(unittest.TestCase):
             with self.subTest(name):
                 self.assertIsNone(release.planner_snapshot(self.CFG, got))
         self.assertIsNone(release.planner_snapshot({"metricool": {"timezone": "America/New_York"}}, {**g(), "brand": None}))
+
+    def test_neighbours_spacing_cant_place_are_named_on_their_own(self):
+        """neighbour_problem holds even for entries that never went through planner_snapshot (rev 2 review, 3)."""
+        own, nets = {"mine"}, ["tiktok"]
+        q = {"networks": {"tiktok": {}}, "draft": False, "flags": {"draft": False}, "date": "2099-01-02T17:00:00"}
+        self.assertIsNone(release.neighbour_problem({"n1": q}, own, nets))
+        self.assertIsNone(release.neighbour_problem({"n1": {**q, "networks": {"youtube": {}}}}, own, nets))
+        self.assertIsNone(release.neighbour_problem({"mine": {**q, "networks": {"TikTok": {}}}}, own, nets))
+        self.assertIsNone(release.neighbour_problem(  # a plain draft is no neighbour, dated or not
+            {"n1": {**q, "draft": True, "flags": {"draft": True}, "date": None}}, own, nets))
+        for name, change in {"mixed case": {"networks": {"TikTok": {}}}, "trailing space": {"networks": {"tiktok ": {}}},
+                             "another platform, odd case": {"networks": {"YouTube": {}}}, "no mapping": {"networks": None},
+                             "a date alone": {"date": "2099-01-02"}, "its time missing": {"date": "2099-01-02T"},
+                             "no time": {"date": None}}.items():
+            with self.subTest(name):
+                why = release.neighbour_problem({"n1": {**q, **change}}, own, nets)
+                self.assertIsNotNone(why)
+                self.assertIn("entry n1", why)
 
 
 class Guards(Post):
@@ -2095,7 +2124,98 @@ class Guards(Post):
         # version found the platform already claimed and sent nothing, not even a request the planner would refuse
         self.assertEqual([s for s in self.sent("schedule") if s[1] == u], [("schedule", u, versions[1])])
         self.assertEqual([o for o in self.ops() if o[:2] == ("tiktok", "schedule")], [("tiktok", "schedule", "done")])
+        # the other run also rewrote the record, so this run's claim stops on that first (rev 2 review, finding 2)
+        self.assertIn(f"tiktok: {release.RECORD_CHANGED}, so it isn't scheduled", self.details())
+
+    def test_a_schedule_another_run_claimed_is_never_sent_again(self):
+        self.signed()
+        real, n = release.drive_check, [0]
+
+        def drive_check(cfg, pk):  # call 4: right before tiktok's schedule; another run claims it, the record unchanged
+            n[0] += 1
+            if n[0] == 4:
+                m = self.row()[1]
+                con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+                con.execute("insert into release_ops values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (common.digest([m["package"]["digest"], "tiktok", "schedule"], 24), self.key,
+                             m["package"]["digest"], "tiktok", "schedule", "claimed", "run-elsewhere",
+                             m["metricool"]["tiktok"]["uuid"], "v", "t", "t"))
+                con.commit()
+                con.close()
+            return real(cfg, pk)
+        with mock.patch.object(release, "drive_check", drive_check):
+            self.turn(self.sync)
+        self.assertEqual(self.sent("schedule"), [])
         self.assertIn("tiktok: another release run already started this operation, so it isn't scheduled", self.details())
+
+    # -- the schedule claim compares the exact stored record with the one authority was checked on (rev 2 review, 2)
+    def changed_before_the_schedule_claim(self, change):
+        pk = self.signed()
+        real, n, wrote = release.drive_check, [0], []
+
+        def drive_check(cfg, p):  # call 4: the last check right before tiktok's schedule claim, after its gate passed
+            n[0] += 1
+            if n[0] == 4:
+                wrote.append(self.elsewhere(change))
+            return real(cfg, p)
+        with mock.patch.object(release, "drive_check", drive_check):
+            self.turn(self.sync)
+        self.assertEqual(wrote[0]["package"]["digest"], pk["digest"])  # the same package all along
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertEqual(self.sent("schedule"), [])
+        self.assertEqual(self.ops(), [("tiktok", "create", "done")])  # no schedule claimed either
+        self.assertIn(f"tiktok: {release.RECORD_CHANGED}, so it isn't scheduled", self.details())
+        stored = self.row()[1]
+        for k in ("metricool", "package_view"):  # what the other writer put there stands
+            self.assertEqual(stored.get(k), wrote[0].get(k))
+
+    def test_another_entry_uuid_on_the_same_package_schedules_nothing(self):
+        self.changed_before_the_schedule_claim(lambda m: m["metricool"]["tiktok"].update(uuid="u-elsewhere"))
+
+    def test_display_evidence_removed_on_the_same_package_schedules_nothing(self):
+        self.changed_before_the_schedule_claim(lambda m: m.pop("package_view"))
+
+    def test_display_evidence_changed_on_the_same_package_schedules_nothing(self):
+        self.changed_before_the_schedule_claim(lambda m: m["package_view"].update(checks="other checks"))
+
+    # -- a stale caller copy never writes older fields back, in or outside the release fields (rev 2 review, 1)
+    def similar(self, cfg, net, a, b):
+        return {"verdict": "similar", "why": "the same question"}
+
+    def release_with(self, meta) -> dict:
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        try:
+            return release.release_package(self.w.cfg, con, self.key, f"https://www.notion.so/{self.pid}", meta,
+                                           compare=self.similar)
+        finally:
+            con.close()
+
+    def test_a_revoked_spacing_clearance_in_a_stale_copy_writes_nothing(self):
+        self.signed()
+        self.planner.add("near", "tiktok", "a" * 64, text="Show up", title="Show up", draft=False,
+                         date="2099-01-02T17:00:00")
+        sig = self.release_with(self.row()[1])["spacing"]["sig"]
+        self.elsewhere(lambda m: m.update(spacing_ok=sig))  # the reviewer cleared it ...
+        stale = self.row()[1]  # ... a caller read the record then ...
+        now = self.elsewhere(lambda m: (m.pop("spacing_ok"), m.update(note="newer", spacing_verdicts={"k": {"v": 1}})))
+        r = self.release_with(stale)  # ... and the clearance was revoked before this run started
+        self.assertEqual(r["state"], "spacing")
+        self.assertEqual((self.planner.calls, self.planner.sent, self.ops()), ([], [], []))
+        self.assertEqual(self.row()[1], now)  # nothing written back: still revoked, the newer fields kept
+        self.assertNotIn("spacing_ok", stale)  # the caller's copy is the record now, so saving it can't revive it
+        self.assertEqual((stale["note"], stale["spacing_verdicts"]["k"]), ("newer", {"v": 1}))
+
+    def test_a_stale_copy_never_drops_newer_fields_when_it_writes(self):
+        self.signed()
+        stale = self.row()[1]
+        now = self.elsewhere(lambda m: m.update(note="newer", spacing_verdicts={"k": {"v": 1}}))
+        r = self.release_with(stale)
+        self.assertEqual(r["state"], "scheduled")
+        stored = self.row()[1]
+        self.assertEqual((stored["note"], stored["spacing_verdicts"]["k"]), ("newer", {"v": 1}))
+        self.assertEqual({k: stored[k] for k in now if k not in ("metricool", "per_network", "networks")},
+                         {k: v for k, v in now.items() if k not in ("metricool", "per_network", "networks")})
+        self.assertEqual(stale["note"], "newer")
 
     # -- neighbours spacing can't place are refused, never skipped (finding 3)
     def test_a_neighbour_with_malformed_scheduling_fields_stops_everything(self):
@@ -2107,6 +2227,13 @@ class Guards(Post):
             "no time though queued": (dict(date=None), "couldn't read the Metricool planner"),
             "whether it is a draft unknown": (dict(flags={"draft": None, "autoPublish": None}),
                                               "the planner doesn't say whether entry near on the same platform is a draft"),
+            # rev 2 review, finding 3: never left out of spacing for a time or platform name it can't be placed by
+            "a date alone": (dict(date="2099-01-02"), "couldn't read the Metricool planner"),
+            "its time missing": (dict(date="2099-01-02T"), "couldn't read the Metricool planner"),
+            "the platform with a trailing space": (dict(networks={"tiktok ": {"status": "PUBLISHED"}}),
+                                                   "couldn't read the Metricool planner"),
+            "the platform in mixed case": (dict(networks={"TikTok": {"status": "PUBLISHED"}}),
+                                           "couldn't read the Metricool planner"),
         }
         for name, (change, want) in cases.items():
             with self.subTest(name):
