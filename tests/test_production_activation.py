@@ -1,6 +1,7 @@
 """OF-003 activation readiness, offline: the readiness check (common.readiness) and the default-off release package write
 gate (release.package_write_problems), on synthetic profiles and through the actual package path (publish → sign-off →
-sync → release_package). Every external edge is guarded: a socket, a process other than the stand-in Drive commands,
+sync → release_package), including OF-006's pinned log database and data source pair (notion.log_pins). Every external
+edge is guarded: a socket, a process other than the stand-in Drive commands,
 a model call or a request other than to the in-memory Notion fails the test.
 
   python3 -B tests/test_production_activation.py --counts    prints each scenario's counters as JSON, then exits
@@ -33,6 +34,20 @@ REAL_METRICOOL = sync.metricool  # the fixtures stand in for the planner pass; t
 
 SECRET = "SYNTHETIC-SECRET-VALUE"  # in every private value of a synthetic profile: it must never be printed
 CAL, CAND, LOG = "c" * 31 + "2", "c" * 31 + "1", "c" * 31 + "3"
+SRC = "c" * 31 + "5"  # a synthetic data source id of the log database LOG, distinct from it (OF-006)
+
+
+def hy(h: str) -> str:
+    """A 32-digit id in Notion's 8-4-4-4-12 form."""
+    return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+
+def pin_log(cfg: dict, database: str = LOG, source: str = SRC) -> dict:
+    """The log's open view on its database and the log read through its own data source id, with that verified pair
+    pinned (notion.log_pins)."""
+    cfg["notion"].update(log_open_view=f"https://www.notion.so/Production-Log-{database}?v=1",
+                         log=f"collection://{source}", log_pins={"database": database, "data_source": source})
+    return cfg
 
 
 TRIPS: list = []  # every guard that fired, kept even when the code under test catches the error it raises
@@ -255,6 +270,146 @@ class Readiness(unittest.TestCase):
         self.assertEqual(sorted(w for w in got if w.startswith("notion.")),
                          sorted(f"notion.{k} {usable} (one lowercase Notion id)" for k in self.cfg["notion"]))
 
+    # ---------- OF-006: the log's database and its data source, distinct ids, as one pinned pair ----------
+
+    def assert_no_ids(self, *extra):
+        """Nothing readiness or the gate says carries a configured id or SECRET."""
+        for s in [*common.readiness(self.cfg), *release.package_write_problems(self.cfg),
+                  common.readiness_report(self.cfg, mock.Mock(deterministic=True))[1]]:
+            for v in (SECRET, CAL, CAND, LOG, SRC, hy(LOG), hy(SRC), *extra):
+                self.assertNotIn(v, s.lower() if v.islower() else s)
+
+    def test_a_distinct_log_database_and_data_source_pass_only_as_the_pinned_pair(self):
+        pin_log(self.cfg)
+        self.assertEqual(common.readiness(self.cfg), [])
+        self.assertEqual(release.package_write_problems(self.cfg), [])
+        self.assertTrue(common.readiness_report(self.cfg, mock.Mock(deterministic=True))[0])
+        self.cfg["notion"].pop("log_pins")  # the same pair, unpinned: the existing check refuses it
+        self.assert_blocks("notion.log_open_view doesn't target notion.log")
+        self.cfg["notion"]["log_pins"] = None  # an empty pin is no pin
+        self.assert_blocks("notion.log_open_view doesn't target notion.log")
+        self.assert_no_ids()
+
+    def test_pinned_pairs_in_every_accepted_form(self):
+        """Either pin in Notion's lowercase forms, and the view and data source in every form production reads as that
+        same id (test_accepted_references_are_read_by_productions_code_as_that_same_id)."""
+        views = (f"https://www.notion.so/{LOG}?v=1", f"https://www.notion.so/Production-Log-{hy(LOG)}?v=1",
+                 f"https://www.notion.so/ws/{LOG}?v=1")
+        logs = (f"collection://{SRC}", f"collection://{hy(SRC)}", SRC)
+        for database in (LOG, hy(LOG)):
+            for source in (SRC, hy(SRC)):
+                for view in views:
+                    for log in logs:
+                        with self.subTest(database=database, source=source, view=view, log=log):
+                            pin_log(self.cfg, database, source)
+                            self.cfg["notion"].update(log_open_view=view, log=log)
+                            self.assertEqual(common.readiness(self.cfg), [])
+                            self.assertEqual((notion_api.page_id(view), sync.page_id(view.split("?")[0])), (LOG, LOG))
+                            self.assertEqual(log.split("//")[-1].replace("-", ""), SRC)
+
+    def test_the_same_id_behaviour_is_unchanged(self):
+        """Unpinned, a view and data source with one id pass exactly as before; a pinned pair is never one id."""
+        self.assertNotIn("log_pins", self.cfg["notion"])
+        self.assertEqual(common.readiness(self.cfg), [])
+        self.cfg["notion"]["log_pins"] = None
+        self.assertEqual(common.readiness(self.cfg), [])
+        for database, source in ((LOG, LOG), (LOG, hy(LOG)), (hy(LOG), LOG)):
+            with self.subTest(database=database, source=source):
+                self.cfg["notion"]["log_pins"] = {"database": database, "data_source": source}
+                self.assert_blocks("notion.log_pins.database and .data_source are the same id")
+                self.assertNotIn("doesn't target", "\n".join(common.readiness(self.cfg)))
+        pin_log(self.cfg)  # a pinned distinct pair on a profile whose view and log still share one id: drift
+        self.cfg["notion"]["log"] = f"collection://{LOG}"
+        self.assertEqual(common.readiness(self.cfg), ["notion.log isn't notion.log_pins.data_source"])
+        self.assert_no_ids()
+
+    def test_malformed_pins_fail_closed(self):
+        bad_maps = (SECRET, [LOG, SRC], (LOG, SRC), 7, True, f"{LOG}:{SRC}")
+        for bad in bad_maps:
+            with self.subTest(pins=bad):
+                pin_log(self.cfg)["notion"]["log_pins"] = bad
+                self.assert_blocks("notion.log_pins isn't a mapping")
+                self.assert_no_ids()
+        malformed = "isn't one lowercase Notion id"
+        values = ((None, "is missing"), ("", "is missing"), ("   ", "is missing"), (7, "is missing"),
+                  (True, "is missing"), ([SRC], "is missing"), ({"id": SRC}, "is missing"),
+                  (SECRET, malformed), ("e" * 31, malformed), ("e" * 33, malformed), ("g" * 32, malformed),
+                  (lambda x: x.upper(), malformed), (lambda x: x[:-1] + "-", malformed),
+                  (lambda x: f" {x}", malformed), (lambda x: f"{x} ", malformed), (lambda x: f"{x}\n", malformed),
+                  (lambda x: x.replace("c", "C", 1), malformed), (lambda x: f"collection://{x}", malformed),
+                  (lambda x: f"https://www.notion.so/{x}", malformed), (lambda x: f"https://www.notion.so/{x}?v=1", malformed),
+                  (lambda x: f"{x}-", malformed), (lambda x: f"-{x}", malformed), (lambda x: x + x, malformed),
+                  (lambda x: hy(x).upper(), malformed), (lambda x: hy(x)[:9] + hy(x)[10:], malformed),
+                  (lambda x: hy(x).replace("-", "_"), malformed), (lambda x: f" {hy(x)}", malformed))
+        for key, real in (("database", LOG), ("data_source", SRC)):
+            for bad, want in values:
+                bad = bad(real) if callable(bad) else bad
+                with self.subTest(key=key, bad=bad):
+                    pin_log(self.cfg)
+                    if bad is None:
+                        self.cfg["notion"]["log_pins"].pop(key)
+                    else:
+                        self.cfg["notion"]["log_pins"][key] = bad
+                    self.assert_blocks(f"notion.log_pins.{key} {want}")
+                    self.assert_no_ids(real.upper())
+        pin_log(self.cfg)["notion"]["log_pins"]["view"] = LOG  # a field it doesn't know: never read past
+        self.assert_blocks("notion.log_pins has a field other than database and data_source")
+        self.cfg["notion"]["log_pins"] = {}
+        self.assertEqual(sorted(common.readiness(self.cfg)),
+                         ["notion.log_pins.data_source is missing", "notion.log_pins.database is missing"])
+
+    def test_drift_on_either_side_fails_closed(self):
+        other = "e" * 32
+        log_drift = "notion.log isn't notion.log_pins.data_source"
+        view_drift = "notion.log_open_view doesn't target notion.log_pins.database"
+        cases = (  # (change, what readiness says, exactly)
+            (lambda n: n.update(log_open_view=f"https://www.notion.so/{other}?v=1"), [view_drift]),
+            (lambda n: n.update(log=f"collection://{other}"), [log_drift]),
+            (lambda n: n["log_pins"].update(database=other), [view_drift]),
+            (lambda n: n["log_pins"].update(data_source=other), [log_drift]),
+            (lambda n: n.update(log=f"collection://{LOG}"), [log_drift]),  # the database given as its own source
+            (lambda n: n.update(log_open_view=f"https://www.notion.so/{SRC}?v=1"), [view_drift]),  # and the reverse
+            (lambda n: n.update(log_pins={"database": SRC, "data_source": LOG}), [view_drift, log_drift]),  # swapped
+            (lambda n: n.update(log_open_view=f"https://www.notion.so/{other}?v=1", log=f"collection://{other}"),
+             [view_drift, log_drift]),
+            (lambda n: n.update(log_open_view=f"https://www.notion.so/{CAL}?v=1"),
+             [view_drift, "notion.calendar_db and notion.log_open_view name the same Notion database"]),
+        )
+        for change, want in cases:
+            with self.subTest(want=want):
+                pin_log(self.cfg)
+                change(self.cfg["notion"])
+                self.assertEqual(sorted(common.readiness(self.cfg)), sorted(want))
+                self.assert_blocks(want[0])
+                self.assert_no_ids(other)
+        pin_log(self.cfg)["notion"]["log_open_view"] = f"https://www.notion.so/{LOG.upper()}?v=1"  # unreadable: says so,
+        self.assertEqual(common.readiness(self.cfg),  # not drift
+                         ["notion.log_open_view isn't usable as production reads it (one lowercase Notion id)"])
+
+    def test_a_pinned_log_database_is_one_of_the_distinct_databases(self):
+        for database, want in ((CAL, "notion.calendar_db and notion.log_open_view name the same Notion database"),
+                               (CAND, "notion.log_open_view and live.candidates_db name the same Notion database")):
+            with self.subTest(want=want):
+                pin_log(self.cfg, database=database)
+                self.assertEqual(common.readiness(self.cfg), [want])
+        for source, want in ((CAL, "notion.calendar_db and notion.log name the same Notion database"),
+                             (CAND, "notion.log and live.candidates_db name the same Notion database")):
+            with self.subTest(want=want):
+                pin_log(self.cfg, source=source)
+                self.assertEqual(common.readiness(self.cfg), [want])
+
+    def test_an_exception_in_the_pin_check_is_a_blocker_by_field(self):
+        def boom(*_a, **_k):
+            raise RuntimeError(f"{SECRET} {LOG} {SRC}")
+        pin_log(self.cfg)
+        with mock.patch.object(common, "_log_pins", boom):
+            self.assertEqual(common.readiness(self.cfg), ["notion couldn't be checked"])
+            self.assert_no_ids()
+        self.cfg["notion"].pop("log_pins")  # unpinned profiles never reach it
+        self.cfg["notion"]["log"] = f"collection://{LOG}"
+        with mock.patch.object(common, "_log_pins", boom):
+            self.assertEqual(common.readiness(self.cfg), [])
+
     def test_the_timezone_must_be_eastern_time_for_both(self):
         pr, mc = self.cfg["production_review"], self.cfg["metricool"]
         et = "isn't Eastern Time (America/New_York)"
@@ -406,6 +561,7 @@ class Readiness(unittest.TestCase):
         c["production_review"]["timezone"] = SECRET
         c["metricool"]["timezone"] = SECRET
         c["notion"] = {k: f"https://{SECRET}/x" for k in c["notion"]}
+        c["notion"]["log_pins"] = {"database": SECRET, "data_source": f" {SECRET} ", SECRET: SECRET}
         c["live"]["candidates_db"] = SECRET
         c["drive"]["ready"] = SECRET
         c["metricool"]["brand_id"] = f"  {SECRET}  "
@@ -566,6 +722,33 @@ class ReadinessCommand(unittest.TestCase):
             code, text = self.run_cmd(mock.Mock(deterministic=True))
             self.assertEqual(code, 1)
             self.assertIn(f"NOT READY: {want}", text)
+
+    def test_a_pinned_log_pair_is_read_from_the_profile_as_written(self):
+        """notion.log_pins in pipeline.json, loaded as production loads it: the exact pair passes; drift or a malformed
+        pin is a blocker by field, with status 1 and no id printed."""
+        ws = self.d / "workspace" / self.NAME
+        for k in ("data", "out"):
+            (ws / k).mkdir(parents=True, mode=0o700)
+        self.edit(lambda js: pin_log(js))
+        code, text = self.run_cmd(mock.Mock(deterministic=True))
+        self.assertEqual(code, 0, text)
+        self.assertIn("every readiness check passed", text)
+        for change, want in ((lambda js: js["notion"].update(log=f"collection://{'e' * 32}"),
+                              "notion.log isn't notion.log_pins.data_source"),
+                             (lambda js: js["notion"].update(log_open_view=f"https://www.notion.so/{'e' * 32}?v=1"),
+                              "notion.log_open_view doesn't target notion.log_pins.database"),
+                             (lambda js: js["notion"]["log_pins"].update(database=LOG.upper()),
+                              "notion.log_pins.database isn't one lowercase Notion id"),
+                             (lambda js: js["notion"].update(log_pins=[LOG, SRC]), "notion.log_pins isn't a mapping"),
+                             (lambda js: js["notion"].pop("log_pins"), "notion.log_open_view doesn't target notion.log")):
+            with self.subTest(want=want):
+                self.edit(lambda js: pin_log(js))
+                self.edit(change)
+                code, text = self.run_cmd(mock.Mock(deterministic=True))
+                self.assertEqual(code, 1)
+                self.assertIn(f"NOT READY: {want}", text)
+                for v in (LOG, SRC, "e" * 32):
+                    self.assertNotIn(v, text.lower())
 
     def test_held_packages_are_a_count_only_read_without_changing_anything(self):
         """The command counts the release packages production holds for reconciliation (logbook.package_held) from the
@@ -868,6 +1051,37 @@ class GateOpen(Path_):
         self.assertEqual(self.planner.calls, [("create", "tiktok")])
         self.assertIn("data folder can be read or written by other users", self.log("Held")[-1]["details"])
         os.chmod(self.w.cfg["data"], 0o700)
+
+
+class GateOpenPinnedLog(GateOpen):
+    """GateOpen again on the actual package path, with the log read through its own data source id (distinct from its
+    database's, as Notion gives them) and that pair pinned in notion.log_pins (OF-006). Drift on either side, or a
+    malformed pin, shuts the gate before anything reaches the planner."""
+
+    def setUp(self):
+        super().setUp()
+        pin_log(self.w.cfg, database=tpc.LOG_DB, source=SRC)
+        self.assertNotEqual(tpc.LOG_DB, SRC)
+        self.assertEqual(release.package_write_problems(self.w.cfg), [])
+
+    BREAK = {**GateOpen.BREAK,
+             "log source drifted": (lambda c: c["notion"].update(log=f"collection://{'e' * 32}"),
+                                    "notion.log isn't notion.log_pins.data_source"),
+             "log view drifted": (lambda c: c["notion"].update(log_open_view=f"https://www.notion.so/{'e' * 32}?v=1"),
+                                  "notion.log_open_view doesn't target notion.log_pins.database"),
+             "pins swapped": (lambda c: c["notion"].update(log_pins={"database": SRC, "data_source": tpc.LOG_DB}),
+                              "notion.log_open_view doesn't target notion.log_pins.database"),
+             "pin malformed": (lambda c: c["notion"]["log_pins"].update(data_source=SRC.upper()),
+                               "notion.log_pins.data_source isn't one lowercase Notion id"),
+             "pins not a mapping": (lambda c: c["notion"].update(log_pins=SRC), "notion.log_pins isn't a mapping"),
+             "pins one id": (lambda c: c["notion"]["log_pins"].update(data_source=tpc.LOG_DB),
+                             "notion.log_pins.database and .data_source are the same id"),
+             "pins removed": (lambda c: c["notion"].pop("log_pins"), "notion.log_open_view doesn't target notion.log")}
+
+    def test_a_pin_drifting_after_a_create_stops_before_the_next_write(self):
+        st, meta = self.shut_after_first_create(lambda c: c["notion"].update(log=f"collection://{'e' * 32}"))
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertIn("notion.log isn't notion.log_pins.data_source", self.log("Held")[-1]["details"])
 
 
 class MalformedIdentities(Path_):
