@@ -1558,13 +1558,42 @@ class Snapshot(unittest.TestCase):
     """planner_snapshot: a complete read of the profile's own brand, in its timezone, under the contract, or nothing."""
     CFG = {"metricool": {"brand_id": 7, "timezone": "America/New_York"}}
 
-    def good(self) -> dict:
+    ENTRY = {"uuid": "u1", "version": "v1", "networks": {"tiktok": {"status": "PENDING"}}, "draft": False,
+             "autoPublish": True, "flags": {"draft": False, "autoPublish": True}, "date": "2099-01-02T17:00:00"}
+
+    def good(self, **entry) -> dict:
         return {"contract": release.PLANNER_CONTRACT, "complete": True, "brand": 7, "timezone": "America/New_York",
-                "entries": {"u1": {"uuid": "u1", "version": "v1"}}}
+                "entries": {"u1": {**self.ENTRY, **entry}}}
 
     def test_a_complete_read_passes(self):
-        self.assertEqual(release.planner_snapshot(self.CFG, self.good()), {"u1": {"uuid": "u1", "version": "v1"}})
+        self.assertEqual(release.planner_snapshot(self.CFG, self.good()), {"u1": self.ENTRY})
         self.assertEqual(release.planner_snapshot(self.CFG, {**self.good(), "entries": {}}), {})  # empty, but complete
+        for fine in ({"date": "2099-01-02T22:00:00Z"}, {"date": "2099-01-02T17:00:00-05:00"},
+                     {"draft": True, "flags": {"draft": True, "autoPublish": False}, "date": None},
+                     {"flags": {"draft": None, "autoPublish": None}}, {"flags": {}}, {"autoPublish": None}):
+            with self.subTest(fine):  # flags the planner doesn't give stay unknown for the entry's own checks
+                self.assertIsNotNone(release.planner_snapshot(self.CFG, self.good(**fine)))
+
+    def test_scheduling_fields_spacing_cant_place_make_the_read_unreadable(self):
+        cases = {  # a neighbour must never drop out of spacing because a field is missing or malformed
+            "no networks": {"networks": None}, "networks empty": {"networks": {}},
+            "networks as a list": {"networks": ["tiktok"]}, "a network that isn't a mapping": {"networks": {"tiktok": "x"}},
+            "a network without a name": {"networks": {"": {}}},
+            "draft as text": {"draft": "false"}, "draft as a number": {"draft": 0}, "no draft": {"draft": None},
+            "flags not a mapping": {"flags": None}, "a flag as text": {"flags": {"draft": "false", "autoPublish": True}},
+            "auto-publish as text": {"flags": {"draft": False, "autoPublish": "true"}},
+            "flags contradicting draft": {"flags": {"draft": True, "autoPublish": True}},
+            "auto-publish field as text": {"autoPublish": "yes"},
+            "no time though queued": {"date": None}, "an empty time": {"date": ""},
+            "an invalid time": {"date": "not a time"}, "a time that is a number": {"date": 1767398400},
+            "an impossible date": {"date": "2099-02-30T17:00:00"},
+            "a draft with an invalid time": {"draft": True, "flags": {"draft": True}, "date": "soon"},
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(release.planner_snapshot(self.CFG, self.good(**change)))
+        e = {k: v for k, v in self.ENTRY.items() if k != "networks"}
+        self.assertIsNone(release.planner_snapshot(self.CFG, {**self.good(), "entries": {"u1": e}}))
 
     def test_anything_less_is_unreadable(self):
         g = self.good
@@ -1577,9 +1606,9 @@ class Snapshot(unittest.TestCase):
             "completeness unknown": {k: v for k, v in g().items() if k != "complete"},
             "another brand": {**g(), "brand": 8}, "no brand": {**g(), "brand": None},
             "another timezone": {**g(), "timezone": "UTC"}, "entries as a list": {**g(), "entries": [{"uuid": "u1"}]},
-            "no version": entry(u1={"uuid": "u1"}), "empty version": entry(u1={"uuid": "u1", "version": ""}),
-            "a uuid that isn't its key": entry(u1={"uuid": "u2", "version": "v"}),
-            "a uuid with other characters": entry(**{"u 1": {"uuid": "u 1", "version": "v"}}),
+            "no version": entry(u1={**self.ENTRY, "version": None}), "empty version": entry(u1={**self.ENTRY, "version": ""}),
+            "a uuid that isn't its key": entry(u1={**self.ENTRY, "uuid": "u2"}),
+            "a uuid with other characters": entry(**{"u 1": {**self.ENTRY, "uuid": "u 1"}}),
             "an entry that isn't one": entry(u1="u1"),
         }
         for name, got in cases.items():
@@ -1842,14 +1871,30 @@ class Guards(Post):
         self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
         p = next(iter(self.planner.posts.values()))
         self.assertEqual((p["text_exact"], p["flags"]["draft"]), ("Edited in the planner", True))  # left as it is
-        self.assertIn("tiktok: its entry changed after production verified it, so the planner refused to schedule it and "
-                      "nothing was overwritten", self.details())
-        self.assertIn("schedule_refused_stale", self.report()["networks"]["tiktok"]["confirmed"])
+        self.assertIn("tiktok: held for a person to check: its entry changed after production verified it, so the planner "
+                      "refused to schedule it and nothing was overwritten", self.details())
+        rep = self.report()["networks"]["tiktok"]
+        self.assertIn("schedule_refused_stale", rep["confirmed"])
+        self.assertEqual((rep["unknown"], rep["next_step"]), (["schedule_refused"], "human_check"))
         self.assertEqual(self.ops()[-1], ("tiktok", "schedule", "refused"))
+        # the refusal stays on record: the next runs hold it, whatever the draft looks like, and never send it again
+        u = self.row()[1]["metricool"]["tiktok"]["uuid"]
+        self.planner.posts[u]["text_exact"] = self.row()[1]["package"]["copy"]["tiktok"]["text"]  # put right as a draft
         self.planner.calls.clear()
-        self.turn(self.sync)  # the edited draft isn't the approved copy any more: nothing is written
+        self.again()
         self.assertEqual(self.planner.calls, [])
-        self.assertIn("its text isn't exactly the approved copy", self.details())
+        self.assertIn("tiktok: held for a person to check: the planner refused an earlier request to schedule it",
+                      self.details())
+        rep = self.report()["networks"]["tiktok"]
+        self.assertEqual((rep["unknown"], rep["next_step"], rep["state"]), (["schedule_refused"], "human_check", "unknown"))
+        # a person queues it by hand exactly as approved: a fresh read settles the refusal, and only youtube is written
+        self.planner.posts[u].update(draft=False, autoPublish=True, date="2099-01-02T18:00:00",
+                                     flags={"draft": False, "autoPublish": True})
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(self.planner.calls, [("create", "youtube"), ("schedule", "youtube")])
+        self.assertEqual([s[1] for s in self.sent("schedule")], [u, "u-youtube-1"])
+        self.assertIn(("tiktok", "schedule", "done"), self.ops())
 
     def test_a_queued_entry_taken_back_is_never_queued_a_second_time(self):
         self.signed()

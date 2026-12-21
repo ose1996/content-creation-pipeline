@@ -744,11 +744,50 @@ def planner_snapshot(cfg: dict, got) -> dict | None:
             return None
         for k, e in ents.items():
             if not (isinstance(k, str) and PLANNER_ID.fullmatch(k) and isinstance(e, dict) and e.get("uuid") == k
-                    and isinstance(e.get("version"), str) and e["version"]):
+                    and isinstance(e.get("version"), str) and e["version"]) or not scheduling_ok(e):
                 return None
         return ents
     except Exception:  # noqa: BLE001
         return None
+
+
+def _time_ok(s) -> bool:
+    try:
+        return isinstance(s, str) and bool(s) and bool(datetime.fromisoformat(s.replace("Z", "+00:00")))
+    except ValueError:
+        return False
+
+
+def scheduling_ok(e: dict) -> bool:
+    """Whether an entry says plainly where and when it goes out, as condense() gives it: its platforms (a mapping, at
+    least one), whether it is a draft (true or false, never text or a number), its two flags each true, false or not
+    given (never contradicting the draft field), and its time (a real date and time; required unless it is a draft).
+    Spacing reads every entry by these fields, so one that can't be read this way makes the whole read unreadable: a
+    neighbour is never left out of spacing because its fields were missing or malformed."""
+    nets = e.get("networks")
+    if not isinstance(nets, dict) or not nets or not all(isinstance(n, str) and n and isinstance(v, dict)
+                                                          for n, v in nets.items()):
+        return False
+    draft, fl = e.get("draft"), e.get("flags")
+    if type(draft) is not bool or not isinstance(fl, dict):
+        return False
+    if any(fl.get(k) is not None and type(fl.get(k)) is not bool for k in ("draft", "autoPublish")):
+        return False
+    if type(fl.get("draft")) is bool and fl["draft"] != draft:
+        return False
+    if e.get("autoPublish") is not None and type(e.get("autoPublish")) is not bool:
+        return False
+    return _time_ok(e.get("date")) if (e.get("date") is not None or not draft) else True
+
+
+def neighbour_problem(posts: dict, own: set, nets: list[str]) -> str | None:
+    """Why spacing can't be judged on this read, or None: an entry other than the package's own, on one of its platforms,
+    that doesn't say whether it is a draft (its flag unknown). Only its UUID is named."""
+    for u, p in sorted(posts.items()):
+        if u not in own and set(p.get("networks") or {}) & set(nets) and type((p.get("flags") or {}).get("draft")) is not bool:
+            return (f"the planner doesn't say whether entry {u} on the same platform is a draft, so the spacing around this "
+                    "time can't be checked")
+    return None
 
 
 WRITES_OFF = ("release package writes are off for this profile (production_review.package_writes isn't true), so nothing "
@@ -938,6 +977,36 @@ def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None
     return None
 
 
+REPLACED = "production's record of this post no longer holds this package"
+
+
+def stored_record(con: sqlite3.Connection, ref: str) -> tuple[str | None, dict | None]:
+    """(its text, its contents) of the post's publish record as it stands on disk now; (None, None) when there is none or
+    it can't be read. Read on this connection without starting anything, so it sees what other connections committed."""
+    try:
+        row = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
+        m = json.loads(row[0]) if row and isinstance(row[0], str) else None
+    except (sqlite3.Error, ValueError):
+        return None, None
+    return (row[0], m) if isinstance(m, dict) else (None, None)
+
+
+def stored_problem(con: sqlite3.Connection, ref: str, pk: dict, m: dict | None = None) -> str | None:
+    """Why the stored record no longer authorizes this package, or None: it is gone or unreadable, names another package
+    (this one was replaced) or none, or its render was superseded. m: the record already read, else read now."""
+    m = stored_record(con, ref)[1] if m is None else m
+    if not isinstance(m, dict):
+        return f"{REPLACED} (it is missing or can't be read)"
+    if not isinstance(m.get("package"), dict) or m["package"].get("digest") != pk.get("digest"):
+        return f"{REPLACED}: another package or none replaced it"
+    render = m.get("render")
+    if render is not None and not isinstance(render, dict):
+        return f"{REPLACED} (its render record can't be read)"
+    if (render or {}).get("superseded"):
+        return f"render v{pk.get('version')} was superseded by a change request"
+    return None
+
+
 def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict) -> list[str]:
     """Everything that says this package may go out, read again now: the decision, the version and its approval, the
     time, the copy and the sign-off. Run before the first write and again right before every one. Identities that can't
@@ -948,6 +1017,9 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
     if bad_ids:
         return [UNCHECKED + "; ".join(bad_ids)]
     pk, out = meta["package"], []
+    gone = stored_problem(con, ref, pk)  # the record as it stands on disk now, never the copy this run started from
+    if gone:
+        return [gone]
     row = con.execute("select version, status, plan, markdown from scripts where source_id = ?", (ref,)).fetchone()
     if not row or row[0] != pk["version"] or row[1] != "rendered":
         return [f"production's script record is {('v' + str(row[0]) + ' ' + row[1]) if row else 'missing'}, not the rendered "
@@ -1081,7 +1153,9 @@ INTENTS = """create table if not exists release_ops (
     state text not null, owner text not null, uuid text, version text, at text not null, updated text not null)"""
 # claimed: durable before the request goes out; applied: the planner said it scheduled it, not yet read back; uncertain:
 # no clear answer. In any of these the request may have taken effect, so it is never sent again: only an authoritative
-# lookup (a create) or a fresh read showing it queued (a schedule) settles it, or a person does.
+# lookup (a create) or a fresh read showing it queued (a schedule) settles it, or a person does. refused: the planner
+# said the snapshot had changed and changed nothing; the key is spent all the same (one schedule per package and
+# platform), so it is held for a person until a fresh read shows the entry queued exactly as approved. done: settled.
 OPEN_OPS = ("claimed", "applied", "uncertain")
 LOOKUP_WHY = {"none": "the planner's own record of that operation says it made no entry (it may still be under way)",
               "ambiguous": "the planner's own record of that operation names more than one entry",
@@ -1100,19 +1174,58 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     right before a write must still hold each of the package's entries already verified, by UUID and in the state
     verified (draft or queued); one missing or changed, or an empty read, is a stop.
 
-    Each create and schedule is an operation with a key (create: the package and platform; schedule: the package,
-    platform, entry and the exact version verified), claimed durably in studio.db (release_ops) before the request goes
-    out. A key already claimed (by another run, or an earlier one that broke off) is never sent again: an unanswered
-    create is settled only by the planner's authoritative lookup of its key, and an unanswered schedule only by a fresh
-    read showing the entry queued at the approved time; otherwise that platform is held for a person, and nothing more
-    is written for it. The schedule carries the snapshot it was verified on, so a planner that changed in between
-    refuses it rather than overwriting anything.
+    Each create and schedule is an operation with a key (create: the package and platform; schedule: the package and
+    platform, whatever entry or version it was verified on, so of two runs only one ever schedules a platform), claimed
+    durably in studio.db (release_ops) before the request goes out, in one transaction with a fresh read of the stored
+    publish record: a package replaced, gone or superseded there claims nothing. A key already claimed (by another run,
+    or an earlier one that broke off) is never sent again: an unanswered create is settled only by the planner's
+    authoritative lookup of its key, and an unanswered schedule only by a fresh read showing the entry queued at the
+    approved time; otherwise that platform is held for a person, and nothing more is written for it. The schedule
+    carries the snapshot it was verified on, so a planner that changed in between refuses it rather than overwriting
+    anything; that refusal stays on record and holds the platform for a person until a fresh read shows it queued
+    exactly as approved (production never sends that schedule again). Every outstanding operation of this package, any
+    run's, is reported even when the planner can't be read.
+
+    The publish record is only ever written over the exact text this run last read or wrote (another run's or a new
+    package's record is never overwritten), and `meta` is brought in line with the stored record before this returns
+    whenever someone else changed it, so a caller that saves `meta` afterwards doesn't write an older record back.
 
     The first thing that doesn't hold stops the rest, and what was already done is reported as it is (partial, even if
     every entry reads back queued): nothing is taken back, moved or cleaned up. Once an adapter has passed the contract,
     res["report"] (also meta["package_report"]) is a redacted per-platform account: what was confirmed, which outcomes
     are unknown, and the next safe step ("none", "retry_when_checks_pass" or "human_check"); it never carries an
     exception's text, a value from the profile or anything the adapter said but a UUID."""
+    text, stored = stored_record(con, ref)
+    mine = (meta.get("package") or {}).get("digest") if isinstance(meta.get("package"), dict) else None
+    theirs = (stored or {}).get("package")
+    if stored is not None and isinstance(theirs, dict) and theirs.get("digest") != mine:
+        meta.clear()  # this run's copy names another package than the record does now: the record stands, untouched
+        meta.update(stored)
+        return {"state": "blocked", "problems": [f"{REPLACED}: another package replaced it, so nothing is written"],
+                "nets": {}, "when": None}
+    if stored is not None and any(stored.get(k) != meta.get(k) for k in RECORD_KEYS):
+        meta.clear()  # same package, but another run recorded more since this copy was read: carry on from the record
+        meta.update(stored)
+    base = [text]
+    res = _release_package(cfg, con, ref, card_url, meta, adapter, compare, base)
+    now_text, now = stored_record(con, ref)
+    if now is not None and now_text != base[0]:  # someone else wrote the record after this run's last read or write
+        meta.clear()
+        meta.update(now)
+        pk_now = now.get("package")
+        if res.get("report") and isinstance(pk_now, dict) and pk_now.get("digest") == mine:
+            meta["package_report"] = res["report"]  # this package's own account, on its own record
+    return res
+
+
+RECORD_KEYS = ("package", "package_view", "render", "metricool", "per_network", "networks")
+RECORD_CHANGED = ("production's record of this post changed while it was being released (another run or a new package "
+                  "wrote it), so this run writes nothing more and leaves the record as it stands")
+
+
+def _release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, adapter, compare,
+                     base: list) -> dict:
+    """release_package's work. base: [the publish record's text as this run last read or wrote it]."""
     pk = meta.get("package")
     res: dict = {"state": "blocked", "problems": [], "nets": {}, "when": datetime.fromisoformat(pk["slot"]) if pk else None}
     problems = res["problems"]
@@ -1200,9 +1313,23 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
             return "unreadable", None
         return ("none", None) if not us else ("one", us[0]) if len(set(us)) == 1 else ("ambiguous", None)
 
-    def keep() -> None:
-        con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
-        con.commit()
+    def keep() -> list[str]:
+        """The publish record written only over the exact text this run last read or wrote, in one statement: [] when
+        written; otherwise (another run or a new package wrote it first) nothing is written and this run stops."""
+        text = json.dumps(meta)
+        try:
+            con.commit()
+            n_written = con.execute("update publish set meta = ? where source_id = ? and meta = ?",
+                                    (text, ref, base[0])).rowcount
+            con.commit()
+        except sqlite3.Error:
+            con.rollback()
+            n_written = 0
+        if n_written == 1:
+            base[0] = text
+            return []
+        common.tally("publish record conflicts")
+        return [RECORD_CHANGED]
 
     def stamp() -> str:
         return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -1221,9 +1348,16 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     def claim(op: str, n: str, kind: str, state: str = "claimed", uuid: str | None = None,
               version: str | None = None) -> str | None:
         """The operation, on disk before its request goes out: one row per key, so of two runs (on two connections) only
-        one ever claims it. None when claimed; otherwise why this run doesn't send it."""
+        one ever claims it, and only while the stored publish record still holds this package unsuperseded (read inside
+        the same write transaction, so no other connection can replace it in between). None when claimed; otherwise why
+        this run doesn't send it."""
         try:
             con.commit()
+            con.execute("begin immediate")
+            gone = stored_problem(con, ref, pk)
+            if gone:
+                con.rollback()
+                return gone
             con.execute("insert into release_ops (op, ref, package, net, kind, state, owner, uuid, version, at, updated) "
                         "values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (op, ref, pk["digest"], n, kind, state, run, uuid, version, stamp(), stamp()))
@@ -1273,7 +1407,7 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                                                  f"its draft made {row['uuid']}")
             if not mine:
                 ents[n] = {"op": op, "uuid": row["uuid"]}
-                keep()
+                return keep()
             return []
         kind, u = lookup(op)
         if kind != "one":
@@ -1286,26 +1420,33 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
             return hold(n, "intent_conflict", "production's record of the operation that created its draft changed while "
                                               "it was being settled")
         ents[n] = {"op": op, "uuid": u}
-        keep()
         track[n]["confirmed"].append("draft_found_by_operation")
-        return []
+        return keep()
 
     def resolve_schedule(n: str, posts: dict) -> list[str]:
-        """An earlier schedule for this package and platform: settled only by a fresh read showing it queued."""
+        """An earlier schedule for this package and platform (any run's, on any entry or version): settled only by a fresh
+        read showing it queued exactly as approved. One the planner refused stays held until then: production never
+        sends it again."""
         rows = intents(n, "schedule")
         open_ = [r for r in rows if r["state"] in OPEN_OPS]
+        refused = [r for r in rows if r["state"] == "refused"]
         done = [r for r in rows if r["state"] == "done"]
-        if not open_ and not done:
+        if not open_ and not refused and not done:
             return []
-        track[n]["op"] = (open_ or done)[-1]["op"]
+        track[n]["op"] = (open_ or refused or done)[-1]["op"]
         state, why = look(n, posts, {})
-        if state == "done" and all(r["uuid"] == uid(n) for r in open_ + done):
-            if not all(settle(r, "done") for r in open_):
+        if state == "done" and all(r["uuid"] == uid(n) for r in open_ + refused + done):
+            if not all(settle(r, "done") for r in open_ + refused):
                 return hold(n, "intent_conflict", "production's record of the operation that scheduled it changed while "
                                                   "it was being settled")
-            if open_:
+            if open_ or refused:
                 track[n]["confirmed"].append("queued_verified")
             return []
+        if refused and not open_:
+            return hold(n, "schedule_refused", "the planner refused an earlier request to schedule it because its entry "
+                                               "had changed after production verified it (nothing was overwritten), and a "
+                                               "fresh read doesn't show it queued at the approved time"
+                                               + (f" ({why})" if why else ""))
         if open_:
             return hold(n, "schedule_outcome", "an earlier request to schedule it has no confirmed outcome, and a fresh "
                                                "read of the planner doesn't show it queued at the approved time"
@@ -1321,8 +1462,38 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
 
     sp: dict = {}
 
-    def moved(posts) -> bool:  # the posts around this time aren't the ones spacing was judged (or cleared) on
-        return near(posts, judge=False)["sig"] != sp["sig"]
+    def around(n: str, posts: dict, what: str) -> list[str]:
+        """[] while the posts around this time are still the ones spacing was judged (or cleared) on, every neighbour
+        saying plainly whether it is a draft; otherwise why `what` doesn't happen."""
+        odd = neighbour_problem(posts, {uid(m) for m in nets if uid(m)}, nets)
+        if odd:
+            return [f"{n}: {odd}, so {what}"]
+        if near(posts, judge=False)["sig"] != sp["sig"]:
+            return [f"{n}: the posts around this time changed while production was releasing it, so {what}"]
+        return []
+
+    def pending_schedule(n: str) -> list[str]:
+        """When the planner can't be read: an earlier schedule of this platform (any run's) whose outcome was never
+        confirmed or that the planner refused is still outstanding, and stays held; it is never "not attempted"."""
+        rows = intents(n, "schedule")
+        if any(r["state"] in OPEN_OPS for r in rows):
+            track[n]["op"] = [r for r in rows if r["state"] in OPEN_OPS][-1]["op"]
+            return hold(n, "schedule_outcome", "an earlier request to schedule it has no confirmed outcome, and the "
+                                               "planner couldn't be read to check whether it is queued")
+        if any(r["state"] == "refused" for r in rows):
+            track[n]["op"] = [r for r in rows if r["state"] == "refused"][-1]["op"]
+            return hold(n, "schedule_refused", "the planner refused an earlier request to schedule it because its entry "
+                                               "had changed after production verified it, and the planner couldn't be "
+                                               "read to check it now")
+        return []
+
+    def unclaim(op: str) -> None:
+        """This run's own claim, released only while it is still just claimed and its request was never sent."""
+        try:
+            con.execute("delete from release_ops where op = ? and owner = ? and state = 'claimed'", (op, run))
+            con.commit()
+        except sqlite3.Error:
+            con.rollback()  # left claimed: the next run finds no entry by the operation and holds it for a person
 
     verified: dict = {}  # platform -> the state its entry was verified in
 
@@ -1350,6 +1521,10 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
             return
         posts = entries_now()
         if posts is None:
+            try:
+                holds += [w for n in nets for w in pending_schedule(n)]
+            except sqlite3.Error:
+                holds.append("production's record of planner operations couldn't be read, so nothing is written")
             problems.extend(holds + ["couldn't read the Metricool planner"])
             return
         try:
@@ -1364,6 +1539,10 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         if problems:  # nothing is written unless every entry passes
             return
         verified.update({n: s for n, (s, _) in now_.items() if s in ("todo", "done")})
+        odd = neighbour_problem(posts, {uid(n) for n in nets if uid(n)}, nets)
+        if odd:  # a neighbour spacing can't place is never left out of it
+            problems.append(f"{odd}, so nothing is written")
+            return
         sp.update(near(posts))
         if sp["matches"] and meta.get("spacing_ok") != sp["sig"]:
             res.update(state="spacing", spacing=dict(sp))
@@ -1386,9 +1565,8 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                     stop = held(n, ahead, "creating its draft")  # first: spacing can't see the package's own entries
                     if stop:
                         break
-                    if moved(ahead):
-                        stop = [f"{n}: the posts around this time changed while production was releasing it, so its draft "
-                                "isn't created"]
+                    stop = around(n, ahead, "its draft isn't created")
+                    if stop:
                         break
                     stop = gate()
                     if stop:
@@ -1403,8 +1581,16 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                         stop = [f"{n}: {why}, so its draft isn't created"]
                         break
                     row = {"op": op, "state": "claimed", "owner": run}
+                    before = ents.get(n)
                     ents[n] = {"op": op}
-                    keep()
+                    stop = keep()  # over the record this run read, or not at all; then nothing is sent
+                    if stop:
+                        if before is None:
+                            ents.pop(n)
+                        else:
+                            ents[n] = before
+                        unclaim(op)
+                        break
                     wrote = True
                     common.tally("planner creates")
                     got = ask(lambda: adapter.create(cfg, op, info, media))
@@ -1428,7 +1614,9 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                             break
                         track[n]["confirmed"].append("draft_found_by_operation")
                     ents[n] = {"op": op, "uuid": u}
-                    keep()
+                    stop = keep()  # if another run or a new package wrote the record first, its record stands; the
+                    if stop:       # operation's own row keeps what was made, for the next run (or a person) to settle
+                        break
                     fresh = entries_now()  # read back: the unpublished draft with exactly the package's video and copy
                     if fresh is None:
                         stop = [f"{n}: the new entry couldn't be read back"]
@@ -1454,16 +1642,17 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                 stop = held(n, fresh, "scheduling it")  # this entry's own verified draft included: queued by someone else
                 if stop:                                # in between is a change too
                     break
-                if moved(fresh):
-                    stop = [f"{n}: the posts around this time changed while production was releasing it, so it isn't "
-                            "scheduled"]
+                stop = around(n, fresh, "it isn't scheduled")
+                if stop:
                     break
                 if state == "todo":
                     stop = gate()  # after the planner and media reads above, right before the write
                     if stop:
                         break
                     p = deepcopy(fresh[uid(n)])  # the exact snapshot verified: the planner applies it only to this
-                    op = common.digest([pk["digest"], n, "schedule", uid(n), p["version"]], 24)
+                    # one key per package and platform, whatever entry or version was verified: of two runs that
+                    # verified different snapshots, only one ever sends a schedule
+                    op = common.digest([pk["digest"], n, "schedule"], 24)
                     track[n]["op"] = op
                     why = claim(op, n, "schedule", uuid=uid(n), version=p["version"])  # on disk before the request
                     if why:
@@ -1475,10 +1664,10 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
                     got = ask(lambda: adapter.schedule(cfg, uid(n), when, {"version": p["version"], "entry": p}))
                     said = got.get("result") if isinstance(got, dict) and got.get("uuid") == uid(n) else None
                     if said == "stale":  # refused, nothing changed: the entry isn't the one verified any more
-                        settle(row, "refused")
+                        settle(row, "refused")  # kept on record: the next run holds it too, and never sends it again
                         track[n]["confirmed"].append("schedule_refused_stale")
-                        stop = [f"{n}: its entry changed after production verified it, so the planner refused to schedule "
-                                "it and nothing was overwritten"]
+                        stop = hold(n, "schedule_refused", "its entry changed after production verified it, so the "
+                                                           "planner refused to schedule it and nothing was overwritten")
                         break
                     settle(row, "applied" if said == "applied" else "uncertain")
                     if said == "applied":
@@ -1521,11 +1710,18 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         res["state"] = "partial" if wrote or "queued" in res["nets"].values() else "blocked"
 
     go()
-    try:  # an operation this run started and couldn't settle (an error of production's own in between): unknown too
-        for n, kind in con.execute("select net, kind from release_ops where owner = ? and state in (?, ?, ?)",
-                                   (run, *OPEN_OPS)).fetchall():
-            if n in track and f"{kind}_outcome" not in track[n]["unknown"]:
-                track[n]["unknown"].append(f"{kind}_outcome")
+    try:  # every operation of this package still outstanding, whichever run started it (one this run couldn't settle
+        # after an error of production's own, one an earlier run left unanswered or refused): held, never "retry"
+        for n, kind, state in con.execute(
+                "select net, kind, state from release_ops where package = ? and state in (?, ?, ?, ?)",
+                (pk["digest"], *OPEN_OPS, "refused")).fetchall():
+            code = "schedule_refused" if state == "refused" else f"{kind}_outcome"
+            if n in track and code not in track[n]["unknown"]:
+                track[n]["unknown"].append(code)
+        if (stored_problem(con, ref, pk) or "").startswith(REPLACED):  # what this package already sent is orphaned
+            for (n,) in con.execute("select distinct net from release_ops where package = ?", (pk["digest"],)).fetchall():
+                if n in track and "package_replaced" not in track[n]["unknown"]:
+                    track[n]["unknown"].append("package_replaced")
     except sqlite3.Error:
         pass
     report = {"contract": PLANNER_CONTRACT, "package": pk["digest"][:12], "state": res["state"], "networks": {}}
