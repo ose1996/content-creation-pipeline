@@ -1835,6 +1835,271 @@ class StoredPackageWritesOff(StoredPackageCases):
 SLOT_ = tpr.SLOT
 
 
+# ---------- revision 2 corrections: the four verified defects ----------
+
+BAD_TIME = "not a time"
+
+
+class HeldCorrections(StoredPackageBase):
+    """The card check holds before it dispatches to either the live-card step or the older steps; publish leaves held
+    records out before it reads their retry or recheck times; sync reads only well-formed planner entries and keeps a
+    held package's valid ones; package evidence reads the stored record even when the caller holds an empty meta."""
+
+    # -- (1) the card check: held before dispatch, review on included
+    def live_rows_seen(self, rounds=2) -> list:
+        import script
+        seen = mock.Mock(wraps=script.check_live)
+        with mock.patch("script.check_live", seen):
+            for _ in range(rounds):
+                self.turn(lambda: self.w.run_check(self.ready))
+        return [r[0] for c in seen.call_args_list for r in c.args[2]]
+
+    def view_only_draft(self, status="draft"):
+        """The review on, the plan a live highlight's, and the record a draft holding only the package view: package
+        evidence that live_route() reads as legacy, so it is held."""
+        self.signed()
+        set_record(self, status, package=None)
+        self.ask_for_changes()
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        self.assertTrue(self.w.cfg["production_review"]["enabled"])
+        self.assertEqual(logbook.live_route(self.w.cfg, con, self.key), "legacy")
+        self.assertTrue(self.held())
+
+    def check_holds_before_dispatch(self, status, selected=True):
+        """selected: whether the card check's own query picks the post up at all (a scheduled one isn't open for
+        changes: nothing is read or said about it)."""
+        self.view_only_draft(status)
+        before = self.kept()
+        edges = self.edges()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            live = self.live_rows_seen()
+            self.turn(lambda: self.w.run_check(self.ready, no_render=True))
+        self.assertNotIn(self.key, live, "a held package was dispatched to the live-card step")
+        self.assertEqual(self.held_calls(edges), {})
+        self.assertEqual(self.w.model.calls, [])
+        if selected:
+            self.assert_kept(before)
+        else:
+            now = self.kept()
+            self.assertEqual({k: now[k] for k in ("records", "files", "card", "planner", "said")},
+                             {k: before[k] for k in ("records", "files", "card", "planner", "said")})
+        self.assertNotIn("Traceback", out.getvalue())
+        self.assertEqual(TRIPS, [])
+
+    def test_check_holds_a_view_only_draft_with_the_review_on(self):
+        self.check_holds_before_dispatch("draft")
+
+    def test_check_leaves_a_view_only_scheduled_record_alone_with_the_review_on(self):
+        self.check_holds_before_dispatch("scheduled", selected=False)
+
+    def test_check_still_dispatches_a_package_routed_as_one(self):
+        """The control: a signed-off package with the review on is not held and still goes to the live-card step."""
+        self.signed()
+        self.ask_for_changes()
+        self.assertFalse(self.held())
+        self.assertIn(self.key, self.live_rows_seen(rounds=1))
+        self.assertEqual([r for r in self.log("Blocked") if r["entry"].startswith(HELD_ENTRY)], [])
+
+    # -- (2) publish: held rows left out before retry_due and copy_due
+    def sent_ctl(self):
+        return {"publish.share_anyone_with_link": lambda cfg, copy, *a, **k: None if copy.name == self.ctl_name else False,
+                "publish.metricool_draft": lambda brand, info, when: {
+                    "uuid": f"ctl-{info['providers'][0]['network']}", "plannerUrl": "https://example.invalid/p", "reply": ""}}
+
+    def publish_ref(self, ref):
+        with mock.patch("sys.argv", ["publish.py", "t", "--ready-dir", str(self.ready), "--only", ref]):
+            publish.main()
+
+    def malformed_time_mixed_batch(self, status, **meta):
+        self.signed()
+        self.ctl_name = StoredPackageCases.control_post(self)
+        review_off(self)
+        set_record(self, status, at=BAD_TIME, **meta)
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        for ref, st, m in (("odd-failed", "failed", {"error": f"{DOWN}: x", "tries": 1, "at": BAD_TIME}),
+                           ("odd-copy", "copy", {"at": BAD_TIME})):  # ordinary records with a malformed time: not sent
+            con.execute("insert into publish values (?, ?, 'x', ?)", (ref, st, json.dumps(m)))
+        con.commit()
+        self.assertTrue(self.held())
+        before = self.kept()
+        edges = self.edges(self.sent_ctl())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.turn(lambda: self.publish_ref(CTL))  # forced, the unrelated post: it goes on
+            st, m = StoredPackageCases.ctl_row(self)
+            self.assertEqual((st, sorted(m.get("metricool") or {})), ("draft", ["tiktok", "youtube"]))
+            for _ in range(2):
+                self.turn(self.publish, self.publish_only)  # an ordinary run, and the held post forced
+            self.assertIsInstance(publish.pending(con, self.w.cfg), int)
+        self.assertEqual(self.held_calls(edges), {})
+        self.assertEqual(self.ordinary.count("publish.share_anyone_with_link"), 1)
+        self.assertEqual(self.ordinary.count("publish.metricool_draft"), 2)
+        self.assertEqual(self.w.model.calls, [])
+        self.assert_kept(before)
+        self.assertNotIn("Traceback", out.getvalue())
+        self.assertEqual(TRIPS, [])
+        for ref in ("odd-failed", "odd-copy"):  # left exactly as they were
+            self.assertEqual(json.loads(con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()[0])
+                             ["at"], BAD_TIME)
+        self.w.cfg["production_review"]["enabled"] = True  # routed as a package again: its bad time is never a crash
+        self.assertIsInstance(publish.pending(con, self.w.cfg), int)
+
+    def test_publish_skips_a_held_package_record_with_a_malformed_time(self):
+        self.malformed_time_mixed_batch("package")
+
+    def test_publish_skips_a_held_failed_record_with_a_malformed_time(self):
+        self.malformed_time_mixed_batch("failed", error=f"{DOWN}: x", tries=1)
+
+    # -- (3) sync: nested planner entries validated, held ownership kept
+    def test_malformed_planner_entries_keep_held_ownership_and_other_rows(self):
+        from datetime import datetime, timedelta
+        uuids = released_once(lambda t: PackageNoLongerRouted.released(t))(self)
+        st, meta = self.row()
+        self.assertTrue(meta.get("per_network"))
+        set_record(self, metricool={**meta["metricool"], "instagram": "junk", "x": {"uuid": ["bad"]}})
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        PackageNoLongerRouted.control_row(self, con, "ctl")
+        con.execute("update publish set status = 'draft' where source_id = 'ctl'")
+        for ref, m in (("bad-str", {"metricool": "u-str"}), ("bad-str-pn", {"metricool": "u-str", "per_network": True}),
+                       ("bad-nets", {"metricool": {"tiktok": "x", "youtube": ["y"], "ig": None}, "per_network": True}),
+                       ("bad-list", {"metricool": ["a"], "per_network": True})):
+            con.execute("insert into publish values (?, 'draft', 'x', ?)", (ref, json.dumps(m)))
+        con.commit()
+        card = self.card()
+        review_off(self)
+        self.assertTrue(self.held())
+        before = self.kept()
+        others = {r: v for r, v in con.execute("select source_id, meta from publish where source_id like 'bad-%'")}
+        later = (datetime.now() + timedelta(days=9)).strftime("%Y-%m-%dT%H:%M:%S")
+        soon = (datetime.now() + timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%S")
+
+        def entry(u, date, text="x", nets=None):
+            return {"date": date, "draft": False, "networks": nets or {"tiktok": {"status": "PENDING"}},
+                    "media": f"https://static.metricool.com/{u}.mp4", "title": "t", "text": text}
+        snap = {**{u: entry(u, soon) for u in [*uuids, "ctl-u"]}, "odd-u": entry("odd-u", soon, nets={"tiktok": 5})}
+        posts = {uuids[0]: entry(uuids[0], later), uuids[1]: entry(uuids[1], soon, text="edited outside"),
+                 "ctl-u": entry("ctl-u", later), "odd-u": entry("odd-u", soon, nets={"tiktok": "PUBLISHED", "x": None}),
+                 "junk-u": "not a mapping"}
+        emitted, queued = mock.Mock(wraps=sync.emit), mock.Mock(wraps=sync.queue_update)
+        out = io.StringIO()
+        with mock.patch("sync.read_planner", lambda cfg, days: copy.deepcopy(posts)), \
+                mock.patch("sync.set_schedule", side_effect=AssertionError("a planner entry was moved")), \
+                mock.patch("sync.emit", emitted), mock.patch("sync.queue_update", queued), contextlib.redirect_stdout(out):
+            new = REAL_METRICOOL(self.w.cfg, con, copy.deepcopy(snap))
+            self.assertIsInstance(sync.planner_needed(self.w.cfg, con), bool)
+            self.assertIn('"bad-nets"', sync.records(con, self.w.cfg))
+            sync.clear_posted(self.w.cfg, con, posts, snap)
+        con.commit()
+        self.assertNotIn("junk-u", new)
+        self.assertEqual(self.records(), before["records"])  # the held record, its invalid entries included, as it was
+        self.assertEqual({r: v for r, v in con.execute("select source_id, meta from publish where source_id like 'bad-%'")},
+                         others)
+        for u in uuids:  # its valid entries are still its own: recognised as the held package's, never as anyone else's
+            self.assertIn(f"{self.key}: release package held; its planner entry {u}", out.getvalue())
+        self.assertEqual([c for c in emitted.call_args_list if c.args[1] == self.key or c.kwargs.get("card") == card], [])
+        self.assertEqual([c for c in queued.call_args_list if c.args[1] == card], [])
+        self.assertEqual(sorted((c.args[1], c.args[2]) for c in emitted.call_args_list),
+                         [("ctl", "Changed outside pipeline")])  # the ordinary post goes on, as before
+        self.assertNotIn("Traceback", out.getvalue())
+        self.assertEqual(TRIPS, [])
+
+    # -- (4) package evidence with an empty caller meta, through the actual release step
+    def test_schedule_with_an_empty_caller_meta_still_holds_a_stored_package(self):
+        released_once(lambda t: PackageNoLongerRouted.released(t))(self)
+        self.assertEqual(self.row()[0], "scheduled")
+        review_off(self)
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        self.assertTrue(logbook.package_held(self.w.cfg, con, self.key, {}))
+        before = self.kept()
+        edges = self.edges()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sync.schedule_post(self.w.cfg, con, self.key, f"https://www.notion.so/{self.pid}", {"Name": "x"}, {}, "k", {})
+            sync.align_copy(self.w.cfg, con, self.key, f"https://www.notion.so/{self.pid}", {})
+            con.commit()
+        self.assertEqual(self.held_calls(edges), {})
+        self.assertEqual(self.w.model.calls, [])
+        self.assert_kept(before)
+
+    def test_an_empty_caller_meta_never_holds_a_package_routed_as_one(self):
+        self.signed()
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        self.assertFalse(logbook.package_held(self.w.cfg, con, self.key, {}))
+
+
+class HeldCorrectionsWritesOff(HeldCorrections):
+    """The same with package writes off (the default)."""
+    WRITES = False
+
+
+class PackageEvidence(unittest.TestCase):
+    """logbook.package_evidence on a bare synthetic database: the stored record counts whatever meta the caller holds,
+    and a database that can't be read is evidence (only a missing publish table is none)."""
+
+    def setUp(self):
+        self.con = sqlite3.connect(":memory:")
+        self.addCleanup(self.con.close)
+        self.con.execute("create table publish (source_id text primary key, status text, created_at text, meta text)")
+
+    def put(self, ref, status, meta):
+        self.con.execute("insert into publish values (?, ?, 'x', ?)", (ref, status, meta if isinstance(meta, str)
+                                                                          else json.dumps(meta)))
+
+    def test_stored_markers_count_with_an_empty_or_stale_caller_meta(self):
+        self.put("p", "scheduled", {"package": {"digest": "d"}, "metricool": {"tiktok": {"uuid": "u"}}, "per_network": True})
+        self.put("v", "scheduled", {"package_view": {"v": 1}})
+        self.put("s", "package", {})
+        for ref in ("p", "v", "s"):
+            for caller in ({}, {"metricool": {}}, None):
+                with self.subTest(ref=ref, caller=caller):
+                    self.assertTrue(logbook.package_evidence(self.con, ref, caller))
+
+    def test_caller_markers_count_ahead_of_the_database(self):
+        self.put("o", "draft", {"metricool": {"uuid": "u"}})
+        self.assertTrue(logbook.package_evidence(self.con, "o", {"package_view": {}}))
+        self.assertTrue(logbook.package_evidence(self.con, "none", {"package": {}}))
+
+    def test_ordinary_records_are_no_evidence(self):
+        self.put("o", "scheduled", {"metricool": {"uuid": "u"}})
+        for ref, caller in (("o", {}), ("o", None), ("o", {"metricool": {}}), ("missing", {}), ("missing", None)):
+            with self.subTest(ref=ref, caller=caller):
+                self.assertFalse(logbook.package_evidence(self.con, ref, caller))
+
+    def test_no_publish_table_is_no_evidence_unless_the_caller_holds_a_marker(self):
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        self.assertFalse(logbook.package_evidence(con, "x", {}))
+        self.assertFalse(logbook.package_evidence(con, "x"))
+        self.assertTrue(logbook.package_evidence(con, "x", {"package_view": {}}))
+
+    def test_a_database_that_cant_be_read_is_evidence_and_held(self):
+        self.put("o", "scheduled", {"metricool": {"uuid": "u"}})
+        self.put("p", "scheduled", {"package": {}})
+        self.con.commit()
+        cfg = {"production_review": {"enabled": True}}
+        self.con.set_authorizer(lambda a, b, *r: sqlite3.SQLITE_DENY if b == "publish" else sqlite3.SQLITE_OK)
+        for ref in ("o", "p"):
+            for caller in ({}, None):
+                with self.subTest(ref=ref, caller=caller):
+                    self.assertTrue(logbook.package_evidence(self.con, ref, caller))
+                    self.assertTrue(logbook.package_held(cfg, self.con, ref, caller))
+        with self.assertRaises(sqlite3.DatabaseError):  # counted as "couldn't be counted", never as 0
+            logbook.held_packages(cfg, self.con)
+
+    def test_other_read_errors_are_evidence(self):
+        class Broken:
+            def execute(self, *_a, **_k):
+                raise sqlite3.OperationalError("disk I/O error")
+        self.assertTrue(logbook.package_evidence(Broken(), "x", {}))
+        self.assertTrue(logbook.package_evidence(Broken(), "x"))
+
+
 # ---------- a reused format, through to its own package ----------
 
 TALK_B = "My shoulders feel better since I slowed down every rep. I take three seconds on the way down. Nothing fancy at all."
