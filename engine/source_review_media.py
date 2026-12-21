@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -74,6 +75,14 @@ def reuse(folder, key):
     """Return a confirmed excerpt, or raise if its bytes or receipt are missing, unreadable or changed."""
     stem = f"excerpt-{key}"
     media, receipt = folder / f"{stem}.mp4", folder / f"{stem}.json"
+    for path in (receipt, media):
+        try:
+            meta = os.lstat(path)
+        except OSError:
+            raise Unplayable("Excerpt is inaccessible. Reconcile " + stem) from None
+        # A symbolic or hard link could point the page at bytes this tool never checked.
+        if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1 or meta.st_uid != os.getuid():
+            raise Unplayable("Excerpt is linked or not a plain private file. Reconcile " + stem)
     try:
         doc = json.loads(receipt.read_bytes())
         if _receipt(key, doc["sha256"], doc["checks"]) != receipt.read_bytes():

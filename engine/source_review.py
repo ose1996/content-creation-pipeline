@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import stat
 
+import frame_signals
 import moment_index
 import source_review_media as media
 import viewer_questions as questions
@@ -127,6 +128,8 @@ def settings(bundle):
     below = own.get("uncertain_below", 0.5)
     if not _num(below) or not 0 <= below <= 1:
         raise ValueError("uncertain_below must be between 0 and 1")
+    if not _flag((bundle.get("manifest") or {}).get("has_audio")):
+        raise ValueError("manifest.has_audio must be true, false or absent")
     limit = bundle.get("batch_limit")
     if limit is not None and (type(limit) is not int or limit < 0):
         raise ValueError("batch_limit must be a non-negative integer")
@@ -173,6 +176,8 @@ def words_of(manifest, below):
             raise ValueError("Invalid transcript timing")
         text = str(raw.get("w") or raw.get("word") or "").strip()
         confidence = raw.get("confidence")
+        if not _flag(raw.get("uncertain")) or not _flag(raw.get("inaudible")):
+            raise ValueError("Word uncertain and inaudible flags must be true, false or absent")
         inaudible = raw.get("inaudible") is True or bool(_BLANK.match(text))
         uncertain = (inaudible or raw.get("uncertain") is True
                      or (_num(confidence) and confidence < below))
@@ -181,30 +186,120 @@ def words_of(manifest, below):
 
 
 # ---------------------------------------------------------------- private storage
+#
+# Every storage operation goes through a directory descriptor opened one component at a time without
+# following links. Entries are acted on only when they are plain files this user owns with exactly one
+# name, so neither a symbolic link nor a hard link can redirect a read, write, chmod or unlink.
+
+PRIVATE = ("workspace", None, "data", "source-review")   # None is the pipeline name
+_NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _safe(meta):
+    return stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid() and meta.st_nlink == 1
+
+
+def _open_dir(pipeline, create):
+    """Descriptor for ROOT/workspace/<pipeline>/data/source-review, or None if absent and not creating.
+
+    Each component below ROOT must be a real directory owned by this user and not writable by others.
+    """
+    if not isinstance(pipeline, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", pipeline):
+        raise ValueError("Invalid pipeline name")
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in (pipeline if p is None else p for p in PRIVATE):
+            try:
+                child = os.open(part, _NOFOLLOW_DIR, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    return None
+                os.mkdir(part, 0o700, dir_fd=fd)
+                child = os.open(part, _NOFOLLOW_DIR, dir_fd=fd)
+            except OSError:
+                raise PermissionError(f"Link or non-directory in the private storage path at {part}") from None
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise PermissionError(f"Private storage path at {part} is not owned by this user "
+                                      "or is writable by others")
+        result, fd = fd, -1
+        return result
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
 
 class Store:
     """Owner-only, capped, outside Git. Every write goes through a .pending name and a readback."""
 
-    def __init__(self, path, cap):
-        self.path, self.cap = path, cap
+    def __init__(self, path, fd, cap):
+        self.path, self.fd, self.cap = path, fd, cap
+
+    def entries(self):
+        return [(name, os.stat(name, dir_fd=self.fd, follow_symlinks=False)) for name in sorted(os.listdir(self.fd))]
+
+    def meta(self, name):
+        try:
+            return os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
 
     def usage(self):
-        return sum(p.lstat().st_size for p in self.path.iterdir())
+        return sum(meta.st_size for _, meta in self.entries())
+
+    def check(self):
+        """The path other modules use must still name exactly the directory this descriptor holds."""
+        here, mine = os.stat(self.path, follow_symlinks=False), os.fstat(self.fd)
+        if not stat.S_ISDIR(here.st_mode) or (here.st_dev, here.st_ino) != (mine.st_dev, mine.st_ino):
+            raise PermissionError("Private storage path changed during review")
+
+    def read(self, name):
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.fd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise PermissionError(f"Linked or unreadable private entry: {name}") from None
+        with os.fdopen(fd, "rb") as f:
+            if not _safe(os.fstat(f.fileno())):
+                raise PermissionError(f"Linked or foreign private entry: {name}")
+            return f.read()
 
     def write(self, name, data):
-        dest = self.path / name
-        if dest.exists() and dest.read_bytes() == data:
+        if self.read(name) == data:
             return
         if self.usage() + len(data) > self.cap:
             raise ValueError(f"Private review storage cap reached before writing {name}")
-        pending = self.path / (name + ".pending")
-        with os.fdopen(os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        pending = name + ".pending"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        with os.fdopen(os.open(pending, flags, 0o600, dir_fd=self.fd), "wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(pending, dest)
-        if dest.read_bytes() != data:
+        os.replace(pending, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        if self.read(name) != data:
             raise ValueError(f"Readback failed for {name}")
+
+    def unlink(self, name, meta):
+        now = self.meta(name)
+        if now is None or not _safe(now) or (now.st_dev, now.st_ino) != (meta.st_dev, meta.st_ino):
+            raise PermissionError(f"Linked, foreign or replaced private entry not removed: {name}")
+        os.unlink(name, dir_fd=self.fd)
+
+    def chmod(self, name, mode):
+        """Through a descriptor on the plain file itself, never through a link."""
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.fd)
+        except OSError:
+            raise PermissionError(f"Linked or inaccessible private entry not changed: {name}") from None
+        try:
+            if not _safe(os.fstat(fd)):
+                raise PermissionError(f"Linked or foreign private entry not changed: {name}")
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
 
 
 def _interrupted(name):
@@ -213,30 +308,21 @@ def _interrupted(name):
 
 @contextmanager
 def private_store(pipeline, cap, *, reconciling=False):
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", pipeline):
-        raise ValueError("Invalid pipeline name")
-    path = ROOT
-    for part in ("workspace", pipeline, "data", "source-review"):
-        path /= part
-        path.mkdir(mode=0o700, exist_ok=True)
-        if path.is_symlink() or not path.is_dir():
-            raise PermissionError("Unexpected private storage path")
-    info = path.stat()
-    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-        raise PermissionError("Private review storage must be owner-only (0700)")
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = _open_dir(pipeline, create=True)
     try:
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+            raise PermissionError("Private review storage must be owner-only (0700)")
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for entry in path.iterdir():
-            meta = entry.lstat()
-            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_nlink != 1:
-                raise PermissionError("Unsafe entry in private review storage: " + entry.name)
-            if _interrupted(entry.name):
+        store = Store(ROOT / "workspace" / pipeline / "data" / "source-review", fd, cap)
+        store.check()
+        for name, meta in store.entries():
+            if not _safe(meta):
+                raise PermissionError("Unsafe entry in private review storage: " + name)
+            if _interrupted(name):
                 if not reconciling:
                     raise ValueError("Interrupted private write. Run --reconcile before continuing")
             elif meta.st_mode & 0o077:
-                raise PermissionError("Private review file readable by others: " + entry.name)
-        store = Store(path, cap)
+                raise PermissionError("Private review file readable by others: " + name)
         if not reconciling and store.usage() > cap:
             raise ValueError("Private review storage already exceeds its cap")
         yield store
@@ -245,10 +331,10 @@ def private_store(pipeline, cap, *, reconciling=False):
 
 
 def load_decisions(store):
-    path = store.path / DECISIONS
-    if not path.exists():
+    data = store.read(DECISIONS)
+    if data is None:
         return []
-    doc = json.loads(path.read_bytes())
+    doc = json.loads(data)
     if (not isinstance(doc, dict) or doc.keys() != {"schema", "records", "checksum"} or doc["schema"] != SCHEMA
             or not isinstance(doc["records"], list) or doc["checksum"] != digest([SCHEMA, doc["records"]])):
         raise ValueError("Unsupported or damaged review decisions. Reconcile before continuing")
@@ -266,16 +352,16 @@ def save_decision(store, records, record):
 def reconcile(store, keep=None):
     """Remove only this tool's uncommitted or unconfirmed files. Committed decisions are never removed."""
     removed = []
-    names = {p.name for p in store.path.iterdir()}
-    for name in sorted(names):
-        path = store.path / name
+    entries = store.entries()
+    names = {name for name, _ in entries}
+    for name, meta in entries:
         stale_excerpt = (keep is not None and name.startswith("excerpt-")
                          and name.split(".")[0].removeprefix("excerpt-") not in keep)
         orphan = (name.startswith("excerpt-") and name.endswith(".mp4") and not _interrupted(name)
                   and name[:-4] + ".json" not in names)
         broken = (name.startswith("excerpt-") and name.endswith(".json") and name[:-5] + ".mp4" not in names)
         if _interrupted(name) or orphan or broken or stale_excerpt:
-            path.unlink()
+            store.unlink(name, meta)
             removed.append(name)
     return removed
 
@@ -284,6 +370,11 @@ def reconcile(store, keep=None):
 
 def _held(what):
     return ValueError(f"Malformed or unlocatable {what}. All playback held until it is fixed")
+
+
+def _flag(value):
+    """Only a JSON true or false (or absent). 1 and 0 compare equal to booleans and are refused."""
+    return value is None or type(value) is bool
 
 
 def _listed(bundle, field):
@@ -317,6 +408,9 @@ def privacy_evidence(bundle, sha, observations):
         acted = c.get("acted")
         if acted is not None and not isinstance(acted, dict):
             raise _held(f"acted record on {c.get('id')}")
+        for report in (c, c.get("seen"), acted, c.get("evidence")):
+            if isinstance(report, dict) and not _flag(report.get("private_chat")):
+                raise _held(f"private_chat flag on {c.get('id')}")
         reasons = (acted or {}).get("why")
         reasons = [reasons] if isinstance(reasons, str) else reasons
         if reasons is not None and (not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons)):
@@ -342,8 +436,7 @@ def privacy_evidence(bundle, sha, observations):
             raise _held("privacy check")
         window = _interval(record.get("range"), duration)
         chat, audio = record.get("private_chat"), record.get("sensitive_audio")
-        if (window is None or chat not in (True, False, None) or audio not in (True, False, None)
-                or (chat is None and audio is None)):
+        if window is None or not _flag(chat) or not _flag(audio) or (chat is None and audio is None):
             raise _held("privacy check")
         if record["media"] != sha:
             continue
@@ -362,12 +455,19 @@ def privacy_evidence(bundle, sha, observations):
         sensitive.append(dict(range=located, by="sensitive audio"))
     for item in _listed(bundle, "advisory"):
         automatic = item.get("automatic") if isinstance(item, dict) else None
-        signals = automatic.get("signals") if isinstance(automatic, dict) else None
         window = _interval([item.get("start"), item.get("end")], duration) if isinstance(item, dict) else None
-        if (window is not None and isinstance(automatic, dict) and "signals" not in automatic
-                and automatic.get("status") in ("held", "trusted", "unavailable", "deferred")):
-            continue   # OF-010 made no machine assessment here; human checks still decide
-        if window is None or not isinstance(signals, dict) or not isinstance(signals.get("privacy"), str):
+        if window is None or not isinstance(automatic, dict):
+            raise _held("advisory privacy signal")
+        status = automatic.get("status")
+        if "signals" not in automatic:
+            if status in ("held", "trusted", "unavailable", "deferred"):
+                continue   # OF-010 made no machine assessment here; human checks still decide
+            raise _held("advisory privacy signal")
+        signals = automatic["signals"]
+        # Exactly the OF-010 vocabulary: a misspelled or unknown value is never read as "no concern".
+        if (status not in (None, "review") or not isinstance(signals, dict) or "privacy" not in signals
+                or any(name not in frame_signals.CODES or not isinstance(value, str)
+                       or value not in frame_signals.CODES[name] for name, value in signals.items())):
             raise _held("advisory privacy signal")
         if signals["privacy"] == "possible_text":
             possible.append(dict(range=window, by="OF-010 advisory: possible on-screen text"))
@@ -867,61 +967,67 @@ def page(report):
 REVOKED = 0o200   # owner write-only: this tool's mark for a held excerpt. Never readable while held.
 
 
-def _revoke_files(folder):
-    """Unpublish the page and make every readable excerpt unreadable. Nothing is deleted except the page."""
-    for entry in folder.iterdir():
-        meta = entry.lstat()
-        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid():
+def _ours(name):
+    return name == "review.html" or (name.startswith("excerpt-") and name.endswith(".mp4"))
+
+
+def _revoke(store):
+    """Unpublish the page and make every readable excerpt unreadable. Nothing else is deleted or changed.
+
+    Safe entries are handled first; a linked or foreign entry under one of these names is left untouched
+    and stops the run.
+    """
+    unsafe = []
+    for name, meta in store.entries():
+        if not _ours(name):
             continue
-        if entry.name == "review.html":
-            entry.unlink()
-        elif (entry.name.startswith("excerpt-") and entry.name.endswith(".mp4")
-              and stat.S_IMODE(meta.st_mode) & 0o444):
-            os.chmod(entry, REVOKED)
+        if not _safe(meta):
+            unsafe.append(name)
+        elif name == "review.html":
+            store.unlink(name, meta)
+        elif stat.S_IMODE(meta.st_mode) & 0o444:
+            store.chmod(name, REVOKED)
+    if unsafe:
+        raise PermissionError(f"Linked or foreign entries left untouched and playback held: {unsafe}")
 
 
 def revoke(pipeline):
     """Runs before any input is read, so a malformed snapshot or a failure later never leaves media playable."""
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", pipeline):
-        raise ValueError("Invalid pipeline name")
-    folder = ROOT / "workspace" / pipeline / "data" / "source-review"
-    if not os.path.lexists(folder):
+    fd = _open_dir(pipeline, create=False)
+    if fd is None:
         return
-    info = folder.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        raise PermissionError("Unexpected private storage path")
-    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _revoke_files(folder)
+        _revoke(Store(None, fd, 0))
     finally:
         os.close(fd)
 
 
-def _grant(folder, key):
+def _grant(store, key):
     """Re-open one held excerpt for checking. Files someone else made unreadable stay unreadable."""
-    path = folder / f"excerpt-{key}.mp4"
-    meta = path.lstat() if os.path.lexists(path) else None
-    if meta and stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) == REVOKED:
-        os.chmod(path, 0o600)
+    name = f"excerpt-{key}.mp4"
+    meta = store.meta(name)
+    if meta and stat.S_IMODE(meta.st_mode) == REVOKED:
+        store.chmod(name, 0o600)
 
 
-def _hold(folder, key):
-    path = folder / f"excerpt-{key}.mp4"
-    meta = path.lstat() if os.path.lexists(path) else None
-    if meta and stat.S_ISREG(meta.st_mode) and stat.S_IMODE(meta.st_mode) & 0o444:
-        os.chmod(path, REVOKED)
+def _hold(store, key):
+    name = f"excerpt-{key}.mp4"
+    meta = store.meta(name)
+    if meta and stat.S_IMODE(meta.st_mode) & 0o444:
+        store.chmod(name, REVOKED)
 
 
-def _checked(folder, m, source, budget, sha):
+def _checked(store, m, source, budget, sha):
     """Grant, make or reuse, then verify one excerpt. Anything not confirmed is held again."""
     key, ex = m["excerpt"]["key"], m["excerpt"]
-    _grant(folder, key)
+    store.check()
+    _grant(store, key)
     try:
-        return media.excerpt(folder, budget, source, ex["start"], ex["end"], has_audio=m["audio"],
+        return media.excerpt(store.path, budget, source, ex["start"], ex["end"], has_audio=m["audio"],
                              source_hash=sha, key=key)
     except BaseException:
-        _hold(folder, key)
+        _hold(store, key)
         raise
 
 
@@ -941,7 +1047,7 @@ def run(bundle, source, pipeline, *, action=None, reconciling=False, prune_stale
             return _run(bundle, source, pipeline, store, sha, cap, observations, tools, action, reconciling,
                         prune_stale)
         except BaseException:
-            _revoke_files(store.path)
+            _revoke(store)
             raise
 
 
@@ -957,13 +1063,14 @@ def _run(bundle, source, pipeline, store, sha, cap, observations, tools, action,
             if len(target) != 1 or target[0]["playback"]["status"] != "pending":
                 raise ValueError("Play the current excerpt before verifying its transcript")
             key = target[0]["excerpt"]["key"]
-            _grant(store.path, key)
+            store.check()
+            _grant(store, key)
             try:
                 made = media.reuse(store.path, key)
             except media.Unplayable:
                 raise ValueError("Play the current excerpt before verifying its transcript") from None
             finally:
-                _hold(store.path, key)
+                _hold(store, key)
             if made["checks"].get("audio") != "source" or made["checks"].get("sync") != "verified":
                 raise ValueError("The current excerpt has no audible, synchronized source audio. "
                                  "A silent excerpt cannot verify a transcript")
@@ -977,7 +1084,7 @@ def _run(bundle, source, pipeline, store, sha, cap, observations, tools, action,
         if play["status"] != "pending":
             continue
         try:
-            made = _checked(store.path, m, source, cap - store.usage() - 262144, sha)
+            made = _checked(store, m, source, cap - store.usage() - 262144, sha)
         except media.Unplayable as exc:
             m["playback"] = dict(status="blocked", reasons=[str(exc)])
             continue
@@ -985,8 +1092,8 @@ def _run(bundle, source, pipeline, store, sha, cap, observations, tools, action,
     if _file_hash(source) != sha:
         raise ValueError("Recording changed during review")
     live_keys = set(keys.values())
-    stale = sorted(p.name for p in store.path.iterdir() if p.name.startswith("excerpt-")
-                   and p.name.split(".")[0].removeprefix("excerpt-") not in live_keys)
+    stale = [name for name, _ in store.entries() if name.startswith("excerpt-")
+             and name.split(".")[0].removeprefix("excerpt-") not in live_keys]
     report = dict(sid=bundle["live"]["sid"], source_hash=sha, policy=bundle["policy"], analyzer=bundle["analyzer"],
                   command=f"python3 -B engine/source_review.py {pipeline} SNAPSHOT RECORDING",
                   moments=moments, stale_files=stale, removed=removed,
@@ -1074,6 +1181,8 @@ def main():
     parser.add_argument("--reconcile", action="store_true")
     parser.add_argument("--prune-stale", action="store_true")
     args = parser.parse_args()
+    # Before any number is parsed or the snapshot is read: a bad argument or file leaves nothing playable.
+    revoke(args.pipeline)
     action = None
     if args.confirm:
         action = dict(type="confirm", moment=args.confirm[0], range=[float(args.confirm[1]), float(args.confirm[2])])

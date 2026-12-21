@@ -729,5 +729,157 @@ def stat_mode(path):
     return path.stat().st_mode & 0o777
 
 
+# ---------------------------------------------------------------- regressions for review of 237e590
+
+ENGINE = Path(__file__).resolve().parents[1] / "engine"
+PARTS = ("workspace", "example", "data", "source-review")
+
+
+class SecondReviewFixes(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.root = self.base / "repo"
+        self.outside = self.base / "outside"
+        self.root.mkdir()
+        self.outside.mkdir()
+        mock = patch.object(review, "ROOT", self.root)
+        mock.start()
+        self.addCleanup(mock.stop)
+        self.folder = self.root.joinpath(*PARTS)
+
+    def published(self, folder):
+        """What a previous successful run leaves: a page and a readable excerpt with its receipt."""
+        folder.mkdir(parents=True, exist_ok=True)
+        folder.chmod(0o700)
+        for name, data in (("review.html", b'<video src="excerpt-k.mp4">'), ("excerpt-k.mp4", b"media"),
+                           ("excerpt-k.json", b"{}")):
+            (folder / name).write_bytes(data)
+            (folder / name).chmod(0o600)
+
+    def untouched(self, folder):
+        self.assertEqual((folder / "review.html").read_bytes(), b'<video src="excerpt-k.mp4">')
+        self.assertEqual(stat_mode(folder / "excerpt-k.mp4"), 0o600)
+
+    def test_cli_revokes_before_reading_the_snapshot_or_parsing_numbers(self):
+        good, bad, recording = self.outside / "snapshot.json", self.outside / "bad.json", self.outside / "r.mp4"
+        good.write_text("{}")
+        bad.write_text("{not json")
+        recording.write_bytes(b"x")
+        code = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import source_review as r; "
+                "r.ROOT = Path(sys.argv[2]); sys.argv = ['source_review.py'] + sys.argv[3:]; r.main()")
+        cases = [([self.outside / "missing.json", recording], "FileNotFoundError"),
+                 ([bad, recording], "JSONDecodeError"),
+                 ([good, recording, "--confirm", "pullup", "ten", "25"], "could not convert"),
+                 ([good, recording, "--verify-transcript", "hammer", "rev", "47", "x"], "could not convert")]
+        for args, error in cases:
+            self.published(self.folder)
+            proc = subprocess.run([sys.executable, "-B", "-c", code, ENGINE, self.root, "example", *args],
+                                  capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(error, proc.stderr)
+            self.assertFalse((self.folder / "review.html").exists(), error)
+            self.assertEqual(stat_mode(self.folder / "excerpt-k.mp4"), 0o200, error)
+            self.assertEqual(((self.folder / "excerpt-k.json").read_bytes(), stat_mode(self.folder / "excerpt-k.json")),
+                             (b"{}", 0o600))
+
+    def test_privacy_and_flags_accept_only_real_booleans(self):
+        breaks = [(lambda b: b["privacy_checks"].append(dict(range=[8, 9], media=SHA, private_chat=1)), "Malformed"),
+                  (lambda b: b["privacy_checks"][0].update(private_chat=0), "Malformed"),
+                  (lambda b: b["privacy_checks"].append(dict(range=[8, 9], media=SHA, sensitive_audio=1)), "Malformed"),
+                  (lambda b: b["live"]["candidates"][2]["seen"].update(private_chat=1), "Malformed"),
+                  (lambda b: b["live"]["candidates"][3].update(acted=dict(private_chat="yes")), "Malformed"),
+                  (lambda b: b["manifest"].update(has_audio=0), "has_audio"),
+                  (lambda b: b["manifest"]["transcript"]["words"][0].update(uncertain=1), "flags")]
+        for mutate, message in breaks:
+            bundle = snapshot()
+            mutate(bundle)
+            with self.assertRaisesRegex(ValueError, message):
+                review.analyze(bundle, SHA, [], tools="fixture")
+        bundle = snapshot()
+        bundle["privacy_checks"].append(dict(range=[8, 9], media=SHA, private_chat=True))
+        pullup = next(m for m in review.analyze(bundle, SHA, [], tools="fixture") if m["id"] == "pullup")
+        self.assertTrue(any("privacy check: private chat" in r for r in pullup["playback"]["reasons"]))
+
+    def test_advisory_signals_use_only_the_of010_vocabulary(self):
+        full = dict(visibility="face_visible", framing="framed", focus="central_subject",
+                    obstruction="landmarks_visible", speech="likely_speaking", role="talking_consistent",
+                    privacy="privacy_unverified")
+        bad = [dict(signals=dict(privacy="possible text")), dict(signals=dict(privacy="maybe")),
+               dict(signals=dict(privacy=True)), dict(signals=dict(focus="central_subject")),
+               dict(signals=dict(privacy="possible_text", colour="red")),
+               dict(signals=dict(full, focus="blurry")), dict(status="weird"),
+               dict(status="held", signals=dict(privacy="privacy_unverified")), dict(status="review")]
+        for automatic in bad:
+            bundle = snapshot()
+            bundle["advisory"] = [dict(start=8, end=9, automatic=automatic)]
+            with self.assertRaisesRegex(ValueError, "Malformed or unlocatable advisory", msg=automatic):
+                review.analyze(bundle, SHA, [], tools="fixture")
+        bundle = snapshot()
+        bundle["advisory"] = [dict(start=8, end=9, automatic=dict(status="review", priority="inspect_context",
+                                                                  signals=full, issues=[])),
+                              dict(start=46.5, end=47.5, automatic=dict(status="review",
+                                                                        signals=dict(full, privacy="possible_text")))]
+        moments = {m["id"]: m for m in review.analyze(bundle, SHA, [], tools="fixture")}
+        self.assertEqual(moments["pullup"]["playback"]["status"], "pending")
+        self.assertIn("Possible private chat", moments["smith"]["playback"]["reasons"][0])
+
+    def test_linked_ancestors_are_refused_before_anything_is_touched(self):
+        for level in range(len(PARTS)):
+            root = self.base / f"repo{level}"
+            real = self.outside / f"real{level}"
+            self.published(real.joinpath(*PARTS))
+            root.joinpath(*PARTS[:level]).mkdir(parents=True, exist_ok=True)
+            root.joinpath(*PARTS[:level + 1]).symlink_to(real.joinpath(*PARTS[:level + 1]), target_is_directory=True)
+            with patch.object(review, "ROOT", root):
+                with self.assertRaisesRegex(PermissionError, f"Link or non-directory .* at {PARTS[level]}"):
+                    review.revoke("example")
+                with self.assertRaises(PermissionError):
+                    with review.private_store("example", 10_000):
+                        self.fail("opened a linked store")
+            self.untouched(real.joinpath(*PARTS))
+        self.published(self.folder)
+        self.root.joinpath(*PARTS[:3]).chmod(0o777)
+        with self.assertRaisesRegex(PermissionError, "writable by others"):
+            review.revoke("example")
+        self.root.joinpath(*PARTS[:3]).chmod(0o755)
+        self.untouched(self.folder)
+
+    def test_linked_entries_are_never_followed_or_changed(self):
+        self.published(self.folder)
+        page, hard, soft = self.outside / "page.html", self.outside / "hard.mp4", self.outside / "soft.mp4"
+        for path in (page, hard, soft):
+            path.write_bytes(b"outside")
+            path.chmod(0o600)
+        (self.folder / "review.html").unlink()
+        (self.folder / "review.html").symlink_to(page)
+        os.link(hard, self.folder / "excerpt-h.mp4")
+        (self.folder / "excerpt-s.mp4").symlink_to(soft)
+        with self.assertRaisesRegex(PermissionError, "excerpt-h.mp4.*excerpt-s.mp4.*review.html"):
+            review.revoke("example")
+        self.assertEqual(stat_mode(self.folder / "excerpt-k.mp4"), 0o200)   # safe entries are still held
+        self.assertTrue((self.folder / "review.html").is_symlink())
+        for path in (page, hard, soft):
+            self.assertEqual((path.read_bytes(), stat_mode(path)), (b"outside", 0o600))
+        self.assertEqual(hard.stat().st_nlink, 2)
+        with self.assertRaisesRegex(PermissionError, "Unsafe entry"):
+            with review.private_store("example", 10_000):
+                self.fail("opened a store with linked entries")
+
+        # A checked excerpt reached through a link is never reused, even with a matching receipt.
+        folder = self.outside / "media"
+        folder.mkdir()
+        target = self.outside / "checked.mp4"
+        target.write_bytes(b"bytes")
+        receipt = review.media._receipt("k", footage.autoedit.file_sha256(target), {})
+        for make in (lambda p: p.symlink_to(target), lambda p: os.link(target, p)):
+            (folder / "excerpt-k.json").write_bytes(receipt)
+            make(folder / "excerpt-k.mp4")
+            with self.assertRaisesRegex(review.media.Unplayable, "linked or not a plain"):
+                review.media.reuse(folder, "k")
+            (folder / "excerpt-k.mp4").unlink()
+
+
 if __name__ == "__main__":
     unittest.main()
