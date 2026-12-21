@@ -332,6 +332,8 @@ READINESS_TARGETS = (  # a view must be a view of the database it stands for
     (("notion", "log_open_view"), ("notion", "log")),
 )
 READINESS_DISTINCT = (("notion", "calendar_db"), ("notion", "log"), ("live", "candidates_db"))  # three databases
+READINESS_LOG_PINS = ("notion", "log_pins")  # optional: {"database": <id>, "data_source": <id>}, the log's database and
+READINESS_LOG_PIN_KEYS = ("database", "data_source")  # its data source, two distinct ids verified together beforehand
 READINESS_ENV = ("NOTION_TOKEN", "RCLONE_REMOTE", "DRIVE_ROOT")
 READINESS_TOOLS = (("rclone", "/usr/local/bin/rclone"), ("xattr", "/usr/bin/xattr"))
 READINESS_UNREADABLE = "the profile couldn't be loaded (pipeline.json, its preset or local.env)"
@@ -394,6 +396,10 @@ def readiness(cfg: dict | None) -> list[str]:
       - every Notion mapping the package path uses is read by production's code as exactly the one id it names
         (READINESS_MAPPINGS); each view is a view of its database (READINESS_TARGETS); the calendar, the log and the
         Live candidates are three databases
+      - the log's open view and its data source (notion.log) are one id, as before; or, when notion.log_pins is set,
+        the view names exactly log_pins.database and notion.log exactly log_pins.data_source: a database and its data
+        source have distinct ids, and only the one pair pinned there (verified together beforehand; readiness can't
+        check the relation offline) is accepted. A malformed pin, or drift on either side, is a blocker
       - production_review.timezone and metricool.timezone are both Eastern Time (READINESS_TIMEZONE), whose zone data
         is on this Mac
       - metricool.brand_id is set
@@ -456,15 +462,54 @@ def _mapping_problems(cfg: dict, sec: dict) -> list[str]:
             out.append(why)
         else:
             got[path] = rid
+    log_view, log = ("notion", "log_open_view"), ("notion", "log")
+    pinned = sec["notion"].get(READINESS_LOG_PINS[1]) is not None
     for view, db in READINESS_TARGETS:
+        if pinned and (view, db) == (log_view, log):
+            continue  # the pinned pair is checked on its own below
         if view in got and db in got and got[view] != got[db]:
             out.append(f"{'.'.join(view)} doesn't target {'.'.join(db)}")
-    seen = [p for p in READINESS_DISTINCT if p in got]
+    distinct = list(READINESS_DISTINCT)
+    if pinned:
+        why, pins = _log_pins(sec["notion"].get(READINESS_LOG_PINS[1]))
+        out += why
+        if pins:
+            if log_view in got and got[log_view] != pins["database"]:
+                out.append("notion.log_open_view doesn't target notion.log_pins.database")
+            if log in got and got[log] != pins["data_source"]:
+                out.append("notion.log isn't notion.log_pins.data_source")
+        distinct.insert(2, log_view)  # with its own id, the log's database is one of the distinct databases too
+    seen = [p for p in distinct if p in got]
     for i, a in enumerate(seen):
         for b in seen[i + 1:]:
-            if got[a] == got[b]:
+            if {a, b} != {log, log_view} and got[a] == got[b]:  # the log and its own view: the pins' check
                 out.append(f"{'.'.join(a)} and {'.'.join(b)} name the same Notion database")
     return out
+
+
+def _log_pins(v) -> tuple[list[str], dict | None]:
+    """(problems, {"database": hex, "data_source": hex}) for notion.log_pins, by field name only. Each pin is one Notion
+    id, written exactly (lowercase, 32 digits or 8-4-4-4-12, nothing around it), and the two are different ids: anything
+    else is malformed and fails closed, never tidied up or read in part."""
+    import re
+    name = ".".join(READINESS_LOG_PINS)
+    if not isinstance(v, dict):
+        return [f"{name} isn't a mapping"], None
+    out, pins = [], {}
+    if any(k not in READINESS_LOG_PIN_KEYS for k in v):
+        out.append(f"{name} has a field other than {' and '.join(READINESS_LOG_PIN_KEYS)}")
+    for k in READINESS_LOG_PIN_KEYS:
+        p = v.get(k)
+        if not (isinstance(p, str) and p.strip()):
+            out.append(f"{name}.{k} is missing")
+        elif not re.fullmatch(_LOWER_UUID, p):
+            out.append(f"{name}.{k} isn't one lowercase Notion id")
+        else:
+            pins[k] = p.replace("-", "")
+    if len(pins) == 2 and pins["database"] == pins["data_source"]:
+        out.append(f"{name}.database and .data_source are the same id: a pinned pair is two distinct ids (leave "
+                   f"{name} out when the log's view and data source share one)")
+    return out, (None if out else pins)
 
 
 def _timezone_problems(cfg: dict, sec: dict) -> list[str]:
