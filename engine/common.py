@@ -1090,6 +1090,9 @@ def shell(name: str) -> str:
         "P_REVIEWER": reviewer(c),
     }
     out = [f"{k}={shlex.quote(val)}" for k, val in v.items()]
+    for flag, key in (("P_DOT", "dot_requests"), ("P_ALERTS", "alerts")):  # off unless the profile turns them on
+        if (c.get(key) or {}).get("enabled") is True:
+            out.append(f"{flag}=1")
     if e.get("WATCH_NO_PUBLISH") == "1":  # test runs: set in the pipeline's local.env, read by watch.sh
         out.append("WATCH_NO_PUBLISH=1")
     if e.get("CLAUDE_CODE_OAUTH_TOKEN"):  # long-lived token from `claude setup-token`, for the headless claude calls

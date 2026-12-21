@@ -1,0 +1,784 @@
+#!/usr/bin/env python3
+"""The reviewer's routine requests from the Production log: recorded, traced and answered on the same row. Off unless a profile
+sets "dot_requests": {"enabled": true} (docs/dot-requests.md).
+
+sync.py only records a request (intake); this file's `run` (watch.sh, before the render lock is taken) does the work:
+recorded facts, missing references, reconsideration evidence and one private excerpt. It never renders, publishes,
+schedules, approves, banks or changes sharing. Free text is never interpreted: only the fields below are read, and
+nothing in a row reaches a model. <reviewer> is the profile's reviewer name (people.reviewer).
+
+    <reviewer> request: facts | references | reconsider | playback | confirm-playback
+    Source: <approved recording ID or alias>
+    Candidate: <candidate ID>
+    Ref: <post or take ID>
+    Interval: 00:27:12-00:28:25
+
+Usage: python3 engine/dot_requests.py <pipeline> run|inventory|baseline
+"""
+from __future__ import annotations
+
+import contextlib
+import errno
+import fcntl
+import hashlib
+import json
+import math
+import os
+import re
+import sqlite3
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
+import logbook  # noqa: E402
+
+OPERATIONS = ("facts", "references", "reconsider", "playback")
+CONFIRM = "confirm-playback"
+OUTSIDE = ("publish", "schedule", "unschedule", "approve", "approval", "share", "access", "permission", "release",
+           "delete", "metricool", "bank", "unbank", "post")
+RETRY = {"tries": 5, "backoff_min": [1, 5, 15, 60]}
+POLL_MIN = 10          # how often a row that waits on a person is read again
+OURS = "— production"  # every line production writes into a Reply starts with this; the rest is the requester's
+FIELD = re.compile(r"^\s*(source|candidate|ref|interval)\s*:\s*(.*?)\s*$", re.I)
+CLOCK = r"(\d{1,2}):([0-5]\d):([0-5]\d(?:\.\d{1,3})?)"
+INTERVAL = re.compile(rf"{CLOCK}\s*(?:-|–|—|to)\s*{CLOCK}$")
+CONFIRMED = re.compile(r"^\s*playback confirmed\s*[.!]?\s*$", re.I)
+_ID = re.compile(r"[A-Za-z0-9_.#-]{1,80}")
+
+# What a failure means, who acts, and the fixed words shown for it (raw errors are never shown or replied).
+BLOCKERS = {
+    "storage": ("ose", "There isn't enough free disk space, or the private storage cap is reached",
+                "free space or raise the cap; nothing is deleted to make room"),
+    "destination": ("ose", "The approved private delivery destination is inaccessible or not owner-only",
+                    "restore the pinned destination folder"),
+    "expired": ("ose", "Access to the private delivery destination has expired", "renew the destination access"),
+    "route": ("ose", "There is no approved private delivery route", "approve a delivery route"),
+    "source-approval": ("ose", "The recording isn't on the approved source list",
+                        "add it to the profile's approved sources if it may be used"),
+    "source-changed": ("ose", "The recording no longer matches its approved hash", "check the original recording"),
+    "permission": ("ose", "Access was refused (permission or sign-in)", "restore access on the Mac or in Notion"),
+    "quota": ("ose", "The model sign-in or usage limit stopped a check", "sign in again or wait for the limit to reset"),
+    "outside": ("ose", "That is outside what this handler may do (publishing, scheduling, approval and access stay "
+                       "with people)", "decide on it in the Production log row"),
+    "input-missing": ("technical", "The original recording or its record is missing on this Mac",
+                      "the technical queue restores it"),
+    "media": ("technical", "The excerpt failed its length, audio or sync check", "the technical queue checks it"),
+    "interrupted": ("technical", "An earlier excerpt or delivery was left unconfirmed",
+                    "the technical queue reconciles it; nothing is removed by itself"),
+    "unverified": ("technical", "The locker-room check couldn't verify the footage", "production checks again"),
+    "delivery-unconfirmed": ("technical", "The reply on the row couldn't be confirmed", "production reads it back "
+                             "and tries again"),
+    "stale": ("technical", "The Production log couldn't be read", "production reads it again"),
+    "error": ("technical", "A step failed for an unclassified reason", "the technical queue checks the watcher log"),
+}
+
+
+class Blocked(Exception):
+    """A fixed blocker category. retry: worth trying again with backoff before it is reported."""
+
+    def __init__(self, category: str, retry: bool = False):
+        super().__init__(category)
+        self.category, self.retry = category, retry
+
+
+class Busy(Exception):
+    """Another owner holds the render lock: not a failure and no retry is used up."""
+
+
+def settings(cfg: dict) -> dict:
+    s = cfg.get("dot_requests")
+    return s if isinstance(s, dict) else {}
+
+
+def enabled(cfg: dict) -> bool:
+    return settings(cfg).get("enabled") is True
+
+
+def stamp(t: float | None = None) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="seconds") if t is not None else logbook.now_iso()
+
+
+def seconds(iso: str | None) -> float | None:
+    try:
+        d = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d.timestamp() if d.tzinfo else None
+
+
+def now_s() -> float:
+    return datetime.now(timezone.utc).timestamp()
+
+
+def classify(e: BaseException) -> str:
+    """A fixed category for an exception. The exception's text is only matched, never kept."""
+    if isinstance(e, Blocked):
+        return e.category
+    if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "storage"
+    if isinstance(e, PermissionError):
+        return "permission"
+    text = str(e).lower()
+    if "no space left" in text:
+        return "storage"
+    if any(x in text for x in ("usage limit", "quota", "setup-token", "not logged in", "rate limit")):
+        return "quota"
+    if any(x in text for x in ("api 401", "api 403", "operation not permitted", "permission denied", "unauthorized")):
+        return "permission"
+    return "error"
+
+
+# ---------- the durable record ----------
+
+def _private(p: Path) -> None:
+    with contextlib.suppress(OSError):
+        os.chmod(p, 0o600)
+
+
+def database(cfg: dict) -> sqlite3.Connection:
+    p = cfg["data"] / "dot-requests.db"
+    con = sqlite3.connect(p, timeout=30)
+    con.execute("create table if not exists requests (row text primary key, id text, data text)")
+    con.execute("create table if not exists events (id text, at text, revision int, step text, note text)")
+    con.commit()
+    _private(p)
+    return con
+
+
+def save(con: sqlite3.Connection, rec: dict, step: str | None = None, note: str = "") -> None:
+    """The record, and (with step) one line of its history, in one transaction. History is only ever added to."""
+    rec["updated"] = stamp()
+    if step:
+        rec["last_step"] = step
+        con.execute("insert into events values (?, ?, ?, ?, ?)",
+                    (rec["id"], rec["updated"], rec["revision"], step, note[:300]))
+    con.execute("insert or replace into requests values (?, ?, ?)",
+                (rec["row"], rec["id"], json.dumps(rec, ensure_ascii=False)))
+    con.commit()
+
+
+def records(cfg: dict) -> list[dict]:
+    """Every request with its history, read without creating anything."""
+    p = cfg["data"] / "dot-requests.db"
+    if not p.exists():
+        return []
+    con = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=10)
+    try:
+        out = [json.loads(d) for (d,) in con.execute("select data from requests")]
+        for r in out:
+            r["timeline"] = [dict(zip(("at", "revision", "step", "note"), e)) for e in con.execute(
+                "select at, revision, step, note from events where id = ? order by rowid", (r["id"],))]
+    finally:
+        con.close()
+    return out
+
+
+def tracked(con: sqlite3.Connection, row: str) -> dict | None:
+    r = con.execute("select data from requests where row = ?", (row,)).fetchone()
+    return json.loads(r[0]) if r else None
+
+
+@contextlib.contextmanager
+def lock(cfg: dict):
+    """One process works on requests at a time. False: another does; this one leaves them."""
+    p = cfg["data"] / ".dot-requests.lock"
+    with open(p, "a") as f:
+        _private(p)
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+
+
+# ---------- reading a row (by code, never from a model's copy) ----------
+
+def page_id(url: str | None) -> str:
+    m = re.search(r"([0-9a-f]{32})(?![0-9a-f])", (url or "").split("?")[0].replace("-", ""))
+    return m.group(1) if m else ""
+
+
+def channel(cfg: dict) -> str:
+    """The one preauthorized channel: the pinned Production log database. "" when the pin and the profile disagree."""
+    pin = page_id(str((settings(cfg).get("channel") or {}).get("log_database") or ""))
+    return pin if pin and pin == page_id((cfg.get("notion") or {}).get("log_open_view")) else ""
+
+
+def read_row(cfg: dict, pid: str) -> dict:
+    import notion_api
+    p = notion_api.get(cfg, f"pages/{pid}")
+
+    def text(k):
+        v = notion_api.prop(p, k)
+        return v if isinstance(v, str) else ""
+
+    reply = text("Reply")
+    return {"entry": text("Entry"), "details": text("Details"), "reply": reply, "status": text("Status"),
+            "who": text("Who"), "ref": text("Ref"),
+            "reply_user": "\n".join(x for x in reply.splitlines() if not x.lstrip().startswith(OURS)).strip(),
+            "created": p.get("created_time"), "parent": page_id((p.get("parent") or {}).get("database_id")),
+            "gone": bool(p.get("archived") or p.get("in_trash"))}
+
+
+def marker(cfg: dict) -> re.Pattern:
+    """The line that makes a row a request: "<reviewer> request: <kind>"."""
+    return re.compile(rf"^\s*{re.escape(common.reviewer(cfg))} request\s*:\s*([a-z-]+)", re.I)
+
+
+def is_request(cfg: dict, row: dict) -> bool:
+    return any(marker(cfg).match(str(row.get(k) or "")) for k in ("Entry", "Details", "entry", "details"))
+
+
+def digest(row: dict) -> str:
+    return hashlib.sha256(json.dumps([row["entry"], row["details"], row["reply_user"], row["ref"]]).encode()).hexdigest()
+
+
+def parse(cfg: dict, row: dict) -> dict:
+    """The explicit fields of a row. A later Reply overrides the request; conflicting values in one place are a
+    problem, never a guess."""
+    out = {"kind": None, "source": None, "candidate": None, "ref": None, "interval": None, "confirm": False,
+           "problems": []}
+    kinds = []
+    for block in (f"{row['entry']}\n{row['details']}", row["reply_user"]):
+        seen: dict = {}
+        for line in block.replace("\\", "").splitlines():
+            m = marker(cfg).match(line)
+            if m:
+                kinds.append(m[1].lower())
+                continue
+            if CONFIRMED.match(line):
+                out["confirm"] = True
+            f = FIELD.match(line)
+            if f and f[2]:
+                seen.setdefault(f[1].lower(), set()).add(f[2])
+        for k, values in seen.items():
+            if len(values) > 1:
+                out["problems"].append(f"two different {k.title()} values")
+                out[k] = None
+            else:
+                out[k] = values.pop()
+    if kinds:
+        out["kind"] = kinds[-1]
+        if out["kind"] == CONFIRM:
+            out["confirm"] = True
+            out["kind"] = kinds[0]
+    if not out["ref"] and _ID.fullmatch(row["ref"].replace("\\", "").strip()):
+        out["ref"] = row["ref"].replace("\\", "").strip()
+    for k in ("source", "candidate", "ref"):
+        if out[k] is not None and not _ID.fullmatch(out[k]):
+            out["problems"].append(f"{k.title()} isn't a plain ID")
+            out[k] = None
+    if out["interval"] is not None:
+        m = INTERVAL.match(out["interval"])
+        t = [int(m[i]) * 3600 + int(m[i + 1]) * 60 + float(m[i + 2]) for i in (1, 4)] if m else None
+        if not t or not t[0] < t[1]:
+            out["problems"].append("Interval must be HH:MM:SS-HH:MM:SS with the end after the start")
+            out["interval"] = None
+        else:
+            out["interval"] = t
+    return out
+
+
+def opted(cfg: dict, pid: str, row: dict) -> bool:
+    """New (created on or after "since") or explicitly opted in. Everything older is left alone."""
+    s = settings(cfg)
+    if pid in {page_id(x) for x in s.get("opt_in_rows") or []}:
+        return True
+    since, made = seconds(s.get("since")), seconds(row.get("created"))
+    return since is not None and made is not None and made >= since
+
+
+def new_record(cfg: dict, pid: str, row: dict) -> dict:
+    p = parse(cfg, row)
+    at = stamp()
+    return {"id": "dr-" + hashlib.sha256(pid.encode()).hexdigest()[:8], "row": pid, "revision": 1,
+            "digest": digest(row), "kind": p["kind"], "params": p, "state": "queued", "owner": "production",
+            "next_action": "answer on the next run", "created": row.get("created"), "received": at, "updated": at,
+            "tries": 0, "next_try": None, "polled": at, "blocker": None, "pending_reply": None, "replies": 0,
+            "evidence": {}, "result": "", "ack_at": None, "delivered_at": None, "confirmed_at": None, "done_at": None}
+
+
+def observe(cfg: dict, con: sqlite3.Connection, rec: dict, row: dict) -> None:
+    """A row as it reads now. Changed content is a new revision: earlier history stays, unsent words are dropped."""
+    rec["polled"] = stamp()
+    if (row["gone"] or row["status"] == "Done") and rec["state"] != "done":
+        if rec["evidence"].get("delivery") and parse(cfg, row)["confirm"]:
+            rec["confirmed_at"] = stamp()
+        rec.update(state="done", owner="none", next_action="none", blocker=None, pending_reply=None,
+                   done_at=stamp())
+        save(con, rec, "closed in the log")
+        return
+    d = digest(row)
+    if d == rec["digest"]:
+        save(con, rec)
+        return
+    p = parse(cfg, row)
+    old = rec["params"]
+    same = all(p[k] is None or p[k] == old.get(k) for k in ("source", "candidate", "ref", "interval"))
+    rec.update(revision=rec["revision"] + 1, digest=d, pending_reply=None, tries=0, next_try=None,
+               blocker=None)
+    rec.pop("unsent", None)
+    if p["confirm"] and same and rec["evidence"].get("delivery"):
+        rec.update(state="confirming", owner="production", next_action="record the confirmed playback")
+    else:
+        rec.update(params=p, kind=p["kind"], state="queued", owner="production", next_action="answer on the next run",
+                   evidence={}, result="", delivered_at=None, confirmed_at=None, done_at=None)
+    save(con, rec, "revised")
+
+
+def intake(cfg: dict, rows: list[dict]) -> list[dict]:
+    """Record the requests among the inbox's rows; returns the rows every other step still handles. A request row
+    is never passed on, also when it can't be read now (it is picked up on a later sync)."""
+    if not enabled(cfg) or not channel(cfg):
+        return rows
+    rest = []
+    with lock(cfg) as mine:
+        con = database(cfg)
+        try:
+            for r in rows:
+                pid = page_id(r.get("url"))
+                known = tracked(con, pid) if pid else None
+                if not pid or r.get("Who") == "Production" or not (known or is_request(cfg, r)):
+                    rest.append(r)
+                    continue
+                if not mine:
+                    continue
+                try:
+                    row = read_row(cfg, pid)
+                except Exception:  # noqa: BLE001  (read again next sync)
+                    continue
+                if row["parent"] != channel(cfg):
+                    rest.append(r)
+                elif known:
+                    observe(cfg, con, known, row)
+                elif opted(cfg, pid, row):
+                    save(con, new_record(cfg, pid, row), "received")
+                    print("log: a request was recorded")
+                else:
+                    rest.append(r)
+        finally:
+            con.close()
+    return rest
+
+
+# ---------- recorded evidence ----------
+
+def approved_source(cfg: dict, name: str | None) -> tuple[str, dict]:
+    for sid, v in (settings(cfg).get("sources") or {}).items():
+        v = v if isinstance(v, dict) else {}
+        if name and name.lower() in {sid.lower(), *(str(a).lower() for a in v.get("aliases") or [])}:
+            return sid, v
+    raise Blocked("source-approval")
+
+
+def _json(p: Path) -> dict:
+    try:
+        v = json.loads(p.read_text())
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        raise Blocked("error", retry=True) from None
+    return v if isinstance(v, dict) else {}
+
+
+def live_of(cfg: dict, sid: str) -> dict:
+    return (_json(cfg["data"] / "live.json").get("lives") or {}).get(sid) or {}
+
+
+def _rows_of(con: sqlite3.Connection, query: str, args: tuple) -> list:
+    try:
+        return con.execute(query, args).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def clock(t) -> str:
+    try:
+        t = float(t)
+    except (TypeError, ValueError):
+        return "?"
+    if not math.isfinite(t):
+        return "?"
+    return f"{int(t // 3600):02d}:{int(t % 3600 // 60):02d}:{int(t % 60):02d}"
+
+
+class Ask(Exception):
+    """Something the reviewer has to say before this can be answered."""
+
+
+def facts(cfg: dict, p: dict) -> str:
+    ref = p["ref"]
+    sid = approved_source(cfg, p["source"])[0] if p["source"] else None
+    if not ref and not sid:
+        raise Ask("Which recording, post or take? Add a line \"Source: <ID>\" or \"Ref: <ID>\".")
+    key = ref or sid
+    out = []
+    db = cfg["data"] / "studio.db"
+    if db.exists():
+        con = sqlite3.connect(db)
+        try:
+            for r, v, st in _rows_of(con, "select source_id, version, status from scripts where source_id = ? or "
+                                          "source_id like ?", (key, key + "#%")):
+                out.append(f"script {r} v{v}: {st}")
+            for r, st in _rows_of(con, "select source_id, status from publish where source_id = ? or source_id like ?",
+                                  (key, key + "#%")):
+                out.append(f"publish record {r}: {st}")
+        finally:
+            con.close()
+    take = (_json(cfg["data"] / "voiceover.json").get("takes") or {}).get(key)
+    if take:
+        out.append(f"voiceover take {key}: {take.get('status')} v{take.get('version') or '-'}")
+    lv = live_of(cfg, key)
+    if lv:
+        out.append(f"recording {key}: {lv.get('status')}, {len(lv.get('candidates') or [])} proposed, "
+                   f"{len(lv.get('banked') or [])} not proposed")
+    if not out:
+        return f"Recorded facts for {key}: none on this Mac."
+    return "Recorded facts: " + "; ".join(out[:20]) + "."
+
+
+def _candidates(lv: dict) -> list[tuple[dict, bool]]:
+    return [(c, False) for c in lv.get("candidates") or []] + [(c, True) for c in lv.get("banked") or []]
+
+
+def _row_link(lv: dict, cid: str) -> str:
+    r = (lv.get("rows") or {}).get(cid)
+    return "https://app.notion.com/p/" + page_id(r) if page_id(r) else ""
+
+
+def _cards(c: dict) -> list[str]:
+    found = [h.get("card") for h in (c.get("handled") or {}).values()] + [(c.get("acted") or {}).get("card")]
+    return list(dict.fromkeys(x.split("?")[0] for x in found if isinstance(x, str) and x.startswith("https://")))
+
+
+def references(cfg: dict, p: dict) -> str:
+    if not p["source"]:
+        raise Ask("Which recording? Add a line \"Source: <ID>\".")
+    sid = approved_source(cfg, p["source"])[0]
+    lv = live_of(cfg, sid)
+    if not lv:
+        raise Blocked("input-missing")
+    lines = []
+    for c, banked in _candidates(lv):
+        if p["candidate"] and c.get("id") != p["candidate"]:
+            continue
+        bits = [f"{c.get('id')} {clock(c.get('start'))}-{clock(c.get('end'))}", "not proposed" if banked else "proposed"]
+        bits += [x for x in [_row_link(lv, c.get("id")), *_cards(c)] if x]
+        lines.append(" · ".join(bits))
+    if not lines:
+        raise Ask(f"No candidate {p['candidate']} is recorded for {sid}. Which candidate ID?" if p["candidate"]
+                  else f"No candidates are recorded for {sid} yet.")
+    more = f"\n(+{len(lines) - 12} more; ask with \"Candidate: <ID>\")" if len(lines) > 12 else ""
+    return f"References for recording {sid}:\n" + "\n".join(lines[:12]) + more
+
+
+def reconsider(cfg: dict, p: dict) -> str:
+    """The recorded reason and history of one candidate. Nothing is changed or revived."""
+    if not p["source"] or not p["candidate"]:
+        raise Ask("Which recording and candidate? Add \"Source: <ID>\" and \"Candidate: <ID>\".")
+    sid = approved_source(cfg, p["source"])[0]
+    lv = live_of(cfg, sid)
+    if not lv:
+        raise Blocked("input-missing")
+    found = [(c, b) for c, b in _candidates(lv) if c.get("id") == p["candidate"]]
+    if len(found) != 1:
+        raise Ask(f"Candidate {p['candidate']} isn't recorded exactly once for {sid}. Which candidate ID?")
+    c, banked = found[0]
+    reason = str(c.get("reason") or "").strip()[:300]
+    handled = [h.get("result") for h in (c.get("handled") or {}).values()]
+    if "banked" in handled or (c.get("acted") or {}).get("result") == "banked":
+        status = "explicitly banked by the reviewer"
+    elif "banked by production" in handled:
+        status = "banked by production after a Keep"
+    else:
+        status = "not proposed by production" if banked else "proposed"
+    over = []
+    for o, _ in _candidates(lv):
+        try:
+            if o is not c and max(c["start"], o["start"]) < min(c["end"], o["end"]):
+                over.append(f"{o.get('id')} ({clock(o['start'])}-{clock(o['end'])})")
+        except (KeyError, TypeError):
+            continue
+    gaps = evidence_gaps(cfg, sid, lv, p["candidate"])
+    cards = _cards(c)
+    lines = [f"Candidate {p['candidate']} of recording {sid} ({clock(c.get('start'))}-{clock(c.get('end'))}): {status}.",
+             f"Original reason: {reason or 'none recorded'}",
+             f"Overlaps: {', '.join(over[:8]) or 'none recorded'}",
+             f"Prior use: {', '.join(cards) if cards else 'no card recorded; publication history is not known here'}",
+             f"Evidence gaps: {', '.join(gaps[:6]) or 'none recorded'}"]
+    row = _row_link(lv, p["candidate"])
+    if row and lv.get("status") == "batched" and not cards:
+        lines.append(f"To have it looked at again, set Keep or Rework with a Why on {row}. Nothing is revived from here.")
+    else:
+        lines.append("This row can't reopen it" + (": it already has a card." if cards else
+                                                   ": it has no eligible Live candidates row."))
+    return "\n".join(lines)
+
+
+def evidence_gaps(cfg: dict, sid: str, lv: dict, cid: str) -> list[str]:
+    import moment_index
+    man = _json(cfg["data"] / "sources" / sid / "manifest.json")
+    if not man:
+        return ["no recording manifest"]
+    sha = str((settings(cfg).get("sources") or {}).get(sid, {}).get("sha256") or "")
+    try:
+        rows = moment_index.build(dict(lv, sid=sid, duration_s=lv.get("duration_s") or man.get("duration_s")),
+                                  man, [], sha)
+    except Exception:  # noqa: BLE001  (records too incomplete to index)
+        return ["the recording's records can't be indexed"]
+    return next((list(dict.fromkeys(str(i)[:120] for i in r["issues"])) for r in rows if r["id"] == cid), [])
+
+
+def baseline(cfg: dict) -> dict:
+    """The historical not-proposed rows, counted: duplicate ranges and undecided proposals apart. Read-only; nothing
+    is acted on."""
+    lives = (_json(cfg["data"] / "live.json").get("lives") or {}).values()
+    banked = duplicates = suggestions = 0
+    for lv in lives:
+        seen = set()
+        for c, b in _candidates(lv):
+            if not b:
+                suggestions += not c.get("handled")
+                continue
+            banked += 1
+            rng = (c.get("start"), c.get("end"))
+            duplicates += rng in seen
+            seen.add(rng)
+    return {"banked": banked, "duplicate_ranges": duplicates, "distinct": banked - duplicates,
+            "undecided_suggestions": suggestions}
+
+
+# ---------- answering ----------
+
+def outcome(rec: dict, state: str, owner: str, next_action: str) -> None:
+    rec.update(state=state, owner=owner, next_action=next_action, next_try=None)
+
+
+def reply(cfg: dict, rec: dict, text: str, to: str, status: str = "Open") -> None:
+    """Queue words for the request's own row (sent by send())."""
+    rec["replies"] += 1
+    who = {"dot": common.reviewer(cfg), "ose": common.creator(cfg), "production": "Production"}[to]
+    rec["pending_reply"] = {"op": f"[{rec['id']}.r{rec['revision']}.{rec['replies']}]", "text": text[:1700],
+                            "for": who, "status": status}
+
+
+def block(cfg: dict, rec: dict, category: str) -> None:
+    """A specific next step, told once per category on the row."""
+    who, why, step = BLOCKERS[category]
+    state = "needs_ose" if who == "ose" else "trouble"
+    fresh = (rec.get("blocker") or {}).get("category") != category
+    rec.update(blocker={"category": category, "since": stamp() if fresh else rec["blocker"]["since"]}, state=state,
+               owner="ose" if who == "ose" else "technical", next_action=step, result=why)
+    if fresh:
+        reply(cfg, rec, f"Blocked: {why}. Next step: {step}.", "ose" if who == "ose" else "production")
+
+
+def answer(cfg: dict, rec: dict) -> None:
+    """Work one request out, from records only. Sets its state and queues its reply."""
+    p, kind = rec["params"], rec["kind"]
+    if rec["state"] == "confirming":
+        rec.update(confirmed_at=stamp(), done_at=stamp(), result="Playback confirmed")
+        outcome(rec, "done", "none", "none")
+        reply(cfg, rec, "Playback confirmed. Nothing else is needed.", "dot", "Done")
+        return
+    if kind in OUTSIDE:
+        block(cfg, rec, "outside")
+        return
+    if kind not in OPERATIONS or p["problems"]:
+        wrong = "; ".join(p["problems"]) or (f"\"{common.reviewer(cfg)} request\" must be one of: "
+                                           f"{', '.join(OPERATIONS)}")
+        ask(cfg, rec, f"I need one detail: {wrong}.")
+        return
+    if kind not in (settings(cfg).get("operations") or []):
+        block(cfg, rec, "outside")
+        return
+    try:
+        if kind == "playback":
+            playback(cfg, rec)
+            return
+        text = {"facts": facts, "references": references, "reconsider": reconsider}[kind](cfg, p)
+    except Ask as e:
+        ask(cfg, rec, str(e))
+        return
+    rec.update(result=f"Answered: {kind}", done_at=stamp(), blocker=None)
+    outcome(rec, "done", "none", "none")
+    reply(cfg, rec, text, "dot", "Done")
+
+
+def ask(cfg: dict, rec: dict, question: str) -> None:
+    rec.update(result="Asked for a detail", blocker=None)
+    outcome(rec, "waiting_dot", "dot", f"{common.reviewer(cfg)} answers on the same row")
+    reply(cfg, rec, question, "dot")
+
+
+def playback(cfg: dict, rec: dict) -> None:
+    import dot_playback
+    p = rec["params"]
+    if not p["source"] or not p["interval"]:
+        ask(cfg, rec, "Which recording and interval? Add \"Source: <ID>\" and \"Interval: HH:MM:SS-HH:MM:SS\".")
+        return
+    sid, source = approved_source(cfg, p["source"])
+    try:
+        got = dot_playback.deliver(cfg, sid, source, *p["interval"])
+    except dot_playback.OutOfBounds as e:
+        ask(cfg, rec, str(e))
+        return
+    except dot_playback.Excluded:
+        rec.update(result="Excluded by the locker-room rule", blocker=None)
+        outcome(rec, "waiting_dot", "dot", f"{common.reviewer(cfg)} gives another interval")
+        reply(cfg, rec, "This stretch can't be delivered: another person is visible in shirtless locker-room footage. "
+                        "Give another interval.", "dot")
+        return
+    rec["evidence"]["delivery"] = got
+    rec.update(delivered_at=stamp(), blocker=None, result="Excerpt delivered, playback not yet confirmed")
+    outcome(rec, "delivered", "dot", f"{common.reviewer(cfg)} plays it and writes \"Playback confirmed\"")
+    a, b = p["interval"]
+    reply(cfg, rec, f"Private excerpt of {sid} {clock(a)}-{clock(b)} ({got['seconds']:g} s, original audio, "
+                    f"{got['checks']['sync']} sync): {got['file']} in the approved private destination. Play it, then "
+                    "write \"Playback confirmed\" in Reply.", "dot")
+
+
+# ---------- sending, retrying, the run ----------
+
+def send(cfg: dict, rec: dict) -> bool:
+    """The queued reply onto the request's row. The row is read first and read back after: words already there are
+    never written twice, and nothing is written over a row that changed since the answer was worked out."""
+    import notion_api
+    pr = rec["pending_reply"]
+    row = read_row(cfg, rec["row"])
+    if row["parent"] != channel(cfg):
+        raise Blocked("permission")
+    if pr["op"] not in row["reply"]:
+        if digest(row) != rec["digest"]:
+            return False
+        lines = [f"{OURS}: {x}" for x in pr["text"].splitlines() if x.strip()]
+        lines[-1] += f" {pr['op']}"
+        whole = "\n".join(x for x in [row["reply"].rstrip(), *lines] if x)
+        props = {"Reply": {"rich_text": notion_api.rt(whole)}, "For": {"select": {"name": pr["for"]}},
+                 "Status": {"select": {"name": pr["status"]}}}
+        try:
+            notion_api.write(cfg, f"pages/{rec['row']}", {"properties": props})
+        except notion_api.NotionError:
+            pass  # it may have arrived: the read below decides
+        if pr["op"] not in read_row(cfg, rec["row"])["reply"]:
+            raise Blocked("delivery-unconfirmed", retry=True)
+    rec["pending_reply"], rec["tries"] = None, 0
+    rec.pop("unsent", None)
+    rec["ack_at"] = rec["ack_at"] or stamp()
+    logbook.beat(cfg, "reply-write")
+    return True
+
+
+def failed(cfg: dict, rec: dict, e: BaseException, now: float) -> str:
+    """Capped backoff. Returns the category."""
+    r = {**RETRY, **(settings(cfg).get("retry") or {})}
+    category = classify(e)
+    rec["tries"] += 1
+    waits = r["backoff_min"] or [60]
+    rec["next_try"] = stamp(now + 60 * waits[min(rec["tries"], len(waits)) - 1])
+    rec["max_tries"] = r["tries"]
+    return category
+
+
+def work(cfg: dict, con: sqlite3.Connection, rec: dict, now: float) -> None:
+    due = seconds(rec.get("next_try"))
+    if due is not None and now < due:
+        return
+    active = ("queued", "retry", "confirming", "needs_ose", "trouble")
+    if rec["state"] not in active and not rec["pending_reply"]:
+        polled = seconds(rec.get("polled"))
+        if rec["state"] == "done" or (polled is not None and now - polled < POLL_MIN * 60):
+            return
+    try:  # the row as it is now: what is answered is its current revision
+        row = read_row(cfg, rec["row"])
+        observe(cfg, con, rec, row)
+        if rec["pending_reply"] is None and rec["state"] in active:  # an unsent answer is sent, never worked out anew
+            before = (rec["state"], rec["result"])
+            answer(cfg, rec)
+            rec["tries"], rec["next_try"] = 0, None
+            if rec["state"] in ("needs_ose", "trouble"):
+                rec["next_try"] = stamp(now + 60 * POLL_MIN)
+            changed = before != (rec["state"], rec["result"])
+            save(con, rec, rec["state"] if changed else None, rec["result"])
+        if rec["pending_reply"] and send(cfg, rec):
+            save(con, rec, "replied")
+    except Busy:
+        rec.update(state="retry", owner="production", next_action="waits for the render in progress",
+                   next_try=stamp(now + 60))
+        save(con, rec, "waiting for the render lock")
+    except Exception as e:  # noqa: BLE001
+        category = failed(cfg, rec, e, now)
+        retry = getattr(e, "retry", category in ("error", "quota"))
+        if rec["pending_reply"]:  # the answer stands; only its sending is tried again
+            rec["unsent"] = category
+            save(con, rec, "reply not sent", BLOCKERS[category][1])
+        elif retry and rec["tries"] < rec["max_tries"]:
+            rec.update(state="retry", owner="production", next_action="try again", result=BLOCKERS[category][1])
+            save(con, rec, "will retry", BLOCKERS[category][1])
+        else:
+            fresh = (rec.get("blocker") or {}).get("category") != category
+            block(cfg, rec, category)
+            save(con, rec, "blocked" if fresh else None, BLOCKERS[category][1])
+            if rec["pending_reply"]:
+                try:
+                    if send(cfg, rec):
+                        save(con, rec, "replied")
+                except Exception:  # noqa: BLE001  (sent on a later run)
+                    save(con, rec, "reply not sent")
+
+
+def run(cfg: dict, now: float | None = None) -> int:
+    """Work every request that is due. Returns how many records there are (0 when off or another run has them)."""
+    if not enabled(cfg) or not channel(cfg):
+        return 0
+    with lock(cfg) as mine:
+        if not mine:
+            return 0
+        con = database(cfg)
+        try:
+            recs = [json.loads(d) for (d,) in con.execute("select data from requests")]
+            for rec in recs:
+                work(cfg, con, rec, now if now is not None else now_s())
+        finally:
+            con.close()
+    return len(recs)
+
+
+def inventory(cfg: dict) -> dict:
+    """The open rows that exist at rollout, listed locally and left alone."""
+    import notion_api
+    if not channel(cfg):
+        sys.exit("dot_requests.channel.log_database must pin the Production log's database")
+    out = []
+    for p in notion_api.query(cfg, channel(cfg), {"filter": {"property": "Status", "select": {"equals": "Open"}}}):
+        title = notion_api.prop(p, "Entry") or ""
+        pid = page_id(p.get("id"))
+        out.append({"row": pid, "request_marker": bool(marker(cfg).match(title)),
+                    "processed": opted(cfg, pid, {"created": p.get("created_time")})})
+    res = {"at": stamp(), "open": len(out), "rows": out}
+    common.write_json(cfg["data"] / "dot-inventory.json", res)
+    _private(cfg["data"] / "dot-inventory.json")
+    return res
+
+
+def main() -> None:
+    if len(sys.argv) != 3 or sys.argv[2] not in ("run", "inventory", "baseline"):
+        sys.exit(__doc__)
+    cfg = common.pipeline(sys.argv[1])
+    if not enabled(cfg):
+        return
+    if sys.argv[2] == "run":
+        run(cfg)
+    elif sys.argv[2] == "inventory":
+        res = inventory(cfg)
+        print(f"{res['open']} open row(s) listed; none changed")
+    else:
+        print(json.dumps(baseline(cfg)))
+
+
+if __name__ == "__main__":
+    import dot_requests  # one copy of this module, so dot_playback's exceptions are the ones caught here
+    dot_requests.main()

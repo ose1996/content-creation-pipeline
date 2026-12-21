@@ -1,0 +1,181 @@
+"""One private excerpt for a playback request, delivered to a pinned owner-only destination.
+
+The excerpt is made by the OF-011 helper (source_review_media): exact requested bounds, original audio, length, audio
+and sync checked, under the render lock. The only delivery adapter is "local-test", a folder on this Mac; there is no
+public link, no sharing change and no other route. Nothing is ever deleted: a full cap is a blocker."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+from pathlib import Path
+
+import autoedit
+import common
+import footage
+import source_review_media as media
+from dot_requests import Blocked, Busy, now_s, seconds
+
+PIN_FILE = ".dot-destination"
+VIDEO = (".mp4", ".mov", ".m4v")
+
+
+class OutOfBounds(ValueError):
+    """The requested interval can't be cut from this recording; the message asks for another."""
+
+
+class Excluded(Exception):
+    """The footage is excluded by the creator's locker-room rule."""
+
+
+def _rules(cfg: dict) -> dict:
+    return (cfg.get("dot_requests") or {}).get("playback") or {}
+
+
+def _owner_only(path: Path) -> bool:
+    try:
+        m = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(m.st_mode) and m.st_uid == os.getuid() and not m.st_mode & 0o077
+
+
+def local_test(cfg: dict, dest: dict) -> Path:
+    """The pinned folder: absolute, not a link, owner-only, holding its pin, outside every Drive folder."""
+    path, pin = Path(str(dest.get("path") or "")), str(dest.get("pin") or "")
+    if dest.get("expires"):
+        until = seconds(dest["expires"])
+        if until is None or until <= now_s():
+            raise Blocked("expired")
+    if not path.is_absolute() or not pin or os.path.realpath(path) != str(path) or not _owner_only(path):
+        raise Blocked("destination")
+    drive = (cfg.get("env") or {}).get("DRIVE_ROOT")
+    if (drive and path.is_relative_to(os.path.realpath(drive))) or "CloudStorage" in path.parts \
+            or "Mobile Documents" in path.parts:
+        raise Blocked("destination")
+    mark = path / PIN_FILE
+    try:
+        m = os.lstat(mark)
+        if not stat.S_ISREG(m.st_mode) or m.st_uid != os.getuid() or mark.read_text().strip() != pin:
+            raise Blocked("destination")
+    except OSError:
+        raise Blocked("destination") from None
+    return path
+
+
+ADAPTERS = {"local-test": local_test}
+
+
+def _used(folder: Path) -> int:
+    return sum(os.lstat(p).st_size for p in folder.iterdir())
+
+
+def _plain_private(path: Path) -> bool:
+    try:
+        m = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(m.st_mode) and m.st_uid == os.getuid() and m.st_nlink == 1 and not m.st_mode & 0o077
+
+
+def upload(excerpt: Path, digest: str, folder: Path, name: str, cap: int) -> None:
+    """Copy under a pending name, then rename; read back. An interrupted copy of the same file is written again, a
+    delivered one is reused, and a different file under its name is left alone."""
+    target, pending = folder / name, folder / f".{name}.pending"
+    if target.exists() or target.is_symlink():
+        if _plain_private(target) and autoedit.file_sha256(target) == digest:
+            return
+        raise Blocked("interrupted")
+    have = os.lstat(pending).st_size if pending.exists() else 0
+    if _used(folder) - have + excerpt.stat().st_size > cap:
+        raise Blocked("storage")
+    try:
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    except OSError as e:
+        if e.errno == 28:
+            raise Blocked("storage") from None
+        raise Blocked("destination") from None
+    with os.fdopen(fd, "wb") as out, open(excerpt, "rb") as src:
+        os.fchmod(out.fileno(), 0o600)
+        shutil.copyfileobj(src, out, 1 << 20)
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(pending, target)
+    if not _plain_private(target) or autoedit.file_sha256(target) != digest:
+        raise Blocked("interrupted")
+
+
+def recording(cfg: dict, sid: str, entry: dict) -> tuple[Path, dict]:
+    """The approved recording and what is known of it."""
+    try:
+        live = (json.loads((cfg["data"] / "live.json").read_text()).get("lives") or {}).get(sid) or {}
+    except (OSError, ValueError):
+        live = {}
+    try:
+        man = json.loads((cfg["data"] / "sources" / sid / "manifest.json").read_text())
+    except (OSError, ValueError):
+        man = {}
+    path = Path(str(entry.get("path") or live.get("local") or ""))
+    if not path.is_absolute() or not path.is_file() or path.suffix.lower() not in VIDEO:
+        raise Blocked("input-missing")
+    if not man.get("duration_s") or "has_audio" not in man:
+        from ingest import probe
+        man = probe(path)
+    return path, man
+
+
+def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float) -> dict:
+    rules = _rules(cfg)
+    if rules.get("enabled") is not True:
+        raise Blocked("route")
+    dest = rules.get("destination") or {}
+    adapter = ADAPTERS.get(dest.get("adapter"))
+    if not adapter:
+        raise Blocked("route")
+    folder = adapter(cfg, dest)
+    pinned = str(entry.get("sha256") or "")
+    if len(pinned) != 64:
+        raise Blocked("source-approval")
+    source, man = recording(cfg, sid, entry)
+    duration = float(man.get("duration_s") or 0)
+    if not 0 <= start < end <= duration + 0.05:
+        raise OutOfBounds(f"The interval isn't inside the recording ({duration:.0f} s). Give another interval.")
+    if end - start > media.MAX_SECONDS:
+        raise OutOfBounds(f"An excerpt is at most {media.MAX_SECONDS} s and is never shortened. Give a shorter one.")
+    cap = int(rules.get("max_bytes") or 0)
+    floor = float((cfg.get("alerts") or {}).get("min_free_gb", 2)) * 1e9
+    if cap <= 0 or shutil.disk_usage(cfg["data"]).free < floor or shutil.disk_usage(folder).free < floor:
+        raise Blocked("storage")
+    store = cfg["data"] / "dot-playback"
+    store.mkdir(mode=0o700, exist_ok=True)
+    if not _owner_only(store):
+        raise Blocked("permission")
+    if autoedit.file_sha256(source) != pinned:
+        raise Blocked("source-changed")
+    ok, _ = common.people_clear(cfg, str(source), start, end)
+    if ok is False:
+        raise Excluded()
+    if ok is not True:
+        raise Blocked("unverified", retry=True)
+    has_audio = bool(man.get("has_audio", True))
+    key = footage.key([media.SCHEMA, pinned, start, end, has_audio])
+    try:
+        made = media.excerpt(store, cap - _used(store), source, start, end, has_audio=has_audio, source_hash=pinned,
+                             key=key)
+    except media.LockHeld:
+        raise Busy() from None
+    except media.Unplayable as e:
+        text = str(e)
+        if "storage" in text.lower():
+            raise Blocked("storage") from None
+        if "Reconcile" in text or "Unconfirmed" in text:
+            raise Blocked("interrupted") from None
+        raise Blocked("media", retry=True) from None
+    except OSError as e:
+        raise Blocked("storage" if e.errno == 28 else "error", retry=True) from None
+    name = f"dot-{hashlib.sha256(key.encode()).hexdigest()[:16]}.mp4"
+    upload(store / made["file"], made["sha256"], folder, name, cap)
+    return {"file": name, "sha256": made["sha256"], "seconds": made["checks"]["seconds"], "checks": made["checks"],
+            "source_sha256": pinned, "interval": [start, end], "adapter": dest["adapter"]}

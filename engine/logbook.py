@@ -192,6 +192,22 @@ def hold_legacy(cfg: dict, con: sqlite3.Connection, ref: str, what: str) -> None
         print(f"{ref}: held for reconciliation (it was in Metricool before the production review); not {what}")
 
 
+def beat(cfg: dict, name: str) -> None:
+    """Note that something worked just now (the inbox was read, a reply was written, the watcher is alive). Each has
+    its own stamp so the status page can say which one is old."""
+    try:
+        (cfg["data"] / f".beat-{name}").touch()
+    except OSError:
+        pass
+
+
+def beat_at(cfg: dict, name: str) -> float | None:
+    try:
+        return (cfg["data"] / f".beat-{name}").stat().st_mtime
+    except OSError:
+        return None
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 

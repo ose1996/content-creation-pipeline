@@ -1,0 +1,123 @@
+"""OF-014 alerts on temporary records, a synthetic clock and a recorded sender. Nothing is shown or installed."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import logbook  # noqa: E402
+import watcher_health as health  # noqa: E402
+from test_dot_requests import ROW, config  # noqa: E402
+
+LOW = shutil._ntuple_diskusage(100, 100, 0)
+
+
+class Alerts(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.cfg = config(Path(t.name).resolve())
+        self.cfg["alerts"] = {"enabled": True, "min_free_gb": 0}
+        self.sent, self.works = [], True
+        self.t0 = time.time()
+
+    def send(self, title, message):
+        self.sent.append(message)
+        return self.works
+
+    def check(self, after=0, monitor=False):
+        return health.check(self.cfg, monitor=monitor, now=self.t0 + after, send=self.send)
+
+    def beat(self, after):
+        logbook.beat(self.cfg, "watch")
+        os.utime(self.cfg["data"] / ".beat-watch", (self.t0 + after,) * 2)
+
+    def test_off_does_nothing(self):
+        self.cfg["alerts"]["enabled"] = False
+        with mock.patch.object(shutil, "disk_usage", return_value=LOW):
+            self.assertEqual(self.check(), [])
+        self.assertFalse((self.cfg["data"] / "health.json").exists())
+
+    def test_stopped_watcher_alerts_once_after_grace_and_rearms(self):
+        self.beat(0)
+        for t in (0, 300, 600, 900, 1200, 1500):
+            self.check(t, monitor=True)
+        self.assertEqual(len(self.sent), 1)
+        self.beat(1800)
+        self.check(1800, monitor=True)
+        for t in (2100, 2400, 2700, 3000):
+            self.check(t, monitor=True)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_sleep_is_not_reported(self):
+        self.beat(0)
+        self.check(0, monitor=True)
+        self.check(8 * 3600, monitor=True)  # the Mac slept: the heartbeat is old, the monitor's gap says why
+        self.beat(8 * 3600 + 60)
+        self.check(8 * 3600 + 300, monitor=True)
+        self.assertEqual(self.sent, [])
+
+    def test_low_disk_alerts_once_and_again_after_recovery(self):
+        with mock.patch.object(shutil, "disk_usage", return_value=LOW):
+            self.cfg["alerts"]["min_free_gb"] = 2
+            self.check(0)
+            self.check(60)
+        self.cfg["alerts"]["min_free_gb"] = 0
+        self.check(120)
+        with mock.patch.object(shutil, "disk_usage", return_value=LOW):
+            self.cfg["alerts"]["min_free_gb"] = 2
+            self.check(180)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_a_notification_that_fails_is_kept_and_tried_again(self):
+        self.works = False
+        with mock.patch.object(shutil, "disk_usage", return_value=LOW):
+            self.cfg["alerts"]["min_free_gb"] = 2
+            self.check(0)
+            self.check(60)
+            self.assertFalse(health.snapshot(self.cfg)["alerts"]["disk"]["delivered"])
+            self.works = True
+            self.check(1000)
+            self.check(2000)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_only_a_persistent_failure_alerts_and_its_words_stay_private(self):
+        for t in (0, 600, 1200):
+            health.note_failure(self.cfg, "Rendering failed", now=self.t0 + t)
+            self.check(t)
+        self.assertEqual(self.sent, [])
+        health.note_failure(self.cfg, "Rendering failed", now=self.t0 + 1900)
+        self.check(1900)
+        self.check(1960)
+        self.assertEqual(len(self.sent), 1)
+        (self.cfg["data"] / "trouble.json").write_text(json.dumps({"sync|the sync": {
+            "first": "2026-01-01T00:00:00+00:00", "tries": 9, "last_error": "API 401 secret-token-123"}}))
+        self.check(2000)
+        self.assertNotIn("secret-token", " ".join(self.sent))
+        self.assertIn("permission or sign-in", self.sent[-1])
+
+    def test_a_decision_alerts_once_until_it_is_answered(self):
+        row = {"url": "https://app.notion.com/p/" + ROW, "For": "Ose", "Status": "Open", "Entry": "Choose a title"}
+        health.decisions(self.cfg, [row])
+        self.check(0)
+        health.decisions(self.cfg, [row])
+        self.check(600)
+        self.assertEqual(len(self.sent), 1)
+        self.assertNotIn("Choose a title", self.sent[0])
+        health.decisions(self.cfg, [])
+        self.check(1200)
+        self.assertEqual(health.snapshot(self.cfg)["alerts"], {})
+
+    def test_state_is_owner_only(self):
+        self.check(0)
+        self.assertEqual(os.stat(self.cfg["data"] / "health.json").st_mode & 0o777, 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main()

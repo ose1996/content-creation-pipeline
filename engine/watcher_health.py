@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Local health checks and macOS notifications. Off unless a profile sets "alerts": {"enabled": true}.
+
+One notification per incident that only the creator can resolve; it rearms when the incident recovers or changes
+materially. Everything else stays on the status page. No service calls and nothing is deleted or repaired.
+watch.sh runs `check` every minute; engine/install-health.sh can install a second job that runs `check --monitor`,
+which is what notices a watcher that has stopped.
+
+Usage: python3 engine/watcher_health.py <pipeline> check [--monitor] | failure <message>
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import common  # noqa: E402
+import dot_requests  # noqa: E402
+import logbook  # noqa: E402
+
+DEFAULTS = {"min_free_gb": 2, "heartbeat_stale_min": 10, "grace_min": 10, "persist_min": 30}
+MONITOR_EVERY_S = 300
+FAILURE_FRESH_S = 3600  # a failure not seen for this long has stopped
+
+
+def rules(cfg: dict) -> dict:
+    a = cfg.get("alerts")
+    return {**DEFAULTS, **(a if isinstance(a, dict) else {})}
+
+
+def enabled(cfg: dict) -> bool:
+    return rules(cfg).get("enabled") is True
+
+
+@contextlib.contextmanager
+def state(cfg: dict):
+    """data/health.json under its lock, saved owner-only when the block ends."""
+    p = cfg["data"] / "health.json"
+    with open(cfg["data"] / ".health.lock", "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        st = snapshot(cfg)
+        yield st
+        tmp = p.with_name(p.name + ".tmp")
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+            json.dump(st, out, ensure_ascii=False)
+        os.replace(tmp, p)
+
+
+def snapshot(cfg: dict) -> dict:
+    try:
+        v = json.loads((cfg["data"] / "health.json").read_text())
+    except (OSError, ValueError):
+        v = {}
+    return v if isinstance(v, dict) else {}
+
+
+def decisions(cfg: dict, open_rows: list[dict]) -> None:
+    """The open log rows that are for the creator, as of the inbox read just made."""
+    name, out = common.creator(cfg), {}
+    requests = {r["row"] for r in dot_requests.records(cfg)}  # those have their own incident
+    for r in open_rows:
+        pid = dot_requests.page_id(r.get("url"))
+        if pid and pid not in requests and r.get("For") == name and r.get("Status") in (None, "Open"):
+            out[pid] = {"entry": str(r.get("Entry") or "")[:180]}
+    with state(cfg) as st:
+        old = st.get("decisions") or {}
+        st["decisions"] = {k: dict(v, since=(old.get(k) or {}).get("since") or time.time()) for k, v in out.items()}
+
+
+def note_failure(cfg: dict, message: str, now: float | None = None) -> None:
+    """A failure the watcher reported. Alone it stays on the page; repeated over time it becomes an incident."""
+    now = time.time() if now is None else now
+    text = re.sub(r"\d+", "#", message)[:200]
+    key = hashlib.sha256(text.encode()).hexdigest()[:10]
+    with state(cfg) as st:
+        fails = st.setdefault("failures", {})
+        f = fails.get(key)
+        if not f or now - f["last"] > FAILURE_FRESH_S:
+            f = {"first": now, "count": 0, "text": text}
+        f.update(last=now, count=f["count"] + 1)
+        fails[key] = f
+
+
+def trouble_items(cfg: dict) -> list[dict]:
+    """Steps that keep failing (data/trouble.json), as a fixed category: the error text stays in the file."""
+    try:
+        t = json.loads((cfg["data"] / "trouble.json").read_text())
+    except (OSError, ValueError):
+        return []
+    out = []
+    for k, v in (t.items() if isinstance(t, dict) else []):
+        if not isinstance(v, dict):
+            continue
+        category = dot_requests.classify(RuntimeError(str(v.get("last_error") or "")))
+        out.append({"key": k, "what": k.split("|", 1)[-1][:100], "category": category, "tries": v.get("tries"),
+                    "since": dot_requests.seconds(v.get("first"))})
+    return out
+
+
+def incidents(cfg: dict, st: dict, now: float, monitor: bool) -> list[dict]:
+    """What is wrong now. needs: whether only the creator can resolve it. Messages are fixed words."""
+    r, out = rules(cfg), []
+    persist = r["persist_min"] * 60
+
+    def add(key, message, digest="", needs=True):
+        out.append({"key": key, "message": message, "digest": digest or message, "needs": needs})
+
+    if shutil.disk_usage(cfg["data"]).free < r["min_free_gb"] * 1e9:
+        add("disk", "The Mac is low on disk space. Free some space; details on the status page.", "low")
+    beat = logbook.beat_at(cfg, "watch")
+    silent = beat is None or now - beat > r["heartbeat_stale_min"] * 60
+    if monitor and silent and now >= st.get("grace_until", 0):
+        add("watcher", "The watcher has stopped. Check it in Terminal: engine/install-watcher.sh.", "silent")
+    root = (cfg.get("env") or {}).get("DRIVE_ROOT")
+    missing = st.get("drive_missing")
+    if root and not os.path.isdir(root):
+        missing = st["drive_missing"] = missing or now
+        if now - missing >= persist:
+            add("drive", "Google Drive isn't available on the Mac. Open Google Drive and sign in.", "missing")
+    else:
+        st.pop("drive_missing", None)
+    for t in trouble_items(cfg):
+        if t["since"] is None or now - t["since"] < persist:
+            continue
+        who, why, step = dot_requests.BLOCKERS[t["category"]]
+        add("trouble:" + t["key"], f"{why}. Next step: {step}. See the status page.", t["category"], who == "ose")
+    for k, f in (st.get("failures") or {}).items():
+        if f["count"] >= 3 and now - f["first"] >= persist and now - f["last"] <= FAILURE_FRESH_S:
+            add("failure:" + k, "A watcher step keeps failing. See Technical trouble on the status page.", k)
+    for rec in dot_requests.records(cfg) if dot_requests.enabled(cfg) else []:
+        if rec["state"] == "needs_ose":
+            c = (rec.get("blocker") or {}).get("category") or "outside"
+            add("request:" + rec["id"], f"Request {rec['id']} needs you: {dot_requests.BLOCKERS[c][2]}. "
+                                        "Open the status page.", f"{rec['revision']}:{c}")
+    for pid in st.get("decisions") or {}:
+        add("decision:" + pid, "A decision is waiting for you in the Production log. Open the status page.", pid)
+    return out
+
+
+def notify_mac(title: str, message: str) -> bool:
+    r = subprocess.run(["osascript", "-e", "on run argv", "-e",
+                        "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run",
+                        "--", title, message], capture_output=True, timeout=30)
+    return r.returncode == 0
+
+
+def check(cfg: dict, monitor: bool = False, now: float | None = None, send=None) -> list[dict]:
+    """Evaluate and alert. Returns the alerts sent by this call."""
+    if not enabled(cfg):
+        return []
+    now = time.time() if now is None else now
+    send = send or notify_mac
+    r, sent = rules(cfg), []
+    with state(cfg) as st:
+        source = "monitor" if monitor else "watch"
+        every = MONITOR_EVERY_S if monitor else 60
+        seen = st.setdefault("checked", {})
+        last = seen.get(source)
+        # a first run, or a gap far longer than the interval (the Mac slept): silence proves nothing for a while.
+        # The watcher's own long runs leave gaps too, so only the monitor's gap counts once it has started.
+        if monitor and (last is None or now - last > max(3 * every, r["heartbeat_stale_min"] * 60)):
+            st["grace_until"] = now + r["grace_min"] * 60
+        seen[source] = now
+        found = incidents(cfg, st, now, monitor)
+        alerts = st.setdefault("alerts", {})
+        live = {i["key"] for i in found}
+        for key in list(alerts):
+            # the watcher's own run proves it is back; the monitor concludes nothing during a grace period
+            if key not in live and not (key == "watcher" and monitor and now < st.get("grace_until", 0)):
+                del alerts[key]
+        for i in found:
+            if not i["needs"]:
+                continue
+            a = alerts.get(i["key"])
+            if a and a["digest"] == i["digest"] and (a["delivered"] or now - a["at"] < 900):
+                continue
+            try:
+                ok = bool(send(str(cfg.get("display_name") or cfg.get("name")), i["message"]))
+            except Exception:  # noqa: BLE001  (recorded below and tried again)
+                ok = False
+            alerts[i["key"]] = {"digest": i["digest"], "at": now, "delivered": ok, "message": i["message"]}
+            if ok:
+                st["sent"] = st.get("sent", 0) + 1
+                sent.append(i)
+        st["incidents"] = found
+    return sent
+
+
+def main() -> None:
+    if len(sys.argv) < 3 or sys.argv[2] not in ("check", "failure"):
+        sys.exit(__doc__)
+    cfg = common.pipeline(sys.argv[1])
+    if not enabled(cfg):
+        return
+    if sys.argv[2] == "failure":
+        note_failure(cfg, " ".join(sys.argv[3:]))
+    else:
+        check(cfg, monitor="--monitor" in sys.argv[3:])
+
+
+if __name__ == "__main__":
+    main()

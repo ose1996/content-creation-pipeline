@@ -14,7 +14,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LABEL="com.contentstudio.$NAME"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
-if [ "${2:-}" = "--remove" ]; then launchctl unload "$PLIST" 2>/dev/null || true; rm -f "$PLIST"; echo "removed $LABEL"; exit 0; fi
+if [ "${2:-}" = "--remove" ]; then launchctl unload "$PLIST" 2>/dev/null || true; rm -f "$PLIST"; echo "removed $LABEL"
+  [ -f "$HOME/Library/LaunchAgents/$LABEL.health.plist" ] && echo "the health monitor is still installed and will report the watcher stopped: engine/install-health.sh $NAME --remove"
+  exit 0; fi
 
 [ -f "$ROOT/pipelines/$NAME/pipeline.json" ] || { echo "no pipeline '$NAME'"; exit 1; }
 # every Drive folder pipeline.json names: drive.inbox, drive.ready, drive.lives, voiceover.drive_folder, broll.drive_folder

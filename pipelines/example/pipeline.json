@@ -39,6 +39,48 @@
    "reason_property": ""
   }
  },
+ "dot_requests": {
+  "note": "Off. Routine requests from the Production log, answered on the same row (docs/dot-requests.md). channel.log_database pins the log's database ID; only rows created on or after since, or listed in opt_in_rows, are processed; operations lists what is allowed; sources maps each approved recording ID to {sha256, aliases}. playback delivers only to a pinned owner-only local test folder.",
+  "enabled": false,
+  "since": "",
+  "opt_in_rows": [],
+  "channel": {
+   "log_database": ""
+  },
+  "operations": [],
+  "sources": {},
+  "playback": {
+   "enabled": false,
+   "destination": {
+    "adapter": "local-test",
+    "path": "",
+    "pin": "",
+    "expires": ""
+   },
+   "max_bytes": 0
+  },
+  "retry": {
+   "tries": 5,
+   "backoff_min": [
+    1,
+    5,
+    15,
+    60
+   ]
+  }
+ },
+ "dashboard": {
+  "note": "Off. Adds the Needs, Working, Waiting and Technical trouble board to workspace/<name>/status.html.",
+  "enabled": false
+ },
+ "alerts": {
+  "note": "Off. One macOS notification per incident that only the creator can resolve; replaces the watcher's routine popups. min_free_gb: low disk; heartbeat_stale_min: silence that means the watcher stopped; grace_min: after a start or a sleep; persist_min: how long a disruption lasts before it alerts. The separate silence monitor is installed with engine/install-health.sh.",
+  "enabled": false,
+  "min_free_gb": 2,
+  "heartbeat_stale_min": 10,
+  "grace_min": 10,
+  "persist_min": 30
+ },
  "speaker": "the creator",
  "people": {
   "note": "Names production uses in the Production log, notifications and the card's notes heading. creator: the person on camera; reviewer: who approves edits; notes_heading defaults to \"<reviewer>'s notes\". pronoun: he, she or they (default they): how prompts and messages refer to the creator.",

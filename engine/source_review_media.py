@@ -27,6 +27,10 @@ class Unplayable(ValueError):
     """The excerpt cannot be shown. The message is a reviewer-facing reason without media content."""
 
 
+class LockHeld(Unplayable):
+    """Another owner holds the render lock; nothing was made and their lock is left alone."""
+
+
 def tool_files():
     return [Path(__file__), Path(footage.__file__), Path(frame_probe.__file__), Path(autoedit.FFMPEG)]
 
@@ -112,7 +116,7 @@ def excerpt(folder, budget, source, start, end, *, has_audio, source_hash, key):
         lock = footage.render_lock(footage.ROOT / "workspace")
         lock.__enter__()
     except FileExistsError:
-        raise Unplayable("Another process holds the render lock. Excerpt not made") from None
+        raise LockHeld("Another process holds the render lock. Excerpt not made") from None
     try:
         with tempfile.TemporaryDirectory() as tmp:
             before = source.stat()

@@ -28,7 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import creator, pipeline, reviewer  # noqa: E402
-from logbook import (blocked, blocking, card_for, emit, hold_legacy, hold_package, is_blocked,  # noqa: E402,F401
+from logbook import (beat, blocked, blocking, card_for, emit, hold_legacy, hold_package, is_blocked,  # noqa: E402,F401
                      legacy_live, live_route, package_held, packaged, status_props, trouble, trouble_cleared, unblocked)
 from release import (local_time, read_planner, release, release_package, set_schedule,  # noqa: E402
                      spacing_hours)
@@ -219,6 +219,7 @@ def flush_by_api(cfg: dict, box: Path) -> int:
             continue
         left.remove(it)
         sent += 1
+        beat(cfg, "reply-write")
         box.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in left))
         with open(cfg["data"] / "outbox-sent.jsonl", "a") as f:
             f.write(json.dumps(dict(it, sent=now(), by="api"), ensure_ascii=False) + "\n")
@@ -1033,6 +1034,10 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
         (cfg["data"] / ".sync-inbox").unlink(missing_ok=True)
         return
     trouble_cleared(cfg, "production-log", "reading the Production log and decisions")
+    beat(cfg, "inbox-read")
+    if (cfg.get("alerts") or {}).get("enabled") is True or (cfg.get("dashboard") or {}).get("enabled") is True:
+        import watcher_health
+        watcher_health.decisions(cfg, res.get("log") or [])
     rows = [r for r in res.get("log") or [] if (r.get("Who") != "Production" and r.get("For") in ("Production", "Everyone"))
             or (r.get("Who") == "Production" and (r.get("Reply") or "").strip())
             # a package's spacing question is answered by a comment on its row, so it is looked at with no Reply too
@@ -1042,6 +1047,9 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
     ob = cfg["data"] / "outbox.jsonl"  # rows production already answered this run, not yet sent: don't answer again
     waiting = {json.loads(x).get("update") for x in ob.read_text().splitlines() if x.strip()} if ob.exists() else set()
     rows = [r for r in rows if r.get("url") not in waiting]
+    import dot_requests
+    if dot_requests.enabled(cfg):  # a Dot request is only recorded here; dot_requests.py answers it
+        rows = dot_requests.intake(cfg, rows)
     for r in rows:
         r["Entry"] = (r.get("Entry") or "").replace("\\[", "[").replace("\\]", "]")
         r["Ref"] = re.sub(r"\\([\\_*#\[\]`~])", r"\1", r.get("Ref") or "")  # Notion markdown escapes "src\_…"

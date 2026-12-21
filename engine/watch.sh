@@ -23,20 +23,30 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$ROOT/.venv/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 eval "$(python3 "$ROOT/engine/common.py" shell "$NAME")" || exit 2
 LOG="$P_DATA/watch.log"
+touch "$P_DATA/.beat-watch"  # alive: the status page and the health monitor read its age
 # status page data (workspace/<name>/status-data.js): read-only, a fraction of a second, every minute. Not in the
 # background: launchd ends a run's leftover background jobs when the run exits.
 python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1
 # a long run (a render, B-roll tagging) blocks the next minute's run, so keep the data fresh while this one lasts
-( while sleep 30 && kill -0 $$ 2>/dev/null; do python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1; done ) &
+( while sleep 30 && kill -0 $$ 2>/dev/null; do touch "$P_DATA/.beat-watch"; python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1; done ) &
 LOCK="$ROOT/workspace/.render.lock"   # one edit at a time across all pipelines (rendering is heavy)
 PHOTOS_EVERY_MIN=${PHOTOS_EVERY_MIN:-30}
 SYNC_WAIT=${SYNC_WAIT:-120}
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 notify() {
-  osascript -e "display notification \"$1\" with title \"$P_DISPLAY\"${2:+ sound name \"$2\"}" 2>/dev/null
+  if [ "${P_ALERTS:-0}" = 1 ]; then  # engine/watcher_health.py alerts instead: once per incident, only when needed
+    [ "${2:-}" = Basso ] && python3 "$ROOT/engine/watcher_health.py" "$NAME" failure "$1" >> "$LOG" 2>&1
+    [ "${3:-}" = keep ] && osascript -e "display notification \"$1\" with title \"$P_DISPLAY\"" 2>/dev/null
+  else
+    osascript -e "display notification \"$1\" with title \"$P_DISPLAY\"${2:+ sound name \"$2\"}" 2>/dev/null
+  fi
   log "$1"
   if [ -n "$NOTIFY_CMD" ]; then $NOTIFY_CMD "$P_DISPLAY: $1" >> "$LOG" 2>&1 || log "NOTIFY_CMD failed"; fi
 }
+
+# The reviewer's requests (engine/dot_requests.py) run before the render lock is taken: an excerpt takes that lock itself.
+[ "${P_DOT:-0}" = 1 ] && python3 "$ROOT/engine/dot_requests.py" "$NAME" run >> "$LOG" 2>&1
+[ "${P_ALERTS:-0}" = 1 ] && python3 "$ROOT/engine/watcher_health.py" "$NAME" check >> "$LOG" 2>&1
 
 # ---- what is waiting? (cheap checks first, no lock needed) ----
 drive_files=()
@@ -86,7 +96,7 @@ publish() {
   p=$(echo "$pub_out" | sed -nE 's/^PUBLISHED=([0-9]+).*/\1/p')
   [ "${p:-0}" -gt 0 ] && notify "$p post(s) sent to Metricool as unpublished drafts, one per platform. Check copy and times, then approve to schedule." Glass
   pk=$(echo "$pub_out" | sed -nE 's/^PACKAGED=([0-9]+).*/\1/p')  # live highlights with the production review
-  [ "${pk:-0}" -gt 0 ] && notify "$pk release package(s) on their cards, ready for $P_CREATOR's sign-off." Glass && sync_due=1
+  [ "${pk:-0}" -gt 0 ] && notify "$pk release package(s) on their cards, ready for $P_CREATOR's sign-off." Glass keep && sync_due=1
   echo "$pub_out" | grep "FAILED" | grep -qv "FAILED package" && notify "Sending a draft to Metricool failed — see workspace/$NAME/data/watch.log" Basso
   return 0
 }

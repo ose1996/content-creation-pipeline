@@ -80,10 +80,6 @@ class PendingCardsAreReadOnlyWhenTheyChange(unittest.TestCase):
         self.assertEqual(before, after)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 # ---------- sync: the views and writes by code, the planner on a timer ----------
 import sync  # noqa: E402
 from datetime import datetime  # noqa: E402
@@ -268,3 +264,42 @@ class DecisionsAreSaved(unittest.TestCase):
         self.assertEqual(con.execute("select status from scripts").fetchone()[0], "held")
         rows = [json.loads(x) for x in (d / "outbox.jsonl").read_text().splitlines()]
         self.assertEqual([r["type"] for r in rows], ["Banked"], "banked once, not on every sync")
+
+
+class DotRequestsInTheInbox(unittest.TestCase):
+    """OF-014: a Dot request row is only recorded by the sync, never answered by a model; off, nothing changes."""
+
+    def inbox(self, enabled):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_dot_requests import FakeNotion, config
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        cfg = config(Path(t.name).resolve(), enabled=enabled)
+        cfg["alerts"], cfg["dashboard"] = {}, {}
+        notion = FakeNotion()
+        row = notion.add()
+        con = sqlite3.connect(":memory:")
+        self.addCleanup(con.close)
+        script.table(con)
+        con.execute("create table publish (source_id text primary key, status text, created_at text, meta text)")
+        model = mock.Mock(return_value='{"kind": "facts", "answer": "a"}')
+        with mock.patch("notion_api.get", notion.get), mock.patch("sync.read_views",
+                                                                 lambda c: {"log": [dict(row)], "decisions": []}), \
+                mock.patch("sync.run_claude", model):
+            sync.inbox(cfg, con, {})
+        return cfg, model
+
+    def test_enabled_records_without_a_model(self):
+        cfg, model = self.inbox(True)
+        model.assert_not_called()
+        self.assertTrue((cfg["data"] / "dot-requests.db").exists())
+        self.assertFalse((cfg["data"] / "outbox.jsonl").exists())
+
+    def test_off_answers_as_before(self):
+        cfg, model = self.inbox(False)
+        model.assert_called_once()
+        self.assertFalse((cfg["data"] / "dot-requests.db").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

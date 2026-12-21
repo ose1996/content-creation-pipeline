@@ -307,6 +307,99 @@ def hms(t) -> str:
 WHO = {"reviewer": "the reviewer"}  # the profile's reviewer, set from the config in data()
 
 
+BUCKETS = ("needs", "working", "waiting", "trouble", "done")
+
+
+def _age(since: float | None, now: float) -> int | None:
+    return None if since is None else max(0, int((now - since) // 60))
+
+
+def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
+    """Who acts next, from local records only. Fixed words for failures: no raw errors, media or transcripts."""
+    import dot_requests
+    import logbook
+    import watcher_health
+    d, ose, dot = cfg["data"], common.creator(cfg), common.reviewer(cfg)
+    items, sources = [], []
+    unreadable = []
+    try:
+        recs = dot_requests.records(cfg)
+    except Exception:  # noqa: BLE001
+        recs = []
+        unreadable.append("Requests")
+    health = watcher_health.snapshot(cfg)
+    owners = {"ose": ose, "dot": dot, "production": "Production", "technical": "Technical queue", "none": "Nobody"}
+    bucket = {"needs_ose": "needs", "trouble": "trouble", "waiting_dot": "waiting", "delivered": "waiting",
+              "done": "done", "queued": "working", "retry": "working", "confirming": "working"}
+    for r in recs:
+        done = dot_requests.seconds(r.get("done_at"))
+        stuck = r.get("unsent") and r["tries"] >= r.get("max_tries", 0)
+        items.append({"id": r["id"], "bucket": "trouble" if stuck else bucket.get(r["state"], "trouble"),
+                      "title": f"{r['id']}: {r['kind'] if r['kind'] in dot_requests.OPERATIONS else 'request'}",
+                      "owner": owners.get(r["owner"], "Production"), "next": r["next_action"], "result": r["result"],
+                      "age": _age(dot_requests.seconds(r.get("received")), done or now),
+                      "attempt": local(r.get("next_try")), "revision": r["revision"],
+                      "link": "https://app.notion.com/p/" + dot_requests.page_id(r["row"]),
+                      "timeline": [{"when": local(e["at"]), "what": e["step"], "note": e["note"],
+                                    "revision": e["revision"]} for e in r["timeline"][-30:]]})
+
+    def plain_item(key, bucket_, title, owner, next_, since=None, link="", result=""):
+        items.append({"id": key, "bucket": bucket_, "title": title, "owner": owner, "next": next_, "result": result,
+                      "age": _age(since, now), "attempt": "", "revision": None, "link": link, "timeline": []})
+
+    for pid, v in (health.get("decisions") or {}).items():
+        plain_item("decision-" + pid, "needs", v.get("entry") or "Decision in the Production log", ose,
+                   "decide in the Production log", v.get("since"), "https://app.notion.com/p/" + pid)
+    for i in health.get("incidents") or []:
+        if i["key"].startswith(("request:", "decision:", "trouble:")):
+            continue
+        plain_item(i["key"], "needs" if i["needs"] else "trouble", i["message"], ose if i["needs"] else
+                   "Technical queue", "see the message")
+    for k, a in (health.get("alerts") or {}).items():
+        if not a.get("delivered"):
+            plain_item("alert-" + k, "trouble", "A notification couldn't be shown: " + a.get("message", ""),
+                       "Technical queue", "it is tried again", a.get("at"))
+    for t in watcher_health.trouble_items(cfg):
+        who, why, step = dot_requests.BLOCKERS[t["category"]]
+        plain_item("trouble-" + t["key"], "needs" if who == "ose" else "trouble", f"{t['what']}: {why}",
+                   ose if who == "ose" else "Technical queue", step, t["since"])
+
+    stale_min = watcher_health.rules(cfg)["heartbeat_stale_min"]
+    logbook.beat(cfg, "dashboard")
+    for label, name, limit in (("Production log read", "inbox-read", 30), ("Reply written", "reply-write", None),
+                               ("Dashboard refreshed", "dashboard", 3), ("Watcher heartbeat", "watch", stale_min)):
+        at = logbook.beat_at(cfg, name)
+        mins = _age(at, now)
+        state = "unavailable" if at is None else "stale" if limit and mins > limit else "ok"
+        sources.append({"what": label, "at": at, "limit": limit, "state": state})
+    sources += [{"what": x, "at": None, "limit": None, "state": "unavailable"} for x in unreadable]
+
+    def mean(a: str, b: str) -> int | None:
+        spans = [dot_requests.seconds(r[b]) - dot_requests.seconds(r[a]) for r in recs if r.get(a) and r.get(b)]
+        return round(sum(spans) / len(spans) / 60) if spans else None
+
+    items.sort(key=lambda x: (x["bucket"] == "done", -(x["age"] or 0)))
+    finished = [x for x in items if x["bucket"] == "done"]
+    items = [x for x in items if x["bucket"] != "done"] + sorted(finished, key=lambda x: x["age"] or 0)[:15]
+    try:
+        base = dot_requests.baseline(cfg)
+    except Exception:  # noqa: BLE001
+        base = None
+    return {"names": {"needs": f"Needs {ose}", "working": "Working", "waiting": f"Waiting for {dot}",
+                      "trouble": "Technical trouble", "done": "Completed"},
+            "items": items, "sources": sources,
+            "reviews": {"posts": sum(1 for p in posts if p.get("_waiting")),
+                        "candidates": sum(1 for x in lives_ for c in x["candidates"] if c["open"])},
+            "baseline": base,
+            "metrics": {"ack_min": mean("received", "ack_at"), "delivery_min": mean("received", "delivered_at"),
+                        "unresolved": sum(1 for r in recs if r["state"] != "done"),
+                        "alerts_sent": health.get("sent", 0)}}
+
+
+def dashboard_on(cfg: dict) -> bool:
+    return (cfg.get("dashboard") or {}).get("enabled") is True
+
+
 def data(cfg: dict) -> dict:
     WHO["reviewer"] = common.reviewer(cfg)
     d, root = cfg["data"], Path(__file__).resolve().parents[1]
@@ -314,6 +407,7 @@ def data(cfg: dict) -> dict:
     stamps = [("Last activity", log), ("Cards checked", d / ".scripts-checked"),
               ("Production log synced", d / ".sync-inbox"), ("Metricool checked", d / ".sync-metricool")]
     out = {"name": cfg.get("display_name", cfg["name"]), "updated": datetime.now().strftime("%-I:%M:%S %p"),
+           "at": int(now),
            "now": running(root), "busy": (root / "workspace" / ".render.lock").exists(), "progress": progress(root),
            "beat": [{"what": k, "min": int((now - p.stat().st_mtime) // 60)} for k, p in stamps if p.exists()],
            "posts": [], "ready": [], "broll": [], "activity": []}
@@ -338,6 +432,8 @@ def data(cfg: dict) -> dict:
     out["lives"] = lives(d, cfg)
     pr, rows = out["progress"], out["posts"] + out["voiceovers"]
     queued = approved(d, rows)
+    if dashboard_on(cfg):
+        out["board"] = board(cfg, out["posts"], out["lives"], now)
     for row in rows:
         if pr and pr.get("post") and (row["id"] == pr["post"] or str(row["id"]).startswith(pr["post"] + "#")):
             row.update(status="Rendering" + (f" v{row['v']}" if row.get("v") else ""), tone="wait")  # rendering now
@@ -366,6 +462,8 @@ def data(cfg: dict) -> dict:
             m = re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d):\d\d (.*)", ln)
             when, text = (local(m[1]), m[2]) if m else ("", ln)
             text = re.sub(r"(log: )?src_\w+(#c\d+)?: ", "", text.replace("\\_", "_"))
+            if dashboard_on(cfg) and re.search(r"FAILED|Traceback|Error", text):
+                text = "A step failed; details are in the watcher log"
             out["activity"].append({"when": when, "text": text[:260]})
             if len(out["activity"]) >= 25:
                 break
@@ -399,11 +497,17 @@ ul.l{margin:0;padding-left:18px}ul.l li{margin-bottom:4px}small{color:var(--mute
 .bar i{display:block;height:100%;background:var(--cob);transition:width 1s}.prog small b{color:var(--ink)}
 .cand td{font-size:14px;padding-top:4px;padding-bottom:4px}.cand td:first-child{padding-left:22px}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
-@media(max-width:760px){.two{grid-template-columns:minmax(0,1fr)}thead{display:none}tr{display:grid;padding:8px 0;border-bottom:1px solid var(--line)}
+.counts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:8px 0}.counts b{font-size:28px;display:block}
+.item{border-bottom:1px solid var(--line);padding:6px 0}.item summary{cursor:pointer;overflow-wrap:anywhere}
+#alarm{background:var(--bad);color:var(--bg);padding:12px max(4vw,16px);font-weight:600}
+@media(max-width:760px){.counts{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:minmax(0,1fr)}thead{display:none}tr{display:grid;padding:8px 0;border-bottom:1px solid var(--line)}
 td{border:0;padding:2px 0}}
 </style></head><body>
 <header><h1 id=title>Watcher status</h1><p id=upd>Loading…</p></header>
+<div id=alarm role=alert hidden></div>
 <main>
+<section id=board hidden><div class=counts id=counts></div><div id=items></div><ul class=beat id=sources></ul>
+<small id=totals></small></section>
 <section class=panel><h2>Right now</h2><div id=now></div><ul class=beat id=beat></ul></section>
 <section class=panel><h2>Claude usage</h2><div class=use id=use></div><table id=steps></table>
 <small>Every headless Claude call the watcher makes, as Claude Code reports it. Cost is Claude Code's API-price estimate,
@@ -422,9 +526,50 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
 {
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c]));
   const ago = m => m < 1 ? "just now" : m < 60 ? m + " min ago" : Math.floor(m / 60) + " h " + (m % 60) + " min ago";
-  let seen = 0;
+  let at = 0, loadedAt = Date.now();
+  const opened = new Set();
+  const stale = () => {  // judged from when the data was written, so an old snapshot reloaded stays stale
+    const a = document.getElementById("alarm");
+    const old = at ? Date.now() / 1000 - at > 180 : Date.now() - loadedAt > 60000;
+    a.hidden = !old;
+    a.textContent = !old ? "" : at
+      ? "STALE: this data is " + Math.floor((Date.now() / 1000 - at) / 60) + " minutes old. Is the watcher running?"
+      : "UNAVAILABLE: no status data could be loaded.";
+  };
+  const showBoard = b => {
+    document.getElementById("board").hidden = !b;
+    if (!b) return;
+    document.querySelectorAll("#items details").forEach(x => x.open ? opened.add(x.dataset.id) : opened.delete(x.dataset.id));
+    document.getElementById("counts").innerHTML = ["needs", "working", "waiting", "trouble"].map(k =>
+      `<div class=panel><b>${b.items.filter(x => x.bucket === k).length}</b>${esc(b.names[k])}</div>`).join("");
+    const safe = u => String(u).startsWith("https://app.notion.com/p/") ? u : "";
+    document.getElementById("items").innerHTML = ["needs", "working", "waiting", "trouble", "done"].map(k => {
+      const list = b.items.filter(x => x.bucket === k);
+      return `<h2>${esc(b.names[k])}</h2>` + (list.map(x =>
+        `<details class=item data-id="${esc(x.id)}"${opened.has(x.id) ? " open" : ""}><summary><b>${esc(x.title)}</b> ` +
+        `<small>${esc(x.owner)}${x.age === null ? "" : " · " + ago(x.age).replace(" ago", "")}` +
+        `${x.attempt ? " · next try " + esc(x.attempt) : ""}</small></summary>` +
+        `<div>Next: ${esc(x.next)}${x.result ? " · Latest: " + esc(x.result) : ""}` +
+        `${safe(x.link) ? ` · <a href="${esc(safe(x.link))}">Notion row</a>` : ""}</div>` +
+        `<ul class=l>${x.timeline.map(t => `<li><small>${esc(t.when)} · revision ${esc(t.revision)}</small> ${esc(t.what)}` +
+        `${t.note ? ": " + esc(t.note) : ""}</li>`).join("")}</ul></details>`).join("") || "<p><small>Nothing.</small></p>");
+    }).join("");
+    document.getElementById("sources").innerHTML = b.sources.map(s => {  // ages are worked out now, not when written
+      const min = s.at === null ? null : Math.max(0, Math.floor((Date.now() / 1000 - s.at) / 60));
+      const state = min !== null && s.limit !== null && min > s.limit ? "stale" : s.state;
+      return `<li class="${state === "ok" ? "" : "stale"}"><b>${esc(s.what)}</b> ${min === null ? "" : ago(min)} ${esc(state)}</li>`;
+    }).join("");
+    const m = b.metrics, n = v => v === null ? "not measured" : v + " min";
+    document.getElementById("totals").textContent = `Waiting for review: ${b.reviews.posts} post(s), ` +
+      `${b.reviews.candidates} candidate(s). Unresolved requests: ${m.unresolved}. Average acknowledgement ${n(m.ack_min)}, ` +
+      `delivery ${n(m.delivery_min)}. Notifications sent: ${m.alerts_sent}.` + (b.baseline && b.baseline.banked
+        ? ` Not proposed: ${b.baseline.banked} rows (${b.baseline.duplicate_ranges} duplicate ranges); ` +
+          `${b.baseline.undecided_suggestions} undecided suggestions.` : "");
+  };
   window.showStatus = d => {
-    seen = Date.now();
+    at = d.at || 0;
+    showBoard(d.board);
+    stale();
     document.getElementById("title").textContent = d.name + " watcher";
     document.title = d.name + " watcher";
     document.getElementById("upd").textContent = "Data from " + d.updated + "; checks for new data every 30 seconds.";
@@ -476,8 +621,7 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
     s.src = "status-data.js?t=" + Date.now();
     s.onload = s.onerror = () => s.remove();
     document.body.appendChild(s);
-    if (seen && Date.now() - seen > 3 * 60 * 1000)
-      document.getElementById("upd").innerHTML = "<span class=stale>No new data for over 3 minutes: is the watcher running?</span>";
+    stale();
   };
   load();
   setInterval(load, 30000);
@@ -489,9 +633,13 @@ not your bill; on a subscription it shows how much of your usage the watcher is 
 
 def write(p: Path, text: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix="." + p.name, suffix=".tmp")
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.replace(tmp, p)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, p)
+    except OSError:  # a full disk: the last good file stays (and ages visibly); only this call's temp file goes
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def main() -> None:
