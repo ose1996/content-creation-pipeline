@@ -2127,7 +2127,7 @@ class ReadyFolderCoverage(unittest.TestCase):
         self.con.execute("create table scripts (source_id text, status text, page_url text)")
         self.expired = (datetime.now(timezone.utc) - timedelta(hours=sync.READY_KEEP_H + 1)).isoformat(timespec="seconds")
         self.recent = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(timespec="seconds")
-        self.live = {"networks": {"tiktok": {"status": "PUBLISHED"}}}
+        self.future = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="seconds")
         self.n = 0
 
     def put(self, meta, timer=None):
@@ -2160,8 +2160,39 @@ class ReadyFolderCoverage(unittest.TestCase):
     def valid(self):
         return self.per_net({"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": "u-yt"}})
 
+    # the platform each synthetic planner entry is for, so an entry is only ever shown out on its own platform
+    PLATFORM = {"u-tt": "tiktok", "u-yt": "youtube", "u-1": "tiktok", "7": "tiktok", "c-tt": "tiktok", "c-yt": "youtube",
+                "u-ad": "youtube"}
+
+    @staticmethod
+    def out(*nets, status="PUBLISHED"):
+        """A planner entry (or its snapshot) showing each of nets with status."""
+        return {"networks": {n: {"status": status} for n in nets}}
+
     def posts(self, *uuids):
-        return {u: copy.deepcopy(self.live) for u in uuids}
+        """Each entry PUBLISHED on its own platform (PLATFORM), never on another one."""
+        return {u: self.out(self.PLATFORM[u]) for u in uuids}
+
+    def kept(self, meta, posts, snap=None, timers=(None, "expired")):
+        """meta's files stay and its record is unchanged (no timer started, nothing stamped) for each timer state."""
+        for timer in timers:
+            with self.subTest(timer=timer or "missing"):
+                ref = self.put(copy.deepcopy(meta), timer=self.expired if timer == "expired" else timer)
+                before = self.meta(ref)
+                self.clear(copy.deepcopy(posts), copy.deepcopy(snap))
+                self.assertTrue(self.file(ref).exists())
+                self.assertEqual(self.meta(ref), before)
+
+    def cleared(self, meta, posts, snap=None):
+        """meta's timer starts when missing, and its files go once it has expired."""
+        ref = self.put(copy.deepcopy(meta))
+        self.clear(copy.deepcopy(posts), copy.deepcopy(snap))
+        self.assertTrue(self.file(ref).exists())
+        self.assertIn("all_live_at", json.loads(self.meta(ref)))
+        ref = self.put(copy.deepcopy(meta), timer=self.expired)
+        self.clear(copy.deepcopy(posts), copy.deepcopy(snap))
+        self.assertFalse(self.file(ref).exists())
+        self.assertIn("ready_cleared", json.loads(self.meta(ref)))
 
     BAD = {  # every expected platform must have one well-formed entry with its own usable id
         "mixed string": {"tiktok": {"uuid": "u-tt"}, "youtube": "u-yt"},
@@ -2190,11 +2221,11 @@ class ReadyFolderCoverage(unittest.TestCase):
 
     def test_valid_legacy_records_are_still_cleared(self):
         shared = self.put({"metricool": {"uuid": "u-all"}}, timer=self.expired)  # one entry for every network
+        listed = self.put({"metricool": {"uuid": "u-all2"}, "networks": ["tiktok", "youtube"]}, timer=self.expired)
         no_list = self.put({"per_network": True, "metricool": {"tiktok": {"uuid": "u-1"}}}, timer=self.expired)
-        numeric = self.put({"per_network": True, "networks": ["tiktok"], "metricool": {"tiktok": {"uuid": 42}}},
-                           timer=self.expired)
-        self.clear(self.posts("u-all", "u-1", "42"))
-        for ref in (shared, no_list, numeric):
+        self.clear({"u-all": self.out("tiktok", "youtube"), "u-all2": self.out("tiktok", "youtube"),
+                    **self.posts("u-1")})
+        for ref in (shared, listed, no_list):
             with self.subTest(ref=ref):
                 self.assertFalse(self.file(ref).exists())
 
@@ -2239,28 +2270,145 @@ class ReadyFolderCoverage(unittest.TestCase):
     def test_every_platform_needs_its_own_proof(self):
         ref = self.put(self.valid(), timer=self.expired)
         before = self.meta(ref)
-        pending = {"networks": {"tiktok": {"status": "PENDING"}}}
-        for posts, snap in (({"u-tt": self.live}, {}),  # one platform's entry not seen anywhere
-                            ({"u-tt": self.live, "u-yt": pending}, {}),
-                            ({"u-tt": self.live, "u-yt": {"networks": {"youtube": "PUBLISHED"}}}, {}),
-                            ({"u-tt": self.live}, {"u-yt": {"networks": {"youtube": "PUBLISHED", "x": None}}}),
-                            ({"u-tt": self.live}, {"u-yt": {"networks": "PUBLISHED"}}),
-                            ({"u-tt": self.live}, {"u-yt": {"draft": False, "date": "not a time", "networks": {}}})):
+        tt = self.out("tiktok")
+        for posts, snap in (({"u-tt": tt}, {}),  # one platform's entry not seen anywhere
+                            ({"u-tt": tt, "u-yt": self.out("youtube", status="PENDING")}, {}),
+                            ({"u-tt": tt, "u-yt": {"networks": {"youtube": "PUBLISHED"}}}, {}),
+                            ({"u-tt": tt}, {"u-yt": {"networks": {"youtube": "PUBLISHED", "x": None}}}),
+                            ({"u-tt": tt}, {"u-yt": {"networks": "PUBLISHED"}}),
+                            ({"u-tt": tt}, {"u-yt": {"draft": False, "date": "not a time", "networks": {}}})):
             with self.subTest(posts=posts, snap=snap):
                 self.clear(copy.deepcopy(posts), copy.deepcopy(snap))
                 self.assertTrue(self.file(ref).exists())
                 self.assertEqual(self.meta(ref), before)
-        self.clear({"u-tt": self.live}, {"u-yt": {"networks": {"youtube": {"status": "PUBLISHED"}}}})  # out, then gone
+        self.clear({"u-tt": tt}, {"u-yt": self.out("youtube")})  # out, then gone
         self.assertFalse(self.file(ref).exists())
 
     def test_a_timer_that_cant_be_read_keeps_the_files(self):
-        for timer in ("not a time", "2026-12-01T00:00:00"):  # unreadable, or without its UTC offset
+        for timer in ("not a time", "2026-12-01T00:00:00", "", None, 0, [], self.future):
+            # unreadable, without its UTC offset, there but empty, or later than now: never restarted, never expired
             with self.subTest(timer=timer):
-                ref = self.put(self.valid(), timer=timer)
+                ref = self.put({**self.valid(), "all_live_at": timer})
                 before = self.meta(ref)
                 self.clear(self.posts("u-tt", "u-yt"))
                 self.assertTrue(self.file(ref).exists())
                 self.assertEqual(self.meta(ref), before)
+
+    def test_a_cleared_mark_that_is_there_is_never_cleared_again(self):
+        for mark in ("", None, 0):
+            with self.subTest(mark=mark):
+                ref = self.put({**self.valid(), "ready_cleared": mark}, timer=self.expired)
+                before = self.meta(ref)
+                self.clear(self.posts("u-tt", "u-yt"))
+                self.assertTrue(self.file(ref).exists())
+                self.assertEqual(self.meta(ref), before)
+
+    # ---- each platform's own positive proof, through exact ids ----
+
+    def test_an_entry_out_on_another_platform_proves_nothing(self):
+        """The record ties each id to its platform: an entry shown out only on another platform keeps the files."""
+        cases = {
+            "youtube entry out on tiktok": {"u-tt": self.out("tiktok"), "u-yt": self.out("tiktok")},
+            "platforms swapped": {"u-tt": self.out("youtube"), "u-yt": self.out("tiktok")},
+            "tiktok entry out on youtube": {"u-tt": self.out("youtube"), "u-yt": self.out("youtube")},
+            "own platform pending, another out": {"u-tt": self.out("tiktok"),
+                                                  "u-yt": {"networks": {"youtube": {"status": "PENDING"},
+                                                                        "tiktok": {"status": "PUBLISHED"}}}},
+            "status not text": {"u-tt": self.out("tiktok"), "u-yt": {"networks": {"youtube": {"status": ["PUBLISHED"]}}}},
+        }
+        for name, posts in cases.items():
+            with self.subTest(case=name):
+                self.kept(self.valid(), posts)
+        for name, posts in cases.items():  # the same, once the entries left the planner (from the last snapshot)
+            with self.subTest(case=name, source="snapshot"):
+                self.kept(self.valid(), {}, posts)
+
+    def test_padded_or_inexact_ids_never_match(self):
+        """Only the exact stored id (as ownership keys it) is matched: padded, numeric or odd ids keep the files, even
+        when the planner shows an entry under either spelling as out on the right platform."""
+        posts = {**self.posts("u-tt", "u-yt"), " u-yt": self.out("youtube"), "u-yt ": self.out("youtube"),
+                 "u-yt\n": self.out("youtube"), "42": self.out("youtube"), "u yt": self.out("youtube"),
+                 "u_yt": self.out("youtube"), "U-YT": self.out("youtube")}
+        for bad in (" u-yt", "u-yt ", "u-yt\n", "\tu-yt", 42, 42.0, "u yt", "u_yt", "u-yt/x"):
+            with self.subTest(id=bad):
+                self.kept(self.per_net({"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": bad}}), posts)
+        for bad in (" u-all", "u-all ", 42):  # one shared entry for every network
+            with self.subTest(shared=bad):
+                self.kept({"metricool": {"uuid": bad}}, {"u-all": self.out("tiktok"), " u-all": self.out("tiktok"),
+                                                         "u-all ": self.out("tiktok"), "42": self.out("tiktok")})
+        self.kept(self.per_net({"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": "U-YT"}}), self.posts("u-tt", "u-yt"))
+
+    def test_partial_or_stale_snapshots_prove_nothing(self):
+        """Once an entry has left the planner only its last snapshot showing it PUBLISHED on its own platform, and on
+        every network it was for, proves it went out. Its scheduled time having passed never does."""
+        from datetime import datetime, timedelta
+        past = (datetime.now() - timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%S")
+        tt = self.posts("u-tt")
+        stale = {
+            "scheduled, time passed": {"draft": False, "date": past, **self.out("youtube", status="SCHEDULED")},
+            "time passed, no networks": {"draft": False, "date": past},
+            "time passed, networks empty": {"draft": False, "date": past, "networks": {}},
+            "time passed, networks null": {"draft": False, "date": past, "networks": None},
+            "only another network out": {"draft": False, "date": past, **self.out("tiktok")},
+            "one of its networks out": {"draft": False, "date": past,
+                                        "networks": {"youtube": {"status": "PUBLISHED"}, "tiktok": {"status": "PENDING"}}},
+            "a status that isn't one": {"draft": False, "date": past, "networks": {"youtube": {}}},
+            "empty snapshot": {},
+            "not a mapping": "PUBLISHED",
+        }
+        for name, old in stale.items():
+            with self.subTest(case=name):
+                self.kept(self.valid(), tt, {"u-yt": old})
+        with self.subTest(case="the planner as it is now wins over an older snapshot"):
+            self.kept(self.valid(), {**tt, "u-yt": self.out("youtube", status="PENDING")}, {"u-yt": self.out("youtube")})
+        with self.subTest(case="snapshot of another id only"):
+            self.kept(self.valid(), tt, {" u-yt": self.out("youtube"), "u-yt2": self.out("youtube")})
+        with self.subTest(case="current entry, time passed, not published"):
+            self.kept(self.valid(), {**tt, "u-yt": {"draft": False, "date": past,
+                                                     **self.out("youtube", status="SCHEDULED")}})
+
+    def test_shared_legacy_entries_need_every_platform(self):
+        """One entry for every network (older records): every platform the record lists, and every network the entry
+        shows, must be PUBLISHED; a malformed platform list keeps the files."""
+        listed = {"metricool": {"uuid": "u-all"}, "networks": ["tiktok", "youtube"]}
+        for name, entry in {"only one listed platform out": self.out("tiktok"),
+                            "one out, one pending": {"networks": {"tiktok": {"status": "PUBLISHED"},
+                                                                  "youtube": {"status": "PENDING"}}},
+                            "no networks": {"draft": False, "date": "2026-12-01T10:00:00"}}.items():
+            with self.subTest(case=name):
+                self.kept(listed, {"u-all": entry})
+                self.kept(listed, {}, {"u-all": entry})
+        for name, meta in {"unlisted, one pending": {"metricool": {"uuid": "u-all"}},
+                           "platform repeated": {**listed, "networks": ["tiktok", "tiktok"]},
+                           "platform padded": {**listed, "networks": ["tiktok ", "youtube"]},
+                           "platform list a string": {**listed, "networks": "tiktok"}}.items():
+            with self.subTest(case=name):
+                self.kept(meta, {"u-all": {"networks": {"tiktok": {"status": "PUBLISHED"},
+                                                        "youtube": {"status": "PENDING"}}}})
+        with self.subTest(case="valid control"):
+            self.cleared(listed, {"u-all": self.out("tiktok", "youtube")})
+        with self.subTest(case="valid control, from the snapshot"):
+            self.cleared(listed, {}, {"u-all": self.out("tiktok", "youtube")})
+
+    def test_an_adopted_entry_keeps_its_platform(self):
+        """An entry adopted from outside production ("<platforms>*<id end>") is tied to the platforms in its key."""
+        meta = self.per_net({"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": "u-yt"}, "youtube*u-ad": {"uuid": "u-ad"}})
+        with self.subTest(case="out on another platform"):
+            self.kept(meta, {**self.posts("u-tt", "u-yt"), "u-ad": self.out("tiktok")})
+        for key in ("*u-ad", "youtube*", "+youtube*u-ad", "you tube*u-ad"):
+            with self.subTest(key=key):
+                self.kept(self.per_net({"tiktok": {"uuid": "u-tt"}, "youtube": {"uuid": "u-yt"}, key: {"uuid": "u-ad"}}),
+                          self.posts("u-tt", "u-yt", "u-ad"))
+        with self.subTest(case="valid control"):
+            self.cleared(meta, self.posts("u-tt", "u-yt", "u-ad"))
+
+    def test_valid_controls_in_both_timer_states(self):
+        """Each entry shown out on its own platform, now or in its last snapshot: the timer starts, then the files go."""
+        for name, (posts, snap) in {"planner now": (self.posts("u-tt", "u-yt"), {}),
+                                    "one gone, from its snapshot": (self.posts("u-tt"), {"u-yt": self.out("youtube")}),
+                                    "both gone": ({}, {"u-tt": self.out("tiktok"), "u-yt": self.out("youtube")})}.items():
+            with self.subTest(case=name):
+                self.cleared(self.valid(), posts, snap)
 
     def test_mixed_batch_through_the_planner_pass(self):
         """The actual maintenance pass (sync.metricool, which ends in clear_posted): the mixed record keeps its files
@@ -2270,9 +2418,9 @@ class ReadyFolderCoverage(unittest.TestCase):
         ctl = self.put(self.per_net({"tiktok": {"uuid": "c-tt"}, "youtube": {"uuid": "c-yt"}}), timer=self.expired)
         before = {r: self.meta(r) for r in (mixed, missing)}
         self.assertEqual(sorted(sync.entries(json.loads(before[mixed]))), ["tiktok"])  # its valid entry, still its own
-        posts = {u: {"date": "2026-12-01T10:00:00", "draft": False, "networks": {"tiktok": {"status": "PUBLISHED"}},
+        posts = {u: {"date": "2026-12-01T10:00:00", "draft": False, **self.out(self.PLATFORM[u]),
                      "media": f"https://static.metricool.com/{u}.mp4", "title": "t", "text": "x"}
-                 for u in ("u-tt", "u-yt", "c-tt", "c-yt")}
+                 for u in ("u-tt", "u-yt", "c-tt", "c-yt")}  # each published on its own platform only
         cfg = {**self.cfg, "metricool": {"brand_id": "b"}}
         with mock.patch("sync.read_planner", lambda cfg, days: copy.deepcopy(posts)), \
                 mock.patch("sync.trouble_cleared", lambda *a, **k: None), \
