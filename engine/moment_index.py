@@ -34,6 +34,8 @@ def _ranges(c, duration, issues):
     if len(kept) != len(c.get("trims") or []) + 1:
         issues.append("trim would drop a source fragment")
         return []
+    if any(y - x < 0.1 for x, y in kept):
+        issues.append("segment shorter than review minimum")
     return [list(pair) for pair in kept]
 
 
@@ -64,10 +66,28 @@ def _uses(c, ranges, history):
         if overlap or (item.get("id") and c.get("id") == item["id"]):
             status = item.get("status")
             result[status if status in result else "unknown"].append(dict(item))
-    card = (c.get("acted") or {}).get("card")
-    if card and not any(x.get("url") == card for group in result.values() for x in group):
-        result["proposed"].append({"url": card, "source": "acted.card"})
+    # Rework preserves handled records across versions. A card proves a proposal only.
+    cards = [(f"handled.{key}", record.get("card")) for key, record in (c.get("handled") or {}).items()]
+    cards.append(("acted", (c.get("acted") or {}).get("card")))
+    for source, card in cards:
+        if card and not any(x.get("url") == card for group in result.values() for x in group):
+            result["proposed"].append({"url": card, "source": source + ".card"})
     return result
+
+
+def _bank(c, listed):
+    """live.rework retains both acted and handled, but only handled is versioned."""
+    version = c.get("version") or 1
+    act = c.get("acted") or {}
+    decisions = {k: v for k, v in (c.get("handled") or {}).items()
+                 if v.get("result") in ("banked", "banked by production")}
+    current = [decisions[k] for k in (f"{version}:Bank", f"{version}:Keep") if k in decisions]
+    # Use acted alone when the original decision ledger is absent.
+    if act.get("result") == "banked" and (current or not decisions):
+        current.append(act)
+    reason = c.get("reason") or next((v.get("reason") or v.get("why") for v in current
+                                      if v.get("reason") or v.get("why")), None)
+    return listed or bool(current or reason), reason
 
 
 def _hash(value):
@@ -120,7 +140,7 @@ def build(live: dict, manifest: dict, uses: list, source_hash: str) -> list[dict
         if seen and (seen.get("ok") is not True or _hash(seen.get("media")) != _hash(source_hash)):
             issues.append("failed or stale visual check")
         act = c.get("acted") or {}
-        banked = banked or act.get("result") == "banked" or bool(c.get("reason"))
+        banked, reason = _bank(c, banked)
         if act.get("result") == "blocked" or c.get("overlooked"):
             issues.append("needs human review")
         # A later revision can restore an interior trim. Keep its words for caption QA.
@@ -164,7 +184,7 @@ def build(live: dict, manifest: dict, uses: list, source_hash: str) -> list[dict
                          version=c.get("version", 1), source_hash=source_hash,
                          title=title, start=a, end=b, ranges=ranges, references=refs, words=source_words,
                          transcript=transcript, tags=list(dict.fromkeys(t for t in tags if t)),
-                         purpose=purpose, full_set=full, banked=banked, reason=c.get("reason") or act.get("why"),
+                         purpose=purpose, full_set=full, banked=banked, reason=reason,
                          uses=uses_for_row, ready=not banked and not issues, issues=issues,
                          evidence=dict(provenance={"speech": "manifest.transcript.words", "topic": "candidate",
                                                    "noise": "candidate", "reaction": "candidate"},

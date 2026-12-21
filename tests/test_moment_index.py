@@ -78,3 +78,27 @@ class IndexTest(unittest.TestCase):
                        dict(rep_ends=[1.5, 2, 5.1])):
             self.live["sets"]["0"] = dict(self.checked, **change)
             self.assertEqual(index.select(self.rows()), [])
+
+    def test_handled_bank_and_production_keep(self):
+        self.lift["handled"] = {"1:Bank": dict(result="banked")}
+        self.exchange["handled"] = {"1:Keep": dict(result="banked by production", reason="private chat")}
+        rows = self.rows()
+        self.assertEqual(index.select(rows), rows[2:])
+        self.assertEqual(index.search(rows, "banked"), rows[:2])
+        self.assertEqual(rows[1]["reason"], "private chat")
+
+    def test_stale_decision_keeps_old_card_reference_without_banking_rework(self):
+        self.exchange.update(version=3, acted={"result": "banked"},
+                             handled={"1:Keep": dict(result="card", card="old"),
+                                      "2:Bank": dict(result="banked", why="bad timing")})
+        row = self.rows()[1]
+        self.assertTrue(row["ready"])
+        self.assertIsNone(row["reason"])
+        self.assertEqual(row["uses"]["proposed"], [{"url": "old", "source": "handled.1:Keep.card"}])
+        row = self.rows(dict(sid="sid", id="L2", status="confirmed", url="old"))[1]
+        self.assertEqual(row["uses"]["proposed"], [])
+
+    def test_short_kept_fragment_is_held_before_packet_selection(self):
+        self.exchange["trims"] = [{"from": 5.075, "to": 5.25}]
+        self.assertIn("segment shorter than review minimum", self.rows()[1]["issues"])
+        self.assertFalse(self.rows()[1]["ready"])
