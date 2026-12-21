@@ -376,26 +376,51 @@ def align_copy(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: di
         meta.update(json.loads(fresh[0] or "{}"))
 
 
+def save_package(con: sqlite3.Connection, ref: str, meta: dict, record: list, status: str | None = None) -> bool:
+    """A release package's publish record (and the status that follows from it) written in one statement, only over
+    the exact text in record[0]: the record its release checks were made on (release_package's record). True when
+    written (record[0] is then the new text). Otherwise another writer changed it (a revoked clearance, another entry,
+    a new package): their record stands, untouched, nothing is marked done, and the next sync reads it afresh."""
+    text = json.dumps(meta)
+    try:
+        con.commit()
+        n = con.execute("update publish set meta = ?, status = coalesce(?, status) where source_id = ? and meta = ?",
+                        (text, status, ref, record[0])).rowcount
+        con.commit()
+    except sqlite3.Error:
+        con.rollback()
+        n = 0
+    if n == 1:
+        record[0] = text
+        return True
+    print(f"{ref}: its publish record changed after the release checks read it; nothing saved"
+          + (f" and not marked {status}" if status else ""))
+    return False
+
+
 def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, meta: dict, key: str,
-                  snap: dict) -> None:
+                  snap: dict, record: list | None = None) -> list | None:
     """Carry out Schedule only through the release checks (engine/release.py). Problems are reported once per
-    decision and problem; production retries every sync while the approved time is ahead."""
+    decision and problem; production retries every sync while the approved time is ahead. A release package returns
+    the record its checks were made on (record, filled in by release_package): the caller saves meta only over it
+    (save_package); a scheduled package is marked scheduled only in that same write. Anything else returns None."""
     if package_held(cfg, con, ref, meta):  # never the ordinary release for a post that carries a package
         hold_package(cfg, con, ref, "released")
-        return
+        return None
     if not (cfg.get("approval") or {}).get("render_signoff"):
         print(f"{ref}: release checks need \"approval\": {{\"render_signoff\": true}} in pipeline.json; not scheduled")
-        return
+        return None
     own = packaged(cfg, con, ref)  # a live highlight in one pass: exactly its signed-off package, by code only
     if own:
-        r = release_package(cfg, con, ref, card, meta)
+        record = [None] if record is None else record
+        r = release_package(cfg, con, ref, card, meta, record=record)
         common.clip_stage(ref, "release", r["state"])
     else:
         align_copy(cfg, con, ref, card, meta)
         r = release(cfg, con, ref, card, d, meta)
         if r["state"] == "held":  # it carries a package after all (release.release looked again): left as it is
             hold_package(cfg, con, ref, "released")
-            return
+            return None
     earlier = sorted({n for x in (meta.get("release") or {}).values() for n, s in (x.get("nets") or {}).items() if s == "queued"})
     when = r["when"]
     for n, st in r["nets"].items():
@@ -404,16 +429,21 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
             snap.get(u, {}).update({"date": f"{when:%Y-%m-%dT%H:%M:%S}", "draft": False})
     meta.setdefault("release", {})[key] = {"state": r["state"], "nets": r["nets"], "at": now()}
     if r["state"] == "scheduled":
-        con.execute("update publish set status = 'scheduled' where source_id = ?", (ref,))
+        if own:  # the record, its decision and the scheduled status together, only over the record that was checked
+            meta["decision_applied"] = key
+            if not save_package(con, ref, meta, record, "scheduled"):
+                return record  # another writer's record stands: not marked scheduled, no success reported
+        else:
+            con.execute("update publish set status = 'scheduled' where source_id = ?", (ref,))
         emit(cfg, ref, "Scheduled", f"Scheduled {when:%a %b %d %I:%M %p}: {d.get('Name')}",
              f"Every check passed (sign-off on render v{meta['render'].get('version')}, Drive file, video fingerprint, "
              f"copy, time). Verified queued in Metricool: {', '.join(r['nets'])}.", card=card, prod_status="Scheduled")
         meta["decision_applied"] = key
-        return
+        return record if own else None
     print(f"{ref}: not scheduled ({r['state']}): {'; '.join(r['problems'])[:400]}")
     sig = key + "|" + hashlib.sha1("|".join(r["problems"]).encode()).hexdigest()[:8]
     if meta.get("release_reported") == sig:
-        return
+        return record if own else None
     meta["release_reported"] = sig
     if r["state"] == "disabled":  # the package write gate is shut: an activation matter, not something on the card
         blocked(cfg, ref, f"Signed off, but release package writes are off: {d.get('Name')}",
@@ -457,12 +487,14 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
              + "\n- ".join(r["problems"]) + "\nProduction checks "
              "again every sync and schedules once all of these pass.", card=card, status="Open",
              for_="creator" if size_q else "reviewer")
+    return record if own else None
 
 
 def package_decision(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, row: tuple | None, meta: dict,
                      key: str, snap: dict) -> None:
     """A live highlight's Publish decision under the production review. Schedule releases its signed-off package; Hold and
-    Bank only stop what hasn't gone to the planner yet: production never takes a queued post out by itself."""
+    Bank only stop what hasn't gone to the planner yet: production never takes a queued post out by itself. Its record
+    is saved only over the exact text it was read from (row), or the one release_package checked: save_package."""
     decision, name = d.get("Publish decision"), d.get("Name")
     pk = meta.get("package")
     if not pk:  # no package yet: a Schedule and its time are read when it is made (publish.py)
@@ -484,8 +516,9 @@ def package_decision(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d:
     rel = list((meta.get("release") or {}).values())
     queued = sorted({n for x in rel for n, s in (x.get("nets") or {}).items() if s == "queued"})
     same_time = local_time(cfg, d.get("date:Publish time:start")) == datetime.fromisoformat(pk["slot"])
+    record = [row[1] if row else None]  # the record as read for this decision; release_package moves it on
     if decision == "Schedule" and (row[0] or "") != "scheduled":
-        schedule_post(cfg, con, ref, card, d, meta, key, snap)
+        schedule_post(cfg, con, ref, card, d, meta, key, snap, record)
     elif decision == "Schedule" and same_time:  # the card says what is queued (again)
         if is_blocked(cfg, ref):
             rp = blocking(cfg)["reason_property"]
@@ -508,8 +541,7 @@ def package_decision(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d:
             "" if bank or decision != "Bank" else f" Held, not banked: banking needs \"Bank v{pk['version']}\" on the card "
             f"from {reviewer(cfg)}'s own Notion account."), card=card, prod_status="Banked" if bank else "Held")
         meta["decision_applied"] = key
-    con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
-    con.commit()
+    save_package(con, ref, meta, record)  # over the record that was checked, or not at all
 
 
 def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> None:
@@ -554,13 +586,13 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
             con.execute("insert or replace into publish values (?, 'pending', ?, ?)",
                         (ref, now(), json.dumps({"decision_applied": key})))
             continue
-        ents = entries(meta)
+        ents, record = entries(meta), None
         if decision == "Schedule" and not when_s:
             emit(cfg, ref, "Question", f"Need a Publish time: {d.get('Name')}", "Publish decision is Schedule but "
                  f"Publish time is empty. Set a date and time ({common.tz_name(cfg)}).", card=card, status="Open", for_="reviewer")
             meta["decision_applied"] = key
         elif decision == "Schedule" and (row[0] or "") != "scheduled":
-            schedule_post(cfg, con, ref, card, d, meta, key, snap)
+            record = schedule_post(cfg, con, ref, card, d, meta, key, snap)  # a list only if it went as a package
         elif decision == "Schedule":
             meta["decision_applied"] = key  # already scheduled: nothing to do
         else:  # Hold / Bank
@@ -589,6 +621,9 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
                                                           else "Nothing was scheduled; drafts stay unpublished."),
                          card=card, prod_status="Banked" if decision == "Bank" else "Held")
                     meta["decision_applied"] = key
+        if record is not None:  # released as a package after all: saved only over the record its checks were made on
+            save_package(con, ref, meta, record)
+            continue
         con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
         con.commit()
 

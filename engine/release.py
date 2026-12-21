@@ -1183,7 +1183,7 @@ LOOKUP_WHY = {"none": "the planner's own record of that operation says it made n
 
 
 def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, adapter=None,
-                    compare=compare_topics) -> dict:
+                    compare=compare_topics, record: list | None = None) -> dict:
     """Release one signed-off package through a trusted planner adapter. Same result as release(), plus the states
     "disabled" (the write gate is shut: package_write_problems(); checked before an adapter is even chosen, so none is
     called) and "dependency" (no adapter, or one that doesn't declare the full contract: contract_problem(); checked
@@ -1209,6 +1209,11 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     The publish record is only ever written over the exact text this run last read or wrote (another run's or a new
     package's record is never overwritten), and `meta` is brought in line with the stored record before this returns
     whenever someone else changed it, so a caller that saves `meta` afterwards doesn't write an older record back.
+    record: a list the caller passes in, set to [the exact stored text this result was checked on] (the record as this
+    run last read or wrote it; None when there was none). The caller saves `meta` and any status that follows from this
+    result only over that text, in one statement (sync.save_package): if anyone wrote the record after the checks,
+    the interval after this returns included, their record stands and nothing is marked done. It never goes into
+    the result or the report.
 
     The first thing that doesn't hold stops the rest, and what was already done is reported as it is (partial, even if
     every entry reads back queued): nothing is taken back, moved or cleaned up. Once an adapter has passed the contract,
@@ -1216,6 +1221,8 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     are unknown, and the next safe step ("none", "retry_when_checks_pass" or "human_check"); it never carries an
     exception's text, a value from the profile or anything the adapter said but a UUID."""
     text, stored = stored_record(con, ref)
+    if record is not None:
+        record[:] = [text]
     mine = (meta.get("package") or {}).get("digest") if isinstance(meta.get("package"), dict) else None
     theirs = (stored or {}).get("package")
     if stored is not None and isinstance(theirs, dict) and theirs.get("digest") != mine:
@@ -1231,6 +1238,8 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         meta.update(stored)
     base = [text]
     res = _release_package(cfg, con, ref, card_url, meta, adapter, compare, base)
+    if record is not None:
+        record[:] = [base[0]]  # what was checked: a record changed since (below or later) no longer matches it
     now_text, now = stored_record(con, ref)
     if now is not None and now_text != base[0]:  # someone else wrote the record after this run's last read or write
         meta.clear()

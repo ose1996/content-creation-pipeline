@@ -2217,6 +2217,78 @@ class Guards(Post):
                          {k: v for k, v in now.items() if k not in ("metricool", "per_network", "networks")})
         self.assertEqual(stale["note"], "newer")
 
+    # -- the caller saves only over the record release_package checked, the interval after it returns included (2.1)
+    def after_release(self, change=None, compare=None):
+        """sync's release_package on sync's own connection; right after it returns, another connection (a second real
+        sqlite3 connection, as another process would) reads the stored record and, with change, rewrites it once."""
+        real, seen = sync.release_package, []
+
+        def wrapped(cfg, con, ref, card, meta, **kw):
+            r = real(cfg, con, ref, card, meta, **({"compare": compare} if compare else {}), **kw)
+            other = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+            try:
+                text = other.execute("select meta from publish where source_id = ?", (ref,)).fetchone()[0]
+            finally:
+                other.close()
+            base = kw["record"][0]
+            seen.append({"state": r["state"], "checked": base == text,
+                         "leak": base in json.dumps(r, default=str) or base in json.dumps(meta.get("package_report"))})
+            if change and len(seen) == 1:
+                seen[0]["wrote"] = self.elsewhere(change)
+            return r
+        return mock.patch.object(sync, "release_package", wrapped), seen
+
+    def test_a_scheduled_package_is_saved_and_marked_over_the_record_it_checked(self):
+        self.signed()
+        patch, seen = self.after_release()
+        with patch:
+            self.turn(self.sync)
+        self.assertEqual([(s["state"], s["checked"], s["leak"]) for s in seen], [("scheduled", True, False)])
+        status, stored = self.row()  # read on a third connection
+        self.assertEqual(status, "scheduled")
+        key = stored["decision_applied"]
+        self.assertEqual(stored["release"][key]["state"], "scheduled")
+        self.assertEqual(stored["package_report"]["state"], "scheduled")
+        self.assertEqual(len(self.log("Scheduled")), 1)
+        self.again()
+
+    def conflict_after_release(self, change, compare=None) -> dict:
+        """Another writer changes the record after release_package returned scheduled: its record stands exactly, nothing
+        is marked scheduled or reported as such, and nothing more goes to the planner, now or on the next syncs. Returns
+        the record after those syncs."""
+        before = self.row()[1]
+        patch, seen = self.after_release(change, compare)
+        with patch:
+            self.turn(self.sync)
+            self.assertEqual([(s["state"], s["checked"], s["leak"]) for s in seen[:1]], [("scheduled", True, False)])
+            self.assertEqual(len(self.planner.calls), 4)  # both platforms really were created and queued
+            status, stored = self.row()
+            self.assertEqual(stored, seen[0]["wrote"])  # the other writer's record, exactly: sync's copy wasn't saved
+            self.assertNotEqual(status, "scheduled")
+            self.assertEqual((stored.get("decision_applied"), stored.get("release")),
+                             (before.get("decision_applied"), before.get("release")))
+            self.assertEqual(self.log("Scheduled"), [])  # no false success
+            self.again()  # later syncs read the record afresh: nothing more is sent
+            self.assertNotEqual(self.row()[0], "scheduled")
+            self.assertEqual(self.log("Scheduled"), [])
+        return self.row()[1]
+
+    def test_a_spacing_clearance_revoked_after_release_returns_is_never_overwritten_or_marked_scheduled(self):
+        self.signed()
+        self.planner.add("near", "tiktok", "a" * 64, text="Show up", title="Show up", draft=False,
+                         date="2099-01-02T17:00:00")
+        sig = self.release_with(self.row()[1])["spacing"]["sig"]
+        self.put_meta(spacing_ok=sig)  # the reviewer's clearance, on record
+        stored = self.conflict_after_release(lambda m: m.pop("spacing_ok"), self.similar)
+        self.assertNotIn("spacing_ok", stored)  # still revoked: the next sync asks about spacing again
+        self.assertEqual(list(stored["release"].values())[-1]["state"], "spacing")
+
+    def test_an_entry_uuid_changed_after_release_returns_is_never_overwritten_or_marked_scheduled(self):
+        self.signed()
+        stored = self.conflict_after_release(lambda m: m["metricool"]["tiktok"].update(uuid="u-elsewhere"))
+        self.assertEqual(stored["metricool"]["tiktok"]["uuid"], "u-elsewhere")  # never written back
+        self.assertIn("entry_conflict", stored["package_report"]["networks"]["tiktok"]["unknown"])  # held for a person
+
     # -- neighbours spacing can't place are refused, never skipped (finding 3)
     def test_a_neighbour_with_malformed_scheduling_fields_stops_everything(self):
         self.signed()
