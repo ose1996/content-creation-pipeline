@@ -404,12 +404,18 @@ PACKAGE_SAVED = "package saved"  # schedule_post's answer once it made a schedul
 SUPERVISED_LIVE = ("pending", "delivered", "withdrawing")  # a handoff that is, or may be, in the log and not yet withdrawn
 
 
+def _reject_constant(name: str):
+    """NaN, Infinity and -Infinity aren't JSON: a log row holding one is malformed, so its evidence is unknown."""
+    raise ValueError(f"invalid JSON constant {name}")
+
+
 def notice_seen(cfg: dict, ref: str, prefix: str, key: str) -> bool | None:
     """Whether a supervised notice (a handoff or its withdrawal) already went to the log: a row of ref whose entry starts
     with prefix (it names the handoff's code) in the outbox or the sent outbox, or blocked.json holding its key for ref.
     That evidence decides, never a retry. True: seen. False: every file was read (or is absent) and none has it. None:
     a file that exists couldn't be read (blocked.json also if it isn't a JSON object), or a nonempty line in the outbox
-    or the sent outbox isn't one whole JSON object (a truncated last row included, wherever it is, even after a match),
+    or the sent outbox isn't one whole JSON object (a truncated last row included, or one holding NaN, Infinity or
+    -Infinity, which aren't JSON, wherever it is, even after a match),
     so it can't be told: the caller sends nothing and records nothing as delivered or withdrawn, and the next sync
     looks again, once the file is repaired."""
     found = False
@@ -423,7 +429,7 @@ def notice_seen(cfg: dict, ref: str, prefix: str, key: str) -> bool | None:
             if not ln.strip():
                 continue
             try:
-                row = json.loads(ln)
+                row = json.loads(ln, parse_constant=_reject_constant)
             except ValueError:
                 return None
             if not isinstance(row, dict):

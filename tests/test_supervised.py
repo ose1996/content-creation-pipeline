@@ -855,6 +855,12 @@ class MalformedEvidence(Supervised):
                                 ("garbled row after the match", self.ROW + "\nnot json at all\n"),
                                 ("garbled row before the match", "{\"ref\": \n" + self.ROW + "\n"),
                                 ("a row that isn't an object", "[1, 2]\n" + self.ROW + "\n"),
+                                *((f"{c} in a row after the match", self.ROW + '\n{"ref": "ref-x", "n": ' + c + "}\n")
+                                  for c in ("NaN", "Infinity", "-Infinity")),
+                                *((f"{c} in the matching row", self.ROW[:-1] + ', "n": ' + c + "}\n")
+                                  for c in ("NaN", "Infinity", "-Infinity")),
+                                *((f"bare {c} before the match", c + "\n" + self.ROW + "\n")
+                                  for c in ("NaN", "Infinity", "-Infinity")),
                                 ("undecodable bytes", None)):
                 with self.subTest(name=name, case=label):
                     for n in ("outbox.jsonl", "outbox-sent.jsonl"):
