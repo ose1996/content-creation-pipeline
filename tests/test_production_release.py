@@ -1989,6 +1989,211 @@ class Guards(Post):
         with self.assertRaises(sqlite3.IntegrityError):
             b.execute("insert into release_ops values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (*row[:6], "run-b", *row[7:]))
 
+    # -- the stored record: never overwritten by an older copy, and read again before every claim (finding 1)
+    def elsewhere(self, change):
+        """Another connection rewrites the stored publish record (a new package, a change request), as another process
+        would; returns what it wrote."""
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        try:
+            m = json.loads(con.execute("select meta from publish where source_id = ?", (self.key,)).fetchone()[0])
+            change(m)
+            con.execute("update publish set meta = ? where source_id = ?", (json.dumps(m), self.key))
+            con.commit()
+            return m
+        finally:
+            con.close()
+
+    def replaced(self, m):
+        """Package B in place of A: another slot, so another digest."""
+        b = {k: v for k, v in m["package"].items() if k != "digest"}
+        b["slot"] = "2099-01-03T18:00"
+        m["package"] = {**b, "digest": common.digest(b)}
+
+    def test_a_package_replaced_during_a_create_is_never_overwritten(self):
+        a, wrote = self.signed(), []
+        real = self.planner.create
+
+        def create(cfg, op, info, media):
+            got = real(cfg, op, info, media)
+            wrote.append(self.elsewhere(self.replaced))
+            return got
+        self.planner.create = create
+        self.turn(self.sync)
+        stored = self.row()[1]
+        self.assertEqual(stored["package"], wrote[0]["package"])  # B stands: neither release_package nor sync wrote A back
+        self.assertNotEqual(stored["package"]["digest"], a["digest"])
+        self.assertNotIn("uuid", stored.get("metricool", {}).get("tiktok", {}))
+        self.assertNotIn("package_report", stored)  # A's account isn't put on B's record
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])  # nothing more for A
+        self.assertEqual(self.ops(), [("tiktok", "create", "done")])  # what A made stays on record, with its entry
+        self.assertIn("changed while it was being released", self.details())
+
+    def test_a_stale_copy_of_the_record_naming_another_package_writes_nothing(self):
+        self.signed()
+        meta_a = self.row()[1]
+        b = self.elsewhere(self.replaced)
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        try:
+            r = release.release_package(self.w.cfg, con, self.key, f"https://www.notion.so/{self.pid}", meta_a)
+        finally:
+            con.close()
+        self.assertEqual(r["state"], "blocked")
+        self.assertIn(release.REPLACED, r["problems"][0])
+        self.assertEqual(meta_a, b)  # the caller's copy now is the record as stored, so saving it writes B back
+        self.assertEqual(self.row()[1], b)
+        self.assertEqual((self.planner.calls, self.ops()), ([], []))
+
+    def test_a_render_superseded_on_another_connection_stops_before_the_schedule_and_stays_superseded(self):
+        self.signed()
+
+        def on_read():  # read 3: the read-back right after tiktok's create
+            if self.planner.calls == [("create", "tiktok")] and not getattr(self, "_done", False):
+                self._done = True
+                self.elsewhere(lambda m: m.setdefault("render", {}).update(superseded=True))
+        self.planner.on_read = on_read
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertIn("was superseded by a change request", self.details())
+        self.assertTrue(self.row()[1]["render"].get("superseded"))  # never written back by an older copy
+        self.assertEqual(self.ops(), [("tiktok", "create", "done")])
+
+    def test_a_record_changed_between_the_last_check_and_the_claim_claims_nothing(self):
+        self.signed()
+        real, n = release.drive_check, [0]
+
+        def drive_check(cfg, pk):  # call 2: the last step of the checks right before tiktok's create
+            n[0] += 1
+            if n[0] == 2:
+                self.elsewhere(lambda m: m.setdefault("render", {}).update(superseded=True))
+            return real(cfg, pk)
+        with mock.patch.object(release, "drive_check", drive_check):
+            self.turn(self.sync)
+        self.assertEqual((self.planner.calls, self.ops()), ([], []))  # the claim read the record again: no create
+        self.assertIn("superseded", self.details())
+        self.assertTrue(self.row()[1]["render"]["superseded"])
+
+    # -- one schedule per package and platform, whatever version was verified (finding 2)
+    def test_two_runs_that_verified_different_versions_schedule_once(self):
+        self.signed()
+        real, n, other, versions = release.drive_check, [0], [], []
+
+        def drive_check(cfg, pk):  # call 4: the last check right before tiktok's schedule, after its version was read
+            n[0] += 1
+            if n[0] == 4 and not other:
+                u = self.row()[1]["metricool"]["tiktok"]["uuid"]
+                versions.append(self.planner.version(self.planner.posts[u]))  # what this run verified
+                self.planner.posts[u]["note"] = "touched"  # a new version, still the approved draft
+                versions.append(self.planner.version(self.planner.posts[u]))  # what the other run verifies
+                other.append(self.other_run())  # it schedules that one
+            return real(cfg, pk)
+        with mock.patch.object(release, "drive_check", drive_check):
+            self.turn(self.sync)
+        self.assertEqual(other[0]["state"], "scheduled")
+        self.assertNotEqual(*versions)
+        u = self.row()[1]["metricool"]["tiktok"]["uuid"]
+        # only the other run sent tiktok's schedule (on the version it verified); this run's claim on its own older
+        # version found the platform already claimed and sent nothing, not even a request the planner would refuse
+        self.assertEqual([s for s in self.sent("schedule") if s[1] == u], [("schedule", u, versions[1])])
+        self.assertEqual([o for o in self.ops() if o[:2] == ("tiktok", "schedule")], [("tiktok", "schedule", "done")])
+        self.assertIn("tiktok: another release run already started this operation, so it isn't scheduled", self.details())
+
+    # -- neighbours spacing can't place are refused, never skipped (finding 3)
+    def test_a_neighbour_with_malformed_scheduling_fields_stops_everything(self):
+        self.signed()
+        cases = {  # a post an hour before the slot on tiktok, published or queued, as a planner might garble it
+            "draft as the text false": (dict(draft="false"), "couldn't read the Metricool planner"),
+            "no networks": (dict(networks=None), "couldn't read the Metricool planner"),
+            "an invalid time": (dict(date="17:00 tomorrow"), "couldn't read the Metricool planner"),
+            "no time though queued": (dict(date=None), "couldn't read the Metricool planner"),
+            "whether it is a draft unknown": (dict(flags={"draft": None, "autoPublish": None}),
+                                              "the planner doesn't say whether entry near on the same platform is a draft"),
+        }
+        for name, (change, want) in cases.items():
+            with self.subTest(name):
+                self.planner.add("near", "tiktok", "a" * 64, text="Show up", title="Show up", draft=False,
+                                 date="2099-01-02T17:00:00")
+                self.planner.posts["near"].update(change)
+                self.turn(self.sync)  # never a crash, a skipped neighbour or a model call
+                self.assertEqual((self.planner.calls, self.planner.lookups, self.w.model.calls), ([], [], []))
+                self.assertIn(want, self.details())
+                self.assertEqual(self.ops(), [])
+        self.planner.posts["near"].update(networks={"tiktok": {"status": "PENDING"}}, draft=True, date=None,
+                                          flags={"draft": True, "autoPublish": False})
+        self.turn(self.sync)  # a plain draft is no neighbour: released
+        self.assertEqual(self.row()[0], "scheduled")
+
+    def test_a_neighbour_garbled_before_the_second_create_stops_it(self):
+        self.signed()
+        self.planner.add("near", "youtube", "a" * 64, text="Other", title="Other", draft=True, date=None)
+        reads = [0]
+
+        def on_read():  # read 5: right before youtube's create, a draft becomes a post spacing can't place
+            reads[0] += 1
+            if reads[0] == 5:
+                self.planner.posts["near"].update(draft=False, flags={"draft": None, "autoPublish": None},
+                                                  date="2099-01-02T17:00:00")
+        self.planner.on_read = on_read
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [("create", "tiktok"), ("schedule", "tiktok")])
+        self.assertIn("youtube: the planner doesn't say whether entry near on the same platform is a draft, so the "
+                      "spacing around this time can't be checked, so its draft isn't created", self.details())
+
+    # -- outstanding operations are reported whoever started them, even when the planner can't be read (finding 4)
+    def test_a_lost_schedule_then_an_unreadable_planner_is_still_held(self):
+        self.signed()
+        self.planner.lose.add("schedule")
+        self.planner.sticks = False
+        self.turn(self.sync)  # tiktok's schedule unanswered and not queued: held
+        self.assertEqual(self.ops(), [("tiktok", "create", "done"), ("tiktok", "schedule", "uncertain")])
+        for down in ("unreadable", "truncated"):
+            with self.subTest(down):
+                real = self.planner.read
+                self.planner.read = (lambda cfg: None) if down == "unreadable" else (
+                    lambda cfg: {**real(cfg), "complete": False})
+                self.turn(self.sync)  # a later run, another owner: nothing is sent, and the hold is still reported
+                self.planner.read = real
+                rep = self.report()["networks"]["tiktok"]
+                self.assertEqual((rep["state"], rep["unknown"], rep["next_step"]),
+                                 ("unknown", ["schedule_outcome"], "human_check"))
+                self.assertNotIn(rep["next_step"], ("retry_when_checks_pass",))
+                self.assertIn("tiktok: held for a person to check: an earlier request to schedule it has no confirmed "
+                              "outcome, and the planner couldn't be read", self.details())
+                self.assertEqual(self.report()["networks"]["youtube"]["next_step"], "retry_when_checks_pass")
+        self.assertEqual(len(self.sent("schedule")), 1)
+
+    def test_a_refused_schedule_then_an_unreadable_planner_is_still_held(self):
+        self.signed()
+        real = self.planner.schedule
+
+        def schedule(cfg, uuid, when, expected):
+            self.planner.posts[uuid]["text_exact"] = "Edited in the planner"
+            return real(cfg, uuid, when, expected)
+        self.planner.schedule = schedule
+        self.turn(self.sync)
+        del self.planner.schedule
+        self.planner.down = True
+        self.turn(self.sync)
+        rep = self.report()["networks"]["tiktok"]
+        self.assertEqual((rep["state"], rep["unknown"], rep["next_step"]), ("unknown", ["schedule_refused"], "human_check"))
+        self.assertIn("the planner refused an earlier request to schedule it", self.details())
+
+    def test_another_runs_open_operation_is_reported_whatever_stopped_this_one(self):
+        self.signed()
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")  # an operation another run claimed and never settled
+        con.execute(release.INTENTS)
+        con.execute("insert into release_ops values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (common.digest([self.row()[1]["package"]["digest"], "youtube", "schedule"], 24), self.key,
+                     self.row()[1]["package"]["digest"], "youtube", "schedule", "claimed", "run-elsewhere", "u-x", "v",
+                     "t", "t"))
+        con.commit()
+        con.close()
+        self.planner.down = True
+        self.turn(self.sync)
+        rep = self.report()["networks"]
+        self.assertEqual((rep["youtube"]["unknown"], rep["youtube"]["next_step"]), (["schedule_outcome"], "human_check"))
+        self.assertEqual(rep["tiktok"]["next_step"], "retry_when_checks_pass")
+        self.assertEqual(self.planner.calls, [])
+
     # -- the bytes, the read and what is said
     def test_the_bytes_go_privately_and_must_read_back_exactly(self):
         self.signed()
