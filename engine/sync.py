@@ -1029,7 +1029,8 @@ def roll_placeholders(cfg: dict, posts: dict, owner: dict, limit: int = 3) -> No
 
 
 def went_out(u: str, posts: dict, snap: dict) -> bool:
-    """Has this Metricool entry gone live on every network it was for?"""
+    """Has this Metricool entry gone live on every network it was for? Anything that can't be read is never taken as
+    out (an entry or snapshot whose networks aren't all mappings, or whose time isn't a time)."""
     p = posts.get(u)
     if p:
         raw = p.get("networks") if isinstance(p, dict) else None
@@ -1040,9 +1041,47 @@ def went_out(u: str, posts: dict, snap: dict) -> bool:
     old = snap.get(u)  # left the planner list: out if it had published, or was scheduled and its time passed
     if not isinstance(old, dict) or not old:
         return False
+    raw = old.get("networks")
+    if raw is not None and (not isinstance(raw, dict) or len(_nets(old)) != len(raw)):
+        return False
     if any(str(s.get("status")).upper() == "PUBLISHED" for s in _nets(old).values()):
         return True
-    return not old.get("draft") and datetime.fromisoformat(old.get("date") or "2999-01-01T00:00:00") <= datetime.now()
+    try:
+        at = datetime.fromisoformat(str(old.get("date") or "2999-01-01T00:00:00")).replace(tzinfo=None)
+    except ValueError:
+        return False
+    return not old.get("draft") and at <= datetime.now()
+
+
+def cleanup_uuids(meta) -> list[str] | None:
+    """Every planner entry id of a publish record, read unfiltered, for the step that removes its files: one per expected
+    platform ("networks", else the entries it has), or None when the record can't be read as complete. Unlike entries()
+    (which keeps a record's valid entries, for its planner ownership), nothing is left out here: a malformed or missing
+    entry, an unusable or repeated id, or an expected platform without an entry means the post is never taken as live
+    everywhere, so neither the keep timer nor the removal starts."""
+    if not isinstance(meta, dict):
+        return None
+    m = meta.get("metricool")
+    if not isinstance(m, dict) or not m:
+        return None
+    if not meta.get("per_network"):  # one shared entry for every network (older records)
+        return [str(m["uuid"]).strip()] if _uuid_ok(m.get("uuid")) else None
+    if not all(isinstance(n, str) and n and isinstance(e, dict) and _uuid_ok(e.get("uuid")) for n, e in m.items()):
+        return None
+    nets = meta.get("networks") or list(m)  # read as the rest of sync reads it
+    if not isinstance(nets, list) or not all(isinstance(n, str) and n for n in nets) or not set(nets) <= set(m):
+        return None
+    uuids = [str(e["uuid"]).strip() for e in m.values()]
+    return uuids if len(set(uuids)) == len(uuids) else None
+
+
+def _stamp(s) -> datetime | None:
+    """A stored UTC stamp (all_live_at), or None when it isn't one."""
+    try:
+        t = datetime.fromisoformat(s) if isinstance(s, str) else None
+    except ValueError:
+        return None
+    return t if t is not None and t.tzinfo is not None else None
 
 
 READY_KEEP_H = 48
@@ -1061,15 +1100,16 @@ def clear_posted(cfg: dict, con: sqlite3.Connection, posts: dict, snap: dict) ->
         meta = read_meta(meta_s)
         if meta is None or package_held(cfg, con, ref, meta) or live_route(cfg, con, ref):
             continue  # a release package's file stays where its card says it is; a held one is left as it is
-        uuids = [str(e["uuid"]) for e in entries(meta).values() if e.get("uuid")]
+        uuids = cleanup_uuids(meta)  # every entry, unfiltered: one that can't be read keeps the files
         if meta.get("ready_cleared") or not uuids or not all(went_out(u, posts, snap) for u in uuids):
             continue
         if not meta.get("all_live_at"):  # keep the exact approved export 48 h after the last platform went live
             meta["all_live_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
             continue
-        if datetime.now(timezone.utc) - datetime.fromisoformat(meta["all_live_at"]) < timedelta(hours=READY_KEEP_H):
-            continue
+        live_at = _stamp(meta["all_live_at"])
+        if live_at is None or datetime.now(timezone.utc) - live_at < timedelta(hours=READY_KEEP_H):
+            continue  # a stamp that can't be read keeps the files, as they are
         open_fix = con.execute("select status from scripts where source_id = ?", (ref,)).fetchone()
         if (open_fix and open_fix[0] in ("pending", "held")) or meta.get("correction_open"):
             continue  # a correction or re-upload is open for this post: keep the export until it's resolved
