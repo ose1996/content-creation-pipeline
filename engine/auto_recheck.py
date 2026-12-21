@@ -12,6 +12,7 @@ import sys
 
 import frame_probe
 import frame_signals
+import visual_evidence
 
 SCHEMA = 1
 MAX_NEW = 64
@@ -128,13 +129,21 @@ def persist(directory, cap, key, result):
     return True
 
 
-def eligibility(item):
+def eligibility(item, original):
     check = item["visual"]
     if check["status"] == "verified":
         return "trusted"
     if check["status"] not in ("missing", "stale") or not check.get("recheck"):
         return "held"
     allowed = {"missing visual check", "speech or visual evidence missing", check["reason"]}
+    # OF-008 combines failures and source drift in one message. Prove the
+    # old check actually passed on this exact interval before relaxing it.
+    seen = original.get("seen")
+    if check["status"] == "stale" and seen:
+        prior = visual_evidence.evaluate(original, seen.get("media"), seen.get("policy"), seen.get("analyzer"), [])
+        if prior["status"] != "verified":
+            return "held"
+        allowed.add("failed or stale visual check")
     return "held" if any(issue not in allowed for issue in item["issues"]) else None
 
 
@@ -164,8 +173,10 @@ def apply(report, bundle, source, directory, words, initial_identity):
     pending = {}
     tools = fingerprint()
     attempts = 0
+    live = bundle["live"]
+    originals = {row.get("id"): row for group in ("candidates", "banked") for row in live.get(group) or []}
     for item in report["historical"] + report["suggestions"]:
-        status = eligibility(item)
+        status = eligibility(item, originals.get(item["id"], {}))
         if status:
             counts[status] += 1
             item["automatic"] = {"status": status}

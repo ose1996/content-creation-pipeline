@@ -206,3 +206,19 @@ class Automatic(unittest.TestCase):
         self.bundle["policy"] = "p1"
         self.assertEqual(self.scan()["metrics"]["automatic"]["reused"], 1)
         self.assertEqual(probe.call_count, 2)
+
+    def test_prior_success_on_older_recording(self):
+        _, probe, _ = self.mocks()
+        self.row["seen"] = dict(ok=True, media="a"*64, range=[0, 3], policy="p1", analyzer="v1")
+        result = self.scan()["historical"][0]
+        self.assertEqual(result["visual"]["status"], "stale")
+        self.assertEqual(result["automatic"]["status"], "review")
+        probe.assert_called_once()
+        for change in (dict(ok=False), dict(range=[1, 3]), dict(private_chat=True), dict(unexpected=True)):
+            old = self.row["seen"]
+            self.row["seen"] = dict(old, **change)
+            self.assertEqual(self.scan()["metrics"]["automatic"]["held"], 1)
+            self.row["seen"] = old
+        self.row["acted"] = dict(result="blocked")
+        self.assertEqual(self.scan()["metrics"]["automatic"]["held"], 1)
+        probe.assert_called_once()
