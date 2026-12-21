@@ -89,3 +89,25 @@ class ViewerQuestions(unittest.TestCase):
         old = dict(id="B1", start=0, end=1, title="How to pick weights", banked=True)
         hit, = scan(words("A viewer asked how do I choose a weight? Start light.", 10), [old])
         self.assertEqual(hit["references"], [questions.reference(old)])
+
+    def test_disjoint_cardio_distractors_do_not_hide_viewer_question(self):
+        distractors = [
+            "Pacing is more important than time. Go easy when you have a long cardio session coming up.",
+            "I have to go back to consistency. Cardio takes time and you have to keep showing up.",
+            "Take your time with machine settings. Go to the selector after you have done your cardio.",
+        ]
+        rows = [dict(id=str(i), start=100 * i, end=100 * (i + 1), transcript=text * 10)
+                for i, text in enumerate(distractors)]
+        hit, = scan(words(CARDIO, 400), rows)
+        self.assertEqual(hit["references"], [])
+        self.assertEqual(hit["question"] + " " + hit["answer"], CARDIO)
+
+    def test_short_question_wording_and_interval_matches_survive(self):
+        rows = [
+            dict(id="old", start=0, end=30, transcript="Earlier topic. Do I do cardio? Yes I do."),
+            dict(id="alias", start=30, end=40, question="A viewer asks do you do aerobics?"),
+            dict(id="banked", start=49, end=51, banked=True),
+        ]
+        use = dict(id="previous", start=52, end=60)
+        hit, = scan(words(CARDIO, 50), rows, [use], {"synonyms": {"cardio": ["aerobics"]}})
+        self.assertEqual(hit["references"], [questions.reference(r) for r in rows + [use]])

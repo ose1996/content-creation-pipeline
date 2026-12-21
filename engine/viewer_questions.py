@@ -151,20 +151,34 @@ def _overlaps(hit, rec, aliases, cues):
         if _time(a) and _time(b) and max(hit["start"], a) < min(hit["end"], b):
             return True
 
-    def terms(text):
+    def wording(text):
+        # Preserve the shape of short questions, e.g. "do I do X" vs "I do X".
         stripped = re.sub(cues, " ", _norm(text))
-        return [aliases.get(t, t) for t in stripped.split() if t not in _STOP]
+        return ["i" if t == "you" else aliases.get(t, t) for t in stripped.split()]
 
+    def terms(text):
+        return [t for t in wording(text) if t not in _STOP]
+
+    def contains(tokens, phrase):
+        return any(tokens[i:i + len(phrase)] == phrase for i in range(len(tokens) - len(phrase) + 1))
+
+    phrase = wording(hit["question"])
     query = terms(hit["question"])
     body = terms(hit["answer"])
     for key in ("question", "title", "transcript", "answer"):
-        other = terms(rec.get(key) or "")
-        # Require more than a shared topic. A short question needs corroborating answer words.
-        if query and (len(query) >= 2 or key == "question") and set(query) == set(other):
+        text = rec.get(key) or ""
+        other = terms(text)
+        if len(query) >= 2 and set(query) == set(other):
             return True
-        if query and set(query) <= set(other) and len(set(body) & set(other)) >= 2:
+        if query and key == "question" and phrase == wording(text):
             return True
-        if len(body) >= 5 and body == other:
+        if query and len(phrase) >= 3 and contains(wording(text), phrase):
+            return True
+        # Disjoint intervals require local wording, not a bag of common words
+        # scattered across a long transcript mentioning the same topic.
+        if len(query) >= 2 and contains(other, query) and len(set(body) & set(other)) >= 2:
+            return True
+        if len(body) >= 5 and contains(other, body):
             return True
     return False
 
