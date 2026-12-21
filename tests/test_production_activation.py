@@ -528,7 +528,7 @@ class ReadinessCommand(unittest.TestCase):
         with mock.patch.object(common, "readiness_report", boom):  # beyond the checks: still no traceback, status 1
             code, text = self.run_cmd(mock.Mock(deterministic=True))
         self.assertEqual((code, text), (1, "release package readiness (offline)\nNOT READY: readiness couldn't be "
-                                           "checked\nresult: no package can reach the planner\n"))
+                                           "checked\nresult: no package can reach the planner\n" + NONE_HELD))
 
     def test_it_creates_nothing_and_prints_no_value(self):
         code, text = self.run_cmd()
@@ -553,7 +553,7 @@ class ReadinessCommand(unittest.TestCase):
         self.assertEqual(adapter.method_calls, [])
         self.assertEqual(text, "release package readiness (offline)\npackage writes: on (production_review.package_writes)\n"
                                "planner adapter: installed\nevery readiness check passed\n"
-                               "result: packages may be released\n")
+                               "result: packages may be released\n" + NONE_HELD)
         self.edit(lambda js: js["production_review"].update(package_writes=False))
         code, text = self.run_cmd(mock.Mock(deterministic=True))
         self.assertEqual(code, 1)
@@ -567,6 +567,38 @@ class ReadinessCommand(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn(f"NOT READY: {want}", text)
 
+    def test_held_packages_are_a_count_only_read_without_changing_anything(self):
+        """The command counts the release packages production holds for reconciliation (logbook.package_held) from the
+        profile's database, opened read-only: a count, never which posts, and the database is left byte for byte."""
+        ws = self.d / "workspace" / self.NAME
+        for k in ("data", "out"):
+            (ws / k).mkdir(parents=True, mode=0o700)
+        db = ws / "data" / "studio.db"
+        con = sqlite3.connect(db)
+        con.execute("create table scripts (source_id text primary key, plan text)")
+        con.execute("create table publish (source_id text primary key, status text, created_at text, meta text)")
+        refs = {f"src_{SECRET}#c{i}": st for i, st in enumerate(("package", "scheduled", "draft"))}
+        for ref, st in refs.items():  # two packages (one partial) and one ordinary post
+            meta = {} if st == "package" else {"package": {"digest": "d" * 64}} if st == "scheduled" else {"metricool": {}}
+            con.execute("insert into scripts values (?, ?)", (ref, json.dumps({"live": {"source": "x"}})))
+            con.execute("insert into publish values (?, ?, 'x', ?)", (ref, st, json.dumps(meta)))
+        con.commit()
+        con.close()
+        before = db.read_bytes(), sorted(p.name for p in db.parent.iterdir())
+        code, text = self.run_cmd(mock.Mock(deterministic=True))
+        self.assertIn(NONE_HELD, text)  # routed as packages while the review is on
+        self.edit(lambda js: js["production_review"].update(enabled=False))
+        code, text = self.run_cmd(mock.Mock(deterministic=True))
+        self.assertEqual(code, 1)
+        self.assertTrue(text.endswith("release packages held for reconciliation: 2\n"), text)
+        self.assertNotIn("src_", text)
+        self.assertEqual((db.read_bytes(), sorted(p.name for p in db.parent.iterdir())), before)
+        db.write_bytes(b"not a database " + SECRET.encode())
+        code, text = self.run_cmd(mock.Mock(deterministic=True))
+        self.assertTrue(text.endswith("release packages held for reconciliation: couldn't be counted\n"), text)
+
+
+NONE_HELD = "release packages held for reconciliation: 0\n"
 
 
 # ---------- the gate on the actual package path ----------

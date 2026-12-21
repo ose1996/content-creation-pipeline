@@ -847,7 +847,31 @@ def readiness_main(name: str) -> int:
     except Exception:  # noqa: BLE001  (readiness_report never raises; this is the last guard)
         ok, text = False, _readiness_failed("readiness couldn't be checked")
     print(text)
+    print(held_package_line(cfg))
     return 0 if ok else 1
+
+
+def held_package_line(cfg) -> str:
+    """How many release packages production holds for reconciliation now (logbook.package_held), as a count only: never
+    which ones. Reads the profile's database read-only and creates nothing; never raises."""
+    import io
+    import sqlite3
+    what = "release packages held for reconciliation"
+    try:
+        db = Path(cfg["data"]) / "studio.db"
+        if not db.is_file():
+            return f"{what}: 0"
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import logbook
+        con = sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                n = logbook.held_packages(cfg, con)
+        finally:
+            con.close()
+        return f"{what}: {int(n)}"
+    except Exception:  # noqa: BLE001
+        return f"{what}: couldn't be counted"
 
 
 def _readiness_failed(why: str) -> str:
