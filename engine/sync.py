@@ -1038,10 +1038,11 @@ def went_out(u: str, posts: dict, snap: dict, platforms: tuple = ()) -> bool:
     among them? Read from the planner as it is now, or, only once the entry has left it, from the last snapshot of it.
     Only a PUBLISHED status counts, network by network: neither the passing of its scheduled time nor another network
     having published proves a platform went out, and anything that can't be read (an entry or snapshot without
-    networks, with one that isn't a mapping, or without one of platforms) is never taken as out."""
+    networks, with one that isn't a mapping, with a network key that isn't a plain platform name (blank, padded or
+    malformed, as _platform reads it), or without one of platforms) is never taken as out."""
     src = posts.get(u) if u in posts else snap.get(u)
     raw = src.get("networks") if isinstance(src, dict) else None
-    if not isinstance(raw, dict) or not raw or not all(isinstance(n, str) and isinstance(s, dict) for n, s in raw.items()):
+    if not isinstance(raw, dict) or not raw or not all(_platform(n) and isinstance(s, dict) for n, s in raw.items()):
         return False
     return all(_published(s) for s in raw.values()) and all(n in raw for n in platforms)
 
