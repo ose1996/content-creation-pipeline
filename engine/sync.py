@@ -76,8 +76,9 @@ def metricool_every(cfg: dict, snap: dict, now_local: datetime | None = None) ->
     for p in snap.values():
         if not isinstance(p, dict) or p.get("draft") or not p.get("date"):
             continue
-        nets = p.get("networks") or {}
-        if nets and all(str(x.get("status")).upper() == "PUBLISHED" for x in nets.values()):
+        nets = _nets(p)
+        if nets and len(nets) == len(p.get("networks") or {}) and all(
+                str(x.get("status")).upper() == "PUBLISHED" for x in nets.values()):
             continue
         try:
             at = datetime.fromisoformat(str(p["date"])).replace(tzinfo=None)
@@ -316,9 +317,30 @@ def read_meta(s) -> dict | None:
     return m if isinstance(m, dict) else None
 
 
-def entries(meta: dict) -> dict:
-    m = meta.get("metricool") or {}
-    return m if meta.get("per_network") else ({"all": m} if m.get("uuid") else {})
+def _uuid_ok(u) -> bool:
+    """A planner entry id production can use: a nonempty string or a number (never a mapping, list or flag)."""
+    return (isinstance(u, str) and bool(u.strip())) or (isinstance(u, int) and not isinstance(u, bool))
+
+
+def _nets(p) -> dict:
+    """A planner entry's per-network states, well-formed ones only (a value that isn't a mapping is left out)."""
+    n = p.get("networks") if isinstance(p, dict) else None
+    return {k: s for k, s in n.items() if isinstance(s, dict)} if isinstance(n, dict) else {}
+
+
+def entries(meta) -> dict:
+    """A publish record's Metricool entries by network ("all" for one entry for every network). Only well-formed ones:
+    a record whose "metricool" isn't a mapping has none, and a per-network value that isn't a mapping, or whose uuid
+    isn't a usable id, is left out, so every other entry (a held package's included, for its planner ownership) and
+    every other record is still read."""
+    if not isinstance(meta, dict):
+        return {}
+    m = meta.get("metricool")
+    if not isinstance(m, dict):
+        return {}
+    if not meta.get("per_network"):
+        return {"all": m} if _uuid_ok(m.get("uuid")) else {}
+    return {n: e for n, e in m.items() if isinstance(e, dict) and (e.get("uuid") in (None, "") or _uuid_ok(e.get("uuid")))}
 
 
 def align_copy(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: dict) -> None:
@@ -333,7 +355,7 @@ def align_copy(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: di
     row = con.execute("select status from publish where source_id = ?", (ref,)).fetchone()
     if not row or row[0] != "draft":
         return
-    nets = meta.get("networks") or [n for n in (meta.get("metricool") or {}) if meta.get("per_network")]
+    nets = meta.get("networks") or [n for n in entries(meta) if meta.get("per_network")]
     plan = con.execute("select plan from scripts where source_id = ?", (ref,)).fetchone()
     scopy = (json.loads((plan or ["{}"])[0] or "{}") or {}).get("copy") or {}
     if not nets or all(scopy.get(n) for n in nets):
@@ -377,8 +399,7 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     earlier = sorted({n for x in (meta.get("release") or {}).values() for n, s in (x.get("nets") or {}).items() if s == "queued"})
     when = r["when"]
     for n, st in r["nets"].items():
-        u = str((((meta.get("metricool") or {}).get(n) if meta.get("per_network") else meta.get("metricool")) or {})
-                .get("uuid"))
+        u = str((entries(meta).get(n if meta.get("per_network") else "all") or {}).get("uuid"))
         if st == "queued" and when:
             snap.get(u, {}).update({"date": f"{when:%Y-%m-%dT%H:%M:%S}", "draft": False})
     meta.setdefault("release", {})[key] = {"state": r["state"], "nets": r["nets"], "at": now()}
@@ -613,7 +634,7 @@ def records(con: sqlite3.Connection, cfg: dict | None = None) -> str:
                "select source_id, version, status, substr(coalesce(note,''),1,300), page_url, "
                "json_extract(plan, '$.title') from scripts order by updated_at desc limit 15")],
            "publish": [{"ref": r[0], "status": r[1], "metricool": {n: {k: e.get(k) for k in ("uuid", "plannerUrl")}
-                                                                   for n, e in entries(json.loads(r[2] or "{}")).items()}}
+                                                                   for n, e in entries(read_meta(r[2])).items()}}
                        for r in con.execute("select source_id, status, meta from publish order by rowid desc limit 15")]}
     return json.dumps(vo, ensure_ascii=False)[:7000] + "\n" + json.dumps(rec, ensure_ascii=False)[:9000]
 
@@ -912,8 +933,8 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     trouble_cleared(cfg, "metricool", "reading the Metricool planner")
     owner, media_ref = {}, {}  # uuid -> post ref, media -> post ref
     for ref, meta_s in con.execute("select source_id, meta from publish").fetchall():
-        for n, e in entries(read_meta(meta_s) or {}).items():
-            if e.get("uuid"):
+        for n, e in entries(read_meta(meta_s)).items():  # well-formed entries only; the rest of a record still counts
+            if _uuid_ok(e.get("uuid")):
                 owner[str(e["uuid"])] = ref
                 if snap.get(str(e["uuid"]), {}).get("media"):
                     media_ref[snap[str(e["uuid"])]["media"]] = ref
@@ -925,8 +946,10 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
             held[ref] = bool(ref) and package_held(cfg, con, ref)
         return held[ref]
     for u, p in posts.items():
+        if not isinstance(p, dict):
+            continue  # an entry that can't be read: nothing is told or marked from it
         ref = owner.get(u) or media_ref.get(p.get("media")) or ""
-        old = snap.get(u)
+        old = snap.get(u) if isinstance(snap.get(u), dict) else None
         if is_held(ref):  # a held package's record and card are left exactly as they are, whatever happened to the
             # entry outside production (made, changed or went out): not adopted, not marked, no notice on its card
             if not first and old != {k: p.get(k) for k in (old or {})}:
@@ -942,8 +965,8 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                  prod_status="Changed outside pipeline" if card else None)
             if ref:  # adopt it so later changes are tracked against this post
                 row = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
-                meta = json.loads(row[0] or "{}")
-                if meta.get("per_network"):
+                meta = read_meta(row[0]) if row else None
+                if meta and meta.get("per_network") and isinstance(meta.get("metricool"), dict):
                     meta["metricool"][f"{'+'.join(p.get('networks') or {})}*{u[-4:]}"] = {"uuid": u}
                     con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
         elif old and (old.get("date") != p.get("date") or old.get("draft") != p.get("draft")
@@ -953,8 +976,8 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                  f"{'draft' if p.get('draft') else 'scheduled'} {p.get('date')}"
                  + ("; text edited" if old.get("text") != p.get("text") else "") + f". uuid {u}.", card=card,
                  prod_status="Changed outside pipeline" if card else None)
-        for n, s in (p.get("networks") or {}).items():
-            was = ((old or {}).get("networks") or {}).get(n, {}).get("status")
+        for n, s in _nets(p).items():
+            was = _nets(old).get(n, {}).get("status")
             if str(s.get("status")).upper() == "PUBLISHED" and str(was).upper() != "PUBLISHED" and not first:
                 emit(cfg, ref or "unknown", "Published", f"Published on {n}: {p.get('title') or p.get('text')}",
                      s.get("url") or "", card=card, prod_status="Published")
@@ -963,8 +986,10 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                 if ref:
                     con.execute("update publish set status = 'published' where source_id = ?", (ref,))
     for u, old in snap.items():
+        if not isinstance(old, dict):
+            continue
         if u not in posts and not first and not any(str(s.get("status")).upper() == "PUBLISHED"
-                                                    for s in (old.get("networks") or {}).values()):
+                                                    for s in _nets(old).values()):
             when = datetime.fromisoformat(old.get("date") or "2000-01-01T00:00:00")
             ref = owner.get(u, "")
             if is_held(ref):  # nothing is posted for, or marked on, a held package: not even that it left the planner
@@ -986,7 +1011,8 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
                                    if live_route(cfg, con, r) is None and not package_held(cfg, con, r)})
     clear_posted(cfg, con, posts, snap)
     con.commit()
-    return {u: {k: p.get(k) for k in ("date", "draft", "networks", "media", "title", "text")} for u, p in posts.items()}
+    return {u: {k: p.get(k) for k in ("date", "draft", "networks", "media", "title", "text")} for u, p in posts.items()
+            if isinstance(p, dict)}
 
 
 def roll_placeholders(cfg: dict, posts: dict, owner: dict, limit: int = 3) -> None:
@@ -994,7 +1020,7 @@ def roll_placeholders(cfg: dict, posts: dict, owner: dict, limit: int = 3) -> No
     before it comes close, so banked drafts stay inside every planner lookup window (back PLANNER_LOOKBACK_DAYS)."""
     soon = datetime.now() + timedelta(days=2)
     for u, p in posts.items():
-        if limit and u in owner and p.get("draft") and datetime.fromisoformat(p.get("date") or "2000-01-01T00:00:00") < soon:
+        if limit and u in owner and isinstance(p, dict) and p.get("draft") and datetime.fromisoformat(p.get("date") or "2000-01-01T00:00:00") < soon:
             r = set_schedule(cfg, u, None, only_if_draft=True)
             print(f"{owner[u]}: draft {u} placeholder date moved forward ({r.get('status')})")
             if r.get("status") == "ok":
@@ -1006,12 +1032,15 @@ def went_out(u: str, posts: dict, snap: dict) -> bool:
     """Has this Metricool entry gone live on every network it was for?"""
     p = posts.get(u)
     if p:
-        nets = (p.get("networks") or {}).values()
+        raw = p.get("networks") if isinstance(p, dict) else None
+        if not isinstance(raw, dict) or len(_nets(p)) != len(raw):
+            return False  # an entry that can't be read is never taken as out
+        nets = raw.values()
         return bool(nets) and all(str(s.get("status")).upper() == "PUBLISHED" for s in nets)
     old = snap.get(u)  # left the planner list: out if it had published, or was scheduled and its time passed
-    if not old:
+    if not isinstance(old, dict) or not old:
         return False
-    if any(str(s.get("status")).upper() == "PUBLISHED" for s in (old.get("networks") or {}).values()):
+    if any(str(s.get("status")).upper() == "PUBLISHED" for s in _nets(old).values()):
         return True
     return not old.get("draft") and datetime.fromisoformat(old.get("date") or "2999-01-01T00:00:00") <= datetime.now()
 
