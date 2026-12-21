@@ -1,7 +1,10 @@
 """Offline, outcome-only visual observations. This module never opens any media.
 
 The CLI serializes store access. An abandoned pending file is a hold, never an
-invitation to resume or to discard a possibly unrecorded privacy observation.
+invitation to resume or to discard a possibly unrecorded observation.
+
+Content privacy is not a visual check (OF-013). A legacy `private_chat` answer stored
+by an earlier version stays readable and is kept verbatim, but it never affects a result.
 """
 
 from __future__ import annotations
@@ -35,21 +38,33 @@ def _key(interval, source_hash, policy, analyzer):
     return _sha(source_hash), tuple(interval), policy, analyzer
 
 
-def human(start, end, source_hash, policy, analyzer, *, on_camera, focus, private_chat):
-    """Closed vocabulary only. No free text, names, images, or chat content."""
+_LEGACY = object()
+
+
+def human(start, end, source_hash, policy, analyzer, *, on_camera, focus, private_chat=_LEGACY):
+    """Closed vocabulary only. No free text, names, images, or chat content.
+
+    New observations record camera and focus only. `private_chat` is accepted solely so a legacy
+    record (which always carried a boolean) validates byte for byte; it is never used for a decision.
+    """
     digest, interval, _, _ = _key([start, end], source_hash, policy, analyzer)
-    if type(on_camera) is not bool or type(private_chat) is not bool or focus not in ("him", "exchange", "other"):
+    if (type(on_camera) is not bool or focus not in ("him", "exchange", "other")
+            or (private_chat is not _LEGACY and type(private_chat) is not bool)):
         raise ValueError("Incomplete visual observation")
-    return dict(origin="human", media=digest, range=list(interval), policy=policy, analyzer=analyzer,
-                on_camera=on_camera, focus=focus, private_chat=private_chat)
+    record = dict(origin="human", media=digest, range=list(interval), policy=policy, analyzer=analyzer,
+                  on_camera=on_camera, focus=focus)
+    if private_chat is not _LEGACY:
+        record["private_chat"] = private_chat
+    return record
 
 
 def _validate(record):
     if not isinstance(record, dict):
         raise ValueError("Invalid visual observation")
     key = _key(record.get("range"), record.get("media"), record.get("policy"), record.get("analyzer"))
+    legacy = dict(private_chat=record["private_chat"]) if "private_chat" in record else {}
     canonical = human(*key[1], key[0], *key[2:], on_camera=record.get("on_camera"),
-                      focus=record.get("focus"), private_chat=record.get("private_chat"))
+                      focus=record.get("focus"), **legacy)
     if record != canonical:
         raise ValueError("Unrecognized visual observation fields or provenance")
     return key
@@ -70,13 +85,6 @@ def _reasons(report):
             yield " ".join(text.casefold().replace("’", "'").split())
 
 
-def privacy_hold(candidate):
-    """Recognize native live.py bank reasons even when no seen record was stored."""
-    return any(report.get("private_chat") is True or
-               any("private chat is readable on screen" in reason for reason in _reasons(report))
-               for report in _reports(candidate))
-
-
 def evaluate(candidate, source_hash, policy, analyzer, observations):
     """Classify one visual check, never the candidate's eligibility or approval."""
     def result(status, reason):
@@ -87,8 +95,6 @@ def evaluate(candidate, source_hash, policy, analyzer, observations):
     except ValueError as exc:
         return result("unknown", str(exc))
 
-    if privacy_hold(candidate):
-        return result("failed", "Readable private chat reported. Hold for privacy review.")
     for report in _reports(candidate):
         if (report.get("on_camera") is False or report.get("focus") == "other"
                 or any("the focus on camera here" in reason or "the focus on camera there" in reason
@@ -111,29 +117,21 @@ def evaluate(candidate, source_hash, policy, analyzer, observations):
             passed = prior == key and seen.get("ok") is True and not unknown
 
     outcomes = set()
-    privacy = False
     for observation in observations:
         prior = _validate(observation)
         if prior != key:
             # The store includes other recordings and windows, not necessarily
             # observations of this candidate. Only compare identical intervals.
-            a, b = prior[1]
-            if prior[0] == key[0] and observation["private_chat"] and max(a, key[1][0]) < min(b, key[1][1]):
-                return result("failed", "Overlapping privacy concern. Hold for review.")
             stale |= prior[1] == key[1]
             continue
         visible = observation["on_camera"]
         focus = observation["focus"]
-        chat = observation["private_chat"]
-        outcomes.add((visible, focus, chat))
-        privacy |= chat
-        ok = visible and focus != "other" and not chat
+        outcomes.add((visible, focus))
+        ok = visible and focus != "other"
         passed |= ok
         failed |= not ok
     if len(outcomes) > 1 or (failed and passed):
-        return result("conflict", "Conflicting visual observations. Hold for privacy review.")
-    if privacy:
-        return result("failed", "Readable private chat. Hold for privacy review.")
+        return result("conflict", "Conflicting visual observations. Hold for review.")
     if failed:
         return result("failed", "Failed visual check. Resolve before reuse.")
     if passed:

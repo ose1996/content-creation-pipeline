@@ -8,7 +8,7 @@ Rules come from pipelines/<name>/pipeline.json ("cuts", "broll") and style-notes
   - B-roll only when its outfit matches the talking head and it is still current (lift footage 30 days); a lifting
     shot is the whole set, or a continuous end-of-set excerpt including the final rep
   - a shirtless clip from the same day opens the video (front alone 4-5 s, or front + back >= 6 s) with the height/weight/
-    condition label; it may break the outfit rule; it must have no other people in it (checked when it is tagged)
+    condition label; it may break the outfit rule; the profile can exclude locker-room shots showing bystanders
 The B-roll library is workspace/<name>/data/broll-library.json (clips with tagged, usable segments).
 
 Usage: python3 engine/cuts.py <pipeline> <src_xxx>        prints the cut plans as JSON (renders and posts nothing)

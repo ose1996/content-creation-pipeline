@@ -516,23 +516,18 @@ class OnePeopleCheck(unittest.TestCase):
         self.d.mkdir()
         (self.d.parent / "broll-cache").mkdir()
         (self.d.parent / "broll-cache" / "F.MOV").write_bytes(b"x")
-        self.cfg = {"data": self.d}
+        self.cfg = {"data": self.d, "broll": {"locker_room_exclusion": True}}
         self.calls = []
 
-    def ask(self, prompt, tools=None):
-        self.calls.append(prompt)
-        return '{"other_person": false, "where": ""}'
-
     def test_asked_once_then_cached(self):
-        ok = mock.Mock(returncode=0, stderr="")
-        with mock.patch("subprocess.run", return_value=ok), mock.patch("publish.run_claude", self.ask):
+        with mock.patch("locker_room._sample", return_value=True) as sample:
             self.assertEqual(common.people_clear(self.cfg, "F.MOV", 15.5, 20.5), (True, ""))
             self.assertEqual(common.people_clear(self.cfg, "F.MOV#front", 15.5, 20.5), (True, ""), "a view is the file")
-        self.assertEqual(len(self.calls), 1)
+        sample.assert_called_once()
 
     def test_unreadable_frames_are_not_a_pass(self):
         bad = mock.Mock(returncode=1, stderr="moov atom not found")
-        with mock.patch("subprocess.run", return_value=bad), mock.patch("publish.run_claude", self.ask):
+        with mock.patch("subprocess.run", return_value=bad), mock.patch("publish.run_claude", side_effect=AssertionError):
             clear, why = common.people_clear(self.cfg, "F.MOV", 15.5, 20.5)
         self.assertIsNone(clear)
         self.assertIn("moov atom", why)

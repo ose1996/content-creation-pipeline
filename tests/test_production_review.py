@@ -456,14 +456,26 @@ class Looks(Review):
         self.assertEqual(c["seen"]["range"], [a, b + 0.6])
         self.assertEqual(c["evidence"]["range"], [a, b + 0.6])
         self.w.reset()
-        self.w.model.say["look"] = lambda p: {"on_camera": True, "focus": "him", "private_chat": True, "shown": "phone"}
+        self.w.model.say["look"] = lambda p: {"on_camera": True, "focus": "other", "shown": "someone else"}
         c.pop("evidence"), c.pop("seen")
         c["start"], c["end"] = a, b
         c.pop("asked_range")
         with mock.patch.object(live, "check_ends", lambda cfg, src, x, y, dur: (x, y + 0.9, ["end moved"])):
             why = live.resolve(self.w.cfg, lv, c)
-        self.assertIn("private chat", why)  # a failure on the asked range is never carried to the moved one
+        self.assertIn("focus on camera", why)  # a failure on the asked range is never carried to the moved one
         self.assertFalse(c["seen"]["ok"])
+
+    def test_private_chat_on_screen_does_not_fail_a_look(self):
+        """OF-013: a look's private_chat answer (an older model reply) is ignored; the prompt no longer asks."""
+        self.assertNotIn("private_chat", live.SHOWN_PROMPT)
+        lv, c = self.talk()
+        c.pop("evidence"), c.pop("seen"), c.pop("asked_range")
+        self.w.model.say["look"] = lambda p: {"on_camera": True, "focus": "him", "private_chat": True, "shown": "phone"}
+        self.w.reset()
+        with mock.patch.object(live, "check_ends", lambda cfg, src, x, y, dur: (x, y + 0.7, ["end moved"])):
+            self.assertIsNone(live.resolve(self.w.cfg, lv, c))   # a new range, so the footage is looked at
+        self.assertTrue(c["seen"]["ok"])
+        self.assertEqual(self.w.model.calls, ["look"])
 
     def test_a_replaced_recording_is_looked_at_again(self):
         lv, c = self.talk()
@@ -487,14 +499,14 @@ class Looks(Review):
 
 
 class FailedLook(Review):
-    """The find step's look failed (private chat on screen): kept anyway, the footage is looked at again."""
+    """The find step's look failed (he isn't the focus): kept anyway, the footage is looked at again."""
     def ready(self):
-        self.w.model.say["look"] = lambda p: {"on_camera": True, "focus": "him", "private_chat": True, "shown": "phone"}
+        self.w.model.say["look"] = lambda p: {"on_camera": True, "focus": "other", "shown": "someone else"}
 
     def test_a_failed_look_is_never_reused(self):
         row = self.w.row("B1")
         self.assertIn(TALK, self.w.notion.prop(row, "Candidate"))
-        self.w.model.say.pop("look")  # the chat is off screen now
+        self.w.model.say.pop("look")  # he is the focus now
         self.keep("B1")
         self.turn()
         self.assertEqual(self.w.model.calls, ["look"])
@@ -507,7 +519,7 @@ class FailedLook(Review):
         self.turn()
         self.assertEqual(self.w.model.calls, ["look"])
         self.assertIsNone(self.plan(TALK))
-        self.assertIn("private chat", self.blocks()[0]["details"])
+        self.assertIn("focus on camera", self.blocks()[0]["details"])
 
 
 class Banking(Review):

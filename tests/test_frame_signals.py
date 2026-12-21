@@ -20,7 +20,7 @@ class Signals(unittest.TestCase):
     def check(self, audio=AUDIO, words=WORDS, role="talking", **changes):
         observations = []
         for i, (t, _) in enumerate(FRAMES):
-            row = dict(visibility="face_visible", framed=True, central=True, gap=(i % 2) * 0.2, text=False)
+            row = dict(visibility="face_visible", framed=True, central=True, gap=(i % 2) * 0.2)
             if i == 3:
                 row.update(changes)
             observations.append((i, t, *row.values()))
@@ -48,9 +48,18 @@ class Signals(unittest.TestCase):
             self.assertEqual(result["speech"], "landmarks_uncertain")
         self.assertEqual(self.check(gap=None)["obstruction"], "possible_obstruction")
 
-    def test_never_clears_privacy(self):
-        self.assertEqual(self.check(text=True)["privacy"], "possible_text")
-        self.assertEqual(self.check()["privacy"], "privacy_unverified")
+    def test_no_privacy_or_text_detection(self):
+        """OF-013: no privacy code, and the local Vision pass never asks for text."""
+        self.assertNotIn("privacy", signals.CODES)
+        self.assertNotIn("privacy", self.check())
+        vision = Mock()
+        handler = vision.VNImageRequestHandler.alloc.return_value.initWithData_options_.return_value
+        handler.performRequests_error_.return_value = (True, None)
+        vision.VNDetectFaceLandmarksRequest.alloc.return_value.init.return_value.results.return_value = []
+        vision.VNDetectHumanRectanglesRequest.alloc.return_value.init.return_value.results.return_value = []
+        self.assertEqual(signals._observe(b"fake", vision, Mock()), ("face_missing", False, False, None))
+        vision.VNDetectTextRectanglesRequest.alloc.assert_not_called()
+        self.assertEqual(len(handler.performRequests_error_.call_args.args[0]), 2)
 
     def test_lip_geometry(self):
         lips = Mock()

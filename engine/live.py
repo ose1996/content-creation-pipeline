@@ -13,7 +13,7 @@ time, each resumable (state in data/live.json):
   find         one read of the transcript and the checked sets with the profile's rules (live.rules): up to
                live.max_candidates distinct moments, the rest banked with a specific reason; then fixed checks
                (min reps, word-safe start/end and trims, no overlaps) and a look at each spoken moment's footage
-               (the creator on camera, leading or clearly agreeing; no private chat on screen)
+               (the creator on camera, leading or clearly agreeing)
   batch        one row per candidate (and per banked moment) in the Live candidates database, one Production log
                note for the reviewer. Nothing renders.
 Then, on every run, the reviewer's Decision on each row:
@@ -40,6 +40,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import locker_room  # noqa: E402
 from common import pipeline  # noqa: E402
 from ingest import FFMPEG, VIDEO_EXT, source_id  # noqa: E402
 
@@ -230,7 +231,7 @@ def ask(prompt: str, tools: str = "", timeout: int = 600, cfg: dict | None = Non
     return got
 
 
-CHECKS_V = "1"  # the footage and audio checks' version: bump it when what they ask or measure changes
+CHECKS_V = "2"  # the footage and audio checks' version: bump it when what they ask or measure changes
 
 
 MEDIA_KEYS, MEDIA_KEPT = "media-keys.json", 200  # data/: file → its content digest and the stat it was read under
@@ -290,8 +291,8 @@ def seen(cfg: dict, src: Path, kind: str, template: str, parts: list, make, keep
 
 
 def look_passed(v: dict) -> bool:
-    """A look that found the creator on camera, the focus, and no private chat on screen."""
-    return bool(v.get("on_camera")) and v.get("focus") != "other" and not v.get("private_chat")
+    """A look that found the creator on camera and the focus. A private_chat answer from an older look is ignored."""
+    return bool(v.get("on_camera")) and v.get("focus") != "other"
 
 
 # ---------- receive and transcribe ----------
@@ -575,31 +576,29 @@ Answer like a strict editor:
 - on_camera: is he clearly in frame for most of it?
 - focus: "him" (he's the center), "exchange" (he's in a conversation and visibly part of it), or "other" (someone
   else is the subject; he's in the background, silently listening, or not shown)
-- private_chat: is a phone or screen with readable private messages or chat shown?
 - shown: one short line on how he's shown (e.g. "talking to camera at the squat rack")
-Reply with only JSON: {{"on_camera": true, "focus": "him", "private_chat": false, "shown": "..."}}"""
+Reply with only JSON: {{"on_camera": true, "focus": "him", "shown": "..."}}"""
 
 
 def centred(cfg: dict, lv: dict, c: dict, a: float, b: float) -> str | None:
-    """Why the creator isn't shown right on exactly a–b of this recording (private chat on screen, not on camera or not
-    the focus), or None. A look is reused only when it PASSED on exactly this range of exactly this recording: a
-    failed look, another range (an end moved by the audio check) or a replaced recording is looked at again."""
+    """Why the creator isn't shown right on exactly a–b of this recording (not on camera or not the focus), or None.
+    A look is reused only when it PASSED on exactly this range of exactly this recording: a failed look, another
+    range (an end moved by the audio check) or a replaced recording is looked at again."""
     src = Path(lv["local"])
     s, mk = c.get("seen") or {}, media_key(src, cfg)
     if s.get("ok") is True and s.get("range") == [a, b] and s.get("media") == mk:
         common.tally("checks reused")
         return None
     v = look(cfg, lv, a, b, c.get("shown") or "talking", "k")
-    why = "private chat is readable on screen" if v.get("private_chat") else \
-        common.speak(cfg, NOT_CENTRAL) if not v.get("on_camera") or v.get("focus") == "other" else None
+    why = common.speak(cfg, NOT_CENTRAL) if not v.get("on_camera") or v.get("focus") == "other" else None
     c["seen"] = {"range": [a, b], "media": mk, "ok": why is None}
     c["shown"] = v.get("shown") or c.get("shown")
     return why
 
 
 def look(cfg: dict, lv: dict, a: float, b: float, what: str, tag: str) -> dict:
-    """The footage of a spoken moment, seen: is the creator on camera and the focus (or visibly part of the exchange),
-    and is no private chat on screen. Up to two contact sheets across the range."""
+    """The footage of a spoken moment, seen: is the creator on camera and the focus (or visibly part of the exchange).
+    Up to two contact sheets across the range."""
     step = max(2.0, (b - a) / 32)
     d = work_dir(cfg, lv["sid"]) / "look"
     d.mkdir(exist_ok=True)
@@ -666,6 +665,15 @@ def safe_trims(words: list, a: float, b: float, trims: list) -> tuple[list[dict]
     return sorted(ok, key=lambda t: t["from"]), no
 
 
+def locker_problem(cfg, lv, c):
+    if locker_room.enabled(cfg):
+        for start, end in keep_ranges(c):
+            ok, why = locker_room.check(cfg, Path(lv["local"]), start, end)
+            if ok is not True:
+                return why
+    return None
+
+
 def check_candidate(cfg: dict, lv: dict, c: dict, words: list) -> tuple[dict, str | None]:
     """Fixed checks on one proposed moment → (the moment as it will be shown, why it's banked or None)."""
     lr = rules(cfg)
@@ -688,7 +696,7 @@ def check_candidate(cfg: dict, lv: dict, c: dict, words: list) -> tuple[dict, st
         c["shown"] = c.get("shown") or f"lifting: {s['exercise']}, {s['reps']} completed reps"
         if s["attempted"] > s["reps"]:
             c["notes"].append(f"{s['attempted'] - s['reps']} attempted rep(s) not completed (failed or helped)")
-        return c, None
+        return c, locker_problem(cfg, lv, c)
     try:
         a, b = float(c["start"]), float(c["end"])
     except (TypeError, ValueError):
@@ -697,7 +705,7 @@ def check_candidate(cfg: dict, lv: dict, c: dict, words: list) -> tuple[dict, st
         return c, f"the range {hms(a)}–{hms(b)} isn't inside the live"
     if c["kind"] == "Voiceover idea":
         c["start"], c["end"], c["trims"] = round(a, 2), round(b, 2), []
-        return c, None
+        return c, locker_problem(cfg, lv, c)
     a, b, notes = word_safe(words, a, min(b, dur), float(lr["breathe_s"]))
     c["notes"] += notes
     if "no speech in this range" in notes:
@@ -705,7 +713,7 @@ def check_candidate(cfg: dict, lv: dict, c: dict, words: list) -> tuple[dict, st
     c["start"], c["end"] = a, b
     c["trims"], no = safe_trims(words, a, b, c.get("trims") or [])
     c["notes"] += no
-    return c, None
+    return c, locker_problem(cfg, lv, c)
 
 
 def lifts_by_code(lv: dict, min_reps: int) -> dict:
@@ -763,9 +771,7 @@ def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
         c["shown"] = v.get("shown") or c.get("shown")
         if one:  # what this look found, on exactly this range of exactly this recording; a failure is never a pass
             c["seen"] = {"range": [c["start"], c["end"]], "media": media_key(Path(lv["local"]), cfg), "ok": look_passed(v)}
-        if v.get("private_chat"):
-            banked.append(dict(c, reason="private chat is readable on screen"))
-        elif not v.get("on_camera") or v.get("focus") == "other":
+        if not v.get("on_camera") or v.get("focus") == "other":
             banked.append(dict(c, reason="he isn't the focus on camera here (someone else is the subject, or he's only "
                                          "listening or out of frame)"))
         else:
@@ -1073,9 +1079,7 @@ def rework(cfg: dict, st: dict, lv: dict, c: dict, pg: dict, why: str, dec: str)
             else:
                 v = look(cfg, lv, new["start"], new["end"], new.get("shown") or "talking", "r")
                 new["shown"] = v.get("shown") or new.get("shown")
-                if v.get("private_chat"):
-                    problem = "private chat is readable on screen"
-                elif not v.get("on_camera") or v.get("focus") == "other":
+                if not v.get("on_camera") or v.get("focus") == "other":
                     problem = "he isn't the focus on camera there"
     ver = int(c.get("version") or 1)
     if problem or not new:
@@ -1490,6 +1494,8 @@ def recut_for_revision(cfg: dict, key: str, plan: dict, man: dict) -> tuple[dict
     if not notes:
         return None
     c = {"start": a, "end": b, "trims": lvi.get("trims") or []}
+    if problem := locker_problem(cfg, lv, c):
+        return None, None, [problem]
     out = lives_dir(cfg) / "clips" / f"{lv['sid']}_{lvi.get('candidate')}_v{lvi.get('version') or 1}_{a:.2f}-{b:.2f}.mp4"
     if not out.exists():
         part = out.with_suffix(".part.mp4")
@@ -1632,6 +1638,8 @@ def keep(cfg: dict, st: dict, lv: dict, c: dict, why: str) -> str:
                                                     float(lv.get("duration_s") or 1e9))
         tag = f"_{c['start']:.2f}-{c['end']:.2f}" if ends else ""
         out = clips / f"{lv['sid']}_{c['id']}_v{c.get('version') or 1}{tag}.mp4"
+    if problem := locker_problem(cfg, lv, c):
+        raise RuntimeError(problem)
     if not out.exists():
         part = out.with_suffix(".part.mp4")
         cut_clip(Path(lv["local"]), keep_ranges(c), part)
@@ -1782,8 +1790,10 @@ def resolve(cfg: dict, lv: dict, c: dict) -> str | None:
     lift = c["kind"] == "Lift"
     key = common.digest([CHECKS_V, media_key(src, cfg), a, b, [] if lift else c.get("trims") or [], c["kind"], c.get("set"),
                          c.get("exercise"), int(lr["min_reps"]), lr["breathe_s"], most], 24)
+    if locker_room.enabled(cfg):
+        key = common.digest([key, locker_room.VERSION], 24)
     ev = c.get("evidence") or {}
-    if ev.get("key") == key:
+    if ev.get("key") == key and not locker_room.enabled(cfg):
         common.tally("checks reused")
         return ev.get("why")
     t = {**c, "start": a, "end": b}
@@ -1805,6 +1815,8 @@ def resolve(cfg: dict, lv: dict, c: dict) -> str | None:
     length = sum(y - x for x, y in keep_ranges(t)) if not why else 0
     if length > most:
         why = f"the clip runs {length:.0f} s; production makes live clips up to {most:g} s"
+    if not why:
+        why = locker_problem(cfg, lv, t)
     v = t.get("verified") or {}
     c["attempted_extra"] = max(0, int(v.get("attempted") or 0) - int(v.get("clip_reps") or 0)) or None
     if why:

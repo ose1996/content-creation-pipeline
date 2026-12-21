@@ -99,7 +99,7 @@ class CleanTest(unittest.TestCase):
         self.assertEqual([(s["in"], s["out"]) for s in e[0]["segments"]], [(0.0, 10.0), (25.0, 40.0)])
         self.assertEqual(e[0]["file"], "IMG_1.MOV")
 
-    def test_shirtless_views_get_their_own_entries_and_need_a_people_check(self):
+    def test_shirtless_views_get_their_own_entries_without_legacy_people_check(self):
         e = broll.clean([
             {"view": "front", "shirtless": True, "outfit": "shirtless, grey sweatpants", "people_check": "none",
              "segments": [{"in": 1, "out": 6}]},
@@ -107,7 +107,7 @@ class CleanTest(unittest.TestCase):
             {"view": "front", "shirtless": True, "people_check": "none", "segments": [{"in": 13, "out": 18}]}],
             "front 185.mov", 20.0, None)
         self.assertEqual([x["file"] for x in e], ["front 185.mov", "front 185.mov#back"])
-        self.assertEqual(e[1]["segments"], [])  # no people check: not usable
+        self.assertEqual(e[1]["segments"][0]["in"], 7)  # the range check takes place after refinement
         self.assertIn("185 lb", e[0]["weight_source"])
         self.assertIn("no weight", broll.clean([{"shirtless": True, "people_check": "none"}], "IMG_0245.MOV", 9, None)[0]
                       ["weight_source"])

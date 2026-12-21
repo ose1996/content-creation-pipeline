@@ -19,8 +19,12 @@ SEEN = dict(media="sha256:" + SHA, range=[2, 6], ok=True, policy="p1", analyzer=
 
 
 def record(**overrides):
-    return visual.human(2, 6, SHA, "p1", "v1", **dict(
-        {"on_camera": True, "focus": "exchange", "private_chat": False}, **overrides))
+    return visual.human(2, 6, SHA, "p1", "v1", **dict({"on_camera": True, "focus": "exchange"}, **overrides))
+
+
+def legacy(chat=True, **overrides):
+    """An observation as stored before OF-013, with its private chat answer."""
+    return record(private_chat=chat, **overrides)
 
 
 def status(row, *observations):
@@ -47,18 +51,32 @@ class Historical(unittest.TestCase):
 
     def test_evidence_does_not_transfer_or_override_a_concern(self):
         self.assertEqual(status(ROW, record()), "verified")
+        self.assertNotIn("private_chat", record())
         self.assertEqual(status(dict(ROW, end=7), record()), "missing")
         self.assertEqual(status(ROW, dict(record(), media="b"*64)), "stale")
-        self.assertEqual(status(ROW, record(private_chat=True)), "failed")
         self.assertEqual(status(ROW, record(focus="other")), "failed")
         self.assertEqual(status(ROW, record(on_camera=False)), "failed")
-        self.assertEqual(status(ROW, record(), record(private_chat=True)), "conflict")
         self.assertEqual(status(ROW, record(), record(focus="him")), "conflict")
-        self.assertEqual(status(ROW, record(), dict(record(private_chat=True), range=[3, 7])), "failed")
         self.assertEqual(status(dict(ROW, seen=dict(SEEN, origin="unknown"))), "unknown")
-        self.assertEqual(status(dict(ROW, seen=dict(SEEN, private_chat=True))), "failed")
-        self.assertEqual(status(dict(ROW, seen=SEEN, private_chat=True), record()), "failed")
-        self.assertEqual(status(ROW, record(), dict(record(private_chat=True), policy="p0")), "failed")
+        # A failed historical check stays failed whatever caused it: nothing rejected is promoted.
+        self.assertEqual(status(dict(ROW, seen=dict(SEEN, ok=False)), record()), "conflict")
+
+    def test_privacy_never_decides(self):
+        """OF-013: private chat answers, flags and reasons are ignored for every outcome."""
+        native = "private chat is readable on screen"
+        self.assertEqual(status(ROW, legacy()), "verified")
+        self.assertEqual(status(ROW, record(), legacy()), "verified")
+        self.assertEqual(status(ROW, legacy(False), legacy(True)), "verified")
+        self.assertEqual(status(ROW, record(), dict(legacy(), range=[3, 7])), "verified")
+        self.assertEqual(status(ROW, record(), dict(legacy(), policy="p0")), "verified")
+        self.assertEqual(status(dict(ROW, end=7), dict(legacy(), range=[3, 7])), "missing")
+        self.assertEqual(status(ROW, legacy(focus="other")), "failed")
+        for fields in (dict(reason=native), dict(acted={"why": native}), dict(private_chat=True)):
+            self.assertEqual(status(dict(ROW, seen=SEEN, **fields)), "verified")
+            self.assertEqual(status(dict(ROW, **fields), record()), "verified")
+        # A seen record with an unexpected field has no trusted provenance; it is rechecked, never passed.
+        self.assertEqual(status(dict(ROW, seen=dict(SEEN, private_chat=True))), "unknown")
+        self.assertFalse(hasattr(visual, "privacy_hold"))
 
 
 class Store(unittest.TestCase):
@@ -78,10 +96,23 @@ class Store(unittest.TestCase):
         self.assertTrue(os.path.samestat(before, self.path.stat()))
         (self.folder / "cache").write_bytes(bytes(1000))
         with self.assertRaisesRegex(ValueError, "capacity"):
-            visual.append(self.folder, 1200, record(private_chat=True))
+            visual.append(self.folder, 1200, record(focus="him"))
         self.assertEqual(visual.load(self.folder, CAP), [record()])
-        visual.append(self.folder, CAP, record(private_chat=True))
+        visual.append(self.folder, CAP, record(focus="him"))
         self.assertEqual(status(ROW, *visual.load(self.folder, CAP)), "conflict")
+
+    def test_legacy_store_read_and_kept_verbatim(self):
+        self.folder.mkdir(mode=0o700, parents=True)
+        old = json.dumps(dict(version=1, observations=[legacy(), legacy(False, focus="him")]),
+                         sort_keys=True, separators=(",", ":"))
+        self.path.write_text(old)
+        self.path.chmod(0o600)
+        self.assertEqual(visual.load(self.folder, CAP), [legacy(), legacy(False, focus="him")])
+        self.assertTrue(visual.append(self.folder, CAP, record(focus="other")))
+        stored = visual.load(self.folder, CAP)
+        self.assertEqual(stored, [legacy(), legacy(False, focus="him"), record(focus="other")])
+        self.assertEqual(json.dumps(stored[:2], sort_keys=True, separators=(",", ":")),
+                         json.dumps(json.loads(old)["observations"], sort_keys=True, separators=(",", ":")))
 
     def test_outcomes_only(self):
         for changes in (dict(frames=[]), dict(focus="unverified"), dict(on_camera=1),
@@ -123,14 +154,6 @@ class Store(unittest.TestCase):
 
 
 class LegacyHolds(unittest.TestCase):
-    def test_private_chat_banked_without_seen(self):
-        native = "private chat is readable on screen"
-        for fields in (dict(reason=native), dict(acted={"why": native}), dict(private_chat=True),
-                       dict(seen={"private_chat": True})):
-            row = dict(ROW, **fields)
-            self.assertTrue(visual.privacy_hold(row))
-            self.assertEqual(status(row, record()), "failed")
-
     def test_focus_holds_despite_positive_checks(self):
         for fields in (dict(on_camera=False), dict(focus="other"),
                        dict(reason="he isn't the focus on camera there"),
@@ -138,5 +161,4 @@ class LegacyHolds(unittest.TestCase):
                                    "listening or out of frame)"),
                        dict(acted={"why": "they aren't the focus on camera there"})):
             row = dict(ROW, seen=SEEN, **fields)
-            self.assertFalse(visual.privacy_hold(row))
             self.assertEqual(status(row, record()), "failed")

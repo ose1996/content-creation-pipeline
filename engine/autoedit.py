@@ -34,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import locker_room  # noqa: E402
 from common import ROOT, pipeline  # noqa: E402
 from brief import as_prompt, get_brief  # noqa: E402
 
@@ -810,6 +811,8 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     # the picture, then by ear, on the actual export: the ending, the captions, and for a full take the untouched audio
     check = checked_export(cfg, out, plan, man, props["words"], props.get("durationInSeconds"), still or 0.0)
     probs = check["problems"]
+    if not probs:
+        probs.extend(locker_room.problem(cfg, out))
     if not check.get("picture"):
         (cfg["data"] / "drafts" / sid).mkdir(parents=True, exist_ok=True)
         (cfg["data"] / "drafts" / sid / f"export-check{('-c' + str(plan['cut'])) if plan.get('cut') else ''}"
@@ -857,6 +860,8 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
 def reuse_render(cfg: dict, sid: str, plan: dict, made: dict, ready_dir: Path | None) -> dict:
     """The same edit of the same source by the same renderer is already made and checked (a run that stopped before
     recording it, or a version that only changed words on the card): that file stands, nothing is rendered or played."""
+    if problems := locker_room.problem(cfg, Path(made["output"])):
+        raise RuntimeError("Cannot reuse this edit. " + "; ".join(problems))
     common.tally("renders reused")
     out, d, ctag = Path(made["output"]), cfg["data"] / "drafts" / sid, f"-c{plan['cut']}" if plan.get("cut") else ""
     d.mkdir(parents=True, exist_ok=True)

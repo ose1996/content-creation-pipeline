@@ -38,7 +38,7 @@ class Discovery(unittest.TestCase):
         self.snapshot = dict(offline_discovery=True, max_bytes=100_000, policy="visibility-1", analyzer="view-1",
                              source_hash=self.sha, live=dict(sid="fixture", duration_s=180, candidates=legacy),
                              manifest=dict(source_id="fixture", duration_s=180, transcript=dict(words=words)))
-        self.good = dict(on_camera=True, focus="him", private_chat=False)
+        self.good = dict(on_camera=True, focus="him")
 
     def scan(self, observation=None):
         return discovery.discover(self.snapshot, self.source, "example", observation)
@@ -125,13 +125,40 @@ class Discovery(unittest.TestCase):
         self.snapshot["manifest"]["has_audio"] = False
         self.assertFalse(self.scan()["suggestions"])
 
-    def test_old_privacy_record_blocks_overlap(self):
-        self.snapshot["live"]["banked"] = [dict(id="B2", kind="Insight", start=93, end=95,
-                                                reason="private chat is readable on screen")]
+    def test_old_privacy_record_no_longer_blocks(self):
+        """OF-013: an old privacy bank reason is kept as history, holds nothing and promotes nothing."""
+        reason = "private chat is readable on screen"
+        self.snapshot["live"]["banked"] = [dict(id="B2", kind="Insight", start=93, end=95, reason=reason)]
+        before = copy.deepcopy(self.snapshot)
         result = self.scan()
-        self.assertEqual(result["overlaps"][0]["visual"]["status"], "failed")
-        self.assertNotIn("recheck", result["historical"][-1]["visual"])
+        self.assertEqual(result["overlaps"][0]["visual"]["status"], "missing")
+        banked = result["historical"][-1]
+        self.assertEqual(banked["visual"]["status"], "missing")
+        self.assertIn("recheck", banked["visual"])
+        self.assertTrue(banked["banked"])
+        self.assertEqual(banked["reason"], reason)
         self.assertFalse(result["suggestions"])
+        self.assertEqual(before, self.snapshot)
+
+    def test_private_chat_answer_retired(self):
+        token = self.scan()["historical"][0]["visual"]["recheck"]
+        checked = self.scan(dict(self.good, recheck=token, private_chat=True))
+        self.assertEqual(checked["historical"][0]["visual"]["status"], "verified")
+        stored, = discovery.visual.load(self.folder, 100_000)
+        self.assertNotIn("private_chat", stored)
+        path = self.root / "fixture.json"
+        path.write_text(json.dumps(self.snapshot))
+        token = checked["historical"][1]["visual"]["recheck"]
+        base = ["discovery", "example", str(path), str(self.source)]
+        with patch.object(sys, "argv", base + ["--private-chat", "yes"]), \
+                patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+            discovery.main()
+        with patch.object(sys, "argv", base + ["--recheck", token, "--on-camera", "yes", "--focus", "him",
+                                               "--private-chat", "yes"]), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            discovery.main()
+        self.assertEqual(json.loads(out.getvalue())["historical"][1]["visual"]["status"], "verified")
+        self.assertEqual([r for r in discovery.visual.load(self.folder, 100_000) if "private_chat" in r], [])
 
     def test_labeled_positive_negative_and_duplicate(self):
         words = self.snapshot["manifest"]["transcript"]["words"]
@@ -153,6 +180,7 @@ class Discovery(unittest.TestCase):
         c["acted"] = dict(result="blocked", why=["unrelated", reason])
         report = self.scan()
         self.assertFalse(report["suggestions"])
-        self.assertEqual(report["historical"][0]["visual"]["status"], "failed")
+        self.assertEqual(report["historical"][0]["visual"]["status"], "missing")
         self.assertEqual(report["overlaps"][0]["references"], ["L0"])
-        self.assertEqual(report["overlaps"][0]["visual"]["status"], "failed")
+        self.assertEqual(report["overlaps"][0]["visual"]["status"], "missing")
+        self.assertEqual(c["history"][0]["reason"], reason)

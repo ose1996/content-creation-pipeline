@@ -46,6 +46,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import locker_room  # noqa: E402
 from common import pipeline  # noqa: E402
 from ingest import FFMPEG, WHISPER, WHISPER_DIR, source_id, transcribe as whisper  # noqa: E402
 import notion_api  # noqa: E402
@@ -1125,7 +1126,7 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
     # physique opener (creator, Dec 11 1:11 PM ET): the newest usable MOVING front pose, at normal speed for the whole
     # spoken hook, and the latest confirmed height and weight, whatever day they were measured. No date matching, no
     # photo, freeze frame or still fallback. "Usable" = the front pose lasts the whole hook and that exact range is
-    # clear of other people (mirrors included).
+    # eligible under the profile rules (mirrors included).
     named = named_clips(card["shots"])
     byfile = {c["file"]: c for c in lib}
     timeline, cap = [], None
@@ -1172,7 +1173,7 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
                 shots_not_done.append(f"opener {c['file']}: its front pose ({seg['out'] - seg['in']:.1f} s) is shorter "
                                       f"than the hook ({cut_at:.1f} s)")
             continue
-        # a different stretch than other posts' openers where there's room, clear of other people (creator, Dec 12);
+        # a different stretch than other posts' openers where there's room, eligible under the profile rules (creator, Dec 12);
         # with FADE_S more footage after the hook where the pose allows, for the fade into the next shot
         else:
             a, fade_op = None, False
@@ -1185,14 +1186,14 @@ def build_plan(cfg: dict, take: dict, card: dict, lib: list[dict], revision: dic
                                        why_not)
         if a is None:
             if c is asked_op:
-                shots_not_done.append(f"opener {c['file']}: no stretch of it lasts the hook clear of other people")
+                shots_not_done.append(f"opener {c['file']}: no eligible stretch lasts the whole hook")
             continue
         cap = c.get("captured")
         timeline.append({"from": 0.0, "to": cut_at, "what": "physique front (moving, normal speed)", "clip": c["file"],
                          "in": round(a, 2), "out": round(a + cut_at, 2), **({"fade_out": True} if fade_op else {})})
         notes.append(f"Opener: {c['file']} source {a:.2f}–{a + cut_at:.2f} s, "
                      + ("the one the notes ask for" if c is asked_op else "the newest usable moving front pose")
-                     + ", at normal speed over the whole spoken hook; checked clear of other people.")
+                     + ", at normal speed over the whole spoken hook; eligible under the profile rules.")
         if c is asked_op:
             shots_done.append(f"opener: {c['file']} {a:.1f}–{a + cut_at:.1f} s, as the notes ask")
         if why_not:
@@ -1381,7 +1382,7 @@ def physique_cover(cfg: dict, lib: list[dict], op: dict | None, D: float, min_cl
                    not_done: list | None = None) -> tuple[list[dict], dict | None]:
     """A check-in's picture: moving physique footage at normal speed under the whole read, through the sign-off.
     The newest usable front pose first (continuing on from the opener), then that clip's back pose, then the same
-    day's other physique clips, fronts before backs, newest first. Every range is checked clear of other people;
+    day's other physique clips, fronts before backs, newest first. Every range is eligible under the profile rules;
     each shot but the last keeps FADE_S more footage for its fade into the next. Never slowed, looped or frozen.
     A revision's requests ("physique": the shots after the opener, in order; "ending": the shot through the final
     frame; "avoid") are checked against the tagged physique footage; only the ending may repeat an earlier shot.
@@ -1453,8 +1454,7 @@ def physique_cover(cfg: dict, lib: list[dict], op: dict | None, D: float, min_cl
             a = common.clear_start(cfg, c["file"], [(s_in, s_out)], length + (FADE_S if fade else 0), [], why)
             if a is None:
                 if id(c) in rng:
-                    not_done.append(f"physique shot {c['file']} {s_in:g}–{s_out:g} s: no stretch of it is clear of "
-                                    "other people")
+                    not_done.append(f"physique shot {c['file']} {s_in:g}–{s_out:g} s: no stretch of it passed the locker-room check")
                 continue
             if id(c) in rng:
                 done.append(f"physique: {c['file']} {a:.1f}–{a + length:.1f} s at {mmss(t)}–{mmss(t + length)}, as the "
@@ -1766,11 +1766,11 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
 
 
 REVISE_PHYSIQUE = """the opener is the newest usable moving front-pose footage at normal speed over the whole spoken hook,
-checked clear of other people (unless the notes name a different opener); the label is the latest confirmed height and
+eligible under the profile rules (unless the notes name a different opener); the label is the latest confirmed height and
 weight only, in large text in safe space, no date; """
 REVISE_OPENER = """
 - "opener": the front-pose clip that opens the video, and optionally its start in the source: {{"clip": "IMG_0285.MOV",
-  "in": 0.0}}. It still has to last the whole spoken hook and be clear of other people; production checks that."""
+  "in": 0.0}}. It still has to last the whole spoken hook and be eligible under the profile rules; production checks that."""
 WORKOUT_RULE = """workout footage follows the lifts he names,
 a whole set or its uninterrupted ending through the final rep, one continuous set when one is long enough."""
 WORKOUT_FIELDS = """- "workout": the workout clips to use, in order, each optionally with an exact source range:
@@ -2156,7 +2156,7 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
     out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{ae.slug(plan['title'])}-vo-v{take['version']}_{take['id'][3:9]}.mp4"
     ae.render(cfg, job, props, out, post=take["id"], title=plan["title"])
     still_until = plan["timeline"][0]["to"] if plan["timeline"][0].get("still_of") else 0.0
-    probs = ae.qa_video(out, D, still_until=still_until)
+    probs = ae.qa_video(out, D, still_until=still_until) or locker_room.problem(cfg, out)
     if not probs:
         check = ae.verify_export(out, {"mode": "full_take"}, {"path": str(job / "voice_src.wav"), "duration_s": D},
                                  words)

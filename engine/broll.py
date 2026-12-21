@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """B-roll indexer: tag new clips in DRIVE_ROOT/<broll.drive_folder> into data/broll-library.json, so the cut planner
-(cuts.py) can use them. Founder rule (pipeline.json broll.role): B-roll is cleaned (other people cut out) and chopped
+(cuts.py) can use them. Founder rule (pipeline.json broll.role): B-roll is checked for usable stretches and chopped
 into tagged segments when uploaded; a post is only put together when a talking head arrives.
 
 For each new video: copy it to broll-cache (the renderer reads it from there), read its length and capture time, cut
 timed contact sheets, and ask the model for the library entry: exercise, outfit, shirtless (and view), and each usable
-stretch (a workout set from the unrack or first movement through the last rep and re-rack; for shirtless footage only
-moments with no other person in frame). Code checks every time against the clip and drops what doesn't fit.
+stretch (a workout set from the unrack or first movement through the last rep and re-rack; for shirtless footage the usable poses). Code checks every time against the clip and drops what doesn't fit.
 A file still growing waits for the next run; a failure is retried (5 min, 30 min) and after 3 tries goes to the
 Production log for the creator. Photos aren't tagged here. With RCLONE_REMOTE set, Drive is listed and read through rclone:
 under launchd macOS refuses the watcher most Drive folders on the Mac.
@@ -28,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import locker_room  # noqa: E402
 from common import pipeline  # noqa: E402
 
 VIDEO_EXT = {".mov", ".mp4", ".m4v"}
@@ -38,8 +38,7 @@ MAX_FRAMES = 240
 MIN_SEG_S = 2.0  # shorter stretches aren't usable shots
 
 SHIRTLESS_RULE = """- Shirtless footage (the creator with no top on): give separate entries for a front view and a back view if both
-  are shown, with view "front" or "back". Segments are only stretches where NO other person is anywhere in frame (his
-  own reflection in a mirror doesn't count). Say in people_check where anyone else appears.
+  are shown, with view "front" or "back".
 """
 TAG_PROMPT = """You are tagging one B-roll clip for {display}'s video library. About the creator: {creator}
 
@@ -69,7 +68,6 @@ Corrections the creator made to earlier tags (don't repeat these mistakes):
 
 Reply with only JSON:
 {{"entries": [{{{view_key}"exercise": "..." | null, "outfit": "..."{shirtless_key},
-  "people_check": "where other people appear, or 'none'",
   "segments": [{{"in": 0.0, "out": 0.0, "kind": "what this stretch shows, e.g. 'T-bar row set 1, first pull to last rep'"}}],
   "excluded": [{{"in": 0.0, "out": 0.0, "why": "..."}}]}}]}}"""
 
@@ -263,9 +261,8 @@ def refine(cfg: dict, clip: Path, name: str, dur: float, entries: list[dict], wo
         return
     br = cfg.get("broll") or {}
     reply = ask(REFINE_PROMPT.format(name=name, dur=dur, cols=COLS, rows=ROWS, fine=FINE_STEP, items="\n".join(items),
-                                     shirtless_bound=common.physique(
-                                         cfg, "For shirtless footage, a boundary must also keep every other person out "
-                                              "of frame.\n"),
+                                     shirtless_bound=("Exclude other people and their reflections when the creator "
+                                                      "is shirtless in a locker room.\n" if locker_room.enabled(cfg) else ""),
                                      workout=br.get("workout_shots", "a full set, no setup, walking or resting")))
     for b in reply.get("boundaries") or []:
         hit = where.get(str(b.get("id")))
@@ -280,8 +277,7 @@ def refine(cfg: dict, clip: Path, name: str, dur: float, entries: list[dict], wo
 
 
 def clean(entries: list, name: str, dur: float, captured: str | None, physique: bool = True) -> list[dict]:
-    """Model reply → library entries. Times are clamped to the clip; empty, reversed or too-short stretches dropped;
-    shirtless entries without a people check get no segments (the rule is no other people)."""
+    """Model reply → library entries. Times are clamped to the clip; empty, reversed or too-short stretches dropped."""
     out, views = [], set()
     for e in entries or []:
         if not isinstance(e, dict):
@@ -299,8 +295,6 @@ def clean(entries: list, name: str, dur: float, captured: str | None, physique: 
         segs.sort(key=lambda s: s["in"])
         segs = [s for i, s in enumerate(segs) if not i or s["in"] >= segs[i - 1]["out"]]  # no overlapping stretches
         people = str(e.get("people_check") or "").strip()
-        if shirtless and not people:
-            segs = []
         key = view if shirtless else None
         if key in views:  # one entry per view
             continue
@@ -382,13 +376,17 @@ def tag(cfg: dict, f: dict) -> list[dict]:
         display=cfg.get("display_name", cfg["name"]), creator=cfg.get("creator", ""), name=name,
         dur=meta["duration_s"], sheets="\n".join(str(s) for s in shots), cols=COLS, rows=ROWS, per=COLS * ROWS,
         step=step, workout=br.get("workout_shots", "a full set, unrack to re-rack, no setup, walking or resting"),
-        people=br.get("no_other_people", "fine in workout footage" + common.physique(cfg, "; never in shirtless footage")),
+        people=br.get("no_other_people", "allowed") if locker_room.enabled(cfg) else "allowed",
         said=same_day_words(cfg, meta.get("created")), fixes=past_fixes(cfg))
     reply = json_in(run_claude(prompt, tools="Read", timeout=600))
     entries = clean(reply.get("entries"), name, meta["duration_s"], meta.get("created"), common.physique_on(cfg))
     if not entries:
         raise RuntimeError("the reply had no library entry")
     refine(cfg, cache, name, meta["duration_s"], entries, cfg["data"] / "broll-index" / Path(name).stem)
+    if locker_room.enabled(cfg):
+        for entry in entries:
+            entry["segments"] = [segment for segment in entry["segments"]
+                                 if locker_room.check(cfg, cache, segment["in"], segment["out"])[0] is True]
     return entries
 
 

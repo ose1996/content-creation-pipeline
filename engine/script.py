@@ -63,7 +63,7 @@ def heading(plan: dict) -> str:
 
 
 import common  # noqa: E402
-from common import PEOPLE_PROMPT  # noqa: E402,F401  (the one people check lives in common.people_clear)
+import locker_room  # noqa: E402
 
 
 def opener_ranges(cfg: dict, clip: str) -> list:
@@ -99,7 +99,7 @@ def preflight(cfg: dict, plan: dict, man: dict, key: str | None = None) -> list[
             if x is not None:
                 oc.update({"in": round(x, 2), "out": round(x + b - a, 2)})
                 out.append(f"Opener moved: another person in {clip.split('#')[0]} {mmss(a)}–{mmss(b)} ({where}); "
-                           f"using {mmss(x)}–{mmss(x + b - a)} instead, clear of other people.")
+                           f"using {mmss(x)}–{mmss(x + b - a)} instead, eligible under the locker-room rule.")
                 a, b, clear = oc["in"], oc["out"], True
         if clear is None:
             raise RuntimeError(f"shirtless range {clip} {a}-{b} couldn't be checked for other people: {where}")
@@ -113,9 +113,9 @@ def preflight(cfg: dict, plan: dict, man: dict, key: str | None = None) -> list[
                 out.append(f"Opener dropped: another person in {clip.split('#')[0]} {mmss(a)}–{mmss(b)}.")
                 continue
             raise RuntimeError(f"another person in shirtless range {clip} {a}-{b}: {res.get('where')}")
-        out.append(f"No other person in shirtless range {clip.split('#')[0]} {mmss(a)}–{mmss(b)} "
-                   f"(checked every 0.25 s, mirrors included; reflections of {speaker(cfg)} "
-                   + common.speak(cfg, "himself") + " don't count).")
+        if locker_room.enabled(cfg):
+            out.append(f"Locker-room rule checked on {clip.split('#')[0]} {mmss(a)}–{mmss(b)} "
+                       "(sampled frames, mirrors included).")
     if op.get("label"):
         out.append(f"Label \"{' / '.join(op['label'])}\": weight from {op.get('weight_source') or 'the shirtless file name'}"
                    + (" (MISSING: no weight in the file name, so no weight is shown)" if op.get("weight_missing") else "") + ".")

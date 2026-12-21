@@ -1,7 +1,8 @@
 """Local, ephemeral Vision signals for discovery only.
 
-No identification, OCR, or persisted landmarks. Even a clean sample does not
-clear privacy or establish who spoke, what was said, or editorial suitability.
+No identification, OCR, text detection, or persisted landmarks. Even a clean sample does
+not establish who spoke, what was said, or editorial suitability. Content privacy is not
+assessed here (OF-013).
 """
 from __future__ import annotations
 
@@ -13,7 +14,6 @@ CODES = {
     "framing": {"framed", "small_or_cropped"},
     "focus": {"central_subject", "focus_uncertain"},
     "obstruction": {"landmarks_visible", "possible_obstruction"},
-    "privacy": {"possible_text", "privacy_unverified"},
     "speech": {"likely_speaking", "listening_uncertain", "landmarks_uncertain"},
     "role": {"talking_consistent", "exchange_possible", "role_uncertain"},
 }
@@ -41,17 +41,15 @@ def _aperture(lips):
 def _observe(jpeg, vision, data):
     faces = vision.VNDetectFaceLandmarksRequest.alloc().init()
     people = vision.VNDetectHumanRectanglesRequest.alloc().init()
-    text = vision.VNDetectTextRectanglesRequest.alloc().init()
     handler = vision.VNImageRequestHandler.alloc().initWithData_options_(
         data.dataWithBytes_length_(jpeg, len(jpeg)), {})
-    ok, error = handler.performRequests_error_([faces, people, text], None)
-    if not ok or error or any(r.results() is None for r in (faces, people, text)):
+    ok, error = handler.performRequests_error_([faces, people], None)
+    if not ok or error or any(r.results() is None for r in (faces, people)):
         raise ValueError("Vision request failed")
     boxes = faces.results()
     ambiguous = len(boxes) > 1 or len(people.results()) > 1
-    possible_text = bool(text.results())
     if ambiguous or len(boxes) != 1:
-        return ("people_ambiguous" if ambiguous else "face_missing"), False, False, None, possible_text
+        return ("people_ambiguous" if ambiguous else "face_missing"), False, False, None
 
     face = boxes[0]
     (x, y), (w, h) = face.boundingBox()
@@ -64,7 +62,7 @@ def _observe(jpeg, vision, data):
         eyes = (landmarks.leftEye(), landmarks.rightEye())
         if all(eye is not None and eye.pointCount() >= 3 for eye in eyes):
             gap = _aperture(landmarks.innerLips())
-    return "face_visible", framed, central, gap, possible_text
+    return "face_visible", framed, central, gap
 
 
 def _sample(frames):
@@ -122,14 +120,13 @@ def assess(frames, audio, words, role):
     framed = all(s[3] for s in samples)
     central = all(s[4] for s in samples)
     clear = all(s[5] is not None for s in samples)
-    text = any(s[6] for s in samples)
     cue, consistency = "landmarks_uncertain", "role_uncertain"
     if visible == "face_visible" and clear and framed and central:
         cue = "listening_uncertain"
         hits, last = 0, -1
         for left, right in zip(samples, samples[1:]):
-            i, a, _, _, _, opening, _ = left
-            j, b, _, _, _, closing, _ = right
+            i, a, _, _, _, opening = left
+            j, b, _, _, _, closing = right
             if (j == i + 1 and i > last and 0.08 <= b - a <= 0.25 and abs(opening - closing) >= 0.08
                     and _supported(a, b, audio, speech)):
                 hits += 1
@@ -140,5 +137,4 @@ def assess(frames, audio, words, role):
     return dict(visibility=visible, framing="framed" if framed else "small_or_cropped",
                 focus="central_subject" if central else "focus_uncertain",
                 obstruction="landmarks_visible" if clear else "possible_obstruction",
-                privacy="possible_text" if text else "privacy_unverified",
                 speech=cue, role=consistency)

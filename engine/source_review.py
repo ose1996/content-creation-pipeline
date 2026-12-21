@@ -1,9 +1,10 @@
 """OF-011 playable source review. Opt-in, default off, local and private.
 
 Builds one bounded excerpt per moment so a reviewer can check it against the original without the
-full recording. Reuses OF-008 moment rows and source mappings, OF-009 spoken discovery and privacy
-evidence, and OF-010 advisory signals. Rankings are editorial context only. Nothing here approves
-an edit, writes copy, schedules, publishes, or touches the watcher, Drive, Notion or the renderer.
+full recording. Reuses OF-008 moment rows and source mappings and OF-009 spoken discovery. Rankings
+are editorial context only. Nothing here approves an edit, writes copy, schedules, publishes, or
+touches the watcher, Drive, Notion or the renderer. Content privacy does not affect playback (OF-013):
+legacy privacy_checks, sensitive_audio and advisory inputs are accepted and ignored.
 """
 from __future__ import annotations
 
@@ -21,11 +22,9 @@ from pathlib import Path
 import re
 import stat
 
-import frame_signals
 import moment_index
 import source_review_media as media
 import viewer_questions as questions
-import visual_evidence as visual
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = Path(__file__).with_name("source_review.html")
@@ -83,33 +82,10 @@ def _interval(value, duration):
     return None
 
 
-def _merge(intervals):
-    out = []
-    for a, b in sorted(intervals):
-        if out and a <= out[-1][1] + 1e-6:
-            out[-1][1] = max(out[-1][1], b)
-        else:
-            out.append([a, b])
-    return out
-
-
-def _uncovered(window, covered):
-    gaps, cursor = [], window[0]
-    for a, b in _merge(covered):
-        if b <= cursor or a >= window[1]:
-            continue
-        if a > cursor + 0.05:
-            gaps.append([round(cursor, 3), round(a, 3)])
-        cursor = max(cursor, b)
-    if window[1] > cursor + 0.05:
-        gaps.append([round(cursor, 3), round(window[1], 3)])
-    return gaps
-
-
 def analysis_tools():
     """Decisions bind to the rules that produced the reviewed range, not to page styling."""
     files = [Path(__file__), Path(moment_index.__file__), Path(moment_index.highlights.__file__),
-             Path(questions.__file__), Path(visual.__file__)]
+             Path(questions.__file__)]
     return digest([SCHEMA, [_file_hash(p) for p in files]])
 
 
@@ -371,174 +347,11 @@ def reconcile(store, keep=None):
     return removed
 
 
-# ---------------------------------------------------------------- privacy evidence
-
-def _held(what):
-    return ValueError(f"Malformed or unlocatable {what}. All playback held until it is fixed")
-
+# ---------------------------------------------------------------- input flags
 
 def _flag(value):
     """Only a JSON true or false (or absent). 1 and 0 compare equal to booleans and are refused."""
     return value is None or type(value) is bool
-
-
-def _listed(bundle, field):
-    value = bundle.get(field)
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise _held(field)
-    return value
-
-
-# Phrases and machine codes (private_chat, sensitive_audio, possible_text) that make an advisory item a hold.
-_CONCERN = re.compile(r"\b(?:private chats?|privacy|sensitive audio|possible text|on ?screen text|"
-                      r"text (?:is )?(?:visible |readable )?on ?screen|readable text)\b")
-
-
-def _concerns(text):
-    text = re.sub(r"[_\-‐‑–—/]", " ", text.casefold().replace("’", "'"))
-    return _CONCERN.findall(" ".join(text.split()))
-
-
-def _advisory_concerns(item):
-    """Every privacy concern an advisory item records, whatever its OF-010 status. Malformed fails closed.
-
-    Reads the item, its nested seen, acted, evidence, visual and automatic records: their private_chat and
-    sensitive_audio flags, and every reason, why and issues text. A concern blocks; no field ever clears.
-    """
-    reports = [item]
-    for field in ("seen", "acted", "evidence", "visual", "automatic"):
-        report = item.get(field)
-        if report is None:
-            continue
-        if not isinstance(report, dict):
-            raise _held("advisory privacy signal")
-        reports.append(report)
-    found = ["private chat"] if visual.privacy_hold(item) else []
-    for report in reports:
-        for flag in ("private_chat", "sensitive_audio"):
-            value = report.get(flag)
-            if not _flag(value):
-                raise _held("advisory privacy signal")
-            if value is True:
-                found.append(flag.replace("_", " "))
-        for field in ("reason", "why", "issues"):
-            value = report.get(field)
-            if value is None:
-                continue
-            texts = [value] if isinstance(value, str) and field != "issues" else value   # issues: always a list
-            if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
-                raise _held("advisory privacy signal")
-            for text in texts:
-                found += _concerns(text)
-    return sorted(set(found))
-
-
-def privacy_evidence(bundle, sha, observations):
-    """Windows that block playback, and the coverage each kind of evidence gives. Malformed input fails closed.
-
-    Every available record is evaluated automatically. Concerns block: private chat, possible on-screen
-    text, sensitive audio and prior holds, including held advisory items whose reasons name privacy.
-    Coverage never blocks and never clears: `checked` (a person's visual check for private chat),
-    `audio_cleared` (an explicit sensitive_audio false) and `machine` (OF-010 signals, which only flag
-    possible text and cannot certify audio). Missing coverage is shown as unverified or unknown.
-    """
-    live, duration = bundle["live"], bundle["live"]["duration_s"]
-    holds, sensitive, chat_checked, audio_cleared, possible, machine = [], [], [], [], [], []
-    candidates = []
-    for group in ("candidates", "banked"):
-        for c in _listed(live, group):
-            if not isinstance(c, dict):
-                raise _held(f"live.{group} entry")
-            candidates.append(c)
-            for old in _listed(c, "history"):
-                if not isinstance(old, dict):
-                    raise _held(f"history of {c.get('id')}")
-                candidates.append(old)
-    for c in candidates:
-        acted = c.get("acted")
-        if acted is not None and not isinstance(acted, dict):
-            raise _held(f"acted record on {c.get('id')}")
-        for report in (c, c.get("seen"), acted, c.get("evidence")):
-            if isinstance(report, dict) and not _flag(report.get("private_chat")):
-                raise _held(f"private_chat flag on {c.get('id')}")
-        reasons = (acted or {}).get("why")
-        reasons = [reasons] if isinstance(reasons, str) else reasons
-        if reasons is not None and (not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons)):
-            raise _held(f"hold reasons on {c.get('id')}")
-        if visual.privacy_hold(c) or any(visual.privacy_hold({"reason": r}) for r in reasons or []):
-            window = _interval([c.get("start"), c.get("end")], duration)
-            if window is None:
-                raise _held(f"prior privacy hold on {c.get('id')}")
-            holds.append(dict(range=window, by=f"prior privacy hold on {c.get('id')}"))
-    for record in observations:
-        if (visual.human(*record["range"], record["media"], record["policy"], record["analyzer"],
-                         on_camera=record["on_camera"], focus=record["focus"],
-                         private_chat=record["private_chat"]) != record):
-            raise _held("visual observation")
-        if record["media"] != sha:
-            continue
-        if record["private_chat"]:
-            holds.append(dict(range=list(record["range"]), by="OF-009 observation: private chat"))
-        elif record["policy"] == bundle["policy"] and record["analyzer"] == bundle["analyzer"]:
-            chat_checked.append(list(record["range"]))   # visual only: never clears sensitive audio
-    for record in _listed(bundle, "privacy_checks"):
-        if not isinstance(record, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("media"))):
-            raise _held("privacy check")
-        window = _interval(record.get("range"), duration)
-        chat, audio = record.get("private_chat"), record.get("sensitive_audio")
-        if window is None or not _flag(chat) or not _flag(audio) or (chat is None and audio is None):
-            raise _held("privacy check")
-        if record["media"] != sha:
-            continue
-        if chat is True:
-            holds.append(dict(range=window, by="privacy check: private chat"))
-        elif chat is False:
-            chat_checked.append(window)
-        if audio is True:
-            sensitive.append(dict(range=window, by="privacy check: sensitive audio"))
-        elif audio is False:
-            audio_cleared.append(window)
-    for window in _listed(bundle, "sensitive_audio"):
-        located = _interval(window, duration)
-        if located is None:
-            raise _held("sensitive audio window")
-        sensitive.append(dict(range=located, by="sensitive audio"))
-    for item in _listed(bundle, "advisory"):
-        automatic = item.get("automatic") if isinstance(item, dict) else None
-        window = _interval([item.get("start"), item.get("end")], duration) if isinstance(item, dict) else None
-        if window is None or not isinstance(automatic, dict):
-            raise _held("advisory privacy signal")
-        # A prior hold travels with the item whatever OF-010 did with it: read every reason it carries.
-        concerns = _advisory_concerns(item)
-        if concerns:
-            holds.append(dict(range=window, by=f"prior privacy hold on advisory item {item.get('id') or window}: "
-                                               f"{', '.join(concerns)}"))
-        status = automatic.get("status")
-        if "signals" not in automatic:
-            if status in ("held", "trusted", "unavailable", "deferred"):
-                continue   # OF-010 made no machine assessment here: coverage stays unknown
-            raise _held("advisory privacy signal")
-        signals = automatic["signals"]
-        # Exactly the OF-010 vocabulary: a misspelled or unknown value is never read as "no concern".
-        if (status not in (None, "review") or not isinstance(signals, dict) or "privacy" not in signals
-                or any(name not in frame_signals.CODES or not isinstance(value, str)
-                       or value not in frame_signals.CODES[name] for name, value in signals.items())):
-            raise _held("advisory privacy signal")
-        if signals["privacy"] == "possible_text":
-            possible.append(dict(range=window, by="OF-010 advisory: possible on-screen text"))
-        machine.append(window)
-    return dict(holds=holds, sensitive=sensitive, checked=chat_checked, audio_cleared=audio_cleared,
-                possible=possible, machine=machine)
-
-
-def observations_for(pipeline, cap):
-    """Read OF-009 human observations if that store exists. An interrupted store fails closed."""
-    folder = ROOT / "workspace" / pipeline / "data" / "offline-review"
-    if not folder.exists():
-        return []
-    return visual.load(folder, cap)
 
 
 # ---------------------------------------------------------------- one moment
@@ -775,27 +588,8 @@ def _moment(row, cand, checked, ctx, position):
                         inside=window[0] <= m["at"] <= window[1])
                    for name, m in sorted(markers.items(), key=lambda kv: kv[1]["at"])]
 
-    # Playback is blocked on any privacy concern anywhere in the excerpt, including both margins.
+    # Only length and range block playback. Content privacy never does (OF-013).
     blockers = []
-    parts = (("context before", [window[0], rng[0]]), ("proposed range", rng), ("context after", [rng[1], window[1]]))
-    privacy = ctx["privacy"]
-    for label, group in (("Possible private chat", privacy["possible"]), ("Prior privacy hold", privacy["holds"]),
-                         ("Sensitive audio", privacy["sensitive"])):
-        for item in group:
-            where = [name for name, part in parts if _overlap(part, item["range"]) > 0]
-            if where:
-                blockers.append(f"{label} ({item['by']}) in the {', '.join(where)}")
-    # Missing coverage never blocks and never counts as clear: it is shown as unverified or unknown.
-    warnings = []
-    for covered, message in (
-            (privacy["checked"], "Unverified: no person has checked for private chat"),
-            (privacy["audio_cleared"], "Unverified: no person has checked for sensitive audio. "
-                                       "OF-010 signals cannot certify audio"),
-            (privacy["machine"], "Unknown: no OF-010 machine signal. Missing evidence is not safe")):
-        gaps = _uncovered(window, covered)
-        if gaps:
-            where = [name for name, part in parts if any(_overlap(part, gap) > 0 for gap in gaps)]
-            warnings.append(f"{message} in the {', '.join(where)} {gaps} (source seconds)")
     if window[1] - window[0] > media.MAX_SECONDS:
         blockers.append(f"Excerpt would exceed {media.MAX_SECONDS} s. It is never shortened; review the source")
     if not _interval(rng, duration):
@@ -811,10 +605,9 @@ def _moment(row, cand, checked, ctx, position):
                  if _overlap(s.get("range") or [0, 0], [w["start"], w["end"]]) > 0 or
                  (s.get("range") and s["range"][0] <= w["start"] <= s["range"][1])}
         role = roles.pop() if len(roles) == 1 else "uncertain" if roles else "unknown"
-        hidden = held or any(_overlap(item["range"], [w["start"], w["end"]]) > 0 for item in privacy["sensitive"])
         entry = dict(start=w["start"], end=w["end"], role=role, uncertain=w["uncertain"],
                      inaudible=w["inaudible"], region="proposed" if _overlap(rng, [w["start"], w["end"]]) > 0 else "context")
-        if hidden:
+        if held:
             entry["withheld"] = True
         elif not w["inaudible"]:
             entry["w"] = w["w"]
@@ -824,13 +617,9 @@ def _moment(row, cand, checked, ctx, position):
     text_digest = digest([[w["start"], w["end"], w.get("w"), w["uncertain"], w["inaudible"], w.get("withheld")]
                           for w in spoken])
     # The excerpt key binds the media to the exact evidence that allowed it: recording, interval, audio,
-    # media tools, the moment's inputs and every privacy record touching the excerpt. Any change makes a new key.
-    touching = {name: sorted((item["range"] if isinstance(item, dict) else item for item in group
-                              if _overlap(item["range"] if isinstance(item, dict) else item, window) > 0))
-                for name, group in privacy.items()}
+    # media tools and the moment's inputs. Any change makes a new key.
     has_audio = ctx["has_audio"] is not False
-    key = digest([media.SCHEMA, ctx["sha"], excerpt["start"], excerpt["end"], has_audio, ctx["mtools"],
-                  binding, touching])
+    key = digest([media.SCHEMA, ctx["sha"], excerpt["start"], excerpt["end"], has_audio, ctx["mtools"], binding])
     excerpt["key"] = key
     revision = digest([key, text_digest])[:24]
     verified = [r for r in ctx["records"] if r["moment"] == mid and r["type"] == "verify"
@@ -880,17 +669,14 @@ def _moment(row, cand, checked, ctx, position):
         history=_history(rng, ctx["sha"], ctx["publications"], others, row),
         reasons=reasons, flags=flags, binding=binding, confirm_binding=confirm_binding,
         mapping=row["mapping"],
-        # A block replaces the warnings: a held moment is held, not merely unverified.
-        playback=dict(status="blocked" if blockers else "deferred" if deferred else "pending", reasons=blockers,
-                      warnings=[] if blockers else warnings))
+        playback=dict(status="blocked" if blockers else "deferred" if deferred else "pending", reasons=blockers))
 
 
-def analyze(bundle, sha, records, observations=(), tools=None, mtools=None):
+def analyze(bundle, sha, records, tools=None, mtools=None):
     """Pure analysis. No files are read or written here."""
     live, manifest = bundle["live"], bundle["manifest"]
     conf = settings(bundle)
     duration = live["duration_s"]
-    privacy = privacy_evidence(bundle, sha, observations)   # first: malformed holds stop everything
     words = words_of(manifest, conf["uncertain_below"])
     plain = [dict(start=w["start"], end=w["end"], w=w["w"]) for w in words]
     uses = [dict(u, sid=live["sid"]) for u in bundle.get("uses") or [] if u.get("sid", live["sid"]) == live["sid"]]
@@ -906,7 +692,7 @@ def analyze(bundle, sha, records, observations=(), tools=None, mtools=None):
     ctx = dict(duration=duration, words=words, settings=conf, sha=sha, sid=live["sid"], hits=hits,
                cue_starts=cue_starts, records=list(records), policy=bundle["policy"], analyzer=bundle["analyzer"],
                tools=tools or analysis_tools(), mtools=mtools or "unpinned", words_digest=digest(words),
-               privacy=privacy, has_audio=manifest.get("has_audio"),
+               has_audio=manifest.get("has_audio"),
                publications=bundle.get("publications") or {}, spans=spans, by_id={s["id"]: s for s in spans})
     moments = []
     for position, (_, row) in enumerate(ordered):
@@ -957,11 +743,6 @@ def page(report):
         else:
             body.append("<div class=blocked><strong>Playback blocked</strong><ul>" +
                         "".join(f"<li>{esc(r)}</li>" for r in play["reasons"]) + "</ul></div>")
-        if play["status"] != "blocked" and play.get("warnings"):
-            body.append('<div class=unverified role="note"><strong>Unverified, not cleared</strong> · private '
-                        "owner-only review. No blocking concern was found in the available evidence, which "
-                        "does not make this excerpt safe.<ul>" +
-                        "".join(f"<li>{esc(w)}</li>" for w in play["warnings"]) + "</ul></div>")
         body.append(f'<p>Source {_clock(ex["start"])}–{_clock(ex["end"])} · excerpt 0:00.00–{_clock(total)}</p>')
         if m["markers"]:
             body.append('<div class="markers" role="group" aria-label="Seek to marker">' + "".join(
@@ -1114,22 +895,20 @@ def run(bundle, source, pipeline, *, action=None, reconciling=False, prune_stale
     revoke(pipeline)
     sha = check_source(bundle, source)
     cap = bundle["max_bytes"]
-    observations = observations_for(pipeline, cap)
     tools = analysis_tools()
     with private_store(pipeline, cap, reconciling=reconciling) as store:
         try:
-            return _run(bundle, source, pipeline, store, sha, cap, observations, tools, action, reconciling,
-                        prune_stale)
+            return _run(bundle, source, pipeline, store, sha, cap, tools, action, reconciling, prune_stale)
         except BaseException:
             _revoke(store)
             raise
 
 
-def _run(bundle, source, pipeline, store, sha, cap, observations, tools, action, reconciling, prune_stale):
+def _run(bundle, source, pipeline, store, sha, cap, tools, action, reconciling, prune_stale):
     removed = reconcile(store) if reconciling else []
     records = load_decisions(store)
     mtools = media_tools()
-    moments = analyze(bundle, sha, records, observations, tools, mtools)
+    moments = analyze(bundle, sha, records, tools, mtools)
     if action:
         if action.get("type") == "verify":
             # Verification needs the checked excerpt for these exact inputs, with audible synchronized audio.
@@ -1149,7 +928,7 @@ def _run(bundle, source, pipeline, store, sha, cap, observations, tools, action,
                 raise ValueError("The current excerpt has no audible, synchronized source audio. "
                                  "A silent excerpt cannot verify a transcript")
         records = save_decision(store, records, decide(moments, records, action, bundle["live"]["duration_s"]))
-        moments = analyze(bundle, sha, records, observations, tools, mtools)
+        moments = analyze(bundle, sha, records, tools, mtools)
     keys = {m["id"]: m["excerpt"]["key"] for m in moments}
     if prune_stale:
         removed += reconcile(store, keep=set(keys.values()))
@@ -1160,9 +939,9 @@ def _run(bundle, source, pipeline, store, sha, cap, observations, tools, action,
         try:
             made = _checked(store, m, source, cap - store.usage() - 262144, sha)
         except media.Unplayable as exc:
-            m["playback"] = dict(status="blocked", reasons=[str(exc)], warnings=[])
+            m["playback"] = dict(status="blocked", reasons=[str(exc)])
             continue
-        m["playback"] = dict(status="ready", reasons=[], warnings=play["warnings"], file=made["file"],
+        m["playback"] = dict(status="ready", reasons=[], file=made["file"],
                              sha256=made["sha256"], checks=made["checks"])
     if _file_hash(source) != sha:
         raise ValueError("Recording changed during review")
@@ -1174,8 +953,6 @@ def _run(bundle, source, pipeline, store, sha, cap, observations, tools, action,
                   moments=moments, stale_files=stale, removed=removed,
                   metrics=dict(moments=len(moments),
                                playable=sum(m["playback"]["status"] == "ready" for m in moments),
-                               unverified=sum(m["playback"]["status"] == "ready" and bool(m["playback"]["warnings"])
-                                              for m in moments),
                                blocked=sum(m["playback"]["status"] == "blocked" for m in moments),
                                deferred=sum(m["playback"]["status"] == "deferred" for m in moments)))
     store.write("report.json", encoded(report))

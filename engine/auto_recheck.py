@@ -14,7 +14,7 @@ import frame_probe
 import frame_signals
 import visual_evidence
 
-SCHEMA = 1
+SCHEMA = 2   # 2: no privacy signal (OF-013). Version 1 receipts are left in place and never read.
 MAX_NEW = 64
 
 
@@ -149,8 +149,6 @@ def eligibility(item, original):
 
 def priority(result):
     signals = result["signals"]
-    if signals["privacy"] == "possible_text":
-        return "inspect_privacy"
     if result["issues"]:
         return "inspect_playback"
     if (signals["visibility"] != "face_visible" or signals["framing"] != "framed"

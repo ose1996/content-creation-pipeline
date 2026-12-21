@@ -17,7 +17,7 @@ from footage import render_lock
 
 SIGNALS = dict(visibility="face_visible", framing="framed", focus="central_subject",
                obstruction="landmarks_visible", speech="likely_speaking",
-               role="talking_consistent", privacy="privacy_unverified")
+               role="talking_consistent")
 
 
 class Automatic(unittest.TestCase):
@@ -88,22 +88,30 @@ class Automatic(unittest.TestCase):
         self.row["seen"]["ok"] = False
         self.assertEqual(self.scan()["metrics"]["automatic"]["held"], 1)
         self.row.pop("seen")
-        self.row["history"] = [dict(start=1, end=2, reason="private chat is readable on screen")]
-        self.assertEqual(self.scan()["metrics"]["automatic"]["held"], 1)
-        self.row.pop("history")
         self.row["references"] = [dict(start=1, end=3)]
         self.assertEqual(self.scan()["metrics"]["automatic"]["held"], 1)
         probe.assert_not_called()
 
-    def test_banked_and_privacy(self):
-        _, probe, signals = self.mocks()
+    def test_old_privacy_reason_neither_holds_nor_prioritizes(self):
+        """OF-013: a historical privacy reason is kept on its record but no longer holds the window."""
+        _, probe, _ = self.mocks()
+        old = dict(start=1, end=2, reason="private chat is readable on screen")
+        self.row["history"] = [dict(old)]
+        result = self.scan()["historical"][0]
+        self.assertEqual(result["automatic"]["status"], "review")
+        self.assertEqual(result["automatic"]["priority"], "inspect_context")
+        self.assertEqual(self.row["history"], [old])
+        probe.assert_called_once()
+
+    def test_banked_stays_banked(self):
+        _, probe, _ = self.mocks()
         self.bundle["live"]["banked"] = self.bundle["live"].pop("candidates")
-        self.row["reason"] = "prior coverage"
-        signals.return_value = dict(SIGNALS, privacy="possible_text")
-        row = self.scan()["historical"][0]
-        self.assertTrue(row["banked"])
-        self.assertEqual(row["reason"], "prior coverage")
-        self.assertEqual(row["automatic"]["priority"], "inspect_privacy")
+        for reason in ("prior coverage", "private chat is readable on screen"):
+            self.row["reason"] = reason
+            row = self.scan()["historical"][0]
+            self.assertTrue(row["banked"])
+            self.assertEqual(row["reason"], reason)
+            self.assertEqual(row["automatic"]["priority"], "inspect_context")
         probe.assert_called_once()
 
     def test_unavailable_incomplete_or_untrusted_output(self):
@@ -115,7 +123,7 @@ class Automatic(unittest.TestCase):
         probe.side_effect = ValueError("incomplete_decode")
         self.assertEqual(self.scan()["historical"][0]["automatic"]["reason"], "incomplete_decode")
         probe.side_effect = None
-        signals.return_value = dict(SIGNALS, privacy="private text")
+        signals.return_value = dict(SIGNALS, privacy="possible_text")   # retired code is refused
         self.assertEqual(self.scan()["historical"][0]["automatic"]["reason"], "analysis_failed")
         self.assertFalse(list(self.folder.glob("visual-*")))
 
@@ -143,7 +151,7 @@ class Automatic(unittest.TestCase):
         self.scan()
         path, = self.folder.glob("visual-*")
         payload = json.loads(path.read_text())
-        payload["result"]["signals"]["privacy"] = "forged"
+        payload["result"]["signals"]["speech"] = "forged"
         path.write_text(json.dumps(payload))
         with self.assertRaisesRegex(ValueError, "cache"):
             self.scan()
@@ -163,6 +171,20 @@ class Automatic(unittest.TestCase):
         self.assertIn("freeze", item["issues"])
         self.assertEqual(item["signals"]["visibility"], "face_missing")
         self.assertEqual(self.scan()["metrics"]["automatic"]["reused"], 1)
+
+    def test_schema_one_receipts_left_untouched(self):
+        self.mocks()
+        self.folder.mkdir(mode=0o700, parents=True)
+        old = self.folder / ("visual-" + "c" * 64 + ".json")
+        legacy = json.dumps(dict(version=1, key="c" * 64, result=dict(
+            signals=dict(SIGNALS, privacy="possible_text"), issues=[]), checksum="d" * 64)).encode()
+        old.write_bytes(legacy)
+        old.chmod(0o600)
+        self.assertEqual(self.scan()["historical"][0]["automatic"]["status"], "review")
+        self.assertEqual(old.read_bytes(), legacy)
+        new, = (p for p in self.folder.glob("visual-*") if p != old)
+        self.assertEqual(json.loads(new.read_text())["version"], auto.SCHEMA)
+        self.assertNotIn("privacy", json.loads(new.read_text())["result"]["signals"])
 
     def test_exact_fit_no_eviction_and_readback(self):
         self.folder.mkdir(parents=True)

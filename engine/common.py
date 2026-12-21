@@ -1110,51 +1110,25 @@ if __name__ == "__main__":
 
 # ---------- shirtless openers: one people check and one start picker for voiceovers and talking heads ----------
 
-PEOPLE_PROMPT = """Look at the image {sheet}: frames (every 0.25 s) from a shirtless physique clip of ONE man standing at a
-bathroom mirror. Is any OTHER person visible anywhere in any frame, including reflected in mirrors? Reflections of the
-main man himself (his back or front in the mirror) do NOT count. Reply with only JSON:
-{{"other_person": true|false, "where": "which frames / where, or empty"}}"""
 STILL_EXT = {".jpg", ".jpeg", ".png", ".heic"}
 
 
 def people_clear(cfg: dict, clip: str, a: float, b: float) -> tuple[bool | None, str]:
-    """Is the shirtless range a–b of `clip` (a B-roll file, "#view" allowed, or a photo) clear of other people,
-    mirrors included? (True/False, where), or (None, why) when it couldn't be checked. Frames every 0.25 s, read by
-    Claude once per file and range: the answer is kept in data/opener-checks.json for every later plan."""
-    import subprocess
-    store = cfg["data"] / "opener-checks.json"
-    seen = json.loads(store.read_text()) if store.exists() else {}
+    """Check a candidate B-roll or opener range against the profile's locker-room rule."""
+    import locker_room
+    if not locker_room.enabled(cfg):
+        return True, ""
     name = clip.split("#")[0]
-    k = f"people:{name}@{a}-{b}"
-    if k not in seen:
-        src = cfg["data"].parent / "broll-cache" / name
-        still = src.suffix.lower() in STILL_EXT
-        work = cfg["data"] / "people-checks"
-        work.mkdir(parents=True, exist_ok=True)
-        if not src.exists() and not still:
-            try:  # broll_clip fetches the file into the cache
-                import autoedit as ae
-                ae.broll_clip(cfg, name, a, min(b, a + 0.5), work / "fetch.mp4")
-            except Exception as e:  # noqa: BLE001
-                return None, f"{name} couldn't be downloaded: {str(e)[-120:]}"
-        if not src.exists():
-            return None, f"{name} isn't in the B-roll cache"
-        from ingest import FFMPEG
-        from publish import json_in, run_claude
-        sheet = work / f"people_{src.stem.replace(' ', '_')}_{a}.jpg"
-        n = 1 if still else max(1, int((b - a) * 4))
-        inp = ["-loop", "1", "-t", "0.25", "-i", str(src)] if still else ["-ss", str(a), "-t", str(b - a), "-i", str(src)]
-        r = subprocess.run([str(FFMPEG), "-v", "error", "-y", *inp, "-vf", f"fps=4,scale=260:-2,tile={min(n, 8)}x"
-                            f"{(n + 7) // 8}:padding=2:color=white", "-frames:v", "1", str(sheet)],
-                           capture_output=True, text=True)
-        if r.returncode:
-            return None, f"frames of {name} couldn't be read: {(r.stderr or '').strip()[-120:]}"
-        res = json_in(run_claude(speak(cfg, PEOPLE_PROMPT).format(sheet=sheet), tools="Read"))
-        seen = json.loads(store.read_text()) if store.exists() else {}  # re-read: another step may have written
-        seen[k] = {"other_person": bool(res.get("other_person")), "where": res.get("where") or ""}
-        store.write_text(json.dumps(seen, indent=1))
-    r = seen[k]
-    return (not r["other_person"]), r["where"]
+    src = cfg["data"].parent / "broll-cache" / name
+    if not src.exists() and src.suffix.lower() not in STILL_EXT:
+        try:
+            import autoedit as ae
+            work = cfg["data"] / "people-checks"
+            work.mkdir(parents=True, exist_ok=True)
+            ae.broll_clip(cfg, name, a, min(b, a + 0.5), work / "fetch.mp4")
+        except Exception as e:
+            return None, f"{name} couldn't be downloaded: {str(e)[-120:]}"
+    return locker_room.check(cfg, src, a, b)
 
 
 OPENER_STEP = 0.5    # where an opener may start inside a pose, in steps of this many seconds
@@ -1218,7 +1192,7 @@ def opener_starts(clip: str, ranges: list, length: float, used: list) -> list[fl
 
 def clear_start(cfg: dict, clip: str, ranges: list, length: float, used: list, why_not: list) -> float | None:
     """Where an opener of `length` s starts in `clip`: the best stretch of `ranges` (opener_starts order) that is
-    clear of other people, trying up to OPENER_TRIES stretches. None if none is; each refused stretch is added to
+    eligible under the locker-room rule, trying up to OPENER_TRIES stretches. None if none is; each refused stretch is added to
     why_not. Voiceovers and talking heads both use this."""
     for x in opener_starts(clip, ranges, length, used)[:OPENER_TRIES]:
         clear, where = people_clear(cfg, clip, x, round(x + length, 2))

@@ -146,21 +146,10 @@ def project(bundle, sha, directory, observations):
     historical, suggestions, overlaps = [], [], []
     statuses = Counter()
 
-    privacy_windows = []
-    for c in candidates + history:
-        warnings = (c.get("acted") or {}).get("why")
-        reasons = warnings if isinstance(warnings, list) else []
-        if visual.privacy_hold(c) or any(visual.privacy_hold({"reason": w}) for w in reasons):
-            a, b = c.get("start"), c.get("end")
-            if not (all(type(x) in (int, float) for x in (a, b)) and 0 <= a < b <= live["duration_s"]):
-                raise ValueError("Cannot locate a recorded privacy hold")
-            privacy_windows.append((a, b))
-
+    # Content privacy no longer affects discovery (OF-013). Old privacy bank reasons stay on their rows
+    # as history: a banked row stays banked, and nothing here promotes it.
     def evidence(c):
         a, b = c.get("start"), c.get("end")
-        if (all(type(x) in (int, float) for x in (a, b))
-                and any(max(a, x) < min(b, y) for x, y in privacy_windows)):
-            return dict(status="failed", reason="Overlaps a recorded privacy hold")
         result = visual.evaluate(c, sha, policy, analyzer, observations)
         if result["status"] in ("missing", "stale", "unknown"):
             if (c.get("id") and all(type(x) in (int, float) for x in (a, b)) and 0 <= a < b <= live["duration_s"]):
@@ -225,9 +214,9 @@ def discover(bundle, source, pipeline, observation=None):
         if len(matches) != 1:
             raise ValueError("Unknown, resolved, or ambiguous recheck")
         row = matches[0]
+        # A legacy private_chat answer in the observation is ignored and not stored.
         record = visual.human(row["start"], row["end"], sha, bundle["policy"], bundle["analyzer"],
-                              on_camera=observation["on_camera"], focus=observation["focus"],
-                              private_chat=observation["private_chat"])
+                              on_camera=observation["on_camera"], focus=observation["focus"])
         visual.append(directory, cap, record)
         return project(bundle, sha, directory, visual.load(directory, cap))
 
@@ -240,15 +229,15 @@ def main():
     parser.add_argument("--recheck")
     parser.add_argument("--on-camera", choices=("yes", "no"))
     parser.add_argument("--focus", choices=("him", "exchange", "other"))
-    parser.add_argument("--private-chat", choices=("yes", "no"))
+    # Retired (OF-013): still accepted so existing commands run, never required, stored or used.
+    parser.add_argument("--private-chat", choices=("yes", "no"), help=argparse.SUPPRESS)
     args = parser.parse_args()
-    answers = (args.recheck, args.on_camera, args.focus, args.private_chat)
-    if any(answers) and not all(answers):
-        parser.error("Supply the exact recheck and all three visual outcomes together")
+    answers = (args.recheck, args.on_camera, args.focus)
+    if (any(answers) or args.private_chat) and not all(answers):
+        parser.error("Supply the exact recheck and both visual outcomes together")
     observation = None
     if all(answers):
-        observation = dict(recheck=args.recheck, on_camera=args.on_camera == "yes", focus=args.focus,
-                           private_chat=args.private_chat == "yes")
+        observation = dict(recheck=args.recheck, on_camera=args.on_camera == "yes", focus=args.focus)
     snapshot = json.loads(args.snapshot.read_bytes())
     report = discover(snapshot, args.recording, args.pipeline, observation)
     print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))

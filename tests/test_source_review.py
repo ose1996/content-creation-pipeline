@@ -84,7 +84,6 @@ def snapshot():
              segments=[dict(source_hash=SHA, range=[52, 53])])])
     return dict(source_review=True, access="private", max_bytes=50_000_000, source_hash=SHA,
                 policy="p1", analyzer="a1", profile=OSEFIT, batch_limit=5, publications=publications,
-                privacy_checks=[dict(range=[0, 200], media=SHA, private_chat=False, sensitive_audio=False)],
                 live=dict(sid="synthetic", duration_s=200, sets=sets, candidates=candidates, banked=banked),
                 manifest=dict(source_id="synthetic", duration_s=200, transcript=dict(words=words)))
 
@@ -202,32 +201,19 @@ class Analysis(unittest.TestCase):
         self.assertTrue(analyze(self.bundle)["bench"]["history"]["freshness"].startswith("no matching"))
         self.assertIn("candidate overlap", [x["kind"] for x in self.m["squat-talk"]["history"]["matches"]])
 
-    def test_privacy_blocks_either_margin(self):
+    def test_privacy_never_blocks_either_margin(self):
+        """OF-013: known private chat, possible text and sensitive audio change nothing, core or margins."""
         cases = [("advisory", [dict(start=46.5, end=47.5, automatic=dict(signals=dict(privacy="possible_text")))],
-                  "smith", "Possible private chat", "context after"),
-                 ("sensitive_audio", [[8, 9]], "pullup", "Sensitive audio", "context before")]
-        for field, value, mid, label, part in cases:
+                  "smith"),
+                 ("sensitive_audio", [[8, 9]], "pullup"),
+                 ("sensitive_audio", [[112, 113]], "squat-talk")]
+        for field, value, mid in cases:
             bundle = snapshot()
             bundle[field] = value
+            self.assertEqual(analyze(bundle), self.m, field)
             m = analyze(bundle)[mid]
-            self.assertEqual(m["playback"]["status"], "blocked")
-            self.assertTrue(any(label in r and part in r for r in m["playback"]["reasons"]), m["playback"])
-            self.assertTrue(all(w.get("withheld") and "w" not in w for w in m["transcript"]["words"]))
-        bundle = snapshot()
-        bundle["live"]["banked"].append(dict(id="chat", kind="Insight", start=66, end=68,
-                                             reason="Private chat is readable on screen"))
-        self.assertTrue(any("Prior privacy hold" in r and "context before" in r
-                            for r in analyze(bundle)["cardio"]["playback"]["reasons"]))
-        bundle = snapshot()
-        bundle["privacy_checks"][0]["range"] = [0, 100]   # OF-012: unchecked is a warning, not a block
-        talk = analyze(bundle)["squat-talk"]["playback"]
-        self.assertEqual((talk["status"], talk["reasons"]), ("pending", []))
-        self.assertIn("Unverified: no person has checked for private chat in the proposed range, "
-                      "context after [[100.0, 113.0]] (source seconds)", talk["warnings"])
-        bundle["sensitive_audio"] = [[112, 113]]
-        with self.assertRaisesRegex(ValueError, "blocked"):
-            review.decide(review.analyze(bundle, SHA, [], tools="fixture"), [],
-                          dict(type="verify", moment="squat-talk", reviewer="dot"), 200)
+            self.assertEqual(m["playback"], dict(status="pending", reasons=[]))
+            self.assertFalse(any(w.get("withheld") for w in m["transcript"]["words"]))
 
     def test_stale_inputs_and_missing_audio(self):
         record = review.decide(list(self.m.values()), [], dict(type="confirm", moment="smith", range=[30, 46],
@@ -292,8 +278,7 @@ class Media(unittest.TestCase):
         sha = footage.autoedit.file_sha256(self.source)
         sets = {"0": dict(n=1, reps=3, setup_at=10.5, rep_ends=[12, 14, 16], end_at=17, continuous=True, in_frame=True)}
         self.bundle = dict(source_review=True, access="private", max_bytes=20_000_000, source_hash=sha,
-                           policy="p1", analyzer="a1", privacy_checks=[dict(range=[0, 30], media=sha,
-                                                                            private_chat=False, sensitive_audio=False)],
+                           policy="p1", analyzer="a1",
                            live=dict(sid="media", duration_s=30, sets=sets,
                                      candidates=[dict(id="lift", kind="Lift", set=1, start=10, end=18)]),
                            manifest=dict(source_id="media", duration_s=30, transcript=dict(words=[])))
@@ -339,9 +324,10 @@ class Media(unittest.TestCase):
             clip.write_bytes(original)
             clip.chmod(0o600)
 
-        with self.assertRaisesRegex(ValueError, "Play the current excerpt"):
-            self.bundle["sensitive_audio"] = [[19, 20]]
-            self.run_review(action=dict(type="verify", moment="lift", reviewer="dot"))
+        self.bundle["sensitive_audio"] = [[19, 20]]   # OF-013: ignored, the same checked excerpt plays
+        with patch.object(footage, "encode_clip", side_effect=AssertionError):
+            ignored = self.run_review()["moments"][0]["playback"]
+        self.assertEqual((ignored["status"], ignored["file"]), ("ready", clip.name))
         del self.bundle["sensitive_audio"]
 
         # Interrupted write: everything stops until reconciled; reconciliation removes only the pending file.
@@ -361,13 +347,16 @@ class Media(unittest.TestCase):
         self.assertFalse(self.run_review(prune_stale=True)["stale_files"])
         self.assertFalse(clip.exists())
 
-    def test_privacy_margin_never_encodes_and_storage_is_owner_only(self):
-        self.bundle["sensitive_audio"] = [[19, 20]]
-        with patch.object(footage, "encode_clip", side_effect=AssertionError):
-            m = self.run_review()["moments"][0]
-        self.assertEqual(m["playback"]["status"], "blocked")
-        self.assertIn("context after", m["playback"]["reasons"][0])
+    def test_storage_is_owner_only_and_capped(self):
+        # A cap too small for the excerpt blocks playback and leaves no partial file.
+        cap = self.bundle["max_bytes"]
+        self.bundle["max_bytes"] = 265_000
+        small = self.run_review()["moments"][0]["playback"]
+        self.assertEqual(small["status"], "blocked")
+        self.assertIn("storage", small["reasons"][0].lower())
+        self.assertFalse(list(self.folder.glob("*.pending*")))
         self.assertFalse(list(self.folder.glob("excerpt-*")))
+        self.bundle["max_bytes"] = cap
         self.folder.chmod(0o755)
         with self.assertRaises(PermissionError):
             self.run_review()
@@ -375,67 +364,28 @@ class Media(unittest.TestCase):
         del self.bundle["source_review"]
         with self.assertRaises(PermissionError):
             self.run_review()
-        # A cap too small for the excerpt blocks playback and leaves no partial file.
-        self.bundle.update(source_review=True, max_bytes=265_000)
-        del self.bundle["sensitive_audio"]
-        small = self.run_review()["moments"][0]["playback"]
-        self.assertEqual(small["status"], "blocked")
-        self.assertIn("storage", small["reasons"][0].lower())
-        self.assertFalse(list(self.folder.glob("*.pending*")))
 
 
 # ---------------------------------------------------------------- regressions for review of 3e64e23
 
 class ReviewFixes(unittest.TestCase):
-    def test_sensitive_audio_coverage_needs_an_explicit_record_of_the_whole_excerpt(self):
-        """OF-012: missing audio coverage warns instead of blocking. A visual check never covers audio."""
-        observed = [review.visual.human(0, 200, SHA, "p1", "a1", on_camera=True, focus="him", private_chat=False)]
-
-        def hammer(checks, observations=()):
-            bundle = snapshot()
-            bundle["privacy_checks"] = checks
-            return next(m for m in review.analyze(bundle, SHA, [], observations, tools="fixture")
-                        if m["id"] == "hammer")["playback"]
-
-        audio = "Unverified: no person has checked for sensitive audio"
-        visual_only = hammer([dict(range=[0, 200], media=SHA, private_chat=False)])
-        self.assertEqual((visual_only["status"], visual_only["reasons"]), ("pending", []))
-        self.assertTrue(any(w.startswith(audio) and "[[47.0, 61.0]]" in w for w in visual_only["warnings"]))
-        of009 = hammer([], observed)   # OF-009 covers the picture, never the audio
-        self.assertEqual([w.split(" in the ")[0] for w in of009["warnings"]],
-                         [audio + ". OF-010 signals cannot certify audio",
-                          "Unknown: no OF-010 machine signal. Missing evidence is not safe"])
-        partial = hammer([dict(range=[0, 55], media=SHA, sensitive_audio=False)], observed)
-        self.assertIn(f"{audio}. OF-010 signals cannot certify audio in the proposed range, context after "
-                      "[[55.0, 61.0]] (source seconds)", partial["warnings"])
-        full = hammer([dict(range=[0, 200], media=SHA, sensitive_audio=False)], observed)
-        self.assertFalse(any(w.startswith(audio) for w in full["warnings"]))
-
-    def test_malformed_or_unlocatable_holds_fail_closed(self):
-        chat = "Private chat is readable on screen"
+    def test_malformed_legacy_privacy_inputs_are_ignored_not_fatal(self):
+        """OF-013: privacy-only inputs no longer stop a run, however they are written."""
+        base = analyze(snapshot())
         breaks = [
-            lambda b: b["privacy_checks"].append(dict(range=[5, "x"], media=SHA, private_chat=True)),
-            lambda b: b["privacy_checks"].append(dict(range=[5, 6], media=SHA, private_chat="no")),
-            lambda b: b["privacy_checks"].append(dict(range=[5, 6], media="not-a-hash", private_chat=True)),
-            lambda b: b["privacy_checks"].append(dict(range=[5, 6], media=SHA)),
-            lambda b: b["privacy_checks"].append(dict(range=[5, 260], media="b" * 64, private_chat=True)),
+            lambda b: b.update(privacy_checks=[dict(range=[5, "x"], media=SHA, private_chat=True)]),
+            lambda b: b.update(privacy_checks=[dict(range=[5, 6], media=SHA, private_chat="no")]),
+            lambda b: b.update(privacy_checks=[dict(range=[5, 6], media="not-a-hash", private_chat=True)]),
+            lambda b: b.update(privacy_checks=[dict(range=[5, 260], media="b" * 64, private_chat=True)]),
             lambda b: b.update(privacy_checks={"range": [0, 200]}),
             lambda b: b.update(sensitive_audio=[[5]]),
             lambda b: b.update(advisory=[dict(start=None, end=5, automatic=dict(signals=dict(privacy="possible_text")))]),
             lambda b: b.update(advisory=[dict(start=1, end=5, automatic="possible_text")]),
-            lambda b: b["live"]["banked"].append(dict(id="chat", kind="Insight", start=None, end=68, reason=chat)),
-            lambda b: b["live"]["candidates"][0].update(history=[dict(start=60, end=999, reason=chat)]),
-            lambda b: b["live"]["candidates"][2].update(acted="blocked"),
-            lambda b: b["live"]["candidates"][2].update(acted=dict(why=[1])),
         ]
         for n, mutate in enumerate(breaks):
             bundle = snapshot()
             mutate(bundle)
-            with self.assertRaisesRegex(ValueError, "Malformed or unlocatable", msg=n):
-                review.analyze(bundle, SHA, [], tools="fixture")
-        quiet = snapshot()
-        quiet["advisory"] = [dict(start=1, end=5, automatic=dict(status="unavailable", reason="tool_unavailable"))]
-        self.assertTrue(review.analyze(quiet, SHA, [], tools="fixture"))
+            self.assertEqual(analyze(bundle), base, n)
 
     def test_excerpt_key_binds_current_evidence(self):
         def keys(bundle, **kw):
@@ -443,11 +393,9 @@ class ReviewFixes(unittest.TestCase):
                     for m in review.analyze(bundle, SHA, [], tools="fixture", **kw)}
 
         base = keys(snapshot())
-        cleared = snapshot()
-        cleared["privacy_checks"].append(dict(range=[8, 9], media=SHA, private_chat=False, sensitive_audio=False))
-        after = keys(cleared)
-        self.assertNotEqual(after["pullup"], base["pullup"])
-        self.assertEqual(after["bench"], base["bench"])
+        cleared = snapshot()   # OF-013: privacy records are not evidence and never change a key
+        cleared["privacy_checks"] = [dict(range=[8, 9], media=SHA, private_chat=True, sensitive_audio=True)]
+        self.assertEqual(keys(cleared), base)
         changed = snapshot()
         changed["live"]["candidates"][0]["counts"].append(dict(value=8, by="later note"))
         self.assertNotEqual(keys(changed)["pullup"][0], base["pullup"][0])
@@ -488,7 +436,9 @@ class ReviewFixes(unittest.TestCase):
 
     def test_page_shows_every_word_time_and_mapped_post_interval(self):
         bundle = snapshot()
-        bundle["sensitive_audio"] = [[112, 113]]   # squat-talk becomes held, its words withheld
+        bundle["sensitive_audio"] = [[50, 54]]   # OF-013: ignored, hammer's words stay shown
+        bundle["live"]["candidates"][4]["end"] = 230   # squat-talk: an excerpt over 120 s is held, words withheld
+        bundle["live"]["duration_s"] = bundle["manifest"]["duration_s"] = 250
         moments = review.analyze(bundle, SHA, [], tools="fixture")
         text = review.page(dict(sid="synthetic", command="cmd", moments=moments)).decode()
         for m in moments:
@@ -496,8 +446,12 @@ class ReviewFixes(unittest.TestCase):
                 self.assertIn(f"<td>{review._clock(w['start'])}–{review._clock(w['end'])}</td>", text)
         self.assertIn("<td>0:50.20–0:50.45</td><td>0:03.20–0:03.45</td>", text)       # garbled opener
         self.assertIn("<td>0:50.80–0:51.05</td><td>0:03.80–0:04.05</td><td><span class=\"inaudible\">", text)
+        self.assertIn("<td>0:51.50–0:51.75</td><td>0:04.50–0:04.75</td><td><span>curls</span>", text)
         self.assertIn("<td>1:41.00–1:41.25</td><td>0:04.00–0:04.25</td><td><span class=\"withheld\">", text)
-        self.assertNotIn(">Split<", text)
+        talk = next(m for m in moments if m["id"] == "squat-talk")
+        self.assertTrue(all(w.get("withheld") and "w" not in w for w in talk["transcript"]["words"]))
+        squat_set = next(m for m in moments if m["id"] == "squat-set")   # its margin is not held by privacy
+        self.assertIn("Split", [w.get("w") for w in squat_set["transcript"]["words"]])
         self.assertIn("source 0:33.00–0:38.00 · post 0:00.00–0:05.00 · tiktok", text)
         self.assertIn("source 0:40.00–0:41.00 · post 0:09.00–0:10.00 · tiktok", text)
         hammer = next(m for m in moments if m["id"] == "hammer")
@@ -604,23 +558,22 @@ class MediaFixes(unittest.TestCase):
             self.assertFalse(os.access(clip, os.R_OK))
 
         # Malformed input: the old page goes and the excerpt is held before the snapshot is even read.
-        self.bundle["privacy_checks"].append(dict(range=[1, "x"], media=self.bundle["source_hash"], private_chat=True))
-        with self.assertRaisesRegex(ValueError, "Malformed"):
+        self.bundle["manifest"]["has_audio"] = 0
+        with self.assertRaisesRegex(ValueError, "has_audio"):
             self.run_review()
         held()
-        self.bundle["privacy_checks"].pop()
+        del self.bundle["manifest"]["has_audio"]
         self.assertEqual(self.run_review()["moments"][0]["playback"]["file"], clip.name)
         self.assertEqual(self.mode(clip), 0o600)
 
-        # Changed privacy evidence: the moment is blocked, its old excerpt stays held, nothing new is made.
+        # OF-013: privacy records are ignored, malformed or not; the same excerpt stays playable.
         self.bundle["sensitive_audio"] = [[8, 9]]
-        blocked = self.run_review()["moments"][0]
-        self.assertEqual(blocked["playback"]["status"], "blocked")
-        self.assertNotIn("<video", page.read_text())
-        self.assertEqual(self.mode(clip), 0o200)
+        self.bundle["privacy_checks"] = [dict(range=[1, "x"], media=self.bundle["source_hash"], private_chat=True)]
+        same = self.run_review()["moments"][0]
+        self.assertEqual((same["playback"]["status"], same["playback"]["file"]), ("ready", clip.name))
+        self.assertIn("<video", page.read_text())
         self.assertEqual(sorted(p.name for p in self.folder.glob("excerpt-*.mp4")), [clip.name])
-        del self.bundle["sensitive_audio"]
-        self.assertEqual(self.run_review()["moments"][0]["playback"]["status"], "ready")
+        del self.bundle["sensitive_audio"], self.bundle["privacy_checks"]
 
         # A verification error on a new revision holds both the old and the failed excerpt.
         self.bundle["live"]["candidates"][0]["end"] = 19
@@ -668,8 +621,7 @@ class MediaFixes(unittest.TestCase):
                             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "30", "-c:v", "libx264",
                             "-pix_fmt", "yuv420p", "-c:a", "aac", self.source], check=True)
         sha = footage.autoedit.file_sha256(self.source)
-        self.bundle.update(source_hash=sha, privacy_checks=[dict(range=[0, 30], media=sha, private_chat=False,
-                                                                 sensitive_audio=False)])
+        self.bundle.update(source_hash=sha)
         self.bundle["manifest"]["transcript"]["words"] = [dict(w="Up.", start=12.0, end=12.25)]
         quiet = self.run_review()["moments"][0]
         self.assertEqual(quiet["playback"]["checks"]["sync"], "not measurable: no audible activity in the source interval")
@@ -793,46 +745,33 @@ class SecondReviewFixes(unittest.TestCase):
             self.assertEqual(((self.folder / "excerpt-k.json").read_bytes(), stat_mode(self.folder / "excerpt-k.json")),
                              (b"{}", 0o600))
 
-    def test_privacy_and_flags_accept_only_real_booleans(self):
-        breaks = [(lambda b: b["privacy_checks"].append(dict(range=[8, 9], media=SHA, private_chat=1)), "Malformed"),
-                  (lambda b: b["privacy_checks"][0].update(private_chat=0), "Malformed"),
-                  (lambda b: b["privacy_checks"].append(dict(range=[8, 9], media=SHA, sensitive_audio=1)), "Malformed"),
-                  (lambda b: b["live"]["candidates"][2]["seen"].update(private_chat=1), "Malformed"),
-                  (lambda b: b["live"]["candidates"][3].update(acted=dict(private_chat="yes")), "Malformed"),
-                  (lambda b: b["manifest"].update(has_audio=0), "has_audio"),
+    def test_flags_accept_only_real_booleans_and_privacy_flags_are_ignored(self):
+        breaks = [(lambda b: b["manifest"].update(has_audio=0), "has_audio"),
                   (lambda b: b["manifest"]["transcript"]["words"][0].update(uncertain=1), "flags")]
         for mutate, message in breaks:
             bundle = snapshot()
             mutate(bundle)
             with self.assertRaisesRegex(ValueError, message):
                 review.analyze(bundle, SHA, [], tools="fixture")
-        bundle = snapshot()
-        bundle["privacy_checks"].append(dict(range=[8, 9], media=SHA, private_chat=True))
-        pullup = next(m for m in review.analyze(bundle, SHA, [], tools="fixture") if m["id"] == "pullup")
-        self.assertTrue(any("privacy check: private chat" in r for r in pullup["playback"]["reasons"]))
-
-    def test_advisory_signals_use_only_the_of010_vocabulary(self):
-        full = dict(visibility="face_visible", framing="framed", focus="central_subject",
-                    obstruction="landmarks_visible", speech="likely_speaking", role="talking_consistent",
-                    privacy="privacy_unverified")
-        bad = [dict(signals=dict(privacy="possible text")), dict(signals=dict(privacy="maybe")),
-               dict(signals=dict(privacy=True)), dict(signals=dict(focus="central_subject")),
-               dict(signals=dict(privacy="possible_text", colour="red")),
-               dict(signals=dict(full, focus="blurry")), dict(status="weird"),
-               dict(status="held", signals=dict(privacy="privacy_unverified")), dict(status="review")]
-        for automatic in bad:
+        base = analyze(snapshot())
+        for mutate in (lambda b: b.update(privacy_checks=[dict(range=[8, 9], media=SHA, private_chat=1)]),
+                       lambda b: b.update(privacy_checks=[dict(range=[8, 9], media=SHA, private_chat=True)]),
+                       lambda b: b.update(privacy_checks=[dict(range=[8, 9], media=SHA, sensitive_audio=1)])):
             bundle = snapshot()
-            bundle["advisory"] = [dict(start=8, end=9, automatic=automatic)]
-            with self.assertRaisesRegex(ValueError, "Malformed or unlocatable advisory", msg=automatic):
-                review.analyze(bundle, SHA, [], tools="fixture")
-        bundle = snapshot()
-        bundle["advisory"] = [dict(start=8, end=9, automatic=dict(status="review", priority="inspect_context",
-                                                                  signals=full, issues=[])),
-                              dict(start=46.5, end=47.5, automatic=dict(status="review",
-                                                                        signals=dict(full, privacy="possible_text")))]
-        moments = {m["id"]: m for m in review.analyze(bundle, SHA, [], tools="fixture")}
-        self.assertEqual(moments["pullup"]["playback"]["status"], "pending")
-        self.assertIn("Possible private chat", moments["smith"]["playback"]["reasons"][0])
+            mutate(bundle)
+            self.assertEqual(analyze(bundle), base)
+
+    def test_advisory_signals_are_ignored(self):
+        full = dict(visibility="face_visible", framing="framed", focus="central_subject",
+                    obstruction="landmarks_visible", speech="likely_speaking", role="talking_consistent")
+        base = analyze(snapshot())
+        for automatic in (dict(signals=dict(privacy="possible text")), dict(signals=dict(privacy=True)),
+                          dict(status="weird"), dict(status="review"),
+                          dict(status="review", signals=dict(full, privacy="possible_text")),
+                          dict(status="review", priority="inspect_privacy", signals=full, issues=[])):
+            bundle = snapshot()
+            bundle["advisory"] = [dict(start=46.5, end=47.5, automatic=automatic)]
+            self.assertEqual(analyze(bundle), base, automatic)
 
     def test_linked_ancestors_are_refused_before_anything_is_touched(self):
         for level in range(len(PARTS)):
@@ -928,262 +867,107 @@ class ReadOnlyClipRevocation(unittest.TestCase):
         self.assertEqual(stat_mode(self.folder / "excerpt-a.mp4"), 0o400)
 
 
-# ---------------------------------------------------------------- OF-012: private review without mandatory clearance
+# ---------------------------------------------------------------- OF-013: no content privacy checks or holds
 
-FULL_SIGNALS = dict(visibility="face_visible", framing="framed", focus="central_subject",
-                    obstruction="landmarks_visible", speech="likely_speaking", role="talking_consistent",
-                    privacy="privacy_unverified")
-CHAT = "Unverified: no person has checked for private chat"
-AUDIO = "Unverified: no person has checked for sensitive audio. OF-010 signals cannot certify audio"
-MACHINE = "Unknown: no OF-010 machine signal. Missing evidence is not safe"
-
-
-def unchecked():
-    """The synthetic snapshot with no human privacy record at all."""
-    bundle = snapshot()
-    del bundle["privacy_checks"]
-    return bundle
+CHAT = "Private chat is readable on screen"
+PARTS_OF_HAMMER = (("context before", [47.5, 48]), ("proposed range", [53, 53.5]), ("context after", [59.5, 60]))
+LEGACY_CONCERNS = [
+    dict(issues=["Sensitive audio"]), dict(reason="Possible on-screen text"), dict(issues=["possible_text"]),
+    dict(why=["Text on screen is readable"]), dict(reason="private_chat"), dict(seen=dict(reason="Private-chat visible")),
+    dict(acted=dict(why=["Sensitive-audio hold"])), dict(visual=dict(status="failed", reason="Readable text in frame")),
+    dict(sensitive_audio=True), dict(seen=dict(private_chat=True)), dict(private_chat="no"), dict(reason=5),
+    dict(automatic=dict(status="held", reason="possible_text")),
+    dict(automatic=dict(status="review", signals=dict(privacy="possible_text"))),
+]
 
 
-def machine(a, b, **more):
-    return dict(start=a, end=b, automatic=dict(status="review", priority="inspect_context",
-                                               signals=dict(FULL_SIGNALS, **more), issues=[]))
-
-
-class UnverifiedPrivateReview(unittest.TestCase):
-    def test_no_human_records_warns_on_core_and_both_margins_without_blocking(self):
-        moments = analyze(unchecked())
-        hammer = moments["hammer"]
-        both = "in the context before, proposed range, context after [[47.0, 61.0]] (source seconds)"
-        self.assertEqual(hammer["playback"], dict(status="pending", reasons=[],
-                                                  warnings=[f"{CHAT} {both}", f"{AUDIO} {both}", f"{MACHINE} {both}"]))
+class NoPrivacyGate(unittest.TestCase):
+    def test_known_private_material_plays_in_the_core_and_both_margins(self):
+        base = analyze(snapshot())
+        for change in LEGACY_CONCERNS:
+            for part, span in PARTS_OF_HAMMER:
+                bundle = snapshot()
+                bundle["advisory"] = [dict(dict(id="adv", start=span[0], end=span[1], issues=[],
+                                                automatic=dict(status="held")), **change)]
+                bundle["sensitive_audio"] = [span]
+                bundle["privacy_checks"] = [dict(range=span, media=SHA, private_chat=True, sensitive_audio=True)]
+                self.assertEqual(analyze(bundle), base, (change, part))
+        hammer = base["hammer"]
+        self.assertEqual(hammer["playback"], dict(status="pending", reasons=[]))
         self.assertIn("curls", [w.get("w") for w in hammer["transcript"]["words"]])
-        self.assertFalse(any(w.get("withheld") for w in hammer["transcript"]["words"]))
-        self.assertEqual(hammer["transcript"]["label"], "machine transcript, not verified against audio")
-        for m in moments.values():
-            self.assertNotEqual(m["playback"]["status"], "blocked", m["id"])
-            self.assertFalse(any(re.search(r"\b(cleared|safe)\b", w) and "not safe" not in w
-                                 for w in m["playback"]["warnings"]))
-        self.assertEqual(moments["row"]["playback"]["status"], "deferred")
-        self.assertTrue(moments["row"]["playback"]["warnings"])
+        self.assertFalse(any(w.get("withheld") for m in base.values() for w in m["transcript"]["words"]))
         # Transcript verification is still an explicit, separate human step on the displayed revision.
-        record = review.decide(list(moments.values()), [], dict(
+        record = review.decide(list(base.values()), [], dict(
             type="verify", moment="hammer", reviewer="dot", revision=hammer["revision"],
             interval=[hammer["excerpt"]["start"], hammer["excerpt"]["end"]]), 200)
-        self.assertIn("verified against audio v1", analyze(unchecked(), [record])["hammer"]["transcript"]["label"])
+        self.assertIn("verified against audio v1", analyze(snapshot(), [record])["hammer"]["transcript"]["label"])
 
-    def test_partial_coverage_names_only_the_uncovered_parts(self):
-        bundle = unchecked()
-        bundle["privacy_checks"] = [dict(range=[0, 55], media=SHA, private_chat=False, sensitive_audio=False)]
-        bundle["advisory"] = [machine(47, 58)]
-        warnings = analyze(bundle)["hammer"]["playback"]["warnings"]
-        self.assertEqual(warnings, [f"{CHAT} in the proposed range, context after [[55.0, 61.0]] (source seconds)",
-                                    f"{AUDIO} in the proposed range, context after [[55.0, 61.0]] (source seconds)",
-                                    f"{MACHINE} in the context after [[58.0, 61.0]] (source seconds)"])
-        bundle["privacy_checks"][0]["range"] = [0, 200]
-        bundle["advisory"] = [machine(0, 200)]
-        self.assertEqual(analyze(bundle)["hammer"]["playback"]["warnings"], [])
-        # Machine coverage alone covers no human check, and never audio.
-        machine_only = unchecked()
-        machine_only["advisory"] = [machine(0, 200)]
-        self.assertEqual([w.split(" in the ")[0] for w in analyze(machine_only)["hammer"]["playback"]["warnings"]],
-                         [CHAT, AUDIO])
+    def test_old_privacy_bank_reason_is_history_not_a_hold_or_a_promotion(self):
+        bundle = snapshot()
+        bundle["live"]["banked"].append(dict(id="chat", kind="Insight", start=66, end=68, reason=CHAT))
+        bundle["live"]["candidates"][2]["history"] = [dict(start=52, end=53, reason=CHAT)]
+        bundle["live"]["candidates"][2]["acted"] = dict(result="blocked", why=["unrelated", CHAT])
+        before = copy.deepcopy(bundle)
+        moments = analyze(bundle)
+        self.assertEqual(bundle, before)
+        self.assertEqual(moments["cardio"]["playback"], dict(status="pending", reasons=[]))
+        self.assertEqual(moments["hammer"]["playback"], dict(status="pending", reasons=[]))
+        chat = moments["chat"]
+        self.assertTrue(chat["banked"])
+        self.assertIn(dict(code="banked", evidence=dict(reason=CHAT)), chat["reasons"])
+        self.assertFalse(any("privacy" in r.lower() for m in moments.values() for r in m["playback"]["reasons"]))
 
-    def test_real_concerns_still_block_anywhere_without_any_human_record(self):
-        chat_issue = "Readable private chat reported. Hold for privacy review."
-        cases = [
-            ("advisory", [dict(start=46.5, end=47.5, automatic=dict(signals=dict(privacy="possible_text")))],
-             "smith", "Possible private chat", "context after"),
-            ("sensitive_audio", [[8, 9]], "pullup", "Sensitive audio", "context before"),
-            ("privacy_checks", [dict(range=[52, 53], media=SHA, private_chat=True)], "hammer",
-             "privacy check: private chat", "proposed range"),
-            ("privacy_checks", [dict(range=[48, 49], media=SHA, sensitive_audio=True)], "hammer",
-             "privacy check: sensitive audio", "context before"),
-            ("advisory", [dict(id="old", start=60, end=60.5, issues=[chat_issue], automatic=dict(status="held"))],
-             "hammer", "prior privacy hold on advisory item old", "context after"),
-            ("advisory", [dict(id="v", start=47, end=47.5, issues=[], automatic=dict(status="held"),
-                               visual=dict(status="failed", reason="Overlapping privacy concern. Hold for review."))],
-             "hammer", "prior privacy hold on advisory item v", "context before"),
-            ("advisory", [dict(id="t", start=60, end=60.5, reason="Private chat is readable on screen",
-                               automatic=dict(status="trusted"))], "hammer", "advisory item t", "context after"),
-            ("advisory", [dict(machine(60, 60.5), id="r", issues=["Possible privacy concern"])], "hammer",
-             "advisory item r", "context after"),
-        ]
-        for field, value, mid, label, part in cases:
-            bundle = unchecked()
-            bundle[field] = value
-            moments = review.analyze(bundle, SHA, [], tools="fixture")
-            m = next(x for x in moments if x["id"] == mid)
-            self.assertEqual(m["playback"]["status"], "blocked", (field, value))
-            self.assertEqual(m["playback"]["warnings"], [], "a block replaces the warnings")
-            self.assertTrue(any(label in r and part in r for r in m["playback"]["reasons"]), m["playback"])
-            self.assertTrue(all(w.get("withheld") and "w" not in w for w in m["transcript"]["words"]))
-            with self.assertRaisesRegex(ValueError, "blocked"):
-                review.decide(moments, [], dict(type="verify", moment=mid, reviewer="dot",
-                                                revision=m["revision"],
-                                                interval=[m["excerpt"]["start"], m["excerpt"]["end"]]), 200)
-        bundle = unchecked()
-        bundle["live"]["banked"].append(dict(id="chat", kind="Insight", start=66, end=68,
-                                             reason="Private chat is readable on screen"))
-        self.assertTrue(any("Prior privacy hold" in r and "context before" in r
-                            for r in analyze(bundle)["cardio"]["playback"]["reasons"]))
-        seen = [review.visual.human(60, 60.5, SHA, "p1", "a1", on_camera=True, focus="him", private_chat=True)]
-        held = next(m for m in review.analyze(unchecked(), SHA, [], seen, tools="fixture") if m["id"] == "hammer")
-        self.assertTrue(any("OF-009 observation: private chat" in r for r in held["playback"]["reasons"]))
-        # The excerpt-length blocker is not a coverage blocker and still applies.
-        long = unchecked()
+    def test_only_nonprivacy_blockers_remain_and_withhold_words(self):
+        long = snapshot()
         long["live"]["candidates"][2]["end"] = 190
-        self.assertTrue(any("exceed" in r for r in analyze(long)["hammer"]["playback"]["reasons"]))
+        long["sensitive_audio"] = [[0, 200]]
+        hammer = analyze(long)["hammer"]
+        self.assertEqual(hammer["playback"]["status"], "blocked")
+        self.assertEqual(len(hammer["playback"]["reasons"]), 1)
+        self.assertIn("exceed", hammer["playback"]["reasons"][0])
+        self.assertTrue(all(w.get("withheld") and "w" not in w for w in hammer["transcript"]["words"]))
 
-    def test_held_advisory_without_a_privacy_concern_stays_unknown_and_malformed_fails_closed(self):
-        bundle = unchecked()
-        bundle["advisory"] = [dict(id="h", start=47, end=61, issues=["conflicting timestamps"],
-                                   visual=dict(status="missing", reason="missing visual check"),
-                                   automatic=dict(status="held"))]
-        hammer = analyze(bundle)["hammer"]["playback"]
-        self.assertEqual(hammer["status"], "pending")
-        self.assertTrue(any(w.startswith(MACHINE) for w in hammer["warnings"]))
-        for change in (dict(issues="private chat"), dict(issues=[1]), dict(visual="failed"), dict(private_chat=1),
-                       dict(seen=dict(private_chat="yes"))):
-            broken = unchecked()
-            broken["advisory"] = [dict(bundle["advisory"][0], **change)]
-            with self.assertRaisesRegex(ValueError, "Malformed or unlocatable advisory", msg=change):
-                review.analyze(broken, SHA, [], tools="fixture")
-
-    def test_page_distinguishes_unverified_from_blocked(self):
-        bundle = unchecked()
+    def test_page_has_no_privacy_warning(self):
+        bundle = snapshot()
         bundle["sensitive_audio"] = [[8, 9]]
         moments = review.analyze(bundle, SHA, [], tools="fixture")
         text = review.page(dict(sid="synthetic", command="cmd", moments=moments)).decode()
-        sections = {m.group(1): m.group(0) for m in re.finditer(r'<section class="moment" id="m-([^"]+)".*?</section>',
-                                                                text, re.S)}
-        self.assertIn("Unverified, not cleared", sections["hammer"])
-        self.assertIn(f"<li>{review.html.escape(CHAT)} in the context before", sections["hammer"])
-        self.assertNotIn("Playback blocked", sections["hammer"])
-        self.assertIn("Playback blocked", sections["pullup"])
-        self.assertNotIn("Unverified", sections["pullup"])
-        self.assertIn("class=unverified", text)
-        self.assertIn(".unverified{", review.TEMPLATE.read_text())
-
-    def test_excerpt_key_binds_machine_coverage(self):
-        base = {m["id"]: m["excerpt"]["key"] for m in review.analyze(unchecked(), SHA, [], tools="fixture")}
-        covered = unchecked()
-        covered["advisory"] = [machine(47, 61)]
-        after = {m["id"]: m["excerpt"]["key"] for m in review.analyze(covered, SHA, [], tools="fixture")}
-        self.assertNotEqual(after["hammer"], base["hammer"])
-        self.assertEqual(after["bench"], base["bench"])
+        for phrase in ("Unverified", "class=unverified", "not cleared", "Playback blocked", "private chat"):
+            self.assertNotIn(phrase, text)
+        self.assertNotIn(".unverified{", review.TEMPLATE.read_text())
+        self.assertFalse(any("warnings" in m["playback"] for m in moments))
 
 
 @unittest.skipUnless(ffmpeg(), "FFmpeg with lavfi is required for the media test")
-class UnverifiedPlayback(unittest.TestCase):
+class PrivacyIgnoredPlayback(unittest.TestCase):
     setUp = Media.setUp
     run_review = Media.run_review
 
-    def test_unverified_excerpt_plays_then_is_held_when_a_concern_appears(self):
-        del self.bundle["privacy_checks"]
+    def test_excerpt_plays_with_known_private_material_and_keeps_owner_only_storage(self):
         first = self.run_review()
         lift = first["moments"][0]
         self.assertEqual(lift["playback"]["status"], "ready", lift["playback"])
-        self.assertEqual([w.split(" in the ")[0] for w in lift["playback"]["warnings"]], [CHAT, AUDIO, MACHINE])
-        self.assertEqual((first["metrics"]["playable"], first["metrics"]["unverified"]), (1, 1))
+        self.assertNotIn("warnings", lift["playback"])
+        self.assertEqual(first["metrics"]["playable"], 1)
+        self.assertNotIn("unverified", first["metrics"])
         clip, page = self.folder / lift["playback"]["file"], self.folder / "review.html"
         self.assertEqual(stat_mode(clip), 0o600)
         self.assertEqual(stat_mode(self.folder), 0o700)
-        text = page.read_text()
-        self.assertIn("<video", text)
-        self.assertIn("Unverified, not cleared", text)
-        self.assertIn("owner-only", text)
-
         concerns = [("sensitive_audio", [[19, 20]]),
                     ("advisory", [dict(id="old", start=8, end=9, issues=["Readable private chat reported."],
-                                       automatic=dict(status="held"))])]
+                                       automatic=dict(status="held"))]),
+                    ("privacy_checks", [dict(range=[10, 18], media=self.bundle["source_hash"], private_chat=True)])]
         for field, value in concerns:
             self.bundle[field] = value
             with patch.object(footage, "encode_clip", side_effect=AssertionError):
-                held = self.run_review()
-            m = held["moments"][0]
-            self.assertEqual((m["playback"]["status"], m["playback"]["warnings"]), ("blocked", []), field)
-            self.assertEqual((held["metrics"]["playable"], held["metrics"]["unverified"]), (0, 0))
-            self.assertEqual(stat_mode(clip), 0o200)
-            self.assertFalse(os.access(clip, os.R_OK))
+                again = self.run_review()
+            m = again["moments"][0]
+            self.assertEqual((m["playback"]["status"], m["playback"]["file"]), ("ready", clip.name), field)
+            self.assertEqual(stat_mode(clip), 0o600)
             text = page.read_text()
-            self.assertNotIn("<video", text)
-            self.assertNotIn("Unverified, not cleared", text)
+            self.assertIn("<video", text)
+            self.assertNotIn("Unverified", text)
             del self.bundle[field]
-
-        with patch.object(footage, "encode_clip", side_effect=AssertionError):
-            again = self.run_review()["moments"][0]["playback"]
-        self.assertEqual((again["status"], again["file"]), ("ready", clip.name))
-        self.assertEqual(stat_mode(clip), 0o600)
-
-
-# ---------------------------------------------------------------- regressions for review of a7da581
-
-class AdvisoryHoldConcerns(unittest.TestCase):
-    """An advisory item records a hold in many places and spellings. Each one blocks, in the core and both margins."""
-    PARTS = (("context before", [47.5, 48]), ("proposed range", [53, 53.5]), ("context after", [59.5, 60]))
-    VARIANTS = [
-        (dict(issues=["Sensitive audio"]), "sensitive audio"),
-        (dict(reason="Possible on-screen text"), "on screen text"),
-        (dict(issues=["possible_text"]), "possible text"),
-        (dict(issues=["sensitive_audio"]), "sensitive audio"),
-        (dict(why=["Text on screen is readable"]), "text on screen"),
-        (dict(reason="private_chat"), "private chat"),
-        (dict(seen=dict(reason="Private-chat visible")), "private chat"),
-        (dict(acted=dict(why=["Sensitive-audio hold"])), "sensitive audio"),
-        (dict(evidence=dict(why="Onscreen text")), "onscreen text"),
-        (dict(visual=dict(status="failed", reason="Readable text in frame")), "readable text"),
-        (dict(sensitive_audio=True), "sensitive audio"),
-        (dict(acted=dict(sensitive_audio=True)), "sensitive audio"),
-        (dict(seen=dict(private_chat=True)), "private chat"),
-        (dict(automatic=dict(status="held", reason="possible_text")), "possible text"),
-        (dict(automatic=dict(status="unavailable", reason="tool_unavailable"), issues=["Privacy hold"]), "privacy"),
-    ]
-
-    def item(self, span, change):
-        return dict(dict(id="adv", start=span[0], end=span[1], issues=[], automatic=dict(status="held")), **change)
-
-    def test_every_recorded_concern_blocks_in_core_and_both_margins(self):
-        for change, concern in self.VARIANTS:
-            for part, span in self.PARTS:
-                bundle = unchecked()
-                bundle["advisory"] = [self.item(span, change)]
-                moments = review.analyze(bundle, SHA, [], tools="fixture")
-                m = next(x for x in moments if x["id"] == "hammer")
-                where = (change, part)
-                self.assertEqual((m["playback"]["status"], m["playback"]["warnings"]), ("blocked", []), where)
-                self.assertTrue(any(r.startswith("Prior privacy hold (prior privacy hold on advisory item adv:")
-                                    and concern in r and r.endswith(f"in the {part}")
-                                    for r in m["playback"]["reasons"]), (where, m["playback"]["reasons"]))
-                self.assertTrue(all(w.get("withheld") and "w" not in w for w in m["transcript"]["words"]), where)
-                with self.assertRaisesRegex(ValueError, "blocked"):
-                    review.decide(moments, [], dict(type="verify", moment="hammer", reviewer="dot",
-                                                    revision=m["revision"],
-                                                    interval=[m["excerpt"]["start"], m["excerpt"]["end"]]), 200)
-
-    def test_held_items_without_a_concern_still_play_unverified(self):
-        for change in (dict(issues=["conflicting timestamps", "missing visual check"]),
-                       dict(reason="prior use", why=["needs human review"]),
-                       dict(visual=dict(status="missing", reason="missing visual check")),
-                       dict(sensitive_audio=False, private_chat=False),
-                       dict(automatic=dict(status="unavailable", reason="no_timed_speech"))):
-            bundle = unchecked()
-            bundle["advisory"] = [self.item([47.5, 60], change)]
-            play = analyze(bundle)["hammer"]["playback"]
-            self.assertEqual(play["status"], "pending", change)
-            self.assertTrue(any(w.startswith(MACHINE) for w in play["warnings"]), change)
-
-    def test_malformed_concern_fields_fail_closed(self):
-        for change in (dict(reason=5), dict(why=[1]), dict(why={"text": "privacy"}), dict(issues=("Sensitive audio",)),
-                       dict(seen="private chat"), dict(acted="held"), dict(evidence=["possible_text"]),
-                       dict(visual=dict(reason=3)), dict(sensitive_audio=1), dict(private_chat="no"),
-                       dict(acted=dict(sensitive_audio="yes")), dict(evidence=dict(why=[None])),
-                       dict(automatic=dict(status="held", reason=1)),
-                       dict(automatic=dict(status="held", issues="possible_text"))):
-            bundle = unchecked()
-            bundle["advisory"] = [self.item([53, 53.5], change)]
-            with self.assertRaisesRegex(ValueError, "Malformed or unlocatable advisory", msg=change):
-                review.analyze(bundle, SHA, [], tools="fixture")
 
 
 if __name__ == "__main__":
