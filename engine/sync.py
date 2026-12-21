@@ -375,7 +375,13 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     if meta.get("release_reported") == sig:
         return
     meta["release_reported"] = sig
-    if r["state"] == "dependency":
+    if r["state"] == "disabled":  # the package write gate is shut: an activation matter, not something on the card
+        blocked(cfg, ref, f"Signed off, but release package writes are off: {d.get('Name')}",
+                f"Every check on the card passed for package {meta['package']['digest'][:12]}. Not scheduled: "
+                + "; ".join(r["problems"]) + ". Nothing was shared, read from or written to Metricool.", card=card,
+                for_="creator", unblock="schedule it by hand from the package on the card, or turn package writes on "
+                                        "once the profile passes `common.py readiness` and the release is authorized.")
+    elif r["state"] == "dependency":
         blocked(cfg, ref, f"Signed off, but production can't schedule it: {d.get('Name')}",
                 f"Every check on the card passed for package {meta['package']['digest'][:12]}. Not scheduled: "
                 + "; ".join(r["problems"]) + ". Nothing was shared or written to Metricool.", card=card, for_="creator",

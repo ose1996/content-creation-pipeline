@@ -644,9 +644,24 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
 #   schedule(cfg, uuid, when) → queues an unpublished draft at this planner-local time; refuses anything else
 # None is installed: Metricool is only reachable through a model connection here. Until there is one, a signed-off package
 # stops with that reason and nothing is written.
+#
+# Ahead of choosing an adapter at all there is a separate write gate, off by default: the profile has to set
+# production_review.package_writes to true AND pass common.readiness() (checked offline, again right before every write).
+# While the gate is shut no adapter is chosen or called (no read, create or schedule), even when one is installed.
 PLANNER = None
 NO_PLANNER = ("production has no code-only access to the Metricool planner, so it can't verify or schedule this package; a "
               "model-run connection isn't used for it")
+WRITES_OFF = ("release package writes are off for this profile (production_review.package_writes isn't true), so nothing "
+              "goes to the planner")
+NOT_READY = "this profile isn't ready to release packages: "
+
+
+def package_write_problems(cfg: dict) -> list[str]:
+    """The package write gate: [] only when the profile turned package writes on and passes readiness now."""
+    if common.review_rules(cfg).get("package_writes") is not True:
+        return [WRITES_OFF]
+    why = common.readiness(cfg)
+    return [NOT_READY + "; ".join(why)] if why else []
 
 
 def slot_problem(cfg: dict, raw: str | None) -> str | None:
@@ -954,8 +969,10 @@ SPACING_MARK = re.compile(r"\[spacing ([0-9a-f]{24})\]")
 
 def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict, adapter=None,
                     compare=compare_topics) -> dict:
-    """Release one signed-off package through the planner adapter. Same result as release(), plus the state "dependency"
-    (no adapter). Everything is checked before the first write. Right before EACH create and EACH schedule, after any
+    """Release one signed-off package through the planner adapter. Same result as release(), plus the states "disabled"
+    (the write gate is shut: package_write_problems(); checked before an adapter is even chosen, so none is called) and
+    "dependency" (no adapter). Everything is checked before the first write. Right before EACH create and EACH schedule
+    (the write gate included), after any
     slow planner or media read, the card's authority (decision, version, approval, time, copy, sign-off and release
     authorization), the local file's bytes and the Drive file are all checked again; after each write the entry is
     read back and all of that is checked once more, after the last write too. Every planner read right before a write
@@ -963,7 +980,6 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     queued); one missing or changed, or an empty read, is a stop. The first thing that doesn't hold stops
     the rest, and what was already done is reported as it is (partial, even if every entry reads back queued): nothing
     is taken back, moved or cleaned up."""
-    adapter = adapter or PLANNER
     pk = meta.get("package")
     res: dict = {"state": "blocked", "problems": [], "nets": {}, "when": datetime.fromisoformat(pk["slot"]) if pk else None}
     problems = res["problems"]
@@ -978,6 +994,12 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
     if problems:
         res["state"] = "expired" if problems[-1].startswith(EXPIRED) and len(problems) == 1 else "blocked"
         return res
+    shut = package_write_problems(cfg)  # the write gate, before any adapter is chosen
+    if shut:
+        problems += shut
+        res["state"] = "disabled"
+        return res
+    adapter = adapter or PLANNER
     if getattr(adapter, "deterministic", False) is not True:
         problems.append(NO_PLANNER)
         res["state"] = "dependency"
@@ -992,8 +1014,8 @@ def release_package(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str,
         dp = drive_check(cfg, pk)
         return [dp] if dp else []
 
-    def gate() -> list[str]:  # right before a write: authority first, then the bytes here and on Drive
-        return package_problems(cfg, con, ref, card_url, meta) or asset()
+    def gate() -> list[str]:  # right before a write: the write gate, authority, then the bytes here and on Drive
+        return package_write_problems(cfg) or package_problems(cfg, con, ref, card_url, meta) or asset()
 
     def drifted(n: str, did: str) -> list[str]:  # right after a write, the last one too: does it all still hold?
         why = gate()

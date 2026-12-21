@@ -1,9 +1,11 @@
 """Release packages for live highlights: one per finished render, signed off as exactly that package, released only through
 a deterministic planner adapter with every authority read again before each write. The adapter here is an in-memory
-contract; no real one is installed, and without one nothing goes out. Offline fixtures only."""
+contract; no real one is installed, and without one nothing goes out. Package writes are off by default: these fixtures
+opt in explicitly (make_ready) with a synthetic profile that passes the real readiness check. Offline fixtures only."""
 import copy
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -21,6 +23,27 @@ import release  # noqa: E402
 import sync  # noqa: E402
 
 SLOT, TITLE = "2099-01-02T18:00:00.000-05:00", "How I Keep Going"
+# Synthetic Notion user ids, in Notion's own form: the fixture's people write as these accounts (make_ready)
+OSE_ID, DOT_ID = "0a5e0000-0000-4000-8000-0000000000a1", "0d070000-0000-4000-8000-0000000000d2"
+
+
+def make_ready(w, writes=True) -> list:
+    """Opt the synthetic profile in to package writes, ready by the real check (common.readiness): the creator and
+    reviewer as two Notion accounts (the fake Notion's Ose and Dot write as them), the timezone the review runs in, owner-
+    only workspace folders and stand-in rclone and xattr on PATH (never run: subprocess.run is replaced). Returns the
+    patches to start; call after the Drive folders are set."""
+    pr = w.cfg["production_review"]
+    pr.update(identities={"creator": OSE_ID, "reviewer": DOT_ID}, timezone="America/New_York", package_writes=writes)
+    accounts, who = {tpc.OSE: OSE_ID, tpc.DOT: DOT_ID}, w.notion.who
+    w.notion.who = lambda user: who(accounts.get(user, user))
+    for k in ("data", "out"):
+        os.chmod(w.cfg[k], 0o700)
+    tools = w.d / "bin"
+    tools.mkdir(exist_ok=True)
+    for name in ("rclone", "xattr"):
+        (tools / name).write_text("#!/bin/sh\nexit 97\n")
+        os.chmod(tools / name, 0o700)
+    return [mock.patch.dict(os.environ, {"PATH": f"{tools}{os.pathsep}{os.environ.get('PATH', '')}"})]
 COPY = ["TikTok", "Title: Just Show Up", "Caption: The first set is the whole trick.", "Second line, kept.",
         "YouTube Shorts", "Title: How To Keep Going", "Description: Show up and do the first set.", "Tags: gym, habit"]
 
@@ -73,6 +96,8 @@ class Planner:
 
 
 class Post(unittest.TestCase):
+    WRITES = True  # these fixtures opt in to package writes; production's default is off
+
     def setUp(self):
         self.w = w = tpc.World()
         root = w.d / "drive"
@@ -82,13 +107,13 @@ class Post(unittest.TestCase):
         w.cfg["drive"]["ready"] = "Ready"
         w.cfg["metricool"]["networks"] = ["tiktok", "youtube"]
         w.cfg["release"]["copy_recheck_min"] = 0
-        w.cfg["production_review"]["identities"] = {"creator": tpc.OSE, "reviewer": tpc.DOT}  # synthetic Notion users
+        ready = make_ready(w, self.WRITES)  # synthetic Notion users, and package writes on (or off) explicitly
         self.shell, self.ids, self.md5 = [], {}, {}
         self.planner = Planner()
         ctx = w.on()
         ctx.__enter__()
         self.addCleanup(ctx.__exit__, None, None, None)
-        for p in (mock.patch("publish.pipeline", lambda n: w.cfg), mock.patch("subprocess.run", self.sh),
+        for p in (*ready, mock.patch("publish.pipeline", lambda n: w.cfg), mock.patch("subprocess.run", self.sh),
                   mock.patch("sync.metricool", lambda cfg, con, snap: snap), mock.patch.object(release, "PLANNER", self.planner),
                   mock.patch.object(release, "media_sha256", lambda url, cache: self.planner.shas.get(url))):
             p.start()
@@ -616,7 +641,7 @@ class Authority(Post):
     def test_no_configured_identity_never_signs_off(self):
         pk = self.packaged()
         self.sign(pk)
-        self.w.cfg["production_review"]["identities"] = {"reviewer": tpc.DOT}
+        self.w.cfg["production_review"]["identities"] = {"reviewer": DOT_ID}
         self.assertIn("no Notion account is set for Ose", self.signoff(pk))
         self.w.notion.set(self.pid, "Publish decision", "Schedule")
         self.refused_all("no Notion account is set for Ose")
