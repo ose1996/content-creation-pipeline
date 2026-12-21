@@ -34,7 +34,11 @@ SECRET = "SYNTHETIC-SECRET-VALUE"  # in every private value of a synthetic profi
 CAL, CAND, LOG = "c" * 31 + "2", "c" * 31 + "1", "c" * 31 + "3"
 
 
+TRIPS: list = []  # every guard that fired, kept even when the code under test catches the error it raises
+
+
 def no_external(*_a, **_k):
+    TRIPS.append(_a[:1])
     raise AssertionError("an external call was attempted from an offline test")
 
 
@@ -830,6 +834,118 @@ class GateOpen(Path_):
         os.chmod(self.w.cfg["data"], 0o700)
 
 
+class MalformedIdentities(Path_):
+    """production_review.identities in a shape that can't be read (a nonempty list, text, a role that isn't text): the
+    package is refused by field name before anything consumes the identities or reads the card, never with a crash, a
+    guard tripped or an adapter called, and without saying that any of the card's checks passed."""
+    WRITES = True
+    BAD = {  # what the profile holds, and the field the refusal names
+        "a list of the two ids": ([tpr.OSE_ID, tpr.DOT_ID], "production_review.identities isn't a mapping"),
+        "a list of text": ([SECRET], "production_review.identities isn't a mapping"),
+        "text": (SECRET, "production_review.identities isn't a mapping"),
+        "a creator that is a list": ({"creator": [tpr.OSE_ID], "reviewer": tpr.DOT_ID},
+                                     "production_review.identities.creator isn't text"),
+        "a reviewer that is a mapping": ({"creator": tpr.OSE_ID, "reviewer": {"id": tpr.DOT_ID}},
+                                         "production_review.identities.reviewer isn't text"),
+    }
+
+    def setUp(self):
+        super().setUp()
+        TRIPS.clear()
+        self.addCleanup(TRIPS.clear)
+        self.good = copy.deepcopy(self.w.cfg["production_review"]["identities"])
+
+    def leaks(self, text: str) -> list:
+        return [v for v in (SECRET, tpr.OSE_ID, tpr.DOT_ID, tpr.OSE_ID.replace("-", "")) if v in text]
+
+    def test_identity_never_raises_and_never_guesses(self):
+        for name, (bad, want) in self.BAD.items():
+            with self.subTest(name):
+                cfg = {"production_review": {"identities": bad}}
+                self.assertEqual((common.identity(cfg, "creator"), common.identity(cfg, "reviewer")), (None, None))
+                self.assertEqual(common.identity_problems(cfg), [want])
+        self.assertEqual(common.identity_problems({"production_review": ["x"]}), ["production_review isn't a mapping"])
+        self.assertIsNone(common.identity({"production_review": ["x"]}, "creator"))
+        for fine in ({}, None, {"production_review": {}}, {"production_review": {"identities": {}}},
+                     {"production_review": {"identities": {"creator": None}}}):
+            self.assertEqual(common.identity_problems(fine), [])
+        self.assertEqual(common.identity({"production_review": {"identities": {"creator": tpr.OSE_ID.upper()}}},
+                                         "creator"), tpr.OSE_ID)
+
+    def test_release_package_refuses_before_the_card_is_read(self):
+        self.signed()
+        meta, card = self.row()[1], f"https://www.notion.so/{self.pid}"
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        for name, (bad, want) in self.BAD.items():
+            for adapter in (mock.Mock(deterministic=True), self.planner, None):
+                with self.subTest(name, adapter=adapter), mock.patch.object(release, "PLANNER", adapter), \
+                        mock.patch.object(notion_api, "card", side_effect=AssertionError("the card was read")) as read, \
+                        mock.patch("script.approval_problem", side_effect=AssertionError("approval was read")) as ap:
+                    self.w.cfg["production_review"]["identities"] = copy.deepcopy(bad)
+                    given = adapter if isinstance(adapter, mock.Mock) else None
+                    r = release.release_package(self.w.cfg, con, self.key, card, copy.deepcopy(meta), adapter=given)
+                    self.assertEqual(r["state"], "blocked")
+                    self.assertEqual(r["problems"], [release.UNCHECKED + want])
+                    self.assertEqual((read.call_count, ap.call_count), (0, 0))
+                    if given:
+                        self.assertEqual(given.method_calls, [])
+                    self.assertEqual(self.leaks("\n".join(r["problems"])), [])
+        self.assertEqual(TRIPS, [])
+        self.nothing_reached_the_planner()
+
+    def through_sync(self, bad, planner) -> str:
+        self.w.cfg["production_review"]["identities"] = copy.deepcopy(bad)
+        out = io.StringIO()
+        with mock.patch.object(release, "PLANNER", planner), contextlib.redirect_stdout(out):
+            self.turn(self.sync)
+        return out.getvalue()
+
+    def test_end_to_end_through_sync(self):
+        pk = self.signed()
+        for name, (bad, want) in self.BAD.items():
+            for planner in (self.planner, None):  # with the installed adapter and with none at all
+                with self.subTest(name, planner=planner):
+                    printed = self.through_sync(bad, planner)
+                    self.assertNotIn("sync FAILED", printed)
+                    self.assertNotIn("Traceback", printed)
+                    self.assertEqual(TRIPS, [])
+                    self.nothing_reached_the_planner()
+                    self.assertEqual(self.w.model.calls, [])
+                    st, meta = self.row()
+                    self.assertEqual((st, last_release(meta)), ("package", "blocked"))
+                    self.assertNotIn("sync|the Notion and Metricool sync", logbook._state(self.w.cfg, "trouble.json"))
+                    held = self.log("Held")
+                    self.assertTrue(held)
+                    text = held[-1]["details"]
+                    self.assertIn(release.UNCHECKED + want, text)
+                    self.assertNotIn("Every check on the card passed", text)  # nothing says the checks passed
+                    self.assertNotIn("isn't approved for rendering", text)  # nor that one was made and failed
+                    self.assertEqual(self.leaks("\n".join(str(r) for r in self.w.outbox())), [])
+                    self.assertFalse([r for r in self.log("Blocked") if "writes are off" in r["entry"]
+                                      or "can't schedule it" in r["entry"]])
+        self.w.cfg["production_review"]["identities"] = copy.deepcopy(self.good)  # put right: released once
+        self.turn(self.sync)
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(len(self.planner.tally()["schedules"]), len(pk["networks"]))
+        self.assertEqual(TRIPS, [])
+
+    def test_identities_that_break_between_writes_stop_the_next_one(self):
+        def on_read():
+            if self.planner.calls == [("create", "tiktok")]:
+                self.w.cfg["production_review"]["identities"] = [tpr.OSE_ID, tpr.DOT_ID]
+        self.planner.on_read = on_read
+        self.signed()
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            self.turn(self.sync)
+        self.assertNotIn("sync FAILED", printed.getvalue())
+        self.assertEqual(self.planner.calls, [("create", "tiktok")])
+        self.assertEqual(last_release(self.row()[1]), "partial")
+        self.assertIn("production_review.identities", self.log("Held")[-1]["details"])
+        self.assertEqual(TRIPS, [])
+
+
 class LegacyDraft:
     """A live highlight that was already in Metricool before the review: held, whether package writes are on or off."""
 
@@ -1057,6 +1173,64 @@ class PackageNoLongerRouted(Path_):
 
     def test_maintenance_plan_no_longer_live(self):
         self.maintenance(plan_not_live)
+
+    def went_out_in_a_mixed_batch(self, off, held_gone_as_draft: bool):
+        """One planner pass in which a held package's entries go out (one PUBLISHED, one gone from the planner) alongside
+        ordinary posts doing the same. The held post's record and card are left exactly as they are (not marked
+        published, no Published post link, no notice for it); the ordinary posts are handled as before."""
+        from datetime import datetime, timedelta
+        uuids = self.released()
+        self.assertEqual(len(uuids), 2)
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        for ref in ("ctl", "ctl2"):
+            self.control_row(con, ref)
+            con.execute("update publish set status = 'scheduled' where source_id = ?", (ref,))
+        con.commit()
+        card = sync.card_for(con, self.key)
+        self.assertTrue(card)
+        before = self.row()
+        off(self)
+        self.assertTrue(sync.package_held(self.w.cfg, con, self.key))
+        past = (datetime.now() - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S")
+
+        def entry(u, status, draft=False):
+            return {"date": past, "draft": draft, "networks": {"tiktok": {"status": status, "url": f"https://t/{u}"}},
+                    "media": f"https://static.metricool.com/{u}.mp4", "title": "t", "text": "x"}
+        went, gone, ctl, ctl2 = uuids[0], uuids[1], "ctl-u", "ctl2-u"
+        snap = {went: entry(went, "PENDING"), gone: entry(gone, "PENDING", draft=held_gone_as_draft),
+                ctl: entry(ctl, "PENDING"), ctl2: entry(ctl2, "PENDING", draft=True)}
+        posts = {went: entry(went, "PUBLISHED"), ctl: entry(ctl, "PUBLISHED")}  # gone and ctl2 left the planner
+        emitted, queued = mock.Mock(wraps=sync.emit), mock.Mock(wraps=sync.queue_update)
+        printed = io.StringIO()
+        with mock.patch("sync.read_planner", lambda cfg, days: copy.deepcopy(posts)), \
+                mock.patch("sync.set_schedule", side_effect=AssertionError("a planner entry was moved")), \
+                mock.patch("autoedit.remove_previous", return_value=[]), \
+                mock.patch("sync.emit", emitted), mock.patch("sync.queue_update", queued), \
+                contextlib.redirect_stdout(printed):
+            REAL_METRICOOL(self.w.cfg, con, copy.deepcopy(snap))
+        con.commit()
+        self.assertEqual(self.row(), before)  # not marked published, adopted, stamped or cleared
+        mine = [c for c in emitted.call_args_list if c.args[1] == self.key or c.kwargs.get("card") == card]
+        self.assertEqual(mine, [], "a notice was posted for the held package")
+        self.assertEqual([c for c in queued.call_args_list if c.args[1] == card], [], "the held card was changed")
+        self.assertIn(f"{self.key}: release package held", printed.getvalue())
+        # the ordinary posts, in the same pass, as before
+        status = dict(con.execute("select source_id, status from publish where source_id in ('ctl', 'ctl2')").fetchall())
+        self.assertEqual(status, {"ctl": "published", "ctl2": "scheduled"})
+        kinds = sorted((c.args[1], c.args[2]) for c in emitted.call_args_list)
+        self.assertEqual(kinds, [("ctl", "Published"), ("ctl2", "Changed outside pipeline")])
+        self.assertEqual(TRIPS, [])
+        self.assertEqual(self.w.model.calls, [])
+
+    def test_went_out_in_a_mixed_batch_review_off(self):
+        self.went_out_in_a_mixed_batch(review_off, held_gone_as_draft=False)
+
+    def test_went_out_in_a_mixed_batch_review_removed(self):
+        self.went_out_in_a_mixed_batch(review_removed, held_gone_as_draft=True)
+
+    def test_went_out_in_a_mixed_batch_plan_no_longer_live(self):
+        self.went_out_in_a_mixed_batch(plan_not_live, held_gone_as_draft=False)
 
     def test_the_periodic_planner_read_isnt_needed_for_a_held_package(self):
         self.released()
