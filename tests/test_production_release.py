@@ -2289,6 +2289,101 @@ class Guards(Post):
         self.assertEqual(stored["metricool"]["tiktok"]["uuid"], "u-elsewhere")  # never written back
         self.assertIn("entry_conflict", stored["package_report"]["networks"]["tiktok"]["unknown"])  # held for a person
 
+    # -- one save for a scheduled package, its telemetry only after it (rev 2.1 review)
+    def stages(self):
+        """The release telemetry common.clip_stage gets, for this post (the real one still runs)."""
+        real, got = common.clip_stage, []
+
+        def rec(clip, stage, outcome, since=None):
+            if clip == self.key and stage == "release":
+                got.append(outcome)
+            return real(clip, stage, outcome, since)
+        return mock.patch.object(common, "clip_stage", rec), got
+
+    def saves(self, fail=False):
+        """Every save_package for this post, by the status it carries; with fail, the scheduled one meets a transient
+        database error on its update (a real sqlite3 error, raised by sync's own connection)."""
+        real, got = sync.save_package, []
+
+        class Flaky:
+            def __init__(self, con):
+                self.con = con
+
+            def execute(self, sql, *a):
+                if sql.startswith("update publish"):
+                    raise sqlite3.OperationalError("database is locked")
+                return self.con.execute(sql, *a)
+
+            def __getattr__(self, k):
+                return getattr(self.con, k)
+
+        def save(con, ref, meta, record, status=None):
+            if ref == self.key:
+                got.append(status)
+            return real(Flaky(con) if fail and status == "scheduled" else con, ref, meta, record, status)
+        return mock.patch.object(sync, "save_package", save), got
+
+    def ordinary_first(self):
+        """apply_decision reads the route as an ordinary post's, schedule_post then finds a package (the route changed
+        in between): the other caller of schedule_post."""
+        real = sync.live_route
+
+        def route(cfg, con, ref):
+            return None if sys._getframe(1).f_code.co_name == "apply_decision" else real(cfg, con, ref)
+        return mock.patch.object(sync, "live_route", route)
+
+    def failed_scheduled_save(self, caller):
+        self.signed()
+        before = self.row()
+        p_save, saved = self.saves(fail=True)
+        p_stage, stages = self.stages()
+        with p_save, p_stage, caller:
+            self.turn(self.sync)
+        self.assertEqual(len(self.planner.calls), 4)  # both platforms created and queued
+        self.assertEqual(saved, ["scheduled"])  # one save, the scheduled one: nothing saved again without its status
+        self.assertEqual(stages, ["conflict"])  # never reported scheduled
+        status, stored = self.row()
+        self.assertEqual(status, before[0])
+        self.assertEqual((stored.get("decision_applied"), stored.get("release")),
+                         (before[1].get("decision_applied"), before[1].get("release")))
+        self.assertEqual(self.log("Scheduled"), [])
+        p_stage, stages = self.stages()
+        with p_stage:
+            self.again(1)  # the next sync reads it afresh: nothing more sent, and saved with its status this time
+        self.assertEqual(stages, ["scheduled"])
+        self.assertEqual(self.row()[0], "scheduled")
+        self.assertEqual(len(self.log("Scheduled")), 1)
+
+    def test_a_transient_error_on_the_scheduled_save_is_never_followed_by_a_save_without_its_status(self):
+        self.failed_scheduled_save(contextlib.nullcontext())
+
+    def test_the_same_through_an_ordinary_route_that_turns_out_a_package(self):
+        self.failed_scheduled_save(self.ordinary_first())
+
+    def scheduled_once(self, caller):
+        self.signed()
+        p_save, saved = self.saves()
+        p_stage, stages = self.stages()
+        with p_save, p_stage, caller:
+            self.turn(self.sync)
+        self.assertEqual((saved, stages, self.row()[0]), (["scheduled"], ["scheduled"], "scheduled"))
+        self.assertEqual(len(self.log("Scheduled")), 1)
+
+    def test_a_scheduled_package_is_saved_once_and_reported_after_the_save(self):
+        self.scheduled_once(contextlib.nullcontext())
+
+    def test_the_same_through_an_ordinary_route_that_turns_out_a_package_when_saved(self):
+        self.scheduled_once(self.ordinary_first())
+
+    def test_a_conflict_after_release_is_reported_as_one(self):
+        self.signed()
+        p_save, saved = self.saves()
+        p_stage, stages = self.stages()
+        with p_save, p_stage:
+            self.conflict_after_release(lambda m: m["metricool"]["tiktok"].update(uuid="u-elsewhere"))
+        self.assertEqual((saved[0], stages[0]), ("scheduled", "conflict"))  # the first sync: one refused save
+        self.assertNotIn("scheduled", stages)
+
     # -- neighbours spacing can't place are refused, never skipped (finding 3)
     def test_a_neighbour_with_malformed_scheduling_fields_stops_everything(self):
         self.signed()

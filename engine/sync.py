@@ -398,12 +398,17 @@ def save_package(con: sqlite3.Connection, ref: str, meta: dict, record: list, st
     return False
 
 
+PACKAGE_SAVED = "package saved"  # schedule_post's answer once it made a scheduled package's one save, written or not
+
+
 def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: dict, meta: dict, key: str,
-                  snap: dict, record: list | None = None) -> list | None:
+                  snap: dict, record: list | None = None) -> list | str | None:
     """Carry out Schedule only through the release checks (engine/release.py). Problems are reported once per
     decision and problem; production retries every sync while the approved time is ahead. A release package returns
     the record its checks were made on (record, filled in by release_package): the caller saves meta only over it
-    (save_package); a scheduled package is marked scheduled only in that same write. Anything else returns None."""
+    (save_package). A scheduled package is saved and marked scheduled here, in one write, and returns PACKAGE_SAVED
+    whether that write went through or not (another writer, or a database error): the caller saves nothing more, so
+    its record and decision are never written without the status. Anything else returns None."""
     if package_held(cfg, con, ref, meta):  # never the ordinary release for a post that carries a package
         hold_package(cfg, con, ref, "released")
         return None
@@ -414,7 +419,8 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
     if own:
         record = [None] if record is None else record
         r = release_package(cfg, con, ref, card, meta, record=record)
-        common.clip_stage(ref, "release", r["state"])
+        if r["state"] != "scheduled":  # scheduled counts only once it is saved (below)
+            common.clip_stage(ref, "release", r["state"])
     else:
         align_copy(cfg, con, ref, card, meta)
         r = release(cfg, con, ref, card, d, meta)
@@ -432,14 +438,16 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
         if own:  # the record, its decision and the scheduled status together, only over the record that was checked
             meta["decision_applied"] = key
             if not save_package(con, ref, meta, record, "scheduled"):
-                return record  # another writer's record stands: not marked scheduled, no success reported
+                common.clip_stage(ref, "release", "conflict")
+                return PACKAGE_SAVED  # the stored record stands: not marked scheduled, no success, no second save
+            common.clip_stage(ref, "release", "scheduled")
         else:
             con.execute("update publish set status = 'scheduled' where source_id = ?", (ref,))
         emit(cfg, ref, "Scheduled", f"Scheduled {when:%a %b %d %I:%M %p}: {d.get('Name')}",
              f"Every check passed (sign-off on render v{meta['render'].get('version')}, Drive file, video fingerprint, "
              f"copy, time). Verified queued in Metricool: {', '.join(r['nets'])}.", card=card, prod_status="Scheduled")
         meta["decision_applied"] = key
-        return record if own else None
+        return PACKAGE_SAVED if own else None
     print(f"{ref}: not scheduled ({r['state']}): {'; '.join(r['problems'])[:400]}")
     sig = key + "|" + hashlib.sha1("|".join(r["problems"]).encode()).hexdigest()[:8]
     if meta.get("release_reported") == sig:
@@ -518,7 +526,8 @@ def package_decision(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d:
     same_time = local_time(cfg, d.get("date:Publish time:start")) == datetime.fromisoformat(pk["slot"])
     record = [row[1] if row else None]  # the record as read for this decision; release_package moves it on
     if decision == "Schedule" and (row[0] or "") != "scheduled":
-        schedule_post(cfg, con, ref, card, d, meta, key, snap, record)
+        if schedule_post(cfg, con, ref, card, d, meta, key, snap, record) == PACKAGE_SAVED:
+            return  # its one save was made (or refused) with the scheduled status: never saved again without it
     elif decision == "Schedule" and same_time:  # the card says what is queued (again)
         if is_blocked(cfg, ref):
             rp = blocking(cfg)["reason_property"]
@@ -621,6 +630,8 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
                                                           else "Nothing was scheduled; drafts stay unpublished."),
                          card=card, prod_status="Banked" if decision == "Bank" else "Held")
                     meta["decision_applied"] = key
+        if record == PACKAGE_SAVED:  # a scheduled package: its one save was made (or refused) with its status
+            continue
         if record is not None:  # released as a package after all: saved only over the record its checks were made on
             save_package(con, ref, meta, record)
             continue
