@@ -155,7 +155,7 @@ def writable(t: dict) -> dict:
     return {"type": kind, kind: body, **({"annotations": t["annotations"]} if t.get("annotations") else {})}
 
 
-def post(cfg: dict, s: dict, rid: str, text: str, mark: str) -> None:
+def post(cfg: dict, s: dict, rid: str, text: str, mark: str, got: dict) -> None:
     """Append one production line to Reply, keeping what is there, and read it back."""
     row = read(cfg, rid)
     if mark in row["reply"]:
@@ -165,6 +165,7 @@ def post(cfg: dict, s: dict, rid: str, text: str, mark: str) -> None:
     rich = [writable(t) for t in row["rich"]] + notion_api.rt(f"\n{dr.OURS}: {text} {mark}")
     if len(rich) > 100:  # Notion's limit: never make room by rewriting the earlier reply
         raise dr.Blocked("delivery-unconfirmed")
+    dot_playback.authorized(cfg, got, rid)  # expiry and grant, after the checks and the read above
     with contextlib.suppress(notion_api.NotionError):  # it may have arrived: the read below decides
         notion_api.write(cfg, f"pages/{rid}", {"properties": {"Reply": {"rich_text": rich}}})
     after = read(cfg, rid)["reply"]
@@ -272,8 +273,8 @@ def run(cfg: dict, s: dict) -> dict:
                 rec["evidence"]["delivery"] = got
                 dr.save(con, rec, "delivery checked")
                 gate()
-                dot_playback.confirm(cfg, got)
-                post(cfg, s, rid, dr.delivered_words(sid, span, got), mark)
+                dot_playback.confirm(cfg, got, rid)
+                post(cfg, s, rid, dr.delivered_words(sid, span, got), mark, got)
             except dot_playback.Excluded:
                 return _stop(con, rec, "waiting_dot", "dot", "Excluded by the locker-room rule")
             except dot_playback.OutOfBounds as e:

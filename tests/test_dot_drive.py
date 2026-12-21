@@ -224,6 +224,38 @@ class Adapter(unittest.TestCase):
         self.blocked("remote-changed")  # gone after delivery: never silently sent again
         self.assertEqual(self.drive.uploads, 1)
 
+    def crossing(self, at):
+        """put() with a clock that passes the expiry at the given gate (1: before POST, 2: before PUT)."""
+        clock, gates = {"now": 1e9}, []
+
+        def gate():
+            gates.append(1)
+            if len(gates) == at:
+                clock["now"] = 5e9
+
+        with mock.patch.object(dot_drive, "now_s", lambda: clock["now"]):
+            self.blocked("expired", lambda: dot_drive.Route(self.cfg, destination()).put(
+                self.clip, self.sha, "dot-a.mp4", 10_000, "dr-1", gate=gate))
+        return [m for m, _ in self.drive.calls if m != "GET"]
+
+    def test_expiry_crossing_before_the_post_sends_nothing(self):
+        self.assertEqual((self.crossing(1), self.drive.uploads), ([], 0))
+
+    def test_expiry_crossing_before_the_put_sends_no_bytes(self):
+        self.assertEqual((self.crossing(2), self.drive.uploads), (["POST"], 0))
+
+    def test_expiry_crossing_during_the_final_checks(self):
+        got = dict(self.put(), sha256=self.sha)
+        clock, listing = {"now": 1e9}, self.drive.rclone
+
+        def slow(*args):
+            if args[0] == "lsjson":
+                clock["now"] = 5e9
+            return listing(*args)
+
+        with mock.patch.object(dot_drive, "now_s", lambda: clock["now"]), mock.patch.object(dot_drive, "rclone", slow):
+            self.blocked("expired", lambda: dot_drive.Route(self.cfg, destination()).confirm(got))
+
     def test_only_reads_and_uploads_leave_this_mac(self):
         for method, url in (("DELETE", dot_drive.API + "files/x"), ("PATCH", dot_drive.API + "files/x"),
                             ("POST", dot_drive.API + "files/x/permissions"), ("GET", "https://example.test/")):

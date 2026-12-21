@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import autoedit  # noqa: E402
 import common  # noqa: E402
 import dot_cleanup  # noqa: E402
+import dot_drive  # noqa: E402
+import dot_playback  # noqa: E402
 import dot_pilot  # noqa: E402
 import dot_requests as dr  # noqa: E402
 import footage  # noqa: E402
@@ -200,6 +202,38 @@ class OneShot(Fakes):
         self.assertEqual((len(self.notion.writes), self.drive.uploads), (1, 1))
 
 
+    def test_a_row_change_during_the_slow_listing_uploads_nothing(self):
+        self.pin()
+        listing, seen = self.drive.rclone, []
+
+        def slow(*args):
+            if args[0] == "lsjson":
+                seen.append(1)
+                if len(seen) == 2:  # the listing inside the transfer, after delivery's own gate
+                    self.notion.rows[ROW]["Status"] = "Done"
+            return listing(*args)
+
+        with mock.patch.object(dot_drive, "rclone", slow):
+            code, got = self.cli("run")
+        self.assertEqual((code, len(seen)), (1, 2))
+        self.assertIn("The row changed", got["status"])
+        self.assertEqual(([m for m, _ in self.drive.calls if m != "GET"], self.notion.writes), ([], []))
+
+    def test_expiry_after_verification_posts_nothing(self):
+        self.pin()
+        clock, confirm = {"now": 1e9}, dot_playback.confirm
+
+        def then_expire(*args):
+            confirm(*args)
+            clock["now"] = 5e9
+
+        with mock.patch.object(dot_drive, "now_s", lambda: clock["now"]), \
+                mock.patch.object(dot_playback, "confirm", then_expire):
+            code, got = self.cli("run")
+        self.assertEqual((code, got["status"]), (1, dr.BLOCKERS["expired"][1]))
+        self.assertEqual((self.drive.uploads, self.notion.writes, self.reply()), (1, [], EARLIER))
+
+
 class Watcher(Fakes):
     """The request path the watcher runs, with the Drive route preauthorized for one row."""
 
@@ -271,6 +305,50 @@ class Watcher(Fakes):
         self.assertEqual(self.record()["state"], "delivered")
         self.assertIn("drive.google.com", self.notion.rows[ROW]["Reply"])
         self.assertEqual((self.drive.uploads, self.record()["blocker"]), (1, None))
+
+    def queued(self):
+        """A verified delivery whose reply didn't reach the row."""
+        self.notion.fail = ["refused"]
+        self.request()
+        dr.run(self.cfg)
+        self.assertEqual((self.notion.writes, bool(self.record()["pending_reply"])), ([], True))
+
+    def after_the_checks(self, then):
+        confirm = dot_playback.confirm
+
+        def wrapped(*args):
+            confirm(*args)
+            then()
+
+        with mock.patch.object(dot_playback, "confirm", wrapped):
+            self.later(2)
+
+    def test_a_row_change_during_the_checks_sends_no_link(self):
+        self.queued()
+        self.after_the_checks(lambda: self.notion.rows[ROW].update(Status="Done"))
+        self.assertEqual(self.notion.writes, [])
+        self.assertNotIn("drive.google.com", self.notion.rows[ROW]["Reply"])
+
+    def test_expiry_during_the_checks_sends_no_link(self):
+        self.queued()
+        clock = {"now": 1e9}
+        with mock.patch.object(dot_drive, "now_s", lambda: clock["now"]):
+            self.after_the_checks(lambda: clock.update(now=5e9))
+        self.assertEqual(self.record()["blocker"]["category"], "expired")
+        self.assertNotIn("drive.google.com", self.notion.rows[ROW]["Reply"])
+
+    def refused_grant(self, change):
+        self.queued()
+        change(self.cfg["dot_requests"]["playback"]["destination"])
+        self.later(2)
+        self.assertEqual(self.record()["blocker"]["category"], "grant")
+        self.assertNotIn("drive.google.com", self.notion.rows[ROW]["Reply"])
+
+    def test_a_changed_grant_never_sends_the_queued_link(self):
+        self.refused_grant(lambda dest: dest["grant"].update(interval="00:00:10-00:00:21"))
+
+    def test_a_withdrawn_grant_never_sends_the_queued_link(self):
+        self.refused_grant(lambda dest: dest.pop("grant"))
 
 
 if __name__ == "__main__":

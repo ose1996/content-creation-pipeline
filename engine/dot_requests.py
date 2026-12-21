@@ -759,7 +759,14 @@ def send(cfg: dict, rec: dict) -> bool:
         if pr.get("verify"):
             import dot_playback
             try:
-                dot_playback.confirm(cfg, pr["verify"])
+                dot_playback.confirm(cfg, pr["verify"], rec["row"])
+                row = read_row(cfg, rec["row"])  # the Drive checks are slow: what is written is judged on this read
+                if pr["op"] in row["reply"]:
+                    sent(cfg, rec)
+                    return True
+                if refusal(cfg, rec, row) or digest(row) != rec["digest"]:
+                    return False
+                dot_playback.authorized(cfg, pr["verify"], rec["row"])  # that read took time too
             except Blocked:  # the link is not sent; the delivery is checked again from the start
                 rec["pending_reply"] = None
                 rec["evidence"].pop("delivery", None)

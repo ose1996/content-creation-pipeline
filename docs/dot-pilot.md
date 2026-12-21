@@ -43,7 +43,8 @@ A command that is stopped prints a fixed reason and exits 1. A blocked `run` wri
 
 ## Limits
 
-- The checks and the reply are separate requests, so a change made in the second between them isn't seen.
+- The last row read and the write or upload are separate requests, so a change made in the moment between them isn't seen.
+- The config is read once, when a command starts. Expiry is checked again as time passes, but an edit to the file during a run applies to the next one.
 - A permission added after the reply is sent isn't noticed until the next run or a person looks.
 - Writing Reply sends the whole property back with the earlier pieces unchanged; a piece Notion won't take back stops the write.
 - A shared Notion account can't prove who wrote "Playback confirmed".

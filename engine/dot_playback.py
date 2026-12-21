@@ -72,14 +72,29 @@ def local_test(cfg: dict, dest: dict) -> Path:
 ADAPTERS = {"local-test": local_test}   # folders on this Mac: the only ones cleanup may ever remove a copy from
 
 
-def confirm(cfg: dict, delivery: dict) -> None:
-    """Right before the row is told about a delivery: it is still what was verified, on the same route."""
+def authorized(cfg: dict, delivery: dict, row: str) -> dot_drive.Route | None:
+    """No service call. A Drive delivery may still be told to this row: the route is on and unexpired, the recording is
+    still approved with that hash, and the grant still names exactly this row, recording, hash and interval."""
     if delivery.get("adapter") != "drive":
-        return
+        return None
     dest = _rules(cfg).get("destination") or {}
     if _rules(cfg).get("enabled") is not True or dest.get("adapter") != "drive":
         raise Blocked("route")
-    dot_drive.Route(cfg, dest).confirm(delivery)
+    route = dot_drive.Route(cfg, dest)
+    sid, sha = delivery.get("source"), delivery.get("source_sha256")
+    if (((cfg.get("dot_requests") or {}).get("sources") or {}).get(sid) or {}).get("sha256") != sha:
+        raise Blocked("source-approval")
+    route.authorize(row, sid, sha, *delivery["interval"])
+    if delivery.get("folder_id") != route.folder_id:
+        raise Blocked("destination")
+    return route
+
+
+def confirm(cfg: dict, delivery: dict, row: str) -> None:
+    """Before the row is told about a delivery: still authorized, and still what was verified."""
+    route = authorized(cfg, delivery, row)
+    if route:
+        route.confirm(delivery)
 
 
 def _used(folder: Path) -> int:
@@ -239,9 +254,9 @@ def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, reque
         name = f"dot-{hashlib.sha256(key.encode()).hexdigest()[:16]}.mp4"
         gate()
         if route:
-            sent = route.put(store / made["file"], made["sha256"], name, cap, request)
+            sent = route.put(store / made["file"], made["sha256"], name, cap, request, gate=gate)
         else:
             upload(cfg, store / made["file"], made["sha256"], folder, name, cap, request)
             sent = {}
     return {"file": name, "sha256": made["sha256"], "seconds": made["checks"]["seconds"], "checks": made["checks"],
-            "source_sha256": pinned, "interval": [start, end], "adapter": dest["adapter"], **sent}
+            "source": sid, "source_sha256": pinned, "interval": [start, end], "adapter": dest["adapter"], **sent}

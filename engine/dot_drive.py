@@ -143,13 +143,17 @@ class Route:
         self.remote = str((cfg.get("env") or {}).get("RCLONE_REMOTE") or "").rstrip(":")
         self.folder_id, self.folder_name = str(dest.get("folder_id") or ""), str(dest.get("folder_name") or "")
         self.owner = str(dest.get("owner") or "").strip().casefold()
-        until = seconds(dest.get("expires"))
-        if until is None or until <= now_s():
-            raise Blocked("expired")
+        self.until = seconds(dest.get("expires"))
+        self.current()
         if not _REMOTE.fullmatch(self.remote) or not _ID.fullmatch(self.folder_id) or not self.folder_name \
                 or "@" not in self.owner:
             raise Blocked("route")
         self._token = None
+
+    def current(self) -> None:
+        """The access hasn't run out. Asked again wherever time has passed since the last answer."""
+        if self.until is None or self.until <= now_s():
+            raise Blocked("expired")
 
     def authorize(self, row: str | None, sid: str, sha: str, start: float, end: float) -> None:
         """Exactly the preauthorized log row, recording, hash and interval."""
@@ -180,8 +184,11 @@ class Route:
         self._token = access
         return access
 
-    def _call(self, method: str, url: str, data=None, headers: dict | None = None):
-        status, got, body = http(method, url, {"Authorization": f"Bearer {self._access()}", **(headers or {})}, data)
+    def _call(self, method: str, url: str, data=None, headers: dict | None = None, before=None):
+        sent = {"Authorization": f"Bearer {self._access()}", **(headers or {})}
+        if before:
+            before()  # after the sign-in, which can be slow: nothing but the request follows
+        status, got, body = http(method, url, sent, data)
         if status == 401:
             raise Blocked("permission")
         if status == 403 or status == 429 or status >= 500:
@@ -283,6 +290,7 @@ class Route:
             raise Blocked("destination")
         self._verify({"file_id": delivery["file_id"], "name": delivery["file"], "size": delivery["bytes"],
                       "md5": delivery["md5"], "sha256": delivery["sha256"]})
+        self.current()
 
     # ---------- the transfer ----------
 
@@ -292,24 +300,29 @@ class Route:
             raise Blocked("drive-unavailable", retry=True)
         return ids[0]
 
-    def _create(self, path: Path, rec: dict) -> None:
-        """A resumable upload under the saved ID: Drive refuses a second file with an ID that exists."""
+    def _create(self, path: Path, rec: dict, gate) -> None:
+        """A resumable upload under the saved ID: Drive refuses a second file with an ID that exists. Before each of
+        its two requests the row is asked about again (gate) and then the expiry."""
+        def boundary():
+            gate()
+            self.current()
+
         body = json.dumps({"id": rec["file_id"], "name": rec["name"], "parents": [self.folder_id],
                            "mimeType": "video/mp4"}).encode()
         status, got, _ = self._call("POST", UPLOAD + "?uploadType=resumable&supportsAllDrives=true", body,
                                     {"Content-Type": "application/json; charset=UTF-8",
                                      "X-Upload-Content-Type": "video/mp4",
-                                     "X-Upload-Content-Length": str(rec["size"])})
+                                     "X-Upload-Content-Length": str(rec["size"])}, before=boundary)
         session = got.get("Location") if status == 200 else None
         if not session or not session.startswith(UPLOAD + "?"):
             raise Blocked("drive-unavailable", retry=True)
         with open(path, "rb") as f:
             status, _, _ = self._call("PUT", session, f, {"Content-Type": "video/mp4",
-                                                          "Content-Length": str(rec["size"])})
+                                                          "Content-Length": str(rec["size"])}, before=boundary)
         if status not in (200, 201):
             raise Blocked("drive-unavailable", retry=True)
 
-    def put(self, path: Path, digest: str, name: str, cap: int, request: str | None) -> dict:
+    def put(self, path: Path, digest: str, name: str, cap: int, request: str | None, gate=lambda: None) -> dict:
         with _lock(self.cfg):
             listed = self.preflight()
             size, md5 = _digests(path)
@@ -332,7 +345,7 @@ class Route:
                                       "size": size, "state": "reserved", "at": stamp(), "requests": []}
                     _save(self.cfg, doc)
                 try:
-                    self._create(path, rec)
+                    self._create(path, rec, gate)
                 except Blocked:
                     if self.meta(rec["file_id"]) is None:  # it didn't arrive; the same ID is used next time
                         raise
