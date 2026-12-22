@@ -353,6 +353,17 @@ class Store(Fixture):
                 ea._unambiguous(tree, [(p, *add) for p in changed])
         ea._unambiguous(["old", "X", "x"], [("old", *add), ("old/inner.txt", "100644", "0" * 40, "000000")])
 
+    def test_a_tracked_file_spelled_differently_on_disk_holds(self):
+        if not (self.repo / "A.TXT").exists():
+            self.skipTest("this filesystem tells spellings apart")
+        pid = self.deploy()["id"]
+        self.approve(pid)
+        for tracked, other in (("a.txt", "A.txt"), ("old/inner.txt", "old/Inner.txt")):  # changed, and removed
+            (self.repo / tracked).rename(self.repo / other)  # the same bytes and mode, under another name
+            self.held(pid, "in the way")
+            (self.repo / other).rename(self.repo / tracked)
+            self.assertEqual(self.show_id(pid)["state"], "approved")
+
     def test_a_checkout_that_moves_or_gets_busy_during_the_checks_holds(self):
         pid = self.deploy()["id"]
         self.approve(pid)

@@ -208,11 +208,11 @@ def _clear(root: Path, changes: list) -> None:
         parts = path.split("/")
         if any(p in ("", ".", "..") or p.casefold() == ".git" for p in parts):
             raise mc.Unavailable("an unexpected path is changed")
-        for i, prefix in enumerate(_prefixes(path)[:-1]):
+        for i, prefix in enumerate(_prefixes(path)):  # the file's own name too
             st = _lstat(root / prefix)
             if st and parts[i] not in os.listdir(root.joinpath(*parts[:i])):
                 raise dirty  # on disk under another spelling
-            if st and not stat.S_ISDIR(st.st_mode) and prefix not in removed:
+            if st and i < len(parts) - 1 and not stat.S_ISDIR(st.st_mode) and prefix not in removed:
                 raise dirty
         if old != "000000":
             if not _same_as_base(root / path, old, oid):
