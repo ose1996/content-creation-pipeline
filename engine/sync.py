@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import routine_planner  # noqa: E402
 from common import creator, pipeline, reviewer  # noqa: E402
 from logbook import (beat, bind_route, blocked, blocking, card_for, contact, contact_for, emit,  # noqa: E402,F401
                      hold_legacy, hold_package, is_blocked, legacy_live, live_route, owner_relay_waiting, package_held,
@@ -1299,8 +1300,7 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
 def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     mc = cfg["metricool"]
     tz = common.tz_name(cfg)
-    with common.attempt_context(task="planner-read", job_id=job(cfg, "planner-read", cycle(cfg, "metricool"))):
-        posts = read_planner(cfg, 60)
+    posts = routine_planner.read(cfg, job(cfg, "planner-read", cycle(cfg, "metricool")), lambda: read_planner(cfg, 60))
     if posts is None:
         print("metricool: could not read the planner; will retry")
         trouble(cfg, "metricool", "reading the Metricool planner", "the planner couldn't be read",

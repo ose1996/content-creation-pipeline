@@ -14,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "engine"))
 import common  # noqa: E402
 import learning_metrics  # noqa: E402
+import routine_planner  # noqa: E402
 import status  # noqa: E402
 import supervised  # noqa: E402
 import sync  # noqa: E402
@@ -189,6 +190,105 @@ class StatusGroups(Temp):
         self.assertIn("unknown", table)
         self.assertIn("shared by every pipeline", note)
         self.assertIn("2 log line(s)", note)
+
+
+
+# ---------- the optional verified planner read and model choice ----------
+def entry(uuid="u-1", **more):
+    return dict({"uuid": uuid, "id": 7, "publicationDate": {"dateTime": "2026-12-23T12:00:00", "timezone": "UTC"},
+                 "draft": True, "text": "copy", "providers": [{"network": "tiktok", "status": "PENDING"}]}, **more)
+
+
+class RawCheck(unittest.TestCase):
+    def test_a_complete_page_with_extra_fields(self):
+        got = routine_planner.entries(json.dumps({"data": [entry(extra={"x": 1})], "total": 1}))
+        self.assertEqual(list(got), ["u-1"])
+        self.assertEqual(routine_planner.entries('{"data": []}'), {})
+
+    def test_anything_else_is_unreadable(self):
+        bad = ["not json", "Output too large; saved to /tmp/x", '{"data": [', '{"data": {}}', "[]",
+               '{"data": [], "data": []}', '{"data": [], "hasMore": true}', '{"data": [], "total": 3}',
+               '{"data": [], "x": NaN}']
+        entries_ = [[entry(), entry()], [entry(uuid="")], [entry(uuid=5)], [entry(draft="false")], [entry(text=None)],
+                    [entry(publicationDate={"dateTime": "soon"})],
+                    [entry(publicationDate={"dateTime": "2026-12-23T12:00:00+00:00"})], [entry(providers=[])],
+                    [entry(providers=[{"network": "tiktok"}])], [entry(media="u")], [entry(tiktokData=[])],
+                    [entry(providers=[{"network": "tiktok", "status": "PENDING"}] * 2)], [entry(), "x"]]
+        for text in bad + [json.dumps({"data": x}) for x in entries_]:
+            self.assertIsNone(routine_planner.entries(text), text[:80])
+
+
+class VerifiedRead(Temp):
+    def setUp(self):
+        super().setUp()
+        arm = lambda m: {"model": m, "entitled": True, "worst_cost": 1, "worst_quota": 1}  # noqa: E731
+        self.conf = {"enabled": True, "policy_version": "v1", "check": "planner-raw-v1", "max_cost": 2, "max_quota": 2,
+                     "default": arm("model-a"), "alternate": arm("model-b")}
+        self.cfg = {"name": "p", "data": self.dir, "metricool": {"brand_id": "9", "timezone": "UTC"},
+                    "routine_planner": {"verified_read": True, "model_choice": self.conf}}
+        self.commands, self.answer, self.used = [], json.dumps({"data": [entry()]}), None
+        self.patch(common, "user_mcp_servers", lambda: {"metricool": dict(supervised.PINNED)})
+        self.patch(supervised, "common_claude", lambda: "claude")
+        self.patch(subprocess, "run", self.cli)
+        self.ordinary = mock.Mock(return_value={"old": {}})
+
+    def cli(self, cmd, input, **kw):
+        self.commands.append(cmd)
+        want = json.loads(next(x for x in input.splitlines() if x.startswith("{")))
+        model = cmd[cmd.index("--model") + 1] if "--model" in cmd else "model-default"
+        out = lines(
+            {"type": "system", "subtype": "init", "tools": [supervised.READ_TOOL], "permissionMode": supervised.MODE,
+             "mcp_servers": [{"name": "metricool", "status": "connected"}]},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "t", "name": supervised.READ_TOOL, "input": want}]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t", "content": self.answer}]}},
+            result(modelUsage={self.used or model: {}}))
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    def read(self, action):
+        return routine_planner.read(self.cfg, action, self.ordinary)
+
+    def record(self, action):
+        return routine_planner.choice.Selector(self.dir.resolve() / routine_planner.STORE, enabled=True).record(action)
+
+    def test_off_or_invalid_keeps_the_ordinary_read(self):
+        for section in (None, {}, {"verified_read": False, "model_choice": self.conf}, {"verified_read": "yes"}, []):
+            self.cfg["routine_planner"] = section
+            self.assertEqual(self.read("j-1"), {"old": {}})
+        self.assertEqual((self.ordinary.call_count, self.commands, (self.dir / routine_planner.STORE).exists()),
+                         (5, [], False))
+
+    def test_incomplete_or_off_choice_reads_with_the_default_model(self):
+        for conf in (None, {"enabled": False}, {"enabled": True}, dict(self.conf, max_cost=None),
+                     dict(self.conf, check="other")):
+            self.cfg["routine_planner"]["model_choice"] = conf
+            self.assertEqual(list(self.read(f"j-{len(self.commands)}")), ["u-1"])
+        self.assertEqual(len(self.commands), 5)
+        self.assertFalse(any("--model" in c for c in self.commands))
+        self.ordinary.assert_not_called()
+
+    def test_arms_alternate_once_per_action_and_are_recorded(self):
+        self.read("j-1")
+        self.read("j-2")
+        self.assertIsNone(self.read("j-2"))  # already started: no second launch
+        self.assertEqual([c[c.index("--model") + 1] for c in self.commands], ["model-a", "model-b"])
+        got = self.record("j-2")
+        self.assertEqual((got["result"], got["actual_model"], got["actual_skill"]), ("success", "model-b", "none"))
+        self.assertEqual([(r["job_id"], r["assignment"]) for r in self.rows()],
+                         [("j-1", "default"), ("j-2", "alternate")])
+
+    def test_a_bad_answer_holds_without_a_fallback(self):
+        self.answer = '{"data": [], "hasMore": true}'
+        self.assertIsNone(self.read("j-1"))
+        self.assertEqual((len(self.commands), self.record("j-1")["result"]), (1, "unknown"))
+        self.ordinary.assert_not_called()
+
+    def test_an_unconfigured_server_makes_no_call(self):
+        self.patch(common, "user_mcp_servers", lambda: {})
+        self.assertIsNone(self.read("j-1"))
+        self.assertEqual(self.commands, [])
+        self.ordinary.assert_not_called()
 
 
 if __name__ == "__main__":

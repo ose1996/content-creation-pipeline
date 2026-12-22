@@ -1,0 +1,188 @@
+"""The periodic planner read of engine/sync.py, with two switches that are both off by default
+(pipeline.json routine_planner, docs/task-model-choice.md):
+
+  verified_read   read the planner over supervised.strict_call and take the server's own answer, checked here as a
+                  whole, instead of a model's copy of it. A read that fails any check is unreadable (None): sync keeps
+                  its snapshot, and no second read is made
+  model_choice    with verified_read, alternate two configured Claude models across the reads that were going to run
+                  (engine/task_model_choice.py). Anything incomplete or not allowed: the ordinary default model
+
+Only the periodic read comes through here: a release's reads, every write and every creative task are as before."""
+from __future__ import annotations
+
+import json
+import re
+import time
+from datetime import datetime
+
+import common
+import release
+import supervised
+import task_model_choice as choice
+from publish import PLANNER_LOOKBACK_DAYS, planner_day
+
+TASK = "planner-read"
+CHECK = "planner-raw-v1"  # the objective check below; a changed check gets a new name
+SKILL = "none"            # the strict command loads no skill
+DAYS_AHEAD = 60
+STORE = "model-choice.sqlite3"
+MODEL_FAULTS = ("no_read", "wrong_scope", "unexpected_tool_use")  # the model didn't make the one call it was told to
+HELD = object()
+
+
+def read(cfg: dict, action: str | None, ordinary) -> dict | None:
+    """The planner's entries by uuid, or None when unreadable. action: the stable opaque ID of this due run (None:
+    there is none, so no model is chosen). ordinary(): the read as it has always been made."""
+    section = cfg.get("routine_planner")
+    on = section.get("verified_read", False) if isinstance(section, dict) else None
+    if on is not True:
+        if section is not None and on is not False:
+            print("metricool: routine_planner.verified_read isn't true or false; reading the planner as usual")
+        with common.attempt_context(task=TASK, job_id=action):
+            return ordinary()
+    common.tally("planner reads (model)")
+    posts = _verified(cfg, section, action)
+    if posts is None:
+        common.tally("planner reads failed")
+    return posts
+
+
+def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
+    why = supervised.server_problem(cfg)
+    if why:
+        print(f"metricool: {supervised.REASONS[why]}")
+        return None
+    assigned = _assign(cfg, section.get("model_choice"), action)
+    if assigned is HELD:
+        print("metricool: this run's planner read was already started; it isn't made again")
+        return None
+    selector, model, arm, version = assigned
+    want = {"brandId": cfg["metricool"]["brand_id"], "timezone": common.tz_name(cfg),
+            "fromDate": planner_day(-PLANNER_LOOKBACK_DAYS), "toDate": planner_day(DAYS_AHEAD)}
+    t0 = time.monotonic()
+    with common.attempt_context(task=TASK, job_id=action, assignment=arm, cohort=version):
+        try:
+            why, text, events = supervised.strict_call(want, model)
+        except Exception:  # noqa: BLE001
+            why, text, events = "cli_failed", None, []
+    posts = None if why else entries(text)
+    if why or posts is None:
+        print(f"metricool: the verified planner read failed ({why or 'the answer failed its check'})")
+    if selector:
+        _record(selector, action, why, posts, events, int((time.monotonic() - t0) * 1000))
+    return posts
+
+
+def _assign(cfg: dict, conf, action: str | None):
+    """(the selector that holds this started action or None, the model to ask for or None for the ordinary one, the
+    arm and policy version when this run is compared), or HELD when this action was already started."""
+    none = (None, None, None, None)
+    if not action or not isinstance(conf, dict) or conf.get("enabled") is not True:
+        return none
+    try:
+        arms = [conf["default"], conf["alternate"]]
+        policy = choice.Policy(TASK, conf["policy_version"], *[choice.Arm(a["model"], SKILL) for a in arms],
+                               conf["check"])
+        facts = choice.Facts(CHECK, conf.get("max_cost"), conf.get("max_quota"), *[
+            choice.ArmFacts(a["model"], SKILL, a.get("entitled") is True, True, a.get("worst_cost"),
+                            a.get("worst_quota")) for a in arms])
+    except (KeyError, TypeError, AttributeError):
+        print("metricool: routine_planner.model_choice is incomplete; reading with the ordinary model")
+        return none
+    selector = choice.Selector(cfg["data"].resolve() / STORE, enabled=True)
+    decision = selector.decide(action, policy, facts)
+    if decision.arm is None:  # the same action under other settings
+        return HELD if decision.started else none
+    start = selector.mark_started(action)  # on disk before the launch
+    if start.reason == "already_started":
+        return HELD
+    if not start.first:
+        print(f"metricool: no model was chosen ({start.reason}); reading with the ordinary model")
+        return none
+    if not start.compared:
+        print(f"metricool: the models aren't compared ({start.reason}); reading with the ordinary model")
+        return selector, None, None, None
+    pinned = policy.alternate if start.arm == choice.ALTERNATE else policy.default
+    return selector, pinned.model, start.arm, policy.version
+
+
+def _record(selector, action: str, why: str | None, posts: dict | None, events: list, latency_ms: int) -> None:
+    """What this read showed. Only the model not making its one call counts against it: a provider, sign-in, network,
+    timeout or data problem leaves the verdict unknown. Cost isn't recorded here (the attempt log has the estimate)."""
+    done = [e for e in events if e.get("type") == "result"]
+    reply = done[-1] if done else {}
+    used = common.clean_models(reply.get("modelUsage"))
+    actual = next(iter(used)) if used and len(used) == 1 else None
+    failed = why in MODEL_FAULTS and bool(done) and not reply.get("is_error")
+    verdict = choice.PASSED if posts is not None else choice.FAILED if failed else choice.UNKNOWN
+    started = any(e.get("type") == "system" and e.get("subtype") == "init" for e in events)
+    known = {"verified": verdict, "latency_ms": latency_ms, "actual_skill": SKILL if started else None,
+             "actual_check": None if verdict == choice.UNKNOWN else CHECK}
+    selector.record_outcome(action, **known)
+    if actual:  # on its own: a model name the store can't keep never loses the rest
+        selector.record_outcome(action, actual_model=actual)
+
+
+def _unique(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("a repeated key")
+    return out
+
+
+def _constant(name: str):
+    raise ValueError("not a JSON number")
+
+
+def _optional(d: dict, key: str, kind: type) -> bool:
+    return d.get(key) is None or isinstance(d[key], kind)
+
+
+def _entry(p) -> bool:
+    """Every field sync reads from a planner entry is there and of its own kind. Other fields are ignored."""
+    if not isinstance(p, dict) or not isinstance(p.get("uuid"), str) or not re.fullmatch(r"[0-9A-Za-z-]+", p["uuid"]):
+        return False
+    date = p.get("publicationDate")
+    at = date.get("dateTime") if isinstance(date, dict) else None
+    if not (isinstance(at, str) and "T" in at and _optional(date, "timezone", str)):
+        return False
+    try:
+        if datetime.fromisoformat(at).tzinfo is not None:  # sync compares these with local times that have none
+            return False
+    except ValueError:
+        return False
+    if not (isinstance(p.get("draft"), bool) and isinstance(p.get("text"), str) and _optional(p, "autoPublish", bool)
+            and _optional(p, "media", list) and all(isinstance(m, str) for m in p.get("media") or [])):
+        return False
+    if isinstance(p.get("id"), bool) or not (_optional(p, "id", int) or isinstance(p["id"], str)):
+        return False
+    providers = p.get("providers")
+    if not isinstance(providers, list) or not providers:
+        return False
+    for x in providers:
+        if not (isinstance(x, dict) and isinstance(x.get("network"), str)
+                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", x["network"]) and isinstance(x.get("status"), str)
+                and x["status"] and _optional(x, "detailedStatus", str) and _optional(x, "publicUrl", str)):
+            return False
+    if len({x["network"] for x in providers}) != len(providers):
+        return False
+    for key in ("tiktokData", "youtubeData"):
+        data = p.get(key)
+        if data is not None and not (isinstance(data, dict) and _optional(data, "title", str)
+                                     and _optional(data, "tags", list)):
+            return False
+    return True
+
+
+def entries(text: str | None) -> dict | None:
+    """The server's own answer → entries by uuid ({} for a complete, empty answer), or None unless the whole of it is
+    one complete page of well-formed entries with no uuid or key twice."""
+    try:
+        got = json.loads(text, object_pairs_hook=_unique, parse_constant=_constant)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(got, dict) or not isinstance(got.get("data"), list) or not supervised.complete(got):
+        return None
+    if not all(_entry(p) for p in got["data"]) or len({p["uuid"] for p in got["data"]}) != len(got["data"]):
+        return None
+    return {p["uuid"]: p for p in release.condense(got["data"])}

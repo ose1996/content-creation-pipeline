@@ -104,11 +104,11 @@ def window(cfg: dict, pk: dict) -> tuple[datetime, float, str, str]:
     return slot, near, day(slot - pad), day(slot + pad + timedelta(days=1))
 
 
-def command(conf_path: str) -> list:
+def command(conf_path: str, model: str | None = None) -> list:
     return [common_claude(), "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
             "--disable-slash-commands", "--tools", "", "--strict-mcp-config", "--mcp-config", conf_path,
             "--allowedTools", READ_TOOL, "--disallowedTools", ",".join(DENIED), "--permission-mode", MODE,
-            "--max-turns", MAX_TURNS]
+            "--max-turns", MAX_TURNS] + (["--model", model] if model else [])
 
 
 def common_claude() -> str:
@@ -288,17 +288,25 @@ def strict_read(cfg: dict, pk: dict) -> tuple[str | None, str | None]:
     mc = cfg.get("metricool") or {}
     _, _, start, end = window(cfg, pk)
     want = {"brandId": mc["brand_id"], "timezone": pk["timezone"], "fromDate": start, "toDate": end}
+    why, text, _ = strict_call(want)
+    return why, text
+
+
+def strict_call(want: dict, model: str | None = None) -> tuple[str | None, str | None, list]:
+    """One verified getScheduledPosts call with exactly want's brand, timezone and dates: (a REASONS key or None, the
+    server's own answer or None, the CLI's events). The caller has checked server_problem. model: asked for by name,
+    else the CLI's own default."""
     fd, path = tempfile.mkstemp(suffix=".json")  # owner-only, and only the pinned entry: never the user's settings
     try:
         with os.fdopen(fd, "w") as f:
             json.dump({"mcpServers": {SERVER: dict(PINNED)}}, f)
         try:
-            code, out = spawn(command(path), PROMPT.format(args=json.dumps(want)), TIMEOUT_S)
+            code, out = spawn(command(path, model), PROMPT.format(args=json.dumps(want)), TIMEOUT_S)
         except subprocess.TimeoutExpired:
             common.count_model({"error": True})
-            return "timeout", None
+            return "timeout", None, []
         except OSError:
-            return "cli_unavailable", None
+            return "cli_unavailable", None, []
     finally:
         try:
             os.unlink(path)
@@ -307,10 +315,10 @@ def strict_read(cfg: dict, pk: dict) -> tuple[str | None, str | None]:
     events, ok = stream(out)
     count_usage(events, code)
     if code:
-        return "cli_failed", None
+        return "cli_failed", None, events
     if not ok:
-        return "unreadable_stream", None
-    return verified_result(events, want)
+        return "unreadable_stream", None, events
+    return (*verified_result(events, want), events)
 
 
 def count_usage(events: list, code) -> None:

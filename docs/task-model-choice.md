@@ -1,9 +1,9 @@
 # Task model choice (offline component)
 
 `engine/task_model_choice.py` alternates two configured arms across tasks that were going to run anyway, so their
-results can be compared without extra work. **It is not active.** Nothing imports it, it calls no model or service,
-and it schedules nothing. Wiring it into a runtime call, a Codex tool adapter and supported model access each need a
-later scoped review.
+results can be compared without extra work. It calls no model or service itself and schedules nothing. Its one runtime
+use is the periodic planner read, **off by default** (below). There is no Codex adapter: Codex can't be configured here,
+and any other use needs a later scoped review.
 
 A decision is never permission to act. The caller's existing authorization, budget and retry rules apply unchanged.
 The component reserves no quota and adds no authorization step: it compares the facts it is given.
@@ -89,3 +89,37 @@ If the database is locked (after 0.5 s), corrupt or unwritable, `decide` returns
 `started=None`: whether the action already started is unknown, which is not permission to retry. `mark_started`
 returns `first=False`, `stop` and `release` return `False`, and `record` returns `None`. Check `stop`'s return value.
 The database path must be on a local disk, in an existing folder.
+
+## The periodic planner read
+
+`engine/routine_planner.py`, set by `routine_planner` in the pipeline's `pipeline.json`. Only the read `engine/sync.py`
+makes on its timer comes through it. A release's reads, every planner write and every creative task are unchanged.
+
+| Setting | Effect |
+| --- | --- |
+| `verified_read` off or absent | the read is made as before, whatever `model_choice` says |
+| `verified_read` not `true` or `false` | as before, and the reason is printed |
+| `verified_read: true` | the pinned, strictly verified call of `engine/supervised.py`; the server's own answer is checked as a whole |
+| and `model_choice` off, incomplete or not allowed | the verified read with the CLI's default model |
+| and `model_choice` complete | the verified read with the assigned arm's `--model` |
+
+**The check (`planner-raw-v1`).** The CLI's events show exactly one call with exactly the brand, timezone and dates; the
+result is one complete JSON page; every entry has a unique uuid, a publication time with no offset, `draft`, `text` and
+at least one provider with a network and status; no field sync reads has the wrong type; no key or uuid is repeated.
+Other fields are ignored. Status values are not checked against a list. Anything else is unreadable: sync keeps its
+snapshot, reports the trouble as before and makes **no fallback call**.
+
+**Before turning `verified_read` on.** None of this has run against the live service. The read covers 30 days back to 60
+ahead: if the CLI truncates that answer or saves it to a file, or the live entries differ from the shape above, every
+read is held and the snapshot goes stale. The pinned Metricool server must be configured on the Mac.
+
+**Choice.** The action ID is a hash of the pipeline and the due run's stamp. It is stored as started, in
+`workspace/<name>/model-choice.sqlite3`, before the launch; a run already started is not read again until the next due
+run (`--force` counts as a new one). If the store can't be used, the read is made with the default model and nothing is
+recorded. The outcome keeps the reported model (unknown when the reply names none or several), skill `none`, the check
+and the elapsed time. The verdict is `failed` only when the model didn't make its one call as told; provider, sign-in,
+network, timeout and data problems are `unknown`. No cost is stored: the attempt log has Claude Code's estimate under the
+same job ID. This says nothing about charges, or about quality beyond the check.
+
+`entitled`, the worst cases and the maxima are what you state in the profile; nothing verifies them or reserves quota.
+Use full model IDs: a reply that reports another name than the one asked for counts as `non_success`.
