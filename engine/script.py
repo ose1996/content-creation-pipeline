@@ -33,6 +33,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import autoedit  # noqa: E402
+import model_policy  # noqa: E402
 from logbook import blocked, emit, queue_update, trouble, trouble_cleared  # noqa: E402
 from autoedit import FFMPEG, brief_sig, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
 from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
@@ -980,9 +982,9 @@ def talking_head_lane(cfg: dict) -> bool:
     return cfg.get("inbox_lane") == "talking_head"
 
 
-def clean_take(cfg: dict, sid: str, man: dict) -> dict:
+def clean_take(cfg: dict, sid: str, man: dict, pin=None) -> dict:
     from autoedit import plan_draft
-    plan = plan_draft(cfg, sid, man)
+    plan = plan_draft(cfg, sid, man) if pin is None else plan_draft(cfg, sid, man, pin=pin)
     if not plan:
         return {"posts": [], "not_used": "too little speech to make a post"}
     plan.update(cut=1, lane="talking_head", format="title_only", data_card=None, broll=[], opener=None,
@@ -1013,7 +1015,10 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
         print(f"script {sid} {man['filename']}", flush=True)
         try:
             if talking_head_lane(cfg):
-                res = clean_take(cfg, sid, man)
+                pin = None  # resolved once per take, before any call or write; a take with no speech makes no call
+                if len((man.get("transcript") or {}).get("words") or []) >= 8:
+                    pin = model_policy.choose(cfg, "pending-edit-direction", autoedit.CLAUDE)
+                res = clean_take(cfg, sid, man) if pin is None else clean_take(cfg, sid, man, pin=pin)
             else:
                 res = plan_cuts(cfg, sid, man, last_exercise=last_exercise(con))
             if not res["posts"]:
@@ -1040,6 +1045,9 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
                         f"Minimal edit (the card asks for it): {x}" for x in make_minimal(plan, words, named_start(card))]
                 posted += bool(post_new_version(cfg, con, key, man, plan, 1, "first version"))
                 con.commit()
+        except model_policy.ModelPolicyHold as e:  # not a failure: nothing is recorded, so the take stays unscripted
+            print(f"  {e}; not scripted, the take stays waiting")
+            continue
         except Exception as e:  # noqa: BLE001
             con.execute("insert or replace into drafts values (?, 'failed', null, null, ?, ?)",
                         (sid, now(), json.dumps({"reason": "script: " + str(e)[-400:]})))

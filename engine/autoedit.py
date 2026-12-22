@@ -35,6 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import locker_room  # noqa: E402
+import model_policy  # noqa: E402
 from common import ROOT, pipeline  # noqa: E402
 from brief import as_prompt, get_brief  # noqa: E402
 
@@ -502,16 +503,20 @@ def prompt_for(cfg: dict) -> str:
         rules=notes.read_text() if notes.exists() else "(none)")
 
 
-def direct(cfg: dict, words: list, brief: dict | None = None) -> tuple[dict, str]:
+def direct(cfg: dict, words: list, brief: dict | None = None, pin=None) -> tuple[dict, str]:
+    """pin: a model_policy.Pin from a caller that handles its hold (only a new talking-head Pending draft has one)."""
     listing = "\n".join(f"{i}\t{w['w']}" for i, w in enumerate(words))
     try:
         from common import claude_cli  # records the call's usage for the status page
-        r = claude_cli([CLAUDE, "-p", "--output-format", "text"],
-                       prompt_for(cfg) + as_prompt(brief or {}) + "\n" + listing, 300)
+        cmd = [CLAUDE, "-p", "--output-format", "text"]
+        prompt = prompt_for(cfg) + as_prompt(brief or {}) + "\n" + listing
+        r = claude_cli(cmd, prompt, 300) if pin is None else claude_cli(cmd, prompt, 300, pin=pin)
         m = re.search(r"\{.*\}", r.stdout, re.S)
         if r.returncode == 0 and m:
             return json.loads(m.group(0)), "claude"
         err = (r.stderr or r.stdout)[-300:]
+    except model_policy.ModelPolicyHold:  # never the rules fallback
+        raise
     except Exception as e:  # noqa: BLE001 — any failure falls back to rules
         err = str(e)
     first = []
@@ -672,13 +677,13 @@ def split_scenes(words: list, min_s: float = 2.5) -> list:
     return [[sc[0], sc[-1]] for sc in scenes]
 
 
-def plan_draft(cfg: dict, sid: str, man: dict, refresh_brief: bool = False) -> dict | None:
+def plan_draft(cfg: dict, sid: str, man: dict, refresh_brief: bool = False, pin=None) -> dict | None:
     """Everything the edit will do, decided up front and written down (the pre-edit script). Renders nothing."""
     words = (man.get("transcript") or {}).get("words") or []
     if len(words) < 8:
         return None
     brief = get_brief(cfg, sid, " ".join(w["w"] for w in words), refresh=refresh_brief)
-    d, director = direct(cfg, words, brief)
+    d, director = direct(cfg, words, brief) if pin is None else direct(cfg, words, brief, pin=pin)
     os_ = (brief.get("on_screen") or {}) if brief.get("matched") else {}
     if os_.get("title"):
         d["title"] = os_["title"]

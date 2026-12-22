@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import locker_room  # noqa: E402
+import model_policy  # noqa: E402
 from common import pipeline  # noqa: E402
 
 VIDEO_EXT = {".mov", ".mp4", ".m4v"}
@@ -242,10 +243,11 @@ def window_sheet(clip: Path, t0: float, out: Path) -> Path:
     return out
 
 
-def refine(cfg: dict, clip: Path, name: str, dur: float, entries: list[dict], work: Path, ask=None) -> None:
+def refine(cfg: dict, clip: Path, name: str, dur: float, entries: list[dict], work: Path, ask=None, pin=None) -> None:
     """Second look at FINE_STEP around each rough boundary; moves a boundary by at most FINE_SPAN, in place."""
     from publish import json_in, run_claude
-    ask = ask or (lambda prompt: json_in(run_claude(prompt, tools="Read", timeout=600)))
+    ask = ask or (lambda prompt: json_in(run_claude(prompt, tools="Read", timeout=600,
+                                                    **({} if pin is None else {"pin": pin}))))
     items, where = [], {}
     for ei, e in enumerate(entries):
         for si, sg in enumerate(e["segments"]):
@@ -355,8 +357,10 @@ def scenes_rule(scenes: dict) -> str:
 
 def tag(cfg: dict, f: dict) -> list[dict]:
     from ingest import probe
-    from publish import json_in, run_claude
+    from publish import CLAUDE, json_in, run_claude
     name = f["name"]
+    pin = model_policy.choose(cfg, "broll-tag-refine", CLAUDE)  # one choice for both looks, before any work
+    pinned = {} if pin is None else {"pin": pin}
     cache = cfg["data"].parent / "broll-cache" / name  # where the renderer (autoedit.broll_clip) reads it
     cache.parent.mkdir(parents=True, exist_ok=True)
     if not cache.exists() or cache.stat().st_size != f["size"]:
@@ -378,11 +382,11 @@ def tag(cfg: dict, f: dict) -> list[dict]:
         step=step, workout=br.get("workout_shots", "a full set, unrack to re-rack, no setup, walking or resting"),
         people=br.get("no_other_people", "allowed") if locker_room.enabled(cfg) else "allowed",
         said=same_day_words(cfg, meta.get("created")), fixes=past_fixes(cfg))
-    reply = json_in(run_claude(prompt, tools="Read", timeout=600))
+    reply = json_in(run_claude(prompt, tools="Read", timeout=600, **pinned))
     entries = clean(reply.get("entries"), name, meta["duration_s"], meta.get("created"), common.physique_on(cfg))
     if not entries:
         raise RuntimeError("the reply had no library entry")
-    refine(cfg, cache, name, meta["duration_s"], entries, cfg["data"] / "broll-index" / Path(name).stem)
+    refine(cfg, cache, name, meta["duration_s"], entries, cfg["data"] / "broll-index" / Path(name).stem, **pinned)
     if locker_room.enabled(cfg):
         for entry in entries:
             entry["segments"] = [segment for segment in entry["segments"]
@@ -402,6 +406,9 @@ def index(cfg: dict, tagger=None) -> dict:
         print(f"broll {name}", flush=True)
         try:
             entries = tagger(cfg, f)
+        except model_policy.ModelPolicyHold as e:  # not a try: no count, backoff or give-up; the other clips go on
+            print(f"  {e}; not tagged, the clip stays waiting")
+            continue
         except Exception as e:  # noqa: BLE001
             rec["attempts"] = rec.get("attempts", 0) + 1
             rec["error"] = str(e)[-400:]
@@ -530,6 +537,11 @@ def pending(cfg: dict) -> int:
     """Read-only count for watch.sh: new clips not given up on and with no retry waiting (a size seen for the first
     time counts, so the next index run records it)."""
     if not folder(cfg):
+        return 0
+    try:  # held clips aren't due: watch.sh makes scripts wait for due ones, and a hold stops only its own task
+        from publish import CLAUDE
+        model_policy.choose(cfg, "broll-tag-refine", CLAUDE)
+    except model_policy.ModelPolicyHold:
         return 0
     st = load_json(state_path(cfg), {"files": {}}).get("files", {})
     have, n = known(cfg), 0

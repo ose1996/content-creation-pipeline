@@ -4,8 +4,8 @@ The owner can choose the model for a few engine tasks. It is manual only: nothin
 schedules models, probes a model, or makes an extra call. A comparison comes only from the history of ordinary runs in
 the usage log. A choice applies to the task's next natural run; saving it starts nothing and moves no due time.
 
-**Only the verified planner read resolves a choice so far** (below). For every other task, turning the flag on changes
-no call.
+Every eligible task's ordinary caller resolves the choice (below). Fixed tasks never do, and with the flag off every
+call is made as before.
 
 ## Switch
 
@@ -31,11 +31,47 @@ permissions, the same boundary as the rest of the pipeline's data; any program r
 
 ## Tasks
 
-Eligible: `verified-planner-read` (usage label `planner-read`), `footage-look`, `cut-plan`, `broll-tag-refine`,
-`live-scan`, `live-sets`, `live-find`. Every other engine model call is listed in `model_policy.TASKS` as fixed, with
-the reason; fixed and unknown keys can't be saved. `verified-planner-read` isn't the fixed `legacy-planner-read` that a
-release makes. Transcription, Drive/rclone, the Notion API, the renderer and the status page use no model. The list was
-written from the call sites by hand; no test yet proves that every call is in it.
+Eligible: `verified-planner-read` (usage label `planner-read`), `pending-edit-direction` (usage label
+`edit-direction`), `footage-look`, `cut-plan`, `broll-tag-refine`, `live-scan`, `live-sets`, `live-find`. Every other
+engine model call is listed in `model_policy.TASKS` as fixed, with the reason; fixed and unknown keys can't be saved.
+`edit-direction` is the fixed, standalone form of the director. `verified-planner-read` isn't the fixed
+`legacy-planner-read` that a release makes. Transcription, Drive/rclone, the Notion API, the renderer and the status
+page use no model.
+
+`tests/test_model_policy.py` (`Inventory`) reads the syntax tree of `engine/` and fails on a model reference or a caller
+of the director, draft or cut planner that isn't listed there with its task. It checks shell and render files for a
+direct CLI launch by text only.
+
+### Active and inactive
+
+`model_policy.inactive(cfg, task)` reads only the profile. An inactive task can't be saved (or retried), and a choice
+saved for it earlier is kept but neither applies nor holds anything. `snapshot` gives each eligible task `active` and
+`inactive_reason`; a page disables inactive and fixed controls.
+
+| Task | Active when |
+| --- | --- |
+| `pending-edit-direction` | `inbox_lane` is `talking_head` |
+| `footage-look`, `cut-plan` | `inbox_lane` is anything else |
+| `broll-tag-refine` | `broll` is configured and `DRIVE_ROOT` is set |
+| `live-scan`, `live-sets`, `live-find` | `live` and `drive.lives` are configured |
+| `verified-planner-read` | `routine_planner.verified_read` is `true` |
+
+### Callers
+
+| Task | Resolved | Pinned launches | A hold |
+| --- | --- | --- | --- |
+| `pending-edit-direction` | `script.new_scripts`, once per take with 8 words or more, before the brief | `new_scripts` → `clean_take` → `autoedit.plan_draft` → `autoedit.direct`, each taking an optional `pin` | the take stays unscripted (no draft, no outbox entry, no rules title); other takes go on |
+| `cut-plan`, `footage-look` | `cuts.plan_cuts`, both before any call or file; no look choice when `look.json` exists | `talking_head_look` and the plan call | as above; `cuts.py` run by hand exits 75 |
+| `broll-tag-refine` | `broll.tag`, before the download | the tagging look and `refine` | no try, backoff or give-up; the clip isn't counted as pending, so scripts don't wait for it |
+| `live-scan`, `live-sets`, `live-find` | `live.stage_pin`, once per stage run, only when an answer isn't cached | the stage's question and the repair of its unreadable answer | no try or failure; the live waits at that step; review decisions go on |
+
+No other caller of `clean_take`, `plan_draft` or `direct` passes a pin: manual drafts, `script.py show`, new versions
+of a script and the cut planner's own draft stay on the default, as do the brief match, payoff check, locker-room check
+and every live step after discovery. All pinned work ends before a recorded approval: its result is a Pending script, a
+B-roll tag to check or a proposed live moment, and an approved version renders from the stored plan.
+
+A held talking-head take still counts as waiting for `watch.sh`, which runs the script step again each pass (no model
+call) and, with desktop notifications, repeats "nothing to edit" until the choice changes.
 
 ## Models
 
@@ -58,6 +94,7 @@ until the new version is added. A default (no model) isn't affected.
 import model_policy
 pin = model_policy.resolve(cfg, "cut-plan", CLAUDE)            # once per logical operation
 out = publish.run_claude(prompt, pin=pin)                      # the same pin for every retry
+# an existing caller: model_policy.choose(...) is None when off or inactive, and the call is then made as before
 # the planner: model_policy.resolve(cfg, model_policy.PLANNER, CLAUDE, baseline=section.get("model"))
 ```
 

@@ -4,6 +4,9 @@ launches an extra call: it only reads what the owner saved and checks what the n
 
   resolve(cfg, task, executable, baseline=None) -> Pin    once per logical operation, then pass the same Pin to every
                                                           launch of it (publish.run_claude / common.claude_cli, pin=)
+  choose(cfg, task, executable) -> Pin | None             resolve() for an existing caller: None (launch as before) when
+                                                          the policy is off or the pipeline doesn't run the task
+  inactive(cfg, task) -> str | None                       why this pipeline doesn't run the task (from cfg alone)
   check(pin, executable)                                  before a launch made some other way
   record_hold(pin, reason) -> bool                        after a launch made some other way failed its model check
   initialize(cfg) / save(cfg, task, model, expected_revision, retry=False) / snapshot(cfg, executable=None)
@@ -50,17 +53,22 @@ _DECIDES = "Fixed: the reply decides what production records or does next."
 _COPY = "Fixed: approved text or what gets published depends on it."
 _RELEASE = "Fixed: it reads or changes what is scheduled or published."
 _EDIT = "Fixed: it directs an edit and no caller of it handles a model hold."
+_STANDALONE = ("Fixed: direction outside a new talking-head Pending draft (manual drafts, cut planning, new versions of a "
+               "script) stays on the default.")
 
 
 def _rows() -> dict:
-    eligible = ((PLANNER, "planner-read", "Verified planner read"), ("footage-look", "footage-look", "Footage look"),
+    eligible = ((PLANNER, "planner-read", "Verified planner read"),
+                ("pending-edit-direction", "edit-direction", "Pending talking-head edit direction"),
+                ("footage-look", "footage-look", "Footage look"),
                 ("cut-plan", "cut-plan", "Cut plan"), ("broll-tag-refine", "broll-tag-refine", "B-roll tag refinement"),
                 ("live-scan", "live-scan", "Livestream scan"), ("live-sets", "live-sets", "Livestream sets"),
                 ("live-find", "live-find", "Livestream find"))
     locked = (
         (_DECIDES, "notion-read-fallback log-answer log-write-fallback notes-conflict card-review-read card-reconcile"),
         (_COPY, "brief-match script-post video-payoff-check script-edit-plan script-bank captions-legacy"),
-        (_EDIT, "edit-direction broll-corrections still-check opener-cleanup voiceover-revision live-rework live-look "
+        (_STANDALONE, "edit-direction"),
+        (_EDIT, "broll-corrections still-check opener-cleanup voiceover-revision live-rework live-look "
                 "live-rep-count live-ending live-verify-lift"),
         (_RELEASE, "legacy-metricool-draft legacy-media-swap legacy-planner-update legacy-notion-link "
                    "legacy-planner-read legacy-set-schedule compare-topics strict-release-read strict-release-check "
@@ -69,6 +77,7 @@ def _rows() -> dict:
     out = {k: Task(k, label, title, True, _CHOOSE) for k, label, title in eligible}
     for reason, keys in locked:
         out.update({k: Task(k, k, k.replace("-", " ").capitalize(), False, reason) for k in keys.split()})
+    out["edit-direction"] = Task("edit-direction", "edit-direction", "Standalone edit direction", False, _STANDALONE)
     return out
 
 
@@ -151,6 +160,27 @@ def enabled(cfg: dict) -> bool | None:
     section = cfg.get("dashboard", {})
     flag = section.get(FLAG, False) if isinstance(section, dict) else None
     return flag if flag is True or flag is False else None
+
+
+def inactive(cfg: dict, task: str) -> str | None:
+    """Why no ordinary run of this pipeline makes an eligible task's call (fixed words), or None when it does. Read from
+    cfg alone: nothing is probed. A choice saved for an inactive task neither applies nor holds anything."""
+    talking = cfg.get("inbox_lane") == "talking_head"
+    if task == "pending-edit-direction":
+        return None if talking else "inbox takes aren't talking heads (inbox_lane)"
+    if task in ("footage-look", "cut-plan"):
+        return "inbox takes are talking heads, so no cuts are planned (inbox_lane)" if talking else None
+    if task == "broll-tag-refine":
+        ok = cfg.get("broll") and (cfg.get("env") or {}).get("DRIVE_ROOT")
+        return None if ok else "no B-roll folder is configured"
+    if task.startswith("live-"):
+        ok = cfg.get("live") and (cfg.get("drive") or {}).get("lives")
+        return None if ok else "livestream highlights aren't configured"
+    if task == PLANNER:
+        section = cfg.get("routine_planner")
+        ok = isinstance(section, dict) and section.get("verified_read") is True
+        return None if ok else "the verified planner read is off (routine_planner.verified_read)"
+    return None
 
 
 # ---------- the CLI's version: read from its path, else asked once per process; never a model request ----------
@@ -331,10 +361,12 @@ def _held(con, task: str, model: str, revision: int) -> str | None:
 
 
 def save(cfg: dict, task: str, model: str | None, expected_revision: int, retry: bool = False) -> int:
-    """The owner's choice for one task (None: the default) → its revision. expected_revision: the task's revision as
-    the owner saw it (0: never set), else StaleRevision. The same choice again changes nothing unless retry, which keeps
-    the choice under a new revision and so lifts its hold. Launches nothing."""
+    """The owner's choice for one task the pipeline runs (None: the default) → its revision. expected_revision: the
+    task's revision as the owner saw it (0: never set), else StaleRevision. The same choice again changes nothing
+    unless retry, which keeps the choice under a new revision and so lifts its hold. Launches nothing."""
     _eligible(task)
+    if inactive(cfg, task):
+        raise ValueError("not a task this pipeline runs")
     if model is not None and model not in MODELS:
         raise ValueError("not an allowed model ID")
     if type(expected_revision) is not int or type(retry) is not bool:
@@ -371,7 +403,7 @@ def resolve(cfg: dict, task: str, executable: str, baseline: str | None = None) 
     flag = enabled(cfg)
     pipeline = common.ident(cfg.get("name"))
     source = "baseline" if baseline else "default"
-    if flag is False:
+    if flag is False or inactive(cfg, task):
         return _issue(Pin(task, t.label, pipeline, baseline, None, None, source, False))
     if flag is None:
         raise ModelPolicyHold(task, "policy_flag_malformed")
@@ -384,6 +416,14 @@ def resolve(cfg: dict, task: str, executable: str, baseline: str | None = None) 
     pin = _issue(Pin(task, t.label, pipeline, chosen or baseline, revision, path, "override" if chosen else source, True))
     check(pin, executable)
     return pin
+
+
+def choose(cfg: dict, task: str, executable: str) -> Pin | None:
+    """The Pin of one logical operation of an existing caller, or None when it launches as before (the policy is off or
+    the pipeline doesn't run the task: the store isn't read). Raises ModelPolicyHold."""
+    if inactive(cfg, task) or enabled(cfg) is False:
+        return None
+    return resolve(cfg, task, executable)
 
 
 def _issue(pin: Pin) -> Pin:
@@ -453,9 +493,11 @@ def snapshot(cfg: dict, executable: str | None = None) -> dict:
     for t in TASKS.values():
         row = {"key": t.key, "label": t.label, "title": t.title, "eligible": t.eligible, "reason": t.reason}
         if t.eligible:
+            off = inactive(cfg, t.key)
+            row.update(active=off is None, inactive_reason=off)
             chosen, revision = rows.get(t.key, (None, 0))
             own = baseline if t.key == PLANNER and baseline in MODELS else None
-            held = holds.get((t.key, chosen or own, revision))
+            held = None if off else holds.get((t.key, chosen or own, revision))
             row.update(selected=chosen, baseline=own, revision=revision,
                        hold={"model": chosen or own, "reason": held[0], "at": held[1]} if held else None,
                        models=[{"id": m, "access": access(t.key, m)} for m in MODELS])

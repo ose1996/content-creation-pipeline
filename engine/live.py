@@ -41,6 +41,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import locker_room  # noqa: E402
+import model_policy  # noqa: E402
 from common import pipeline  # noqa: E402
 from ingest import FFMPEG, VIDEO_EXT, source_id  # noqa: E402
 
@@ -202,14 +203,31 @@ def drive_link(lv: dict) -> str | None:
     return f"https://drive.google.com/file/d/{lv['drive_id']}/view" if lv.get("drive_id") else None
 
 
-def ask(prompt: str, tools: str = "", timeout: int = 600, cfg: dict | None = None, accept=lambda v: True) -> dict:
+def stage_pin(cfg: dict, task: str):
+    """() → the ask() arguments of one discovery stage's model choice: resolved once, and only when a call is really
+    about to be made (a cached answer needs none). Raises model_policy.ModelPolicyHold."""
+    got = []
+
+    def pinned() -> dict:
+        if not got:
+            from publish import CLAUDE
+            pin = model_policy.choose(cfg, task, CLAUDE)
+            got.append({} if pin is None else {"pin": pin})
+        return got[0]
+    return pinned
+
+
+def ask(prompt: str, tools: str = "", timeout: int = 600, cfg: dict | None = None, accept=lambda v: True,
+        pin=None) -> dict:
     """A model's JSON answer. With the production review a reply that can't be read is kept (by the prompt's digest),
     so it is never paid for again with the whole context: only the answer goes back to be put right, once. A readable
     answer is the caller's to remember (its own cache decides). An answer accept() refuses (a failed check) leaves
-    nothing behind, so the question is asked afresh next time."""
+    nothing behind, so the question is asked afresh next time. pin: a discovery stage's model_policy.Pin, used for the
+    question and for putting its answer right."""
     from publish import json_in, run_claude
+    pinned = {} if pin is None else {"pin": pin}
     if not common.one_pass(cfg):
-        return json_in(run_claude(prompt, tools=tools, timeout=timeout))
+        return json_in(run_claude(prompt, tools=tools, timeout=timeout, **pinned))
 
     def readable(v) -> bool:
         try:
@@ -218,13 +236,14 @@ def ask(prompt: str, tools: str = "", timeout: int = 600, cfg: dict | None = Non
         except (RuntimeError, ValueError):
             return False
     raw = [common.digest([prompt, tools])]
-    out = common.cached(cfg, "raw reply", "2", raw, lambda: run_claude(prompt, tools=tools, timeout=timeout),
+    out = common.cached(cfg, "raw reply", "2", raw, lambda: run_claude(prompt, tools=tools, timeout=timeout, **pinned),
                         keep=lambda v: bool(str(v).strip()) and not readable(v))
     if readable(out) or not str(out).strip():
         return json_in(out)
     common.tally("model answers put right")
     fix = "Return this answer as one valid JSON object, changing nothing else. Reply with only the JSON.\n" + out[-20000:]
-    got = json_in(common.cached(cfg, "raw reply", "2", [common.digest([fix])], lambda: run_claude(fix, timeout=300),
+    got = json_in(common.cached(cfg, "raw reply", "2", [common.digest([fix])],
+                                lambda: run_claude(fix, timeout=300, **pinned),
                                 keep=lambda v: readable(v) and accept(json_in(str(v)))))
     if not accept(got):
         common.forget(cfg, "raw reply", raw)
@@ -395,6 +414,7 @@ def step_scan(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
     sh = sheets(Path(lv["local"]), 0.0, dur, 1 / step, d, "s")
     scan = lv.setdefault("scan", {"step": step, "sheets": len(sh), "done": {}})
     k = int(lr["sheets_per_call"])
+    pinned = stage_pin(cfg, "live-scan")
     for g in range(0, len(sh), k):
         if str(g) in scan["done"]:
             continue
@@ -404,7 +424,8 @@ def step_scan(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
         listing = "\n".join(f"- {p} (frames {(g + i) * PER_SHEET + 1}–{(g + i + 1) * PER_SHEET}, from "
                             f"{hms((g + i) * PER_SHEET * step)})" for i, p in enumerate(group))
         res = seen(cfg, Path(lv["local"]), "scan", SCAN_PROMPT, [step, g, k, lr["rules"]], lambda: ask(
-            common.speak(cfg, SCAN_PROMPT).format(sheets=listing, creator=common.creator(cfg), step=step), tools="Read"))
+            common.speak(cfg, SCAN_PROMPT).format(sheets=listing, creator=common.creator(cfg), step=step), tools="Read",
+            **pinned()))
         scan["done"][str(g)] = [x for x in res.get("lifting") or [] if isinstance(x, dict) and isinstance(x.get("frame"), int)]
         save(cfg, st)
     hits = sorted({(x["frame"] - 1) * step: x for v in scan["done"].values() for x in v}.items())
@@ -449,6 +470,7 @@ def step_sets(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
     lv.setdefault("sets", {})
     d = work_dir(cfg, lv["sid"]) / "sets"
     d.mkdir(exist_ok=True)
+    pinned = stage_pin(cfg, "live-sets")
     for k, s in enumerate(lv.get("stretches") or []):
         if str(k) in lv["sets"]:
             continue
@@ -461,7 +483,7 @@ def step_sets(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
         listing = "\n".join(f"- {p} (frames {i * PER_SHEET + 1}–{(i + 1) * PER_SHEET})" for i, p in enumerate(sh))
         res = seen(cfg, Path(lv["local"]), "set tags", SET_PROMPT, [a, b, fps, s["exercise"], lr["rules"]], lambda: ask(
             common.speak(cfg, SET_PROMPT).format(sheets=listing, creator=common.creator(cfg), t0=hms(a), step=step,
-                                                 exercise=s["exercise"]), tools="Read", timeout=900))
+                                                 exercise=s["exercise"]), tools="Read", timeout=900, **pinned()))
         at = lambda n: round(a + (int(n) - 1) * step, 2) if isinstance(n, (int, float)) else None  # noqa: E731
         reps = [r for r in res.get("reps") or [] if isinstance(r, dict)]
         lv["sets"][str(k)] = {
@@ -732,12 +754,15 @@ def overlap(x: dict, y: dict) -> float:
 
 def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
     lr = rules(cfg)
-    lv["finding_started"] = now()
-    save(cfg, st)
+
+    def started() -> None:
+        lv["finding_started"] = now()
+        save(cfg, st)
     man = manifest(cfg, lv["sid"]) or {}
     words = (man.get("transcript") or {}).get("words") or []
     one = common.one_pass(cfg)
     if one and not words:  # nothing said: the moments are the checked sets that qualify, chosen by code, no model call
+        started()
         res = lifts_by_code(lv, int(lr["min_reps"]))
         common.tally("moments found by code", len(res["candidates"]))
     else:
@@ -745,7 +770,16 @@ def step_find(cfg: dict, st: dict, lv: dict, deadline: float) -> None:
             creator=common.creator(cfg), file=short_name(lv), dur=hms(lv["duration_s"]), rules=lr["rules"] or "(none)",
             transcript=transcript_text(words)[:180000], sets=sets_text(lv, int(lr["min_reps"])),
             max=int(lr["max_candidates"])) + (TALK_RULE if one else "")
-        res = seen(cfg, Path(lv["local"]), "moments", "", [common.digest(prompt)], lambda: ask(prompt, timeout=1200, cfg=cfg))
+        pinned, asked = stage_pin(cfg, "live-find"), []
+
+        def find() -> dict:
+            chosen = pinned()  # a held choice leaves the live as it was
+            started()
+            asked.append(True)
+            return ask(prompt, timeout=1200, cfg=cfg, **chosen)
+        res = seen(cfg, Path(lv["local"]), "moments", "", [common.digest(prompt)], find)
+        if not asked:  # the answer was remembered
+            started()
     kept, banked = [], []
     for c in res.get("candidates") or []:
         if not isinstance(c, dict):
@@ -2444,6 +2478,10 @@ def work(cfg: dict) -> None:
                 with common.purpose("discovery"):  # finding moments in the recording, before anyone decided anything
                     STEPS[stage](cfg, st, lv, deadline)
                 trouble_cleared(cfg, sid, f"live {stage}")
+            except model_policy.ModelPolicyHold as e:  # not a try or a failure: the live waits at this step
+                print(f"live {short_name(lv)}: {stage} step waits: {e}")
+                save(cfg, st)
+                break
             except Exception as e:  # noqa: BLE001
                 n = lv.setdefault("tries", {}).get(stage, 0) + 1
                 lv["tries"][stage] = n

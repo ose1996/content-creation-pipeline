@@ -1,7 +1,10 @@
 """The manual model policy and the pinned launch. Synthetic fixtures in temporary folders; the CLI is a stub file in a
 versioned-looking path and subprocess.run is replaced: nothing is launched."""
+import ast
 import json
 import os
+import re
+import runpy
 import sqlite3
 import stat
 import subprocess
@@ -12,10 +15,17 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "engine"))
+import autoedit  # noqa: E402
+import broll  # noqa: E402
 import common  # noqa: E402
+import cuts  # noqa: E402
 import learning_metrics  # noqa: E402
+import live  # noqa: E402
+import logbook  # noqa: E402
 import model_policy as mp  # noqa: E402
+import notion_api  # noqa: E402
 import publish  # noqa: E402
+import script  # noqa: E402
 
 SECRET = "SECRET-CONTENT"
 SONNET, OPUS, HAIKU = mp.MODELS
@@ -36,7 +46,10 @@ class Temp(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name).resolve()
         self.exe = self.cli("2.1.353")
-        self.cfg = {"name": "p", "data": self.dir / "data", "dashboard": {"model_settings_enabled": True}}
+        # every task is run by some pipeline: this one plans cuts, tags B-roll, reads lives and verifies the planner
+        self.cfg = {"name": "p", "data": self.dir / "data", "dashboard": {"model_settings_enabled": True},
+                    "env": {"DRIVE_ROOT": "d"}, "broll": {"drive_folder": "B"}, "live": {"on": 1},
+                    "drive": {"lives": "L"}, "routine_planner": {"verified_read": True}}
         self.log = self.dir / "usage.jsonl"
         for target, name, new in ((common, "USAGE_LOG", self.log), (publish, "CLAUDE", self.exe)):
             p = mock.patch.object(target, name, new)
@@ -284,6 +297,7 @@ class Launching(Temp):
             task, revision = tasks[n % len(tasks)], 0
             if n >= len(tasks):
                 revision = {t["key"]: t for t in mp.snapshot(self.cfg)["tasks"]}[task]["revision"]
+            self.cfg["inbox_lane"] = "talking_head" if task == "pending-edit-direction" else "cuts"
             mp.save(self.cfg, task, OPUS if revision else SONNET, revision)
             pin = mp.resolve(self.cfg, task, self.exe)
             with self.stub(said(pin.model), *events):
@@ -315,6 +329,431 @@ class Launching(Temp):
         [group] = learning_metrics.usage_groups(self.log, day, day, pipeline="p")["today"]
         self.assertEqual(group["task"], "Cut plan")
         self.assertEqual(learning_metrics.usage_groups(self.log, day, day, pipeline="q")["today"], [])
+
+
+class Activity(Temp):
+    def rows(self):
+        return {t["key"]: t for t in mp.snapshot(self.cfg)["tasks"]}
+
+    def test_the_inbox_lane_flips_which_tasks_run(self):
+        mp.initialize(self.cfg)
+        cut = mp.save(self.cfg, "cut-plan", OPUS, 0)
+        with self.assertRaises(ValueError):
+            mp.save(self.cfg, "pending-edit-direction", OPUS, 0)
+        self.assertEqual([self.rows()[k]["active"] for k in ("cut-plan", "footage-look", "pending-edit-direction")],
+                         [True, True, False])
+        self.assertIsNone(mp.choose(self.cfg, "pending-edit-direction", self.exe))
+        self.assertEqual(mp.choose(self.cfg, "cut-plan", self.exe).model, OPUS)
+        self.cfg["inbox_lane"] = "talking_head"
+        rows = self.rows()
+        self.assertEqual([rows[k]["active"] for k in ("cut-plan", "footage-look", "pending-edit-direction")],
+                         [False, False, True])
+        self.assertEqual((rows["cut-plan"]["selected"], rows["cut-plan"]["revision"]), (OPUS, cut))
+        # a stale choice on an inactive task neither applies nor holds, even with a broken CLI or a saved hold
+        self.assertIsNone(mp.choose(self.cfg, "cut-plan", self.cli("2.2.0")))
+        self.assertIsNone(mp.resolve(self.cfg, "cut-plan", self.exe).model)
+        for retry in (False, True):
+            with self.assertRaises(ValueError):
+                mp.save(self.cfg, "cut-plan", OPUS, cut, retry=retry)
+        self.assertFalse(rows["edit-direction"]["eligible"])
+
+    def test_unconfigured_work_is_inactive_and_off_chooses_nothing(self):
+        bare = {"name": "p", "data": self.dir / "none", "dashboard": {"model_settings_enabled": True}}
+        for task in ("broll-tag-refine", "live-scan", "live-sets", "live-find", mp.PLANNER):
+            self.assertIsNotNone(mp.inactive(bare, task))
+            self.assertIsNone(mp.choose(bare, task, self.exe))
+            self.assertIsNone(mp.inactive(self.cfg, task))
+        self.assertIsNone(mp.choose({**self.cfg, "dashboard": {}}, "live-scan", self.exe))
+
+
+class Inventory(unittest.TestCase):
+    """Every place the engine can reach a model, by the syntax tree. A new one fails until it is listed here with its
+    tasks. CLAUDE and common_claude are the executable itself; strict_call and ask are the other ways to launch."""
+    NAMES = {"claude_cli", "run_claude", "run_json", "CLAUDE", "common_claude", "strict_call"}
+    FLOW = {"direct", "plan_draft", "clean_take", "plan_cuts"}
+    REFS = {  # (file, function): {name: (references, task keys)}
+        ("autoedit", "direct"): {"CLAUDE": 1, "claude_cli": 2, "tasks": "edit-direction pending-edit-direction"},
+        ("brief", "lookup"): {"CLAUDE": 1, "claude_cli": 1, "tasks": "brief-match"},
+        ("broll", "apply_corrections"): {"run_claude": 1, "tasks": "broll-corrections"},
+        ("broll", "pending"): {"CLAUDE": 1, "tasks": "broll-tag-refine"},
+        ("broll", "refine"): {"run_claude": 1, "tasks": "broll-tag-refine"},
+        ("broll", "tag"): {"CLAUDE": 1, "run_claude": 1, "tasks": "broll-tag-refine"},
+        ("common", "claude_cli"): {"run_json": 1, "tasks": ""},
+        ("cuts", "plan_cuts"): {"CLAUDE": 2, "run_claude": 1, "tasks": "cut-plan footage-look"},
+        ("cuts", "talking_head_look"): {"run_claude": 1, "tasks": "footage-look"},
+        ("live", "ask"): {"run_claude": 3, "tasks": ""},
+        ("live", "stage_pin"): {"CLAUDE": 1, "tasks": "live-scan live-sets live-find"},
+        ("live", "step_scan"): {"ask": 1, "tasks": "live-scan"},
+        ("live", "step_sets"): {"ask": 1, "tasks": "live-sets"},
+        ("live", "step_find"): {"ask": 1, "tasks": "live-find"},
+        ("live", "look"): {"ask": 1, "tasks": "live-look"},
+        ("live", "rework"): {"ask": 1, "tasks": "live-rework"},
+        ("live", "count_reps"): {"ask": 1, "tasks": "live-rep-count"},
+        ("live", "ending"): {"ask": 1, "tasks": "live-ending"},
+        ("live", "verify_lift"): {"ask": 1, "tasks": "live-verify-lift"},
+        ("locker_room", "_sample"): {"run_claude": 1, "tasks": "locker-room-safety"},
+        ("metricool_auto", "command"): {"common_claude": 1, "tasks": "strict-release-read strict-release-check "
+                                        "strict-release-write strict-release-readback"},
+        ("model_policy", "run"): {"run_json": 1, "tasks": ""},
+        ("publish", "link_in_notion"): {"run_claude": 1, "tasks": "legacy-notion-link"},
+        ("publish", "metricool_draft"): {"run_claude": 1, "tasks": "legacy-metricool-draft"},
+        ("publish", "propose_captions"): {"run_claude": 1, "tasks": "captions-legacy"},
+        ("publish", "run_claude"): {"CLAUDE": 1, "claude_cli": 2, "tasks": ""},
+        ("publish", "swap_media"): {"run_claude": 1, "tasks": "legacy-media-swap"},
+        ("release", "compare_topics"): {"run_claude": 1, "tasks": "compare-topics"},
+        ("release", "read_planner"): {"run_claude": 1, "tasks": "legacy-planner-read"},
+        ("release", "set_schedule"): {"run_claude": 1, "tasks": "legacy-set-schedule legacy-planner-update"},
+        ("routine_planner", "_verified"): {"common_claude": 1, "strict_call": 1, "tasks": "verified-planner-read"},
+        ("script", "ask_once"): {"ask": 1, "tasks": "script-bank notes-conflict"},
+        ("script", "bank_requested"): {"run_claude": 1, "tasks": "script-bank"},
+        ("script", "card_instruction"): {"run_claude": 1, "tasks": "notes-conflict"},
+        ("script", "check_scripts"): {"run_claude": 2, "tasks": "card-review-read card-reconcile"},
+        ("script", "clean_front"): {"run_claude": 1, "tasks": "still-check"},
+        ("script", "confirm_still"): {"run_claude": 1, "tasks": "opener-cleanup"},
+        ("script", "new_scripts"): {"CLAUDE": 1, "tasks": "pending-edit-direction"},
+        ("script", "payoff_verified"): {"run_claude": 1, "tasks": "video-payoff-check"},
+        ("script", "post_script"): {"run_claude": 2, "tasks": "script-post"},
+        ("script", "revise_call"): {"run_claude": 2, "tasks": "script-edit-plan"},
+        ("supervised", "command"): {"common_claude": 1, "tasks": "strict-release-read verified-planner-read"},
+        ("supervised", "common_claude"): {"CLAUDE": 1, "tasks": ""},
+        ("supervised", "strict_read"): {"strict_call": 1, "tasks": "strict-release-read"},
+        ("sync", "flush"): {"run_claude": 1, "tasks": "log-write-fallback"},
+        ("sync", "inbox"): {"run_claude": 2, "tasks": "notion-read-fallback log-answer"},
+        ("voiceover", "revision_requests"): {"run_claude": 1, "tasks": "voiceover-revision"},
+    }
+    CALLERS = {  # (file, function, called): whether it hands a pin on
+        ("autoedit", "plan_draft", "direct"): True, ("autoedit", "make_draft", "plan_draft"): False,
+        ("cuts", "plan_cuts", "plan_draft"): False, ("cuts", "<module>", "plan_cuts"): False,
+        ("script", "clean_take", "plan_draft"): True, ("script", "new_scripts", "clean_take"): True,
+        ("script", "new_scripts", "plan_cuts"): False, ("script", "new_version_for", "plan_draft"): False,
+        ("script", "main", "plan_draft"): False,
+    }
+
+    def trees(self):
+        for path in sorted((Path(__file__).resolve().parent.parent / "engine").rglob("*.py")):
+            yield path.stem, ast.parse(path.read_text())
+
+    @staticmethod
+    def walk(tree):
+        """(enclosing top-level function, node) of every node; a lambda or nested function counts as its function's."""
+        def go(node, fn):
+            if fn == "<module>" and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn = node.name
+            yield fn, node
+            for child in ast.iter_child_nodes(node):
+                yield from go(child, fn)
+        return go(tree, "<module>")
+
+    def test_every_model_reference_is_listed(self):
+        found, calls = {}, {}
+        for stem, tree in self.trees():
+            modules = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names
+                       if a.name == "live"}
+            for fn, n in self.walk(tree):
+                if isinstance(n, ast.ImportFrom):
+                    for a in n.names:  # a rename or a direct import of ask would slip past the names below
+                        if a.name in self.NAMES | self.FLOW:
+                            self.assertIsNone(a.asname, (stem, a.name))
+                        self.assertFalse(n.module == "live" and a.name == "ask", stem)
+                name = None
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                    name = n.id if n.id in self.NAMES or (stem == "live" and n.id == "ask") else None
+                elif isinstance(n, ast.Attribute):
+                    owner = n.value.id if isinstance(n.value, ast.Name) else None
+                    name = n.attr if n.attr in self.NAMES or (n.attr == "ask" and owner in modules) else None
+                elif isinstance(n, ast.Constant) and n.value in self.NAMES:  # getattr by name
+                    self.fail(f"{stem}.{fn} names {n.value} as a string")
+                if name:
+                    at = found.setdefault((stem, fn), {})
+                    at[name] = at.get(name, 0) + 1
+                if isinstance(n, ast.Call):
+                    f = n.func
+                    called = f.id if isinstance(f, ast.Name) else f.attr if isinstance(f, ast.Attribute) else None
+                    if called in self.FLOW:
+                        pinned = any(k.arg == "pin" for k in n.keywords)
+                        calls[(stem, fn, called)] = calls.get((stem, fn, called), False) or pinned
+        self.assertEqual(found, {k: {n: c for n, c in v.items() if n != "tasks"} for k, v in self.REFS.items()})
+        self.assertEqual(calls, self.CALLERS)
+
+    def test_every_listed_task_is_in_the_catalog_and_every_eligible_one_has_a_caller(self):
+        used = {t for v in self.REFS.values() for t in v["tasks"].split()}
+        self.assertEqual(used, set(mp.TASKS))
+
+    def test_only_the_listed_python_builds_a_cli_command_and_no_script_launches_it(self):
+        root = Path(__file__).resolve().parent.parent
+        exe = {(stem, fn) for stem, tree in self.trees() for fn, n in self.walk(tree)
+               if isinstance(n, ast.Constant) and isinstance(n.value, str) and re.search(r"(^|/)claude$", n.value)}
+        self.assertEqual(exe, {("autoedit", "<module>"), ("autoedit", "direct"), ("brief", "<module>"),
+                               ("publish", "<module>"), ("model_policy", "cli_version")})
+        files = [p for pattern in ("*.sh", "engine/**/*.sh", "render/src/**/*.[jt]s*", "render/*.[jt]s*",
+                                   "render/*.mjs") for p in root.glob(pattern)]
+        self.assertTrue(files)
+        launched = [(p.name, line) for p in files for line in p.read_text(errors="replace").splitlines()
+                    if not line.lstrip().startswith(("#", "//"))
+                    and re.search(r"""\bclaude["']?\s+(-p\b|--print\b)|(spawn|exec)\w*\(\s*["']claude\b""", line)]
+        self.assertEqual(launched, [])
+
+
+WORDS = [{"w": w, "start": i * 0.5, "end": i * 0.5 + 0.4}
+         for i, w in enumerate("I slow every rep down and my shoulders feel much better now.".split())]
+ANSWER = json.dumps({"title": "Slow reps", "fixes": [], "flags": [], "tags": {}})
+CARD = "https://www.notion.so/card-1"
+
+
+class PendingDraft(Temp):
+    """The one path that pins edit direction: a new talking-head take → a Pending script."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.update(inbox_lane="talking_head", dir=self.dir, metricool={}, notion={"calendar": "c"})
+        self.cfg["data"].mkdir()
+        self.con = autoedit.db(self.cfg)
+        script.table(self.con)
+        self.posted = []
+        for target, name, new in (
+                (autoedit, "CLAUDE", self.exe), (autoedit, "get_brief", mock.Mock(return_value={"matched": False})),
+                (script, "preflight", mock.Mock(return_value=[])), (script, "to_markdown", mock.Mock(return_value="md")),
+                (script, "settle_ending", mock.Mock()), (script, "brief_record", mock.Mock(return_value={})),
+                (script, "emit", mock.Mock()), (script, "blocked", mock.Mock()),
+                (script, "run_claude", mock.Mock(side_effect=self.notion))):
+            p = mock.patch.object(target, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def notion(self, prompt, **kw):
+        self.assertNotIn("pin", kw)
+        self.posted.append(prompt)
+        return CARD
+
+    def take(self, sid, words=WORDS):
+        man = {"filename": f"{sid}.mov", "duration_s": 8.0, "transcript": {"words": words}}
+        path = self.dir / f"{sid}.json"
+        path.write_text(json.dumps(man))
+        self.con.execute("insert into sources (id, path, manifest) values (?, ?, ?)", (sid, str(path), str(path)))
+        self.con.commit()
+
+    def pass_(self):
+        with mock.patch("builtins.print") as said:
+            script.new_scripts(self.cfg, self.con, None)
+        return "\n".join(str(c.args[0]) for c in said.call_args_list if c.args)
+
+    def drafts(self):
+        return dict(self.con.execute("select source_id, status from drafts").fetchall())
+
+    def answers(self, model):
+        return self.stub(said(model), ended(result=ANSWER))
+
+    def test_a_held_choice_leaves_takes_unscripted_until_it_is_fixed(self):
+        mp.initialize(self.cfg)
+        mp.save(self.cfg, "pending-edit-direction", OPUS, 0)
+        self.take("a")
+        self.take("short", WORDS[:3])
+        with mock.patch.object(autoedit, "CLAUDE", self.cli("2.2.0")), self.answers(OPUS):
+            out = self.pass_()
+        self.assertIn("model hold for pending-edit-direction", out)
+        self.assertNotIn("FAILED", out)
+        self.assertEqual((self.launched, self.posted, self.drafts()), ([], [], {"short": "skipped"}))
+        autoedit.get_brief.assert_not_called()
+        with self.answers(OPUS):
+            self.pass_()
+        self.assertEqual(self.launched[0][self.launched[0].index("--model") + 1], OPUS)
+        self.assertEqual(self.drafts(), {"short": "skipped", "a#c1": "script"})
+
+    def test_a_mismatch_is_one_call_until_the_revision_changes(self):
+        mp.initialize(self.cfg)
+        first = mp.save(self.cfg, "pending-edit-direction", OPUS, 0)
+        self.take("a")
+        self.take("b")
+        with self.answers(SONNET):
+            self.pass_()
+            self.pass_()
+        self.assertEqual((len(self.launched), self.posted, self.drafts()), (1, [], {}))
+        self.assertEqual(self.con.execute("select count(*) from scripts").fetchone()[0], 0)
+        script.blocked.assert_not_called()
+        mp.save(self.cfg, "pending-edit-direction", OPUS, first, retry=True)
+        with self.answers(OPUS):
+            self.pass_()
+        self.assertEqual(self.drafts(), {"a#c1": "script", "b#c1": "script"})
+
+    def test_ordinary_failures_keep_the_rules_fallback_pinned_or_not(self):
+        fallbacks = []
+        for dashboard in ({}, {"model_settings_enabled": True}):
+            self.cfg["dashboard"] = dashboard
+            if dashboard:
+                mp.initialize(self.cfg)
+                mp.save(self.cfg, "pending-edit-direction", OPUS, 0)
+            with self.stub(out="", code=1, err="no sign-in"):
+                pin = mp.choose(self.cfg, "pending-edit-direction", self.exe)
+                fallbacks.append(autoedit.direct(self.cfg, WORDS, None, **({} if pin is None else {"pin": pin})))
+        self.assertEqual(fallbacks[0][1], "rules")
+        self.assertEqual(fallbacks[0][0]["title"], fallbacks[1][0]["title"])
+        self.assertEqual([("--model" in c) for c in self.launched], [False, True])
+
+    def test_another_error_still_writes_a_failed_row(self):
+        mp.initialize(self.cfg)
+        self.take("a")
+        autoedit.get_brief.side_effect = RuntimeError("boom")
+        self.pass_()
+        self.assertEqual(self.drafts(), {"a": "failed"})
+
+    def test_the_pending_version_is_rendered_from_the_stored_plan_without_the_director(self):
+        mp.initialize(self.cfg)
+        mp.save(self.cfg, "pending-edit-direction", OPUS, 0)
+        self.take("a")
+        with self.answers(OPUS), mock.patch.object(script, "render_plan") as render:
+            self.pass_()
+        render.assert_not_called()
+        self.con.execute("create table publish (source_id text primary key, status text, meta text)")
+        self.assertIn('"Pre-edit review" = "Pending"', self.posted[0])
+        self.assertEqual(self.con.execute("select status from scripts").fetchone()[0], "pending")
+        replies = [json.dumps({"review": "Approved", "version": "v1 · a", "notes": ""}), json.dumps({"changed": False})]
+        render = mock.Mock(return_value={"title": "Slow reps", "output": str(self.dir / "o.mp4")})
+        with mock.patch.object(script, "run_claude", mock.Mock(side_effect=replies)), \
+                mock.patch.object(script, "render_plan", render), mock.patch.object(autoedit, "direct") as director, \
+                mock.patch.object(script, "pending_sig", return_value=None), \
+                mock.patch.object(script, "card_instruction", return_value={"text": ""}), \
+                mock.patch.object(script, "record_acted"), mock.patch.object(script, "trouble_cleared"), \
+                mock.patch("brief.post_brief", return_value=None), \
+                mock.patch.object(notion_api, "brief_fingerprint", return_value=None), mock.patch("builtins.print"):
+            script.check_scripts(self.cfg, self.con, None, None)
+        director.assert_not_called()
+        self.assertEqual(render.call_args.args[3]["title"], "Slow reps")
+
+
+class Cuts(Temp):
+    def setUp(self):
+        super().setUp()
+        self.cfg["data"].mkdir()
+        mp.initialize(self.cfg)
+        mp.save(self.cfg, "footage-look", OPUS, 0)
+        self.man = {"transcript": {"words": WORDS}}
+        p = mock.patch.object(publish, "CLAUDE", self.cli("2.2.0"))  # an explicit choice is held
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_held_choices_stop_before_any_call_or_file_and_a_cached_look_needs_none(self):
+        with mock.patch.object(cuts, "plan_draft", return_value=None) as base:
+            self.held("cli_unsupported", lambda: cuts.plan_cuts(self.cfg, "a", self.man))
+            base.assert_not_called()
+            look = self.cfg["data"] / "drafts" / "a" / "look.json"
+            look.parent.mkdir(parents=True)
+            look.write_text("{}")
+            cuts.plan_cuts(self.cfg, "a", self.man)
+            base.assert_called_once_with(self.cfg, "a", self.man)
+            cuts.plan_cuts(self.cfg, "b", {"transcript": {"words": []}})  # no speech: no call, so no hold
+            self.cfg["inbox_lane"] = "talking_head"
+            cuts.plan_cuts(self.cfg, "c", self.man)  # inactive: the saved choice is ignored
+        self.assertEqual(self.launched, [])
+
+    def test_the_command_line_exits_75_on_a_hold(self):
+        con = autoedit.db(self.cfg)
+        path = self.dir / "m.json"
+        path.write_text(json.dumps(self.man))
+        con.execute("insert into sources (id, manifest) values ('a', ?)", (str(path),))
+        con.commit()
+        con.close()
+        with mock.patch.object(common, "pipeline", return_value=self.cfg), mock.patch("sys.argv", ["cuts", "p", "a"]), \
+                mock.patch("sys.stderr"), self.assertRaises(SystemExit) as got:
+            runpy.run_path(cuts.__file__, run_name="__main__")
+        self.assertEqual(got.exception.code, 75)
+
+
+class Broll(Temp):
+    def setUp(self):
+        super().setUp()
+        self.cfg["data"].mkdir()
+        mp.initialize(self.cfg)
+
+    def test_a_hold_is_no_try_and_other_clips_go_on(self):
+        clips = [{"name": "a.mov", "size": 1}, {"name": "b.mov", "size": 1}]
+
+        def due(cfg, st):
+            st["files"] = {c["name"]: {"bytes": 1} for c in clips}
+            return clips
+
+        def tagger(cfg, f):
+            if f["name"] == "a.mov":
+                raise mp.ModelPolicyHold("broll-tag-refine", "cli_unsupported")
+            return [{"file": f["name"], "segments": []}]
+        with mock.patch.object(broll, "due", due), mock.patch.object(broll, "report"), mock.patch("builtins.print"), \
+                mock.patch.object(logbook, "emit") as emit:
+            res = broll.index(self.cfg, tagger)
+        self.assertEqual(res, {"INDEXED": 1, "FAILED": 0, "GAVE_UP": 0})
+        self.assertEqual(broll.load_json(broll.state_path(self.cfg), {})["files"]["a.mov"], {"bytes": 1})
+        self.assertEqual([c["file"] for c in cuts.library(self.cfg)], ["b.mov"])
+        emit.assert_not_called()
+
+    def test_a_held_tagger_downloads_nothing_and_counts_as_not_due(self):
+        mp.save(self.cfg, "broll-tag-refine", OPUS, 0)
+        with mock.patch.object(publish, "CLAUDE", self.cli("2.2.0")), mock.patch.object(broll, "download") as get, \
+                mock.patch.object(broll, "folder", return_value=self.dir), \
+                mock.patch.object(broll, "candidates", return_value=[{"name": "a.mov", "size": 1}]):
+            self.held("cli_unsupported", lambda: broll.tag(self.cfg, {"name": "a.mov", "size": 1}))
+            self.assertEqual(broll.pending(self.cfg), 0)
+        get.assert_not_called()
+        with mock.patch.object(broll, "folder", return_value=self.dir), \
+                mock.patch.object(broll, "candidates", return_value=[{"name": "a.mov", "size": 1}]):
+            self.assertEqual(broll.pending(self.cfg), 1)
+
+
+class Live(Temp):
+    def setUp(self):
+        super().setUp()
+        self.cfg["data"].mkdir()
+        mp.initialize(self.cfg)
+
+    def state(self, status, **more):
+        return {"sid": "s", "status": status, "tries": {}, "local": str(self.dir / "v.mov"), "duration_s": 60.0, **more}
+
+    def work(self, lv):
+        st = {"lives": {"s": lv}}
+        with mock.patch.object(live, "load", return_value=st), mock.patch.object(live, "save"), \
+                mock.patch.object(live, "receive"), mock.patch.object(live, "decisions", return_value=0) as decided, \
+                mock.patch.object(live, "short_name", return_value="v"), \
+                mock.patch.object(live, "sheets", return_value=[self.dir / "s.jpg"]), \
+                mock.patch.object(logbook, "trouble") as trouble, mock.patch.object(logbook, "trouble_cleared"), \
+                mock.patch.object(logbook, "blocked") as blocked, mock.patch("builtins.print"):
+            live.work(self.cfg)
+        decided.assert_called_once()
+        trouble.assert_not_called()
+        blocked.assert_not_called()
+
+    def test_each_discovery_stage_waits_on_its_own_choice_without_a_try(self):
+        for task, status, more in (("live-scan", "transcribed", {}),
+                                   ("live-sets", "scanned", {"stretches": [{"from": 0, "to": 9, "exercise": "row"}]}),
+                                   ("live-find", "sets_checked", {})):
+            mp.save(self.cfg, task, OPUS, 0)
+            lv = self.state(status, **more)
+            with mock.patch.object(publish, "CLAUDE", self.cli("2.2.0")), \
+                    mock.patch.object(live, "manifest", return_value={"transcript": {"words": WORDS}}), \
+                    mock.patch.object(live, "transcript_text", return_value="t"), self.stub():
+                self.work(lv)
+            self.assertEqual((lv["status"], lv["tries"], self.launched), (status, {}, []), task)
+            self.assertNotIn("error", lv)
+            self.assertNotIn("finding_started", lv)
+
+    def test_the_malformed_answer_repair_uses_the_same_pin(self):
+        self.cfg["production_review"] = {"enabled": True}
+        mp.save(self.cfg, "live-find", OPUS, 0)
+        pin = mp.resolve(self.cfg, "live-find", self.exe)
+        replies = iter(["not json", '{"candidates": []}'])
+        with mock.patch.object(publish, "run_claude", side_effect=lambda *a, **k: next(replies)) as run:
+            live.ask("q", cfg=self.cfg, pin=pin)
+        self.assertEqual([c.kwargs.get("pin") for c in run.call_args_list], [pin, pin])
+
+    def test_a_remembered_answer_needs_no_choice(self):
+        self.cfg["production_review"] = {"enabled": True}
+        with mock.patch.object(common, "one_pass", return_value=True), \
+                mock.patch.object(common, "cached", return_value={"candidates": []}), \
+                mock.patch.object(live, "manifest", return_value={"transcript": {"words": WORDS}}), \
+                mock.patch.object(live, "transcript_text", return_value="t"), \
+                mock.patch.object(live, "media_key", return_value="k"), mock.patch.object(live, "save"), \
+                mock.patch.object(mp, "choose") as choose, mock.patch("builtins.print"):
+            lv = self.state("sets_checked")
+            live.step_find(self.cfg, {}, lv, 0)
+        choose.assert_not_called()
+        self.assertIn("finding_started", lv)
+        self.assertEqual(lv["status"], "found")
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from autoedit import FFMPEG, plan_draft  # noqa: E402
 import common  # noqa: E402
+import model_policy  # noqa: E402
+import publish  # noqa: E402
 from common import pipeline  # noqa: E402
 from publish import json_in, run_claude  # noqa: E402
 
@@ -123,7 +125,7 @@ def local_date(iso: str | None) -> str:
         return iso[:10]
 
 
-def talking_head_look(cfg: dict, sid: str, man: dict) -> dict:
+def talking_head_look(cfg: dict, sid: str, man: dict, pin=None) -> dict:
     """What the speaker wears (and whether shirtless), read from frames of the take. Cached."""
     cache = cfg["data"] / "drafts" / sid / "look.json"
     if cache.exists():
@@ -141,7 +143,8 @@ def talking_head_look(cfg: dict, sid: str, man: dict) -> dict:
                      "most frames; false if the frames show only his body, the floor, a wall or the room without his face). "
                      "Reply with only JSON: "
                      '{"outfit": "...", ' + common.physique(cfg, '"shirtless": true|false, ')
-                     + '"setting": "room|gym|car|other", "face_visible": true|false}'), tools="Read")
+                     + '"setting": "room|gym|car|other", "face_visible": true|false}'), tools="Read",
+                     **({} if pin is None else {"pin": pin}))
     look = json_in(out)
     if look.get("face_visible") is False:  # he speaks off camera: the take supplies audio only
         look["voice_only"], look["voice_only_reason"] = True, common.speak(cfg, "his face is not on camera")
@@ -198,11 +201,16 @@ def brief_title(cfg: dict, sid: str) -> str | None:
 
 
 def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, last_exercise: str | None = None) -> dict:
+    look_pin = cut_pin = None  # both resolved before any call or derived file; a take with no speech makes no call
+    if len((man.get("transcript") or {}).get("words") or []) >= 8:
+        cut_pin = model_policy.choose(cfg, "cut-plan", publish.CLAUDE)
+        if not (cfg["data"] / "drafts" / sid / "look.json").exists():  # a cached look makes no call
+            look_pin = model_policy.choose(cfg, "footage-look", publish.CLAUDE)
     base = plan_draft(cfg, sid, man)
     if base is None:
         return {"posts": [], "not_used": "no speech"}
     th_date = local_date(man.get("created"))
-    look = talking_head_look(cfg, sid, man)
+    look = talking_head_look(cfg, sid, man) if look_pin is None else talking_head_look(cfg, sid, man, pin=look_pin)
     lifts, shirtless = eligible(cfg, th_date)
     room = look.get("setting") == "room" and not look.get("voice_only")
     if room:  # room talking head: the creator on camera with title and subtitle; no B-roll or inserts. An eligible physique
@@ -257,7 +265,7 @@ def plan_cuts(cfg: dict, sid: str, man: dict, avoid: list[str] | None = None, la
                          "after it, he stays on camera to the end. ") or "He stays on camera to the end. ")
                  + "A complete room thought stands on its own without B-roll."
                  if room else "")))
-    res = json_in(run_claude(prompt, timeout=600))
+    res = json_in(run_claude(prompt, timeout=600, **({} if cut_pin is None else {"pin": cut_pin})))
     by_file = {c["file"]: c for c in lifts + shirtless}
     valid = {sc["n"] for sc in base["scenes"]}
     posts, used = [], []
@@ -389,7 +397,11 @@ if __name__ == "__main__":
     c = pipeline(sys.argv[1])
     con = sqlite3.connect(c["data"] / "studio.db")
     man = json.loads(Path(con.execute("select manifest from sources where id = ?", (sys.argv[2],)).fetchone()[0]).read_text())
-    out = plan_cuts(c, sys.argv[2], man)
+    try:
+        out = plan_cuts(c, sys.argv[2], man)
+    except model_policy.ModelPolicyHold as e:
+        print(e, file=sys.stderr)
+        sys.exit(75)  # held, not failed: run it again after the model choice changes
     (c["data"] / "drafts" / sys.argv[2] / "cuts-preview.json").write_text(json.dumps(out, indent=1, ensure_ascii=False))
     for p in out["posts"]:
         print(f"POST {p['cut']} · {p['cut_name']} · {p['duration_s']} s · title {p['title']!r} · scenes "
