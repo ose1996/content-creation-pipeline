@@ -315,7 +315,8 @@ def report(paths: list, **filters) -> dict:
 # The task codes the engine sets, as the status page names them; any other or none is shown as unclassified.
 TASK_NAMES = {"planner-read": "Planner read (sync)", "notion-read-fallback": "Notion read fallback",
               "log-answer": "Production log reply", "log-write-fallback": "Log write fallback",
-              "footage-look": "Footage look", "cut-plan": "Cut plan", "broll-tag-refine": "B-roll tag refinement",
+              "edit-direction": "Pending talking-head edit direction", "footage-look": "Footage look",
+              "cut-plan": "Cut plan", "broll-tag-refine": "B-roll tag refinement",
               "live-scan": "Livestream scan", "live-sets": "Livestream sets", "live-find": "Livestream find"}
 
 

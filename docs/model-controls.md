@@ -113,7 +113,7 @@ out = publish.run_claude(prompt, pin=pin)                      # the same pin fo
   nothing to mark) and `settle(pin, token)` once the outcome is known and recorded, or `settle(pin, token, hold=reason)`.
   `claim` raises `ModelPolicyHold`; `settle` raises `StoreError` and then the marker stays. A missing, wrong or already
   settled token returns `False` and saves no hold. Never settle an unknown
-  outcome or in a `finally`. The verified planner read doesn't claim yet.
+  outcome or in a `finally`. The verified planner read does this itself (below).
 - `claude_cli(cmd, prompt, timeout)` and `run_claude(...)` without a pin are unchanged.
 
 With a model, the call adds `--model` and runs as `--output-format stream-json --verbose`; tools, timeout and the other
@@ -185,12 +185,30 @@ mismatch is raised but not remembered.
   receipt. Sync keeps its snapshot, reports the planner as unread and makes no ordinary read. The due stamp works as
   before, so the hold doesn't start or repeat a run.
 - The model is fixed when resolved: a choice saved during a read applies to the next one.
+- Order of one launch: preflight (a hold here claims no receipt and no marker), the action's receipt as `started`
+  (an action with no ID or with a receipt touches no marker), the marker with the read's 300 s timeout, then the launch.
+  If the marker is refused (a choice changed, a hold or another call's marker since preflight), that receipt is closed
+  `unknown` with the refusal's reason and no `latency_ms`: no CLI, no ordinary read, no usage row, and it isn't counted
+  as a planner read by the model (it is counted as a failed one). The same action is never read again, also after the
+  owner changes the selection.
+- After the launch: a model problem saves its hold and removes the marker in one transaction, then closes the receipt.
+  Anything else closes the receipt, then removes the marker if the launch is known to be over (below).
+- Receipts and markers are two SQLite files, so no step spans both. A stop between the receipt and the marker leaves a
+  `started` receipt and no call; a stop between the marker and the launch leaves both, and the marker blocks the task
+  though nothing ran. A receipt or hold that can't be saved leaves the marker. A marker that can't be removed after a
+  saved, verified receipt leaves the answer in use and blocks the next run.
+- The marker is removed only when the CLI exited with status 0 and a whole stream whose one result, its last event, is a
+  success (`is_error: false`) or an error (`is_error: true`, an `error_` subtype), or when the CLI couldn't be started.
+  The strict read keeps no exit status, so **any nonzero exit leaves the marker**, an error result such as a budget stop
+  included, and so do a timeout, an interruption and a missing, torn or contradictory result. The next due runs then
+  launch nothing (`in_progress`, after 300 s `uncertain`) until the owner retries or changes the choice.
 - Holds saved after a launch: `model_unavailable` or `access_denied` when the CLI's events show it (HTTP status 404 or
   403, `model_not_found`, or its own wording in a failed result); `receipt_mismatch` when another model is named, a
   helper in `modelUsage` included (this read accepts one model only); `receipt_unverified` when the model check fails
   with no other model named. The answer is discarded even if the hold can't be saved.
-- Timeouts, network or API errors, budget stops and scope or answer failures save no hold: the receipt is `unknown` and
-  the next due run launches again. This read keeps no stderr, so a refusal reported only there is one of these.
+- Timeouts, network or API errors, budget stops and scope or answer failures save no hold: the receipt is `unknown`,
+  and the next due run launches again only if the marker was removed (above). This read keeps no stderr, so a refusal
+  reported only there is one of these.
 
 **Evidence to show.** A receipt in `planner-read-receipts.sqlite3` has `action`, `requested_model`, `actual_model`,
 `status`, `reason`, `latency_ms`, `estimated_cost_usd` and `selection_revision` (`null` with the policy off and on

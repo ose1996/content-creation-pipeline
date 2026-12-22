@@ -9,7 +9,8 @@
                   launch has one receipt, written before it (RECEIPTS in the pipeline's data folder, no content)
 
 With dashboard.model_settings_enabled true, the owner's saved choice for model_policy.PLANNER replaces model for the
-next due run, and a model that fails its check is held (docs/model-controls.md).
+next due run, a model that fails its check is held, and each launch is marked in flight from before it until its
+outcome is known (docs/model-controls.md).
 
 Only the periodic read comes through here: a release's reads, every write and every creative task are as before."""
 from __future__ import annotations
@@ -49,7 +50,6 @@ def read(cfg: dict, action: str | None, ordinary) -> dict | None:
             print("metricool: routine_planner.verified_read isn't true or false; reading the planner as usual")
         with common.attempt_context(task=TASK, job_id=action):
             return ordinary()
-    common.tally("planner reads (model)")
     posts = _verified(cfg, section, action)
     if posts is None:
         common.tally("planner reads failed")
@@ -94,12 +94,25 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
         return None
     want = {"brandId": cfg["metricool"]["brand_id"], "timezone": common.tz_name(cfg),
             "fromDate": planner_day(-PLANNER_LOOKBACK_DAYS), "toDate": planner_day(DAYS_AHEAD)}
+    token = None
+    if pin:  # after the receipt, so an action that can't launch touches no marker; committed before the launch
+        try:
+            token = model_policy.claim(pin, supervised.TIMEOUT_S)
+        except model_policy.ModelPolicyHold as e:
+            print(f"metricool: {e}; no call")
+            _finish(receipts, action, e.reason, None, None, None)  # unsaved, it stays started: no call either way
+            return None
     t0 = time.monotonic()
+    why = None
     with common.attempt_context(task=TASK, job_id=action):
         try:
             why, text, events = supervised.strict_call(want, model, budget)
         except Exception:  # noqa: BLE001
             why, text, events = "cli_failed", None, []
+        finally:  # counted however the launch ended, unless the CLI never started
+            if why != "cli_unavailable":
+                common.tally("planner reads (model)")
+    ended = why == "cli_unavailable" or _ended(why, events)  # before the checks below replace why
     latency_ms = int((time.monotonic() - t0) * 1000)
     actual = _actual_model(events)
     cost = common.amount((_result(events) or {}).get("total_cost_usd"))  # Claude Code's estimate, not a charge
@@ -114,17 +127,42 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
         why = "answer_check"
     problem = _model_problem(model, why, events) if pin else None
     if problem:  # every problem comes with a why, so posts is None even when the hold can't be saved
-        try:
-            model_policy.record_hold(pin, problem)
-            print(f"metricool: model held ({model_policy.REASONS[problem]})")
+        try:  # the hold and the marker's removal are one transaction, before the receipt
+            held = model_policy.settle(pin, token, hold=problem)
         except model_policy.StoreError:
-            print(f"metricool: the model hold couldn't be saved ({model_policy.REASONS[problem]})")
+            held = False
+        print(f"metricool: model held ({model_policy.REASONS[problem]})" if held else
+              f"metricool: the model hold couldn't be saved ({model_policy.REASONS[problem]})")
     if not _finish(receipts, action, why, actual, latency_ms, cost):
         print("metricool: the planner read's receipt couldn't be saved, so the read isn't used")
         return None
+    if pin and ended and not problem:  # only now that the receipt is saved; never in a finally
+        _clear(pin, token)
     if why:
         print(f"metricool: the verified planner read failed ({why})")
     return posts
+
+
+def _ended(why: str | None, events: list) -> bool:
+    """Whether strict_call's launch is known to be over: the CLI exited with status 0, its stream is whole, and its one
+    result, the last event, is a success or an error. why: strict_call's own reason. It keeps no exit status, so after
+    a failed exit (perhaps a signal) nothing is known."""
+    if why in ("cli_failed", "timeout", "unreadable_stream"):
+        return False
+    end = _result(events)
+    if not end:
+        return False
+    subtype, error = end.get("subtype"), end.get("is_error")
+    return (subtype == "success" and error is False) or (error is True and str(subtype).startswith("error_"))
+
+
+def _clear(pin: model_policy.Pin, token: str | None) -> None:
+    """Remove this launch's own marker. When that can't be saved it stays, and the read's outcome stands."""
+    try:
+        model_policy.settle(pin, token)
+    except model_policy.StoreError as e:
+        print(f"metricool: the planner read's marker couldn't be removed ({model_policy.REASONS[e.reason]}), so it "
+              "stays blocked until the owner retries")
 
 
 def _actual_model(events: list) -> str | None:
@@ -178,7 +216,8 @@ def _claim(path, action: str | None, model: str, revision: int | None) -> bool:
     return True
 
 
-def _finish(path, action: str, why: str | None, actual: str | None, latency_ms: int, cost: float | None) -> bool:
+def _finish(path, action: str, why: str | None, actual: str | None, latency_ms: int | None,
+            cost: float | None) -> bool:
     """Close the started receipt: verified, or unknown with why (one of this code's own reason names). False when it
     wasn't saved, so it stays started."""
     try:

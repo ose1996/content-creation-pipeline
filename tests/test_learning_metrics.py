@@ -227,6 +227,19 @@ class Report(Temp):
         self.assertEqual((out["attempts"], out["input"]["rejected"]), (2, []))
         self.assertEqual(out["cost_usd_estimate"], {"total": None, "known_total": 0.2, "unknown": 1})
 
+    def test_the_pending_edit_label_groups_apart_from_unclassified(self):
+        at = datetime.now().strftime("%Y-%m-%dT%H:%M:%S%z")
+        self.log.write_text("".join(json.dumps(
+            {"row": "attempt", "schema": 2, "attempt_id": f"a{n}", "at": at, "step": "script", "task": task,
+             "models": {"model-a": {}}, "input": n, "cache_write": 0, "cache_read": 0, "output": 0, "cost_usd": None,
+             "cost_basis": "unknown", "seconds": 1, "outcome": "ok", "error": False}) + "\n"
+            for n, task in enumerate(("edit-direction", "edit-direction", "something-else"), 1)))
+        day = at[:10]
+        got = lm.usage_groups(self.log, day, day)["today"]
+        self.assertEqual([(g["task"], g["attempts"], g["tokens"]) for g in got],
+                         [("Pending talking-head edit direction", 2, 3), ("Unclassified", 1, 3)])
+        self.assertEqual(sorted(lm.report([self.log])["by_task"]), ["edit-direction", "something-else"])
+
     def test_cli_reads_only_the_named_files_and_rejects_a_repeat(self):
         p = self.write(attempt("a1"), receipt())
         out, err = io.StringIO(), io.StringIO()

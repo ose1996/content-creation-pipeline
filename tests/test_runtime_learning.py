@@ -522,6 +522,180 @@ class ManualChoice(PlannerStubs):
     def choose(self, model, revision=0, retry=False):
         return model_policy.save(self.cfg, model_policy.PLANNER, model, revision, retry=retry)
 
+    def markers(self):
+        con = sqlite3.connect(model_policy.store_path(self.cfg))
+        try:
+            return con.execute("select task, model, revision, timeout from inflight").fetchall()
+        finally:
+            con.close()
+
+    def holds(self):
+        con = sqlite3.connect(model_policy.store_path(self.cfg))
+        try:
+            return con.execute("select reason from hold").fetchall()
+        finally:
+            con.close()
+
+    def test_the_marker_is_claimed_before_the_launch_and_removed_after_the_receipt(self):
+        model_policy.initialize(self.cfg)
+        revision = self.choose(OPUS)
+        during, settle = [], model_policy.settle
+
+        def running(events):
+            during.append((self.markers(), self.receipts()["j-1"]["status"]))
+            return events
+
+        def settled(*args, **kw):
+            during.append(self.receipts()["j-1"]["status"])
+            return settle(*args, **kw)
+
+        self.shape = running
+        common.RUN.update(counts={}, model=[], clips=[], rates={})
+        self.addCleanup(common.RUN.clear)
+        with mock.patch.object(model_policy, "settle", settled):
+            self.assertEqual(list(self.read("j-1")), ["u-1"])
+        self.assertEqual(during, [([(model_policy.PLANNER, OPUS, revision, supervised.TIMEOUT_S)], "started"),
+                                  "verified"])
+        self.assertEqual((self.markers(), common.RUN["counts"]), ([], {"planner reads (model)": 1}))
+
+    def test_an_action_that_cant_be_claimed_touches_no_marker(self):
+        model_policy.initialize(self.cfg)
+        self.read("j-1")
+        with mock.patch.object(model_policy, "claim", mock.Mock(side_effect=AssertionError)):
+            self.assertIsNone(self.read("j-1"))
+            self.assertIsNone(self.read(None))
+        self.assertEqual((len(self.commands), self.markers()), (1, []))
+
+    def test_a_marker_refused_after_the_receipt_launches_nothing(self):
+        model_policy.initialize(self.cfg)
+        first = self.choose(OPUS)
+        claim = model_policy.claim
+
+        def changed_first(pin, timeout):
+            self.choose(HAIKU, first)
+            return claim(pin, timeout)
+
+        common.RUN.update(counts={}, model=[], clips=[], rates={})
+        self.addCleanup(common.RUN.clear)
+        with mock.patch.object(model_policy, "claim", changed_first):
+            self.assertIsNone(self.read("j-1"))
+        row = self.receipts()["j-1"]
+        self.assertEqual((row["status"], row["reason"], row["requested_model"], row["latency_ms"]),
+                         ("unknown", "selection_changed", OPUS, None))
+        self.assertEqual((self.commands, self.rows(), self.markers()), ([], [], []))
+        self.assertEqual(common.RUN["counts"], {"planner reads failed": 1})
+        self.assertIsNone(self.read("j-1"))  # the new choice doesn't reopen the action
+        self.assertEqual(list(self.read("j-2")), ["u-1"])
+        self.assertEqual(self.models(), [HAIKU])
+        self.ordinary.assert_not_called()
+
+    def test_a_stop_before_the_launch_leaves_the_receipt_open(self):
+        model_policy.initialize(self.cfg)
+        revision = self.choose(OPUS)
+        claim = model_policy.claim
+
+        def after(pin, timeout):
+            claim(pin, timeout)
+            raise Stop
+
+        for n, (stop, marked) in enumerate(((mock.Mock(side_effect=Stop), 0), (after, 1))):
+            with mock.patch.object(model_policy, "claim", stop), self.assertRaises(Stop):
+                self.read(f"j-{n}")
+            self.assertEqual((self.receipts()[f"j-{n}"]["status"], len(self.markers())), ("started", marked))
+            self.assertIsNone(self.read(f"j-{n}"))
+        self.assertIsNone(self.read("j-next"))  # the second stop's marker blocks
+        self.assertEqual((self.commands, "j-next" in self.receipts()), ([], False))
+        self.choose(OPUS, revision, retry=True)
+        self.assertIsNone(self.read("j-1"))
+        self.assertEqual(list(self.read("j-new")), ["u-1"])
+
+    def test_only_a_launch_known_to_be_over_removes_its_marker(self):
+        def ends(**more):
+            return lambda e: e[:-1] + [dict(e[-1], **more)]
+
+        def raises(error):
+            def run(cmd, input, **kw):
+                self.commands.append(cmd)
+                raise error
+            return run
+
+        def exits(code, out=None):
+            def run(cmd, input, **kw):
+                done = self.cli(cmd, input, **kw)
+                return subprocess.CompletedProcess(cmd, code, stdout=done.stdout if out is None else out, stderr="")
+            return run
+
+        def torn(cmd, input, **kw):
+            done = self.cli(cmd, input, **kw)
+            return subprocess.CompletedProcess(cmd, 0, stdout=done.stdout + '\n{"type": ', stderr="")
+
+        cases = {  # name: (the CLI, its events, whether the marker stays)
+            "budget": (self.cli, ends(subtype="error_max_budget_usd", is_error=True), False),
+            "answer": (self.cli, ends(total_cost_usd=9.0), False),
+            "never started": (raises(OSError()), None, False),
+            "timeout": (raises(subprocess.TimeoutExpired("claude", 1)), None, True),
+            "nonzero exit": (exits(1), None, True),
+            "signal": (exits(-9), None, True),
+            "no result": (self.cli, lambda e: e[:-1], True),
+            "two results": (self.cli, lambda e: e + [e[-1]], True),
+            "torn": (torn, None, True),
+            "success with an error": (self.cli, ends(is_error=True), True),
+            "crash": (raises(Stop()), None, True),
+        }
+        model_policy.initialize(self.cfg)
+        revision = self.choose(SONNET)
+        for name, (run, shape, stays) in cases.items():
+            with self.subTest(name):
+                self.shape = shape or (lambda e: e)
+                action, launches = name.replace(" ", "-"), []
+
+                def counted(*args, run=run, **kw):
+                    launches.append(1)
+                    return run(*args, **kw)
+
+                with mock.patch.object(subprocess, "run", counted):
+                    if name == "crash":
+                        with self.assertRaises(Stop):
+                            self.read(action)
+                    else:
+                        self.assertIsNone(self.read(action))
+                self.assertEqual((len(launches), action in self.receipts()), (1, True))
+                own = [m for m in self.markers() if m[2] == revision]  # a retry leaves older revisions' markers
+                self.assertEqual((len(own), self.holds()), (int(stays), []))
+                revision = self.choose(SONNET, revision, retry=True)
+
+    def test_a_model_problem_saves_its_hold_and_removes_the_marker_before_the_receipt(self):
+        model_policy.initialize(self.cfg)
+        self.choose(SONNET)
+        finish, seen = routine_planner._finish, []
+
+        def finishing(*args):
+            seen.append((self.markers(), self.holds()))
+            return finish(*args)
+
+        self.shape = lambda e: e[:-1] + [dict(e[-1], modelUsage={SONNET: {}, HAIKU: {}})]
+        with mock.patch.object(routine_planner, "_finish", finishing):
+            self.assertIsNone(self.read("j-1"))
+        self.assertEqual(seen, [([], [("receipt_mismatch",)])])
+
+    def test_a_receipt_that_cant_be_closed_keeps_the_marker(self):
+        model_policy.initialize(self.cfg)
+        self.choose(SONNET)
+        with mock.patch.object(routine_planner, "_finish", mock.Mock(return_value=False)):
+            self.assertIsNone(self.read("j-1"))
+        self.assertEqual((self.receipts()["j-1"]["status"], len(self.markers())), ("started", 1))
+
+    def test_a_marker_that_cant_be_removed_keeps_the_verified_read(self):
+        model_policy.initialize(self.cfg)
+        self.choose(SONNET)
+        with mock.patch.object(model_policy, "settle", mock.Mock(side_effect=model_policy.StoreError(
+                "store_unavailable"))), mock.patch("builtins.print") as said:
+            self.assertEqual(list(self.read("j-1")), ["u-1"])
+        self.assertIn(model_policy.REASONS["store_unavailable"], said.call_args.args[0])
+        self.assertEqual((self.receipts()["j-1"]["status"], len(self.markers())), ("verified", 1))
+        self.assertIsNone(self.read("j-2"))
+        self.assertEqual(len(self.commands), 1)
+
     def test_the_choice_applies_to_the_next_action_with_its_revision(self):
         model_policy.initialize(self.cfg)
         self.read("j-base")
@@ -628,15 +802,24 @@ class ManualChoice(PlannerStubs):
         with mock.patch.object(subprocess, "run", mock.Mock(side_effect=subprocess.TimeoutExpired("claude", 1))):
             self.assertIsNone(self.read("j-3"))
         self.answer = json.dumps({"data": [entry()]})
+        self.assertIsNone(self.read("j-blocked"))  # no hold, but the timed-out call's marker stays
+        self.assertNotIn("j-blocked", self.receipts())
+        self.choose(None, self.choose(OPUS))
         self.assertEqual(list(self.read("j-4")), ["u-1"])
         self.assertEqual({r["status"] for a, r in self.receipts().items() if a != "j-4"}, {"unknown"})
 
     def test_a_hold_that_cant_be_saved_still_discards_the_answer(self):
         model_policy.initialize(self.cfg)
-        self.patch(model_policy, "record_hold", mock.Mock(side_effect=model_policy.StoreError("store_unavailable")))
+        self.choose(SONNET)
         self.shape = lambda e: e[:-1] + [dict(e[-1], modelUsage={SONNET: {}, HAIKU: {}})]
-        self.assertIsNone(self.read("j-1"))
+        with mock.patch.object(model_policy, "settle", mock.Mock(side_effect=model_policy.StoreError(
+                "store_unavailable"))), mock.patch("builtins.print") as said:
+            self.assertIsNone(self.read("j-1"))
+        self.assertIn("couldn't be saved", said.call_args_list[0].args[0])
         self.assertEqual(self.receipts()["j-1"]["status"], "unknown")
+        self.shape = lambda e: e
+        self.assertIsNone(self.read("j-2"))  # the marker stayed: the next due run launches nothing
+        self.assertEqual((len(self.commands), len(self.markers()), "j-2" in self.receipts()), (1, 1, False))
 
     def test_an_older_receipt_store_keeps_its_rows(self):
         old = ("j-old", SONNET, SONNET, "verified", None, 5, 0.1)
