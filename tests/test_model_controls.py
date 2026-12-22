@@ -7,6 +7,7 @@ import json
 import os
 import plistlib
 import re
+import shutil
 import socket
 import sqlite3
 import stat
@@ -172,7 +173,7 @@ class Web(Temp):
         self.assertIn(f"{self.s.origin}/login", (self.dir / "open.html").read_text())
         self.assertEqual(self.s.tokens, {})
         self.assertEqual(self.call("GET", "/setup")[0], 303)
-        again = {**good, "nonce": self.s.nonce("setup")}
+        again = {**good, "nonce": self.s.nonce("setup", 1)}
         self.assertEqual(self.call("POST", "/setup", again)[0], 409)
         self.assertNotIn(PASSWORD.encode(), mc.auth_path("p").read_bytes())
         for secret in (token, PASSWORD):
@@ -211,7 +212,7 @@ class Web(Temp):
         self.assertEqual(len(self.s.tokens), mc.TOKEN_KEPT)
         live = self.token()
         self.clock.now += mc.TOKEN_TTL + 1
-        nonce = self.s.nonce("setup")
+        nonce = self.s.nonce("setup", 1)
         self.assertEqual(self.call("POST", "/setup", {"nonce": nonce, "token": live, "password": PASSWORD,
                                                       "confirm": PASSWORD})[0], 403)
         self.s.maintain()
@@ -219,7 +220,7 @@ class Web(Temp):
         other = mc.Service("p", 0, clock=self.clock)
         self.addCleanup(other.server_close)
         self.assertNotIn(mc._digest(fields["token"]), other.tokens)
-        self.assertFalse(other.use_nonce("setup", fields["nonce"]))
+        self.assertFalse(other.use_nonce("setup", 1, fields["nonce"]))
 
     def test_only_one_of_two_setups_wins(self):
         both = [self.setup_fields(password=p, confirm=p) for p in ("first-password-01", "second-password-2")]
@@ -233,7 +234,7 @@ class Web(Temp):
         self.assertEqual(sorted(got.values()), [303, 409])
 
     def test_leftover_bootstrap_is_removed_and_a_bad_store_fails_closed(self):
-        self.assertTrue(mc.set_password("p", PASSWORD))  # as if it stopped right after the commit
+        self.assertTrue(mc.set_password("p", PASSWORD, 1))  # as if it stopped right after the commit
         self.assertTrue((self.dir / "bootstrap.html").exists())
         mc.Service.maintain(self.s)
         self.assertFalse((self.dir / "bootstrap.html").exists())
@@ -268,11 +269,11 @@ class Web(Temp):
         csrf, _ = self.sign_in()
         self.clock.now += mc.IDLE_S - 1
         self.assertEqual(self.call("GET", "/")[0], 200)
-        self.clock.now += mc.IDLE_S + 1
+        self.clock.now += mc.IDLE_S
         self.assertEqual(self.call("GET", "/")[0], 303)
         csrf, _ = self.sign_in()
-        for _ in range(9):
-            self.clock.now += mc.IDLE_S - 1
+        for _ in range(8):  # exactly the absolute limit, never idle
+            self.clock.now += mc.ABSOLUTE_S / 8
             status = self.call("GET", "/")[0]
         self.assertEqual(status, 303)  # past the absolute limit although never idle
         csrf, _ = self.sign_in()
@@ -344,6 +345,154 @@ class Web(Temp):
         self.assertEqual(status, 409)
         self.assertIn("Nothing was saved", page)
 
+    def revision(self, task="pending-edit-direction"):
+        return self.row(task)["revision"]
+
+    def test_a_reset_ends_setup_links_and_forms_made_before_it(self):
+        old = self.setup_fields()
+        mc.reset("p")  # still uninitialized, a new epoch
+        self.assertEqual(self.call("POST", "/setup", old)[0], 403)
+        fresh_nonce = self.hidden(self.call("GET", "/setup")[2], "nonce")
+        self.assertEqual(self.call("POST", "/setup", {**old, "nonce": fresh_nonce})[0], 403)  # the old token
+        self.assertEqual(self.s.tokens, {})
+        self.assertFalse((self.dir / "bootstrap.html").exists())
+        self.s.maintain()
+        self.assertNotEqual(self.token(), old["token"])
+        self.assertEqual(self.call("POST", "/setup", self.setup_fields())[0], 303)
+        self.assertEqual(mc.auth_state("p")[:2], ("initialized", 2))
+
+    def test_a_reset_just_before_the_password_is_written_refuses_it(self):
+        fields, real = self.setup_fields(), mc._hash
+
+        def reset_first(password, salt):
+            mc.reset("p")
+            return real(password, salt)
+
+        with mock.patch.object(mc, "_hash", side_effect=reset_first):
+            self.assertEqual(self.call("POST", "/setup", fields)[0], 409)
+        self.assertEqual(mc.auth_state("p"), ("uninitialized", 2, None))
+        self.s.maintain()
+        self.assertEqual(self.call("POST", "/setup", self.setup_fields())[0], 303)
+
+    def test_a_reset_or_sign_out_before_the_change_refuses_it(self):
+        task = "pending-edit-direction"
+        for revoke in ("reset", "logout"):
+            self.cookie = ""
+            if revoke == "logout":
+                self.s.maintain()
+            csrf, _ = self.sign_in()
+
+            def executable(revoke=revoke, csrf=csrf):  # after the first sign-in check, before the guarded one
+                if revoke == "reset":
+                    mc.reset("p")
+                else:
+                    self.assertEqual(self.call("POST", "/logout", {"csrf": csrf})[0], 303)
+                return self.exe
+
+            with mock.patch.object(mc, "executable", side_effect=executable):
+                self.assertEqual(self.save(csrf, task, OPUS, 0)[0], 401, revoke)
+            self.assertEqual(self.revision(), 0)
+
+    def test_a_reset_and_a_sign_out_wait_for_a_change_being_saved(self):
+        task, real = "pending-edit-direction", mp.save
+        for revoke in ("reset", "logout"):
+            self.cookie = ""
+            if revoke == "logout":
+                self.s.maintain()
+            csrf, _ = self.sign_in()
+            before, seen = self.revision(), {}
+            other = threading.Thread(target=(lambda: mc.reset("p")) if revoke == "reset" else
+                                     (lambda: seen.update(out=self.call("POST", "/logout", {"csrf": csrf})[0])))
+
+            def slow(*a, **k):
+                other.start()
+                other.join(0.4)
+                seen["waited"] = other.is_alive()
+                return real(*a, **k)
+
+            with mock.patch.object(mp, "save", side_effect=slow):
+                self.assertEqual(self.save(csrf, task, OPUS if revoke == "reset" else HAIKU, before)[0], 303)
+            other.join(15)
+            self.assertEqual((other.is_alive(), seen["waited"]), (False, True), revoke)
+            saved = self.revision()
+            self.assertGreater(saved, before)
+            self.assertEqual(self.save(csrf, task, SONNET, saved)[0], 401)
+            self.assertEqual(self.revision(), saved)
+            if revoke == "reset":
+                self.assertEqual(mc.auth_state("p")[0], "uninitialized")
+            else:
+                self.assertEqual(seen["out"], 303)
+
+    def test_retry_and_the_default_are_checked_against_the_installed_version(self):
+        csrf, _ = self.sign_in()
+        task, old = "pending-edit-direction", self.cli("9.9.9")
+        self.assertEqual(self.save(csrf, task, OPUS, 0)[0], 303)
+        mp.record_hold(mp.resolve(self.cfg, task, self.exe), "access_denied")
+        planner = mp.resolve(self.cfg, mp.PLANNER, self.exe, baseline=SONNET)
+        mp.record_hold(planner, "access_denied")
+        held = self.revision()
+        with mock.patch.object(mc, "executable", return_value=old):
+            self.assertEqual(self.save(csrf, task, "", held, "/retry")[0], 400)  # the held choice
+            self.assertEqual(self.save(csrf, mp.PLANNER, "", 0, "/retry")[0], 400)  # the baseline
+            self.assertEqual(self.save(csrf, mp.PLANNER, "", 0)[0], 400)
+            self.assertEqual((self.revision(), self.revision(mp.PLANNER)), (held, 0))
+            self.assertEqual(self.save(csrf, task, "", held)[0], 303)  # the CLI's own default needs no catalog
+        self.assertEqual(self.save(csrf, mp.PLANNER, "", 0, "/retry")[0], 303)
+        self.assertIsNone(self.row(mp.PLANNER)["hold"])
+        self.cfg["routine_planner"]["model"] = "claude-other"
+        self.assertEqual(self.save(csrf, mp.PLANNER, "", self.revision(mp.PLANNER))[0], 400)
+
+    def test_an_unusable_password_hash_or_epoch_never_serves(self):
+        with mock.patch.object(mc.hashlib, "scrypt", side_effect=ValueError("unsupported")):
+            with self.assertRaises(mc.Unavailable):
+                mc.Service("p", 0)
+        with contextlib.closing(sqlite3.connect(mc.auth_path("p"))) as con, con:
+            con.execute("update meta set epoch = 0")
+        with self.assertRaises(mc.Unavailable):
+            mc.auth_state("p")
+
+    def test_only_a_well_formed_agreeing_receipt_verifies_a_planner_read(self):
+        now = datetime.fromtimestamp(self.clock.now).strftime("%Y-%m-%dT%H:%M:%S+0000")
+
+        def row(n, action, **more):
+            return {"row": "attempt", "schema": 2, "attempt_id": f"a{n}", "at": now, "step": "sync", "outcome": "ok",
+                    "error": False, "cost_usd": 0.1, "cost_basis": "cli_estimate", "seconds": 5, "task": "planner-read",
+                    "job_id": action, "requested_model": SONNET, "models": {SONNET: {}}, **more}
+
+        rows = [row(1, "good", pipeline="p"), row(2, "bad-type", pipeline="p"), row(3, "bad-model", pipeline="p"),
+                row(4, "gone", pipeline="p"), row(5, "other-request", pipeline="p"), row(6, "twice", pipeline="p"),
+                row(7, "twice"), row(8, "twice-unnamed"), row(9, "twice-unnamed")]
+        self.log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.cfg["data"].mkdir(exist_ok=True)
+        path = self.cfg["data"] / mc.RECEIPTS
+
+        def verified(action, requested=SONNET, actual=SONNET, latency=5):
+            return (action, requested, actual, "verified", None, latency, 0.1, 7)
+
+        with contextlib.closing(sqlite3.connect(path)) as con, con:
+            con.execute("create table planner_read (action text primary key, requested_model, actual_model, status, "
+                        "reason, latency_ms, estimated_cost_usd, selection_revision)")
+            con.executemany("insert into planner_read values (?, ?, ?, ?, ?, ?, ?, ?)",
+                            [verified("good"), verified("bad-type", latency="soon"), verified("bad-model", actual=OPUS),
+                             verified("other-request", requested=OPUS, actual=OPUS), verified("twice"),
+                             verified("twice-unnamed")])
+        h = mc.history(self.cfg, self.clock.now)
+        self.assertEqual(sum(r["n"] for r in h["rows"]), 6)  # only rows that name p: no join for a shared action
+        self.assertEqual(sum(r["ok"] for r in h["rows"]), 1, h["rows"])
+        status = {}
+        for r in h["rows"]:
+            for k, v in r["receipts"].items():
+                status[k] = status.get(k, 0) + v
+        self.assertEqual(status, {"verified": 1, "malformed": 2, "missing": 1, "mismatch": 1, "ambiguous": 1})
+        self.assertEqual((h["unattributed"], h["malformed"], h["ambiguous"], h["without_usage"]), (3, 2, 2, {}))
+        self.assertEqual(set(h["observed"]), {(mp.PLANNER, SONNET)})
+        self.assertEqual([a["selection_revision"] for a in h["recent"] if a["result"] == "ok"], [7])
+        path.write_bytes(b"not a database")
+        h = mc.history(self.cfg, self.clock.now)
+        self.assertTrue(h["receipts_problem"])
+        self.assertEqual((sum(r["ok"] for r in h["rows"]), h["observed"]), (0, {}))
+
+
     def test_history_joins_receipts_once_and_leaves_unattributed_calls_out(self):
         now = datetime.fromtimestamp(self.clock.now).strftime("%Y-%m-%dT%H:%M:%S+0000")
 
@@ -362,9 +511,10 @@ class Web(Temp):
         with contextlib.closing(sqlite3.connect(self.cfg["data"] / mc.RECEIPTS)) as con, con:
             con.execute("create table planner_read (action text primary key, requested_model text, actual_model text, "
                         "status text, reason text, latency_ms integer, estimated_cost_usd real)")
-            con.executemany("insert into planner_read values (?, ?, ?, ?, null, 5, 0.1)",
-                            [("act1", SONNET, SONNET, "verified"), ("act2", SONNET, None, "unknown"),
-                             ("act3", SONNET, None, "started")])
+            con.executemany("insert into planner_read values (?, ?, ?, ?, ?, ?, ?)",
+                            [("act1", SONNET, SONNET, "verified", None, 5, 0.1),
+                             ("act2", SONNET, None, "unknown", "timeout", 5, None),
+                             ("act3", SONNET, None, "started", None, None, None)])
         h = mc.history(self.cfg, self.clock.now)
         got = {(r["key"], r["main"]): (r["n"], r["ok"], r["failed"], r["unknown"]) for r in h["rows"]}
         self.assertEqual(got, {("verified-planner-read", SONNET): (1, 1, 0, 0),
@@ -393,6 +543,101 @@ class Command(Temp):
         with self.assertRaises(mc.Unavailable):
             mc.init_auth("p")
         self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_a_changeable_ancestor_or_an_unsafe_log_is_refused(self):
+        mc.init("p")
+        log = mc.log_path("p")
+        self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+        target = self.root / "target"
+        target.write_text("kept")
+        os.chmod(target, 0o600)
+        for unsafe in ("link", "mode"):
+            log.unlink()
+            if unsafe == "link":
+                log.symlink_to(target)
+            else:
+                log.write_text("")
+                os.chmod(log, 0o644)
+            with self.assertRaises(mc.Unavailable):
+                mc.init("p")
+            with self.assertRaises(mc.Unavailable):
+                mc.serve("p")
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mc.main(["plist", "p"]), 1)
+        self.assertEqual(target.read_text(), "kept")
+        top = self.root / "private"
+        os.chmod(top, 0o777)
+        with self.assertRaises(mc.Unavailable):
+            mc.auth_state("p")
+        os.chmod(top, 0o700)
+        top.rename(self.root / "moved")
+        top.symlink_to(self.root / "moved")
+        with self.assertRaises(mc.Unavailable):
+            mc.auth_state("p")
+
+    def test_only_this_services_own_launchd_file_passes(self):
+        with mock.patch.dict(os.environ, {"HOME": str(self.root)}):
+            path = mc.plist_path("p")
+            mc.check_plist("p")  # absent
+            path.parent.mkdir(parents=True, mode=0o700)
+            own = plistlib.loads(mc.plist("p"))
+
+            def put(data, mode=0o600):
+                path.unlink(missing_ok=True)
+                path.write_bytes(data)
+                os.chmod(path, mode)
+
+            put(plistlib.dumps(own))
+            mc.check_plist("p")
+            for bad in (plistlib.dumps({**own, "Label": "com.example.other"}),
+                        plistlib.dumps({**own, "ProgramArguments": ["/bin/sh"]}),
+                        plistlib.dumps({**own, "Program": "/bin/sh"}), b"not a plist"):
+                put(bad)
+                with self.assertRaises(mc.Unavailable):
+                    mc.check_plist("p")
+            put(plistlib.dumps(own), 0o666)
+            with self.assertRaises(mc.Unavailable):
+                mc.check_plist("p")
+            put(plistlib.dumps(own))
+            path.rename(self.root / "real.plist")
+            path.symlink_to(self.root / "real.plist")
+            with self.assertRaises(mc.Unavailable):
+                mc.check_plist("p")
+
+    def test_the_installer_leaves_a_file_it_does_not_own(self):
+        repo, home, bin_ = self.root / "repo", self.root / "home", self.root / "bin"
+        shutil.copytree(ROOT / "engine", repo / "engine", ignore=shutil.ignore_patterns("__pycache__"))
+        (repo / ".venv/bin").mkdir(parents=True)
+        bin_.mkdir()
+        home.mkdir(mode=0o700)
+        calls = self.root / "launchctl.log"
+        for stub, body in ((repo / ".venv/bin/python", f'exec "{sys.executable}" "$@"'),
+                           (bin_ / "launchctl", f'echo "$*" >> "{calls}"')):
+            stub.write_text(f"#!/bin/sh\n{body}\n")
+            os.chmod(stub, 0o700)
+        env = {"HOME": str(home), "PATH": f"{bin_}:/usr/bin:/bin"}
+        agents = home / "Library/LaunchAgents"
+        agents.mkdir(parents=True, mode=0o700)
+        path = agents / "com.contentstudio.p.model-controls.plist"
+
+        def run(*args):
+            return subprocess.run(["bash", str(repo / "engine/install-model-controls.sh"), *args], env=env,
+                                  capture_output=True, text=True, timeout=60)
+
+        path.write_bytes(plistlib.dumps({"Label": "com.example.other", "ProgramArguments": ["/bin/sh"]}))
+        os.chmod(path, 0o600)
+        kept = path.read_bytes()
+        for args in (("p",), ("p", "--uninstall")):
+            self.assertEqual(run(*args).returncode, 1, args)
+        self.assertEqual((path.read_bytes(), calls.exists()), (kept, False))
+        path.write_bytes(plistlib.dumps({"Label": "com.contentstudio.p.model-controls", "ProgramArguments": [
+            str(repo / ".venv/bin/python"), "-B", str(repo / "engine/model_controls.py"), "serve", "p"]}))
+        other = agents / "com.example.other.plist"
+        other.write_text("x")
+        self.assertEqual(run("p", "--uninstall").returncode, 0)
+        self.assertEqual(calls.read_text(), f"unload {path}\n")
+        self.assertEqual((path.exists(), other.exists()), (False, True))
+
 
     def test_an_occupied_port_gets_no_token(self):
         mc.init("p")

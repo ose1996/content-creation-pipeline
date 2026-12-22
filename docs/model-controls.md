@@ -188,9 +188,9 @@ The installer runs `$ROOT/.venv/bin/python`, adds only `com.contentstudio.<pipel
 alone and doesn't turn the switch on. A port that something else holds is reported and left alone. One profile's
 service can use the port at a time.
 
-The status page shows "Model settings" only when `model_settings_enabled` is `true` or malformed (`dashboard.enabled`
-doesn't matter): each active task's recorded choice, hold or running call, when that was written, and a link. It reads
-the store only; it makes no call, starts no process and doesn't check that the service runs ("configured"). While
+The status page shows "Model settings" only when `model_settings_enabled` is `true` and `dashboard.enabled` isn't
+`false`: each active task's recorded choice, hold or running call, when that was written, and a link. A malformed switch
+shows a fixed warning and no store is read. It reads the store only; it makes no call, starts no process and doesn't check that the service runs ("configured"). While
 B-roll tagging is held it repeats the last "scripts wait" count in `watch.log`, marked stale after 10 minutes, or says
 unknown.
 
@@ -203,13 +203,15 @@ held in memory as a hash (a restart ends it) and is never printed or logged. The
 characters in the browser. Agents don't open these files or choose passwords; that is a working rule, not something the
 code can enforce.
 
-The password is stored as scrypt (`n=2**14`, `r=8`, `p=5`, random salt) in `auth.sqlite3`. Setup opens only on that
+The password is stored as scrypt (`n=2**14`, `r=8`, `p=5`, random salt) in `auth.sqlite3`; a Python that can't run
+exactly that doesn't serve. Setup opens only on that
 store's explicit uninitialized marker, written by the installer or a reset. A missing, damaged or non-private store is
 never taken as "not set up": the page refuses, and the service doesn't start. Running the installer again is an
 authorized setup, so it recreates a store that was deleted.
 
 **Forgotten password:** `.venv/bin/python engine/model_controls.py reset <pipeline>`. It removes the password, ends
-every session and opens setup again from the status link. It does not reset a missing or damaged store; remove a
+every session and setup link and opens setup again from the status link. It waits for a choice the service is in the
+middle of saving (the two files are ordered, not one transaction). It does not reset a missing or damaged store; remove a
 damaged `auth.sqlite3` yourself and run the installer.
 
 ### What it protects, and what it doesn't
@@ -218,6 +220,10 @@ It stops other web pages and other sites in the browser: exact `Host` and `Origi
 nonces, a CSRF token per session, `HttpOnly` `SameSite=Lax` cookie, a strict content security policy, no changes by
 `GET`, small form-encoded bodies only, and 10 sign-in or setup attempts per 5 minutes. Sessions end after 60 idle
 minutes, 8 hours, sign-out, a reset or a restart.
+
+The folders above the store must be real folders that no other account can change, the log and an existing launchd file
+must be private files of this user's, and the installer leaves alone a launchd file whose label or command isn't this
+service's.
 
 - It doesn't stop a program running as the same macOS user: it can edit either store, run `reset` or read the local
   files. Agents and the watcher run as that user. The audit tables are append-only, not tamper proof.
@@ -231,11 +237,13 @@ minutes, 8 hours, sign-out, a reset or a restart.
 Selectable tasks that are active in the profile, each with its chosen model, default or planner baseline, any hold or
 running call, Save, and Retry when something is held. Inactive and fixed tasks are listed without controls. A save is
 refused unless the switch is `true`, the task is active, the model is one of the three and the installed CLI's catalog
-lists it, and the task's revision is still the one the page showed. The planner's budget is shown, not editable.
+lists it (the planner's baseline too when nothing is chosen, and the choice again on Retry), and the task's revision is
+still the one the page showed. The planner's budget is shown, not editable.
 
 History covers this profile only: usage rows that name the pipeline, and planner reads joined to its receipts by action
-ID. Rows that name no pipeline are counted apart. Each row counts once; a planner read is "ok" only with a verified
-receipt. Nothing is ranked, and these are ordinary runs, not a controlled comparison.
+ID. Rows that name no pipeline are counted apart. Each row counts once; a planner read is "ok" only with a well-formed
+verified receipt that agrees with it. A missing, unreadable, malformed or disagreeing receipt leaves it unknown, and a
+receipt that several rows claim is joined to none of them. Nothing is ranked, and these are ordinary runs, not a controlled comparison.
 
 ## The verified planner read
 

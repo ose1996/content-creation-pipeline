@@ -465,16 +465,21 @@ def broll_waiting(log: Path, now: float) -> str:
 
 
 def model_settings(cfg: dict, now: float) -> dict | None:
-    """The owner's model choices as recorded, when the profile's switch is on or malformed (docs/model-controls.md):
-    a read-only look at the settings store, no service call or process. The link holds only a fixed local path."""
+    """The owner's model choices as recorded, when the profile's switch is on (docs/model-controls.md): a read-only
+    look at the settings store, no service call or process. The link holds only a fixed local path. Nothing with
+    dashboard.enabled false; a malformed switch gets a fixed warning and the store isn't read."""
     try:
         import model_policy
-        if model_policy.enabled(cfg) is False:
+        section, on = cfg.get("dashboard"), model_policy.enabled(cfg)
+        if on is False or (isinstance(section, dict) and section.get("enabled") is False):
             return None
     except Exception:  # noqa: BLE001  (never breaks the page)
         return None
     out = {"generated": datetime.now().strftime("%b %-d, %-I:%M %p"), "link": "", "problem": None, "tasks": [],
            "broll": ""}
+    if on is None:
+        out["problem"] = model_policy.REASONS["policy_flag_malformed"]
+        return out
     try:
         import model_controls
         out["link"] = model_controls.open_page(cfg["name"]).as_uri()

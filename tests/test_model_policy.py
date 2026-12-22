@@ -645,6 +645,7 @@ class Inventory(unittest.TestCase):
         ("live", "ending"): {"ask": 1, "tasks": "live-ending"},
         ("live", "verify_lift"): {"ask": 1, "tasks": "live-verify-lift"},
         ("locker_room", "_sample"): {"run_claude": 1, "tasks": "locker-room-safety"},
+        ("model_controls", "executable"): {"CLAUDE": 1, "tasks": ""},
         ("metricool_auto", "command"): {"common_claude": 1, "tasks": "strict-release-read strict-release-check "
                                         "strict-release-write strict-release-readback"},
         ("model_policy", "run"): {"run_json": 1, "tasks": ""},

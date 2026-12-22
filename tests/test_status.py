@@ -287,9 +287,14 @@ class ModelSettings(unittest.TestCase):
             self.cfg["dashboard"] = {"enabled": True, "model_settings_enabled": False}
             self.assertNotIn("models", status.data(self.cfg))
         read.assert_not_called()
-        self.cfg["dashboard"]["model_settings_enabled"] = "yes"
-        self.assertEqual(status.data(self.cfg)["models"]["problem"],
-                         model_policy.REASONS["policy_flag_malformed"])
+        with mock.patch("model_policy.snapshot", side_effect=AssertionError("read")) as read:
+            self.cfg["dashboard"] = {"enabled": False, "model_settings_enabled": True}
+            self.assertNotIn("models", status.data(self.cfg))
+            self.cfg["dashboard"] = {"enabled": True, "model_settings_enabled": "yes"}
+            got = status.data(self.cfg)["models"]
+        read.assert_not_called()
+        self.assertEqual((got["problem"], got["link"], got["tasks"]),
+                         (model_policy.REASONS["policy_flag_malformed"], "", []))
 
         self.cfg.update(dashboard={"model_settings_enabled": True}, inbox_lane="talking_head",
                         broll={"drive_folder": "B"}, env={"DRIVE_ROOT": "d"})

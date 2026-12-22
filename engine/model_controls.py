@@ -6,7 +6,7 @@ settings store through model_policy and launches nothing: a choice applies to th
   python3 engine/model_controls.py init <pipeline>     create the sign-in and settings stores (never overwrites one)
   python3 engine/model_controls.py serve <pipeline>    the service (launchd runs it: engine/install-model-controls.sh)
   python3 engine/model_controls.py reset <pipeline>    forgotten password: sign everyone out and open setup again
-  python3 engine/model_controls.py port|health|plist <pipeline>   used by the installer
+  python3 engine/model_controls.py port|health|plist|check-plist <pipeline>   used by the installer
 
 No password, token, request or raw error is ever printed or logged."""
 from __future__ import annotations
@@ -103,20 +103,81 @@ def _private(path: Path, folder: bool = False) -> None:
         raise Unavailable("the sign-in folder or a file in it isn't private to this user")
 
 
-def _make_dirs(name: str) -> Path:
+def _ancestry(leaf: Path, create: bool = False) -> None:
+    """Every folder from the root down to leaf is a real folder (no link) that no other account can swap: this user's or
+    root's, and writable by others only when it is root's sticky folder. create: make the missing ones, 0700."""
+    for path in [*reversed(leaf.parents), leaf]:
+        try:
+            if create and not os.path.lexists(path):
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(path, 0o700)
+            st = os.lstat(path)
+        except OSError:
+            raise Unavailable("a needed folder is missing or unreadable") from None
+        shared = st.st_mode & 0o022 and not (st.st_uid == 0 and st.st_mode & stat.S_ISVTX)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.getuid()) or shared:
+            raise Unavailable("a needed folder is a link, or another account can change it")
+
+
+def _folder(name: str, create: bool = False) -> Path:
+    """The pipeline's private folder, checked from the root down."""
     leaf = auth_dir(name)
-    for path, private in ((BASE.parent, False), (BASE, True), (leaf, True)):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(FileExistsError):
-            os.mkdir(path, 0o700)
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-            raise Unavailable("the sign-in folder isn't a folder of this user's")
-        if private:
-            _private(path, folder=True)
-    if leaf.resolve().is_relative_to(common.ROOT):
+    if leaf.is_relative_to(common.ROOT):
         raise Unavailable("the sign-in folder must be outside the repository")
+    _ancestry(leaf, create)
+    _private(BASE, folder=True)
+    _private(leaf, folder=True)
     return leaf
+
+
+def log_path(name: str) -> Path:
+    return auth_dir(name) / "service.log"
+
+
+def check_log(name: str, create: bool = False) -> None:
+    """The service's log is this user's own regular 0600 file, never a link. create: make an absent one."""
+    _folder(name)
+    path = log_path(name)
+    if create and not os.path.lexists(path):
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.fchmod(fd, 0o600)
+            os.close(fd)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise Unavailable("the service log is missing or unreadable") from None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
+        raise Unavailable("the service log isn't a private file of this user's")
+
+
+def plist_path(name: str) -> Path:
+    return Path.home() / "Library" / "LaunchAgents" / f"{label(name)}.plist"
+
+
+def check_plist(name: str) -> None:
+    """A launchd file already at this service's path must be its own: a private regular file of this user's with
+    exactly this label and command. An absent one passes. Anything else is left alone."""
+    path = plist_path(name)
+    if os.path.lexists(path.parent):
+        _ancestry(path.parent)
+    if not os.path.lexists(path):
+        return
+    refused = Unavailable("a launchd file at this service's path isn't this service's; it was left alone")
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077 or st.st_nlink != 1:
+            raise refused
+        got, want = plistlib.loads(path.read_bytes()), plistlib.loads(plist(name))
+        if any(got.get(k) != want[k] for k in ("Label", "ProgramArguments")) or "Program" in got:
+            raise refused
+    except Unavailable:
+        raise
+    except Exception:  # noqa: BLE001  (unreadable or not a property list)
+        raise refused from None
 
 
 STATEMENTS = (
@@ -145,7 +206,7 @@ def _read_auth(con, name: str) -> tuple[str, int, tuple | None]:
     meta = None
     if got == {tuple(s.lower().split()) for s in STATEMENTS}:
         meta = con.execute("select schema, profile, state, epoch from meta").fetchall()
-    if not meta or len(meta) != 1 or meta[0][:2] != (1, name) or type(meta[0][3]) is not int:
+    if not meta or len(meta) != 1 or meta[0][:2] != (1, name) or type(meta[0][3]) is not int or meta[0][3] < 1:
         raise Unavailable("the sign-in store isn't valid")
     state, epoch = meta[0][2], meta[0][3]
     creds = con.execute("select salt, hash, n, r, p, dklen from credential").fetchall()
@@ -160,11 +221,10 @@ def _read_auth(con, name: str) -> tuple[str, int, tuple | None]:
 
 
 @contextlib.contextmanager
-def _auth(name: str, write: bool = False):
+def _auth(name: str, write: bool = False, timeout: float = 1):
     """The validated store in one transaction → (connection, state, epoch, credential). Never creates a file."""
     path = auth_path(name)
-    _private(BASE, folder=True)
-    _private(path.parent, folder=True)
+    _folder(name)
     _private(path)
     for extra in ("-journal", "-wal", "-shm"):
         side = path.with_name(path.name + extra)
@@ -176,7 +236,7 @@ def _auth(name: str, write: bool = False):
             raise Unavailable("the sign-in folder or a file in it isn't private to this user")
     con = None
     try:
-        con = sqlite3.connect(f"{path.as_uri()}?mode={'rw' if write else 'ro'}", uri=True, timeout=1,
+        con = sqlite3.connect(f"{path.as_uri()}?mode={'rw' if write else 'ro'}", uri=True, timeout=timeout,
                               isolation_level=None)
         if write:
             con.execute("pragma synchronous = full")
@@ -198,7 +258,7 @@ def auth_state(name: str) -> tuple[str, int, tuple | None]:
 def init_auth(name: str) -> None:
     """For an authorized install: an absent store is created with the explicit uninitialized marker. One that exists is
     only validated."""
-    folder = _make_dirs(name)
+    folder = _folder(name, create=True)
     path = auth_path(name)
     if not os.path.lexists(path):
         fd, tmp = tempfile.mkstemp(dir=folder, prefix=".new-", suffix=".sqlite3")  # 0600 from creation
@@ -222,12 +282,13 @@ def _hash(password: str, salt: bytes) -> bytes:
     return hashlib.scrypt(password.encode(), salt=salt, maxmem=MAXMEM, **SCRYPT)
 
 
-def set_password(name: str, password: str) -> bool:
-    """Only from the uninitialized marker → True; False when a password is already set."""
+def set_password(name: str, password: str, expected_epoch: int) -> bool:
+    """Only from the uninitialized marker of exactly expected_epoch → True, checked inside the write transaction; False
+    when a password is already set or a reset came in between."""
     salt = secrets.token_bytes(16)
     digest = _hash(password, salt)
-    with _auth(name, write=True) as (con, state, _, _cred):
-        if state != "uninitialized":
+    with _auth(name, write=True) as (con, state, epoch, _):
+        if state != "uninitialized" or epoch != expected_epoch:
             return False
         con.execute("insert into credential values (1, ?, ?, ?, ?, ?, ?)",
                     (salt, digest, SCRYPT["n"], SCRYPT["r"], SCRYPT["p"], SCRYPT["dklen"]))
@@ -238,8 +299,8 @@ def set_password(name: str, password: str) -> bool:
 
 def reset(name: str) -> None:
     """The owner's explicit local reset of a valid store: the password goes, every session ends and setup opens. A
-    missing or damaged store is not reset."""
-    with _auth(name, write=True) as (con, *_):
+    missing or damaged store is not reset. It waits for a change the service is in the middle of saving."""
+    with _auth(name, write=True, timeout=10) as (con, *_):
         con.execute("delete from credential")
         con.execute("update meta set state = 'uninitialized', epoch = epoch + 1")
         _audit(con, "reset")
@@ -247,10 +308,10 @@ def reset(name: str) -> None:
 
 def init(name: str) -> None:
     cfg = load_profile(name)
+    _folder(name, create=True)
+    check_log(name, create=True)  # an unsafe one is refused before any store is made
     init_auth(name)
     mp.initialize(cfg)
-    log = auth_dir(name) / "service.log"
-    os.close(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
 
 
 def _write(path: Path, text: str) -> None:
@@ -274,30 +335,64 @@ def _local_page(title: str, url: str, refresh: bool) -> str:
 
 # ---------- history: the usage log and this profile's planner receipts ----------
 
-def receipts(cfg: dict) -> dict | None:
-    """action → receipt row, read-only; {} with no file, None when it can't be read."""
+def _receipt(r: dict) -> dict | None:
+    """A planner receipt whose every field is of its own kind and agrees with its status, else None."""
+    action, status, reason = common.ident(r.get("action")), r.get("status"), r.get("reason")
+    requested, actual = common.model_name(r.get("requested_model")), r.get("actual_model")
+    latency, cost, revision = r.get("latency_ms"), r.get("estimated_cost_usd"), r.get("selection_revision")
+    ok = (action and requested and status in ("started", "verified", "unknown")
+          and (actual is None or common.model_name(actual))
+          and (latency is None or common.amount(latency, whole=True) is not None)
+          and (cost is None or common.amount(cost) is not None)
+          and (revision is None or common.amount(revision, whole=True) is not None))
+    if not ok:
+        return None
+    if status == "verified":
+        ok = actual == requested and requested in mp.MODELS and reason is None and latency is not None
+    elif status == "started":
+        ok = actual is None and reason is None and latency is None and cost is None
+    else:
+        ok = bool(common.ident(reason))
+    return {"action": action, "status": status, "requested": requested, "actual": actual,
+            "revision": revision} if ok else None
+
+
+def receipts(cfg: dict) -> tuple[dict, int] | None:
+    """(action → valid receipt, or None for a malformed one; how many are malformed), read-only. Empty with no file;
+    None when the file can't be read."""
     path = Path(cfg["data"]).absolute() / RECEIPTS
     if not os.path.lexists(path):
-        return {}
+        return {}, 0
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return None
         with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.5)) as con:
             con.row_factory = sqlite3.Row
-            return {r["action"]: dict(r) for r in con.execute("select * from planner_read")}
-    except (OSError, sqlite3.Error, IndexError):
+            rows = [dict(r) for r in con.execute("select * from planner_read")]
+    except (OSError, sqlite3.Error, ValueError):
         return None
+    out, bad = {}, 0
+    for r in rows:
+        action = common.ident(r.get("action"))
+        receipt = _receipt(r) if action not in out else None
+        bad += receipt is None
+        if action:
+            out[action] = receipt
+    return out, bad
 
 
 def history(cfg: dict, now: float | None = None) -> dict:
-    """This profile's attempts: rows that name it, and planner reads joined to its receipts by action ID. A row with no
-    pipeline is never attributed. Each usage row counts once; nothing is ranked or compared."""
+    """This profile's attempts: rows that name it, and planner reads joined to its receipts by action ID. A planner read
+    is "ok" only with a valid verified receipt that agrees with its own row. A receipt is joined to one row at most; an
+    action that several rows claim is ambiguous and attributes nothing. A row with no pipeline and no join is never
+    attributed. Each usage row counts once; nothing is ranked or compared."""
     import learning_metrics as lm
     out = {"rows": [], "recent": [], "observed": {}, "unattributed": 0, "problem": None, "receipts_problem": False,
-           "without_usage": {}}
+           "without_usage": {}, "malformed": 0, "ambiguous": 0}
     got = receipts(cfg)
     if got is None:
-        out["receipts_problem"], got = True, {}
+        out["receipts_problem"] = True
+    known, out["malformed"] = got or ({}, 0)
     try:
         data = lm.load([common.USAGE_LOG]) if common.USAGE_LOG.exists() else {"attempt": {}, "legacy": []}
     except (OSError, ValueError):
@@ -305,24 +400,43 @@ def history(cfg: dict, now: float | None = None) -> dict:
         return out
     today = datetime.fromtimestamp(now or time.time())
     until, since = f"{today:%Y-%m-%d}", f"{today - timedelta(days=6):%Y-%m-%d}"
+    rows = list(data["attempt"].values()) + data["legacy"]
+
+    def planner(a) -> bool:
+        return a["task"] == "planner-read" or a["policy_task"] == mp.PLANNER
+
+    claims: dict = {}
+    for a in rows:
+        if planner(a) and a["job_id"]:
+            claims[a["job_id"]] = claims.get(a["job_id"], 0) + 1
     name, mine, joined = cfg.get("name"), [], set()
-    for a in list(data["attempt"].values()) + data["legacy"]:
-        receipt = got.get(a["job_id"]) if a["task"] == "planner-read" and a["job_id"] else None
+    for a in rows:
+        action = a["job_id"] if planner(a) else None
+        ambiguous = claims.get(action, 0) > 1
+        receipt = None if ambiguous or a["pipeline"] not in (None, name) else known.get(action)
         day = common.log_day(a["at"])
         if not (a["pipeline"] == name or (a["pipeline"] is None and receipt)):
             out["unattributed"] += bool(a["pipeline"] is None and day and since <= day <= until)
             continue
-        if receipt:
-            joined.add(a["job_id"])
-        task = a["policy_task"] or (mp.PLANNER if receipt else None)
-        status = receipt["status"] if receipt and receipt["status"] in ("verified", "unknown", "started") else None
-        main = a["main_model"] or (common.model_name(receipt["actual_model"]) if receipt else None)
+        status = None
+        if planner(a):
+            status = ("unreadable" if got is None else "ambiguous" if ambiguous else
+                      "missing" if action not in known else "malformed" if receipt is None else receipt["status"])
+            if receipt:
+                joined.add(action)
+                if a["requested_model"] not in (None, receipt["requested"]) or (
+                        status == "verified" and a["models"] and receipt["actual"] not in a["models"]):
+                    status, receipt = "mismatch", None
+        task = mp.PLANNER if planner(a) else a["policy_task"]
+        main = a["main_model"] or (receipt["actual"] if receipt else None)
+        revision = a["selection_revision"]
+        if revision is None and receipt:
+            revision = receipt["revision"]
         result = ("failed" if a["error"] is True else
                   "ok" if a["error"] is False and a["outcome"] == "ok" and status in (None, "verified") else "unknown")
         mine.append({**a, "day": day, "key": task if task in mp.TASKS else None, "main": main, "result": result,
-                     "receipt": status,
-                     "requested": a["requested_model"]
-                     or (common.model_name(receipt["requested_model"]) if receipt else None)})
+                     "receipt": status, "selection_revision": revision,
+                     "requested": a["requested_model"] or (receipt["requested"] if receipt else None)})
     for a in mine:
         if a["result"] == "ok" and a["key"] and a["main"] and a["day"]:
             key = (a["key"], a["main"])
@@ -331,18 +445,21 @@ def history(cfg: dict, now: float | None = None) -> dict:
     for a in mine:
         if a["day"] and since <= a["day"] <= until:
             groups.setdefault((a["key"] or "", a["requested"] or "", a["main"] or ""), []).append(a)
-    for (task, requested, main), rows in sorted(groups.items()):
-        s = lm._summary(rows)
-        out["rows"].append({"key": task, "requested": requested, "main": main, "n": len(rows),
-                            **{k: sum(1 for a in rows if a["result"] == k) for k in ("ok", "failed", "unknown")},
-                            "models": sorted({m for a in rows for m in a["models"] or {}}),
+    for (task, requested, main), group in sorted(groups.items()):
+        s = lm._summary(group)
+        out["rows"].append({"key": task, "requested": requested, "main": main, "n": len(group),
+                            **{k: sum(1 for a in group if a["result"] == k) for k in ("ok", "failed", "unknown")},
+                            "models": sorted({m for a in group for m in a["models"] or {}}),
                             "cost": s["cost_usd_estimate"]["known_total"],
                             "cost_unknown": s["cost_usd_estimate"]["unknown"],
                             "seconds": s["seconds"]["median"], "seconds_n": s["seconds"]["n"],
-                            "receipts": lm._count(a["receipt"] for a in rows if a["receipt"]),
-                            "last": max(a["at"] for a in rows)})
+                            "receipts": lm._count(a["receipt"] for a in group if a["receipt"]),
+                            "last": max(a["at"] for a in group)})
     out["recent"] = sorted((a for a in mine if a["at"]), key=lambda a: a["at"], reverse=True)[:5]
-    out["without_usage"] = lm._count(r["status"] for action, r in got.items() if action not in joined)
+    ambiguous = {action for action in known if claims.get(action, 0) > 1}
+    out["ambiguous"] = len(ambiguous)
+    out["without_usage"] = lm._count(r["status"] for action, r in known.items()
+                                     if r and action not in joined and action not in ambiguous)
     return out
 
 
@@ -526,6 +643,10 @@ def _history(hist: dict) -> str:
                      "are not counted here.")
     if hist["without_usage"]:
         notes.append(f'Planner receipts with no usage row (all time): {counts(hist["without_usage"])}.')
+    if hist["malformed"]:
+        notes.append(f'{hist["malformed"]} planner receipt(s) are malformed and verify nothing.')
+    if hist["ambiguous"]:
+        notes.append(f'{hist["ambiguous"]} planner receipt(s) are claimed by several usage rows and are not joined.')
     if hist["receipts_problem"]:
         notes.append("Planner receipts can't be read.")
     if hist["problem"]:
@@ -544,13 +665,22 @@ def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def check_scrypt() -> None:
+    """This Python must run the password hash with exactly these parameters: there is no weaker fallback."""
+    try:
+        _hash("fictional-check", bytes(16))
+    except (AttributeError, ValueError, TypeError, MemoryError, OSError):
+        raise Unavailable("this Python can't run the password hash") from None
+
+
 class Service(ThreadingHTTPServer):
     """One profile's page. Sessions, setup tokens and nonces live in memory only: a restart ends them all."""
     daemon_threads = True
 
     def __init__(self, name: str, port: int = PORT, clock=time.time):
         self.name, self.clock = profile_name(name), clock
-        auth_state(self.name)  # a missing or damaged store never serves
+        check_scrypt()
+        self.epoch = auth_state(self.name)[1]  # a missing or damaged store never serves
         self.secret = secrets.token_bytes(32)
         self.lock = threading.RLock()
         self.tokens: dict = {}
@@ -584,13 +714,23 @@ class Service(ThreadingHTTPServer):
 
     # -- the local files --
 
+    def sync(self, epoch: int) -> None:
+        """A reset moves the store to a new epoch: every setup token, session and the stale bootstrap page go."""
+        with self.lock:
+            if epoch != self.epoch:
+                self.tokens.clear()
+                self.sessions.clear()
+                (auth_dir(self.name) / "bootstrap.html").unlink(missing_ok=True)
+                self.epoch = epoch
+
     def maintain(self) -> None:
         """Keep the two local files matching the sign-in state: a fresh setup token only while uninitialized."""
         with self.lock:
             folder = auth_dir(self.name)
             boot, opener = folder / "bootstrap.html", folder / "open.html"
             try:
-                state = auth_state(self.name)[0]
+                state, epoch, _ = auth_state(self.name)
+                self.sync(epoch)
             except Unavailable:
                 self.tokens.clear()
                 boot.unlink(missing_ok=True)
@@ -601,10 +741,10 @@ class Service(ThreadingHTTPServer):
                 page = _local_page("Open model settings", f"{self.origin}/login", True)
             else:
                 now = self.clock()
-                self.tokens = {h: until for h, until in self.tokens.items() if until > now}
+                self.tokens = {h: t for h, t in self.tokens.items() if t[0] == epoch and t[1] > now}
                 if not self.tokens or now - self.issued >= TOKEN_ROTATE or not boot.exists():
                     token = secrets.token_urlsafe(32)
-                    self.tokens[_digest(token)] = now + TOKEN_TTL
+                    self.tokens[_digest(token)] = (epoch, now + TOKEN_TTL)
                     while len(self.tokens) > TOKEN_KEPT:
                         del self.tokens[next(iter(self.tokens))]
                     self.issued = now
@@ -626,15 +766,15 @@ class Service(ThreadingHTTPServer):
 
     # -- nonces, sessions, throttle --
 
-    def nonce(self, purpose: str) -> str:
+    def nonce(self, purpose: str, epoch: int) -> str:
         head = f"{int(self.clock() + NONCE_TTL)}.{secrets.token_hex(12)}"
-        return head + "." + hmac.new(self.secret, f"{purpose}.{head}".encode(), "sha256").hexdigest()
+        return head + "." + hmac.new(self.secret, f"{purpose}.{epoch}.{head}".encode(), "sha256").hexdigest()
 
-    def use_nonce(self, purpose: str, value: str) -> bool:
+    def use_nonce(self, purpose: str, epoch: int, value: str) -> bool:
         m = re.fullmatch(r"([0-9]{1,12})\.([0-9a-f]{24})\.([0-9a-f]{64})", value)
         if not m:
             return False
-        want = hmac.new(self.secret, f"{purpose}.{m[1]}.{m[2]}".encode(), "sha256").hexdigest()
+        want = hmac.new(self.secret, f"{purpose}.{epoch}.{m[1]}.{m[2]}".encode(), "sha256").hexdigest()
         with self.lock:
             now = self.clock()
             self.nonces = {k: v for k, v in self.nonces.items() if v > now}
@@ -663,22 +803,40 @@ class Service(ThreadingHTTPServer):
                                            "epoch": epoch, "flash": ""}
         return sid
 
-    def session(self, sid: str | None) -> dict | None:
-        """The live session of this cookie: not idle, not too old, and from before no reset."""
+    def _live(self, sid: str | None, state: str, epoch: int) -> dict | None:
+        """Under self.lock: this cookie's session, if it is of this epoch and neither idle nor too old."""
         if not sid:
             return None
-        state, epoch, _ = auth_state(self.name)
+        key, now = _digest(sid), self.clock()
+        s = self.sessions.get(key)
+        if not s:
+            return None
+        if state != "initialized" or s["epoch"] != epoch or now - s["seen"] >= IDLE_S \
+                or now - s["created"] >= ABSOLUTE_S:
+            del self.sessions[key]
+            return None
+        s["seen"] = now
+        return s
+
+    def session(self, sid: str | None) -> dict | None:
+        if not sid:
+            return None
         with self.lock:
-            key, now = _digest(sid), self.clock()
-            s = self.sessions.get(key)
-            if not s:
-                return None
-            if state != "initialized" or s["epoch"] != epoch or now - s["seen"] > IDLE_S \
-                    or now - s["created"] > ABSOLUTE_S:
-                del self.sessions[key]
-                return None
-            s["seen"] = now
-            return s
+            state, epoch, _ = auth_state(self.name)
+            return self._live(sid, state, epoch)
+
+    @contextlib.contextmanager
+    def authorized(self, sid: str | None, csrf: str):
+        """The signed-in session, held while the caller changes something. The service lock keeps sign-out and other
+        requests away, and an open read of the sign-in store keeps a reset from another process from committing until
+        the change is made. They are two files: this orders them, it isn't one transaction."""
+        with self.lock, _auth(self.name) as (_, state, epoch, _cred):
+            session = self._live(sid, state, epoch)
+            if not session:
+                raise Refused(401, "Sign in again.")
+            if not hmac.compare_digest(csrf.encode(), session["csrf"].encode()):
+                raise Refused(403)
+            yield session
 
 
 class Refused(Exception):
@@ -805,12 +963,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def login_page(self, status: int = 200, message: str = "") -> None:
         note = f'<p class="alert" role="alert">{esc(message)}</p>' if message else ""
-        if auth_state(self.server.name)[0] != "initialized":
+        state, epoch, _ = auth_state(self.server.name)
+        if state != "initialized":
             body = ('<section class="panel"><p>No password is set yet. Open Model settings from the Watcher status '
                     "page to choose one.</p></section>")
         else:
             body = (f'{note}<form method="post" action="/login" class="panel">'
-                    f'{_hidden(nonce=self.server.nonce("login"))}'
+                    f'{_hidden(nonce=self.server.nonce("login", epoch))}'
                     f'{_password("password", "Password", "current-password")}'
                     '<p><button class="primary">Sign in</button></p></form>')
         self.page(status, "Model settings", body, narrow=True)
@@ -819,7 +978,7 @@ class Handler(BaseHTTPRequestHandler):
         note = f'<p class="alert" role="alert">{esc(message)}</p>' if message else ""
         body = (f'{note}<form method="post" action="/setup" class="panel"><h2>Choose a password</h2>'
                 f'<p class="mute">{PASSWORD_MIN} to {PASSWORD_MAX} characters. It can\'t be read back.</p>'
-                f'{_hidden(nonce=self.server.nonce("setup"))}<input type="hidden" id="token" name="token" '
+                f'{_hidden(nonce=self.server.nonce("setup", auth_state(self.server.name)[1]))}<input type="hidden" id="token" name="token" '
                 f'value="{esc(token)}">{_password("password", "New password", "new-password")}'
                 f'{_password("confirm", "New password again", "new-password")}'
                 '<p><button class="primary">Set password</button></p></form>')
@@ -839,11 +998,11 @@ class Handler(BaseHTTPRequestHandler):
     def login(self, f: dict) -> None:
         s = self.server
         self.only(f, "nonce", "password")
-        if not s.use_nonce("login", f["nonce"]):
+        state, epoch, cred = auth_state(s.name)
+        if not s.use_nonce("login", epoch, f["nonce"]):
             raise Refused(403, "That sign-in form expired. Go back and reload it.")
         if not s.allow_attempt():
             raise Refused(429, "Too many attempts. Wait a few minutes.")
-        state, epoch, cred = auth_state(s.name)
         password = f["password"]
         with s.lock:  # one scrypt at a time
             good = (state == "initialized" and len(password) <= PASSWORD_MAX
@@ -858,23 +1017,26 @@ class Handler(BaseHTTPRequestHandler):
     def setup_password(self, f: dict) -> None:
         s = self.server
         self.only(f, "nonce", "token", "password", "confirm")
-        if not s.use_nonce("setup", f["nonce"]):
-            raise Refused(403, "That form expired. Open Model settings from the status page again.")
         with s.lock:  # one setup can win
-            if auth_state(s.name)[0] != "uninitialized":
+            state, epoch, _ = auth_state(s.name)
+            s.sync(epoch)
+            if state != "uninitialized":
                 raise Refused(409, "A password is already set.")
+            if not s.use_nonce("setup", epoch, f["nonce"]):
+                raise Refused(403, "That form expired. Open Model settings from the status page again.")
             if not s.allow_attempt():
                 raise Refused(429, "Too many attempts. Wait a few minutes.")
             got, now = _digest(f["token"]), s.clock()
-            if not any([hmac.compare_digest(got, h) and until > now for h, until in s.tokens.items()]):
+            if not any([hmac.compare_digest(got, h) and of == epoch and until > now
+                        for h, (of, until) in s.tokens.items()]):
                 raise Refused(403, "That setup link expired. Open Model settings from the status page again.")
             password = f["password"]
             if not PASSWORD_MIN <= len(password) <= PASSWORD_MAX or password != f["confirm"]:
                 self.setup_page(400, f"Both entries must match and be {PASSWORD_MIN} to {PASSWORD_MAX} characters.",
                                 f["token"])
                 return
-            if not set_password(s.name, password):
-                raise Refused(409, "A password is already set.")
+            if not set_password(s.name, password, epoch):
+                raise Refused(409, "The sign-in was reset or a password is already set. Nothing was changed.")
             s.tokens.clear()
             s.maintain()
         self.go("/login")
@@ -889,15 +1051,27 @@ class Handler(BaseHTTPRequestHandler):
 
     def logout(self, f: dict) -> None:
         self.only(f, "csrf")
-        self.signed_in(f)
-        with self.server.lock:
-            self.server.sessions.pop(_digest(self.sid()), None)
+        sid = self.sid()
+        with self.server.authorized(sid, f["csrf"]):
+            self.server.sessions.pop(_digest(sid), None)
         self.go("/login", self.cookie("", 0))
 
     def save(self, f: dict) -> None:
         retry = self.path == "/retry"
         self.only(f, "csrf", "task", "revision", *([] if retry else ["model"]))
-        session = self.signed_in(f)
+        self.signed_in(f)  # nothing is read or probed for a request that isn't signed in
+        exe = executable()
+        mp.cli_version(exe)  # it may have to ask for the version: not while the sign-in store is held
+        with self.server.authorized(self.sid(), f["csrf"]) as session:
+            conflict = self.change(f, retry, exe, session)
+        if conflict:
+            self.settings(409, session, conflict, {} if retry else {f["task"]: f["model"]})
+        else:
+            self.go(f"/#{f['task']}")
+
+    def change(self, f: dict, retry: bool, exe: str, session: dict) -> str | None:
+        """One checked compare-and-set of a task's choice → why nothing was saved, when the page should be shown
+        again."""
         cfg, task = load_profile(self.server.name), f["task"]
         if mp.enabled(cfg) is not True:
             raise Refused(403, "Model settings are off or malformed in this profile. Nothing was saved.")
@@ -906,28 +1080,25 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(400, "That task's model can't be chosen. Nothing was saved.")
         if not re.fullmatch(r"[0-9]{1,12}", f["revision"]):
             raise Refused(400)
-        revision, exe = int(f["revision"]), executable()
+        revision = int(f["revision"])
         row = next(r for r in mp.snapshot(cfg)["tasks"] if r["key"] == task)
         model = row["selected"] if retry else f["model"] or None
-        if not retry and model is not None and (model not in mp.MODELS or not mp.supported(model, exe)):
-            raise Refused(400, "That model can't be chosen with the installed Claude Code. Nothing was saved.")
+        # what the next run would ask for: the choice, else the planner's profile baseline, else the CLI's default
+        effective = model or (cfg["routine_planner"].get("model") if task == mp.PLANNER else None) or None
+        if effective is not None and (effective not in mp.MODELS or not mp.supported(effective, exe)):
+            raise Refused(400, "That model can't be used with the installed Claude Code. Nothing was saved.")
         try:
             if retry and row["revision"] == revision and not (row["hold"] or row["marker"]):
                 raise Refused(409, "Nothing is held or running for that task, so there is nothing to retry.")
             new = mp.save(cfg, task, model, revision, retry=retry)
         except mp.StaleRevision:
-            self.settings(409, session, "That task changed since this page was loaded. Nothing was saved; check it and "
-                                        "save again.", {} if retry else {task: f["model"]})
-            return
+            return "That task changed since this page was loaded. Nothing was saved; check it and save again."
         except mp.StoreError as e:
-            self.settings(409, session, f"Nothing was saved: {mp.REASONS[e.reason]}.",
-                          {} if retry else {task: f["model"]})
-            return
-        with self.server.lock:
-            session["flash"] = (f"{t.title}: retry saved. It waits for the next ordinary run." if retry else
-                                f"{t.title}: no change." if new == revision else
-                                f"{t.title}: saved. It applies to the next ordinary run.")
-        self.go(f"/#{task}")
+            return f"Nothing was saved: {mp.REASONS[e.reason]}."
+        session["flash"] = (f"{t.title}: retry saved. It waits for the next ordinary run." if retry else
+                            f"{t.title}: no change." if new == revision else
+                            f"{t.title}: saved. It applies to the next ordinary run.")
+        return None
 
     def settings(self, status: int, session: dict, message: str = "", draft: dict | None = None) -> None:
         cfg, exe = load_profile(self.server.name), executable()
@@ -962,7 +1133,7 @@ def healthy(name: str, port: int = PORT) -> bool:
 
 
 def plist(name: str) -> bytes:
-    log = str(auth_dir(name) / "service.log")
+    log = str(log_path(name))
     return plistlib.dumps({
         "Label": label(name),
         "ProgramArguments": [str(common.ROOT / ".venv/bin/python"), "-B", str(common.ROOT / "engine/model_controls.py"),
@@ -975,6 +1146,7 @@ def plist(name: str) -> bytes:
 
 def serve(name: str) -> int:
     load_profile(name)
+    check_log(name, create=True)
     if not port_free(PORT):
         print(f"model settings service: port {PORT} is in use", file=sys.stderr)
         return 1
@@ -998,8 +1170,9 @@ def serve(name: str) -> int:
 def main(argv: list | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     os.umask(0o077)
-    if len(argv) != 2 or argv[0] not in ("init", "serve", "reset", "port", "health", "plist"):
-        print("usage: model_controls.py init|serve|reset|port|health|plist <pipeline>", file=sys.stderr)
+    if len(argv) != 2 or argv[0] not in ("init", "serve", "reset", "port", "health", "plist",
+                                       "check-plist"):
+        print("usage: model_controls.py init|serve|reset|port|health|plist|check-plist <pipeline>", file=sys.stderr)
         return 2
     command, name = argv
     try:
@@ -1014,8 +1187,11 @@ def main(argv: list | None = None) -> int:
                     return 0
                 time.sleep(0.5)
             return 1
-        if command == "plist":
+        if command == "check-plist":
+            check_plist(name)
+        elif command == "plist":
             load_profile(name)
+            check_log(name)
             sys.stdout.buffer.write(plist(name))
         elif command == "init":
             init(name)

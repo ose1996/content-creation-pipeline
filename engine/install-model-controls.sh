@@ -14,19 +14,23 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LABEL="com.contentstudio.$NAME.model-controls"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
+PY="$ROOT/.venv/bin/python"
+[ -x "$PY" ] || { echo "missing $PY"; exit 1; }
+CONTROLS=("$PY" -B "$ROOT/engine/model_controls.py")
+# a launchd file already there must be exactly this service's own before it is unloaded, removed or replaced
+"${CONTROLS[@]}" check-plist "$NAME" || { echo "nothing was changed."; exit 1; }
+
 if [ "${2:-}" = "--uninstall" ]; then
+  [ -f "$PLIST" ] || { echo "$LABEL is not installed."; exit 0; }
   launchctl unload "$PLIST" 2>/dev/null || true
   rm -f "$PLIST"
   echo "removed $LABEL"
   exit 0
 fi
 
-PY="$ROOT/.venv/bin/python"
-[ -x "$PY" ] || { echo "missing $PY"; exit 1; }
 [ -f "$ROOT/pipelines/$NAME/pipeline.json" ] || { echo "no pipeline '$NAME'"; exit 1; }
-CONTROLS=("$PY" -B "$ROOT/engine/model_controls.py")
 
-launchctl unload "$PLIST" 2>/dev/null || true  # this service only
+if [ -f "$PLIST" ]; then launchctl unload "$PLIST" 2>/dev/null || true; fi  # this service only
 free=0
 for _ in 1 2 3 4 5 6; do
   if "${CONTROLS[@]}" port "$NAME"; then free=1; break; fi
@@ -39,8 +43,11 @@ fi
 
 "${CONTROLS[@]}" init "$NAME"
 mkdir -p "$HOME/Library/LaunchAgents"
-"${CONTROLS[@]}" plist "$NAME" > "$PLIST.tmp"
-mv "$PLIST.tmp" "$PLIST"
+tmp="$(mktemp "$HOME/Library/LaunchAgents/.$LABEL.XXXXXX")"  # its own new 0600 file
+trap 'rm -f "$tmp"' EXIT
+"${CONTROLS[@]}" plist "$NAME" > "$tmp"
+"${CONTROLS[@]}" check-plist "$NAME" || { echo "nothing was installed."; exit 1; }
+mv -f "$tmp" "$PLIST"
 launchctl load "$PLIST"
 if ! "${CONTROLS[@]}" health "$NAME" || ! launchctl list "$LABEL" >/dev/null 2>&1; then
   echo "the service didn't become ready. Its log is service.log in the pipeline's ModelControls folder."
