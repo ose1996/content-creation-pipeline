@@ -248,6 +248,12 @@ the selection revision, wherever the row reports them. A missing, unreadable, ma
 unknown, and a
 receipt that several rows claim is joined to none of them. Nothing is ranked, and these are ordinary runs, not a controlled comparison.
 
+**Skill approvals.** With `dashboard.owner_approvals_enabled` on, the same service, password and session also serve
+`/approvals` and `POST /decide`, the owner's approval of a discovered skill for private offline evaluation
+(docs/owner-decisions.md). It is a separate switch and a separate store; model choices are unaffected. Off, those two
+answer 404 and nothing links to them. A change to this code needs the model settings service restarted
+(`engine/install-model-controls.sh <pipeline>`); the watcher is not involved.
+
 ## The verified planner read
 
 `engine/routine_planner.py` applies the choice only when `routine_planner.verified_read` is `true`

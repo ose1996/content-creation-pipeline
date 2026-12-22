@@ -8,6 +8,9 @@ settings store through model_policy and launches nothing: a choice applies to th
   python3 engine/model_controls.py reset <pipeline>    forgotten password: sign everyone out and open setup again
   python3 engine/model_controls.py port|health|plist|check-plist <pipeline>   used by the installer
 
+With "owner_approvals_enabled" on, the same page and sign-in also record the owner's skill approvals
+(owner_approvals.py, docs/owner-decisions.md). Off, that page, its link and its store don't exist.
+
 No password, token, request or raw error is ever printed or logged."""
 from __future__ import annotations
 
@@ -29,12 +32,15 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+if __name__ == "__main__":  # owner_approvals imports this module by name: it must get this one, not a second copy
+    sys.modules.setdefault("model_controls", sys.modules[__name__])
 import common  # noqa: E402
 import model_policy as mp  # noqa: E402
 
@@ -193,6 +199,24 @@ STATEMENTS = (
 )
 
 
+def approvals():
+    """owner_approvals, imported only when a profile has it on (it imports this module)."""
+    import owner_approvals
+    return owner_approvals
+
+
+def _sidecars(path: Path) -> None:
+    """A database's journal files, when present, are this user's own private regular files."""
+    for extra in ("-journal", "-wal", "-shm"):
+        side = path.with_name(path.name + extra)
+        try:
+            st = os.lstat(side)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise Unavailable("the sign-in folder or a file in it isn't private to this user")
+
+
 def auth_path(name: str) -> Path:
     return auth_dir(name) / "auth.sqlite3"
 
@@ -228,14 +252,7 @@ def _auth(name: str, write: bool = False, timeout: float = 1):
     path = auth_path(name)
     _folder(name)
     _private(path)
-    for extra in ("-journal", "-wal", "-shm"):
-        side = path.with_name(path.name + extra)
-        try:
-            st = os.lstat(side)
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
-            raise Unavailable("the sign-in folder or a file in it isn't private to this user")
+    _sidecars(path)
     con = None
     try:
         con = sqlite3.connect(f"{path.as_uri()}?mode={'rw' if write else 'ro'}", uri=True, timeout=timeout,
@@ -529,6 +546,9 @@ th{color:var(--mute);font-size:12px}
 @media(max-width:700px){main{padding:12px;gap:16px}header{padding:12px}.panel{padding:14px}button,input,select,summary{min-height:44px}
 thead{display:none}tbody tr{display:block;padding:8px 0;border-bottom:1px solid var(--rule)}td{display:flex;justify-content:space-between;gap:12px;border:0;padding:2px 0;text-align:right}
 td::before{content:attr(data-l);color:var(--mute);text-align:left}}
+header a{color:#fff}
+pre{white-space:pre-wrap;max-height:360px;overflow:auto;background:var(--zone);border-radius:8px;padding:10px;font-size:12px}
+code{font-size:12px}
 """
 
 esc = html.escape
@@ -547,8 +567,9 @@ def _hidden(**fields) -> str:
     return "".join(f'<input type="hidden" name="{k}" value="{esc(str(v))}">' for k, v in fields.items())
 
 
-def _password(field: str, text: str, auto: str) -> str:
-    return (f'<label for="{field}">{text}</label><input id="{field}" name="{field}" type="password" required '
+def _password(field: str, text: str, auto: str, uid: str = "") -> str:
+    uid = uid or field
+    return (f'<label for="{uid}">{text}</label><input id="{uid}" name="{field}" type="password" required '
             f'maxlength="{PASSWORD_MAX}" autocomplete="{auto}">')
 
 
@@ -693,6 +714,75 @@ def _history(hist: dict) -> str:
     return (f'<section class="panel"><h2>Last 7 days</h2>{week}</section>'
             f'<section class="panel"><h2>Most recent attempts</h2>{recent}'
             + "".join(f'<p class="mute">{n}</p>' for n in notes) + "</section>")
+
+
+# ---------- skill approvals ----------
+
+def _visible(text: str) -> tuple[str, bool]:
+    """Invisible and direction-changing characters written out, so what is read is what is there."""
+    text = text.replace("\r\n", "\n")
+    out = "".join(c if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") else
+                  f"\u27e8U+{ord(c):04X}\u27e9" for c in text)
+    return out, out != text
+
+
+def _file(f: dict, script: bool, preview: int) -> str:
+    text, hidden = _visible(f["text"])
+    flags = "".join(f' <b class="wait">{x}</b>' for x, on in (("script", script), ("executable", f["exec"]),
+                                                              ("has hidden characters", hidden)) if on)
+    cut = (f'<p class="bad">Truncated: the first {preview} of {len(text)} characters are shown. Read the file itself '
+           "before deciding.</p>" if len(text) > preview else "")
+    return (f'<details><summary><code>{esc(f["path"])}</code> {f["size"]} bytes{flags}</summary>'
+            f'<p class="mute">sha256 {esc(f["sha256"])}</p>{cut}<pre>{esc(text[:preview])}</pre></details>')
+
+
+def _evidence_list(item: dict) -> str:
+    r = item["evidence"]["reported"]
+    rows = [(label, r[key]) for key, label in (("provenance", "Provenance"), ("license", "License"),
+                                               ("review", "Review"), ("source_url", "Source (not fetched)"),
+                                               ("source_revision", "Source revision"),
+                                               ("claimed_digest", "Claimed digest (bytes unverified)")) if key in r]
+    if "screen" in r:
+        same = r["screen_digest"] == item["digest"]
+        file = next((f["path"] for f in item["files"] or () if f["sha256"] == r["screen_digest"]), None)
+        tested = ("this exact tree" if same else f"the file {file} in this tree, not the whole tree" if file else
+                  "different bytes: these results don't transfer to what is shown here")
+        rows.append(("Earlier screens (run before any approval; not activation validation)",
+                     f"{r['screen']} Tested digest {r['screen_digest']}: {tested}."))
+    rows.append(("Scan", item["evidence"]["scan"]))
+    return ('<p class="mute">Reported by the lead, not checked here:</p><ul>'
+            + "".join(f"<li><b>{esc(k)}:</b> {esc(_visible(v)[0])}</li>" for k, v in rows) + "</ul>")
+
+
+def approvals_body(items: list, forms: dict, message: str) -> str:
+    oa = approvals()
+    parts = [f'<p class="note" role="status">{esc(message)}</p>' if message else "",
+             f'<p class="note">Approving covers {esc(oa.ALLOWS)}. {esc(oa.NEVER)}</p>']
+    older = []
+    for item in items:
+        files = item["files"] or []
+        head = (f'<h2>{esc(item["name"])} <small>revision {item["revision"]} · {esc(item["state"])}</small></h2>'
+                f'<p>{esc(item["why"])}</p><p class="mute">Tree digest <code>'
+                f'{esc(item["digest"] or "none (source link only)")}</code></p>')
+        listing_ = "".join(_file(f, oa.is_script(f), oa.PREVIEW) for f in files)
+        decided = item["receipt"]
+        record = (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {esc(decided["at"])} for digest '
+                  f'<code>{esc(decided["digest"])}</code></p>' if decided else "")
+        form = ""
+        if item["id"] in forms:
+            label_ = f"Approve means {oa.ALLOWS}. {oa.NEVER}"
+            # a disabled first button: Enter in the password field submits nothing, so a choice is always clicked
+            form = (f'<form method="post" action="/decide">{_hidden(**forms[item["id"]])}<button disabled hidden></button>'
+                    f'{_password("password", "Your password again", "current-password", "password-" + item["id"])}'
+                    f'<p><button class="primary" name="choice" value="approved">Approve evaluation</button> '
+                    f'<button name="choice" value="declined">Decline</button></p><p><b>{esc(label_)}</b></p></form>')
+        section = f'<section class="panel">{head}{_evidence_list(item)}{listing_}{record}{form}</section>'
+        (older if item["state"] == "superseded" else parts).append(section)
+    if not items:
+        parts.append("<p>Nothing has been queued.</p>")
+    if older:
+        parts.append(f'<details><summary>Replaced proposals ({len(older)})</summary>{"".join(older)}</details>')
+    return "".join(parts)
 
 
 # ---------- the service ----------
@@ -871,14 +961,28 @@ class Service(ThreadingHTTPServer):
             state, epoch, _ = auth_state(self.name)
             return self._live(sid, state, epoch)
 
+    # -- a decision form is bound to what it showed; nothing is kept for it --
+
+    def challenge(self, sid: str, epoch: int, item: dict, expires: int | None = None) -> str:
+        expires = expires or int(self.clock() + NONCE_TTL)
+        bound = json.dumps(["skill-decision", _digest(sid), epoch, item["id"], item["revision"],
+                            item["evidence_digest"], item["handoff"], expires])
+        return f"{expires}." + hmac.new(self.secret, bound.encode(), "sha256").hexdigest()
+
+    def check_challenge(self, value: str, sid: str, epoch: int, item: dict) -> bool:
+        m = re.fullmatch(r"([0-9]{1,12})\.[0-9a-f]{64}", value)
+        return bool(m) and int(m[1]) > self.clock() and hmac.compare_digest(
+            value, self.challenge(sid, epoch, item, int(m[1])))
+
     @contextlib.contextmanager
-    def authorized(self, sid: str | None, csrf: str):
+    def authorized(self, sid: str | None, csrf: str, credential: tuple | None = None):
         """The signed-in session, held while the caller changes something. The service lock keeps sign-out and other
         requests away, and an open read of the sign-in store keeps a reset from another process from committing until
-        the change is made. They are two files: this orders them, it isn't one transaction."""
-        with self.lock, _auth(self.name) as (_, state, epoch, _cred):
+        the change is made. They are two files: this orders them, it isn't one transaction. credential: the (epoch,
+        credential) a password was just checked against, which must still be the current one."""
+        with self.lock, _auth(self.name) as (_, state, epoch, cred):
             session = self._live(sid, state, epoch)
-            if not session:
+            if not session or (credential is not None and credential != (epoch, cred)):
                 raise Refused(401, "Sign in again.")
             if not hmac.compare_digest(csrf.encode(), session["csrf"].encode()):
                 raise Refused(403)
@@ -1004,6 +1108,12 @@ class Handler(BaseHTTPRequestHandler):
             with s.lock:
                 message, session["flash"] = session["flash"], ""
             self.settings(200, session, message)
+        elif self.path == "/approvals" and self.approvals_on():
+            session = s.session(self.sid())
+            if not session:
+                self.go("/login")
+                return
+            self.approvals_page(session)
         else:
             self.reply(404, "Not found.\n", "text/plain; charset=utf-8")
 
@@ -1031,11 +1141,12 @@ class Handler(BaseHTTPRequestHandler):
         self.page(status, "Model settings", body, narrow=True, script=SETUP_SCRIPT)
 
     def post(self) -> None:
-        if self.path not in ("/login", "/setup", "/save", "/retry", "/logout"):
+        if self.path not in ("/login", "/setup", "/save", "/retry", "/logout") \
+                and not (self.path == "/decide" and self.approvals_on()):
             raise Refused(404, "Not found.")
         fields = self.form()
         {"/login": self.login, "/setup": self.setup_password, "/save": self.save, "/retry": self.save,
-         "/logout": self.logout}[self.path](fields)
+         "/logout": self.logout, "/decide": self.decide}[self.path](fields)
 
     def only(self, fields: dict, *names: str) -> None:
         if set(fields) != set(names):
@@ -1146,13 +1257,58 @@ class Handler(BaseHTTPRequestHandler):
                             f"{t.title}: saved. It applies to the next ordinary run.")
         return None
 
+    def approvals_on(self) -> bool:
+        section = load_profile(self.server.name).get("dashboard")
+        return isinstance(section, dict) and section.get("owner_approvals_enabled") is True
+
+    def approvals_page(self, session: dict) -> None:
+        s, sid = self.server, self.sid()
+        epoch = auth_state(s.name)[1]
+        items = approvals().listing(s.name, s.clock())
+        forms = {i["id"]: {"csrf": session["csrf"], "id": i["id"], "challenge": s.challenge(sid, epoch, i)}
+                 for i in items if i["state"] == "pending"}
+        with s.lock:
+            message, session["flash"] = session["flash"], ""
+        header = (f'<p>Profile {esc(s.name)}</p><p><a href="/">Model settings</a></p><form method="post" '
+                  f'action="/logout">{_hidden(csrf=session["csrf"])}<button>Sign out</button></form>')
+        self.page(200, "Skill approvals", approvals_body(items, forms, message), header=header)
+
+    def decide(self, f: dict) -> None:
+        """The password again, then the sign-in store (held) and only then the decision's own transaction."""
+        s = self.server
+        self.only(f, "csrf", "id", "challenge", "choice", "password")
+        self.signed_in(f)
+        if f["choice"] not in ("approved", "declined"):
+            raise Refused(400)
+        if not s.allow_attempt():
+            raise Refused(429, "Too many attempts. Wait a few minutes.")
+        state, epoch, cred = auth_state(s.name)
+        password = f["password"]
+        with s.lock:  # one scrypt at a time
+            good = (state == "initialized" and len(password) <= PASSWORD_MAX
+                    and hmac.compare_digest(_hash(password, cred[0]), cred[1]))
+        if not good:
+            raise Refused(401, "That password didn't match. Nothing was recorded.")
+        with s.lock:
+            s.attempts.clear()
+        oa, sid = approvals(), self.sid()
+        with s.authorized(sid, f["csrf"], (epoch, cred)) as session:
+            try:
+                receipt = oa.decide(s.name, f["id"], f["choice"],
+                                    lambda item: s.check_challenge(f["challenge"], sid, epoch, item), s.clock())
+            except oa.Conflict as e:
+                raise Refused(409, str(e)) from None
+            session["flash"] = f"{receipt['name']}: {receipt['choice']}, recorded for the exact digest shown."
+        self.go("/approvals")
+
     def settings(self, status: int, session: dict, message: str = "", draft: dict | None = None) -> None:
         cfg, exe = load_profile(self.server.name), executable()
         snap = mp.snapshot(cfg, executable=exe)
         generated = datetime.now().strftime("%b %-d, %-I:%M:%S %p")
         body = settings_body(cfg, snap, history(cfg, self.server.clock()), session["csrf"], draft or {}, message, exe,
                              generated)
-        header = (f'<p>Profile {esc(self.server.name)}</p><form method="post" action="/logout">'
+        link = '<p><a href="/approvals">Skill approvals</a></p>' if self.approvals_on() else ""
+        header = (f'<p>Profile {esc(self.server.name)}</p>{link}<form method="post" action="/logout">'
                   f'{_hidden(csrf=session["csrf"])}<button>Sign out</button></form>')
         self.page(status, "Model settings", body, header=header)
 

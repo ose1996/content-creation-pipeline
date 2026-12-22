@@ -340,6 +340,46 @@ console.log(JSON.stringify(a));
         self.assertNotIn("href=", bad)
 
 
+class SkillApprovals(unittest.TestCase):
+    """The passive skill approvals count: a number or "unavailable", no names, and a link that holds only a path."""
+    setUp = Board.setUp
+
+    def test_off_reads_no_store_and_on_shows_a_count_or_unavailable(self):
+        import owner_approvals
+        with mock.patch("owner_approvals.summary", side_effect=AssertionError("read")) as read:
+            for section in ({"enabled": True}, {"owner_approvals_enabled": "yes"},
+                            {"enabled": False, "owner_approvals_enabled": True}):
+                self.cfg["dashboard"] = section
+                self.assertNotIn("approvals", status.data(self.cfg))
+        read.assert_not_called()
+        self.cfg["dashboard"] = {"owner_approvals_enabled": True}
+        got = status.data(self.cfg)["approvals"]  # no lead record or store here: unavailable, never zero
+        self.assertEqual((got["pending"], got["problem"]), (None, "unavailable"))
+        self.assertTrue(got["link"].startswith("file:///") and got["link"].endswith("/t/open.html"), got["link"])
+        with mock.patch.object(owner_approvals, "summary", return_value={"pending": 2, "problem": None}):
+            self.assertEqual(status.data(self.cfg)["approvals"]["pending"], 2)
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_the_panel_says_the_count_and_links_only_the_local_page(self):
+        a = {"pending": 2, "problem": None, "link": "file:///Users/x/a/open.html"}
+        out = run_page(self, f"""
+const a = [];
+for (const d of {json.dumps([a, {"pending": None, "problem": "unavailable", "link": "https://x/open.html"}])}) {{
+  window.showStatus({{...{json.dumps(snapshot())}, approvals: d}}); a.push(els.approvals.innerHTML);
+}}
+window.showStatus({json.dumps(snapshot())});
+a.push(els["s-approvals"].hidden);
+console.log(JSON.stringify(a));
+""")
+        count, unavailable, hidden = out
+        self.assertIn(">2</b> waiting", count)
+        self.assertIn(f'href="{a["link"]}"', count)
+        self.assertIn("Unavailable", unavailable)
+        self.assertNotIn("waiting</p>", unavailable)
+        self.assertNotIn("href=", unavailable)
+        self.assertTrue(hidden)
+
+
 class Review(unittest.TestCase):
     """OF-017 review fixes: alerts under filters, unrecorded counters, render titles, mobile usage labels."""
     setUp = Board.setUp
