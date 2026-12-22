@@ -107,8 +107,9 @@ class Recording(Temp):
 
 
 def attempt(i, job="j1", **over):
+    basis = "unknown" if over.get("cost_usd", 1.0) is None else "cli_estimate"
     return {"row": "attempt", "schema": 2, "attempt_id": i, "job_id": job, "at": "2026-01-02T03:04:05+0000",
-            "step": "s", "cost_usd": 1.0, "seconds": 2.0, "input": 1, "cache_write": 0, "cache_read": 0, "output": 1,
+            "step": "s", "cost_usd": 1.0, "cost_basis": basis, "seconds": 2.0, "input": 1, "cache_write": 0, "cache_read": 0, "output": 1,
             "outcome": "ok", "error": False, **over}
 
 
@@ -184,6 +185,47 @@ class Report(Temp):
         part = lm.report([p], job="j1")
         self.assertEqual(part["attempts"], 1)
         self.assertIn("filtered", self.cost(part)["unavailable"])
+
+    def test_groups_hold_each_attempt_once_with_estimate_and_charge_apart(self):
+        two = {"model-a": {"inputTokens": 1}, "model-b": {"inputTokens": 2}}
+        named = {"task": "captions", "purpose": "draft", "skill_version": "v2", "cohort": "c1", "assignment": "arm-a",
+                 "models": {"model-a": {}}}
+        out = lm.report([self.write(attempt("a1", **named), attempt("a2", **named, outcome="timeout", error=True),
+                                    attempt("a3", job=None, models=two, cost_usd=None),
+                                    charge("a1"), charge("a2", "subscription"))])
+        for name, value in (("task", "captions"), ("purpose", "draft"), ("job_id", "j1"), ("skill_version", "v2"),
+                            ("cohort", "c1"), ("assignment", "arm-a")):
+            groups = out[f"by_{name}"]
+            self.assertEqual({k: g["attempts"] for k, g in groups.items()}, {value: 2, "unknown": 1}, name)
+            self.assertEqual((groups[value]["cost_usd_estimate"]["total"], groups[value]["failed"]), (2.0, 1))
+            self.assertIsNone(groups["unknown"]["cost_usd_estimate"]["total"])
+            self.assertNotIn("cost_per_verified_job", groups[value])
+        billed = out["by_task"]["captions"]["billing"]
+        self.assertEqual(billed["actual_usd"], {"total": None, "known_total": 0.5, "unknown": 1})
+        self.assertEqual((billed["actual_attempts"], billed["subscription_attempts"]), (1, 1))
+        self.assertIsNone(out["by_task"]["unknown"]["billing"]["actual_usd"]["known_total"])
+        self.assertEqual([(g["task"], g["model"], g["skill_version"], g["attempts"])
+                          for g in out["by_task_model_skill"]],
+                         [("captions", "model-a", "v2", 2), ("unknown", "multiple", "unknown", 1)])
+
+    def test_a_cost_that_contradicts_its_basis_is_rejected(self):
+        unlabelled = attempt("a6")
+        del unlabelled["cost_basis"]
+        legacy = {"at": "2026-01-01T00:00:00+0000", "step": "old", "cost_usd": 0.1, "cost_basis": "actual"}
+        out = lm.report([self.write(attempt("a1"), attempt("a2", cost_basis="actual"),
+                                    attempt("a3", cost_basis="subscription"), attempt("a4", cost_basis="unknown"),
+                                    attempt("a5", cost_usd=None, cost_basis="cli_estimate"), unlabelled, legacy,
+                                    receipt())])
+        self.assertEqual([x["line"] for x in out["input"]["rejected"]], [2, 3, 4, 5, 6, 7])
+        self.assertEqual((out["attempts"], out["cost_usd_estimate"]["total"], out["complete"]), (1, 1.0, False))
+        self.assertIsNone(self.cost(out)["usd"])
+
+    def test_recorded_rows_are_accepted_with_or_without_a_cost(self):
+        self.call(done(json.dumps(reply())))
+        self.call(done("boom", 1))
+        out = lm.report([self.log])
+        self.assertEqual((out["attempts"], out["input"]["rejected"]), (2, []))
+        self.assertEqual(out["cost_usd_estimate"], {"total": None, "known_total": 0.2, "unknown": 1})
 
     def test_cli_reads_only_the_named_files_and_rejects_a_repeat(self):
         p = self.write(attempt("a1"), receipt())

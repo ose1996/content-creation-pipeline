@@ -43,10 +43,19 @@ def _attempt(r: dict, legacy: bool) -> dict:
             "requested_model": model_name(r.get("requested_model")), "models": models}
 
 
+def _paired(r: dict) -> bool:
+    """Whether an attempt row's cost and basis agree: a number only as Claude Code's estimate, no number only as
+    unknown. A charge or subscription use is a billing row, never an attempt's cost."""
+    cost, basis = r.get("cost_usd"), r.get("cost_basis")
+    if cost is None:
+        return basis in (None, "unknown")
+    return amount(cost) is not None and basis == "cli_estimate"
+
+
 def _classify(r: dict) -> tuple[str, object, dict] | None:
     """(kind, identity, validated row), or None when the row isn't one of the supported formats."""
     if "row" not in r:  # the usage log from before attempts had ids: every line is its own attempt
-        if "attempt_id" in r or not (isinstance(r.get("at"), str) and isinstance(r.get("step"), str)):
+        if "attempt_id" in r or "cost_basis" in r or not (isinstance(r.get("at"), str) and isinstance(r.get("step"), str)):
             return None
         return "legacy", None, _attempt(r, True)
     kind, schema = r.get("row"), r.get("schema")
@@ -54,7 +63,7 @@ def _classify(r: dict) -> tuple[str, object, dict] | None:
         return None
     if kind == "attempt":
         aid = ident(r.get("attempt_id"))
-        return ("attempt", aid, _attempt(r, False)) if aid else None
+        return ("attempt", aid, _attempt(r, False)) if aid and _paired(r) else None
     if kind == "job_receipt":
         job, effect, rev = ident(r.get("job_id")), ident(r.get("effect_id")), r.get("revision")
         rev = rev if ident(rev) or amount(rev, whole=True) is not None else None
@@ -163,11 +172,29 @@ def _count(values) -> dict:
     return dict(sorted(out.items()))
 
 
+def _grouped(rows: list) -> dict:
+    """A group's summary, with attested billing kept apart from the estimate."""
+    charges = [a["charge"] for a in rows]
+    return {**_summary(rows),
+            "billing": {"actual_usd": _total([c["usd"] if c and c["basis"] == "actual" else None for c in charges]),
+                        "actual_attempts": sum(1 for c in charges if c and c["basis"] == "actual"),
+                        "subscription_attempts": sum(1 for c in charges if c and c["basis"] == "subscription"),
+                        "without_evidence_attempts": sum(1 for c in charges if not c)}}
+
+
 def _group(rows: list, key) -> dict:
     groups: dict = {}
     for a in rows:
         groups.setdefault(key(a) or "unknown", []).append(a)
-    return {k: _summary(v) for k, v in sorted(groups.items())}
+    return {k: _grouped(v) for k, v in sorted(groups.items())}
+
+
+def _by_task_model_skill(rows: list) -> list:
+    groups: dict = {}
+    for a in rows:
+        key = (a["task"] or "unknown", _actual_model(a) or "unknown", a["skill_version"] or "unknown")
+        groups.setdefault(key, []).append(a)
+    return [{"task": t, "model": m, "skill_version": s, **_grouped(v)} for (t, m, s), v in sorted(groups.items())]
 
 
 def _actual_model(a: dict) -> str | None:
@@ -234,6 +261,7 @@ def report(paths: list, **filters) -> dict:
     attempts = [a for _, a in picked]
     charges = [data["billing"].get(i) if i else None for i, _ in picked]
     orphans = sum(1 for i in data["billing"] if i not in data["attempt"])
+    rows = [{**a, "charge": c} for a, c in zip(attempts, charges)]
 
     verified = {r["job_id"] for r in data["receipt"].values()}
     events = list(data["event"].values())
@@ -270,9 +298,11 @@ def report(paths: list, **filters) -> dict:
         "events": {kind: {source: _count(e["category"] for e in events
                                          if e["event"] == kind and e["source"] == source) for source in EVENT_SOURCES}
                    for kind in EVENT_KINDS},
-        "by_step": _group(attempts, lambda a: a["step"]),
-        "by_actual_model": _group(attempts, _actual_model),
-        "by_requested_model": _group(attempts, lambda a: a["requested_model"]),
+        **{f"by_{name}": _group(rows, lambda a, name=name: a[name])
+           for name in ("step", "task", "purpose", "job_id", "skill_version", "cohort", "assignment",
+                        "requested_model")},
+        "by_actual_model": _group(rows, _actual_model),
+        "by_task_model_skill": _by_task_model_skill(rows),
         "per_model_usage": _per_model(attempts),
     }
 

@@ -34,6 +34,18 @@ cost per verified job is unavailable.
 `usage_summary` (the status page) is unchanged, but failed launches that used to leave no row are now counted as calls
 with unknown cost and tokens, so its totals are marked incomplete more often.
 
+## Not recorded
+
+This is not full runtime instrumentation. The log has none of the following, and the report does not work them out:
+
+- tool names, call counts, units or tool costs;
+- the rate source, version or date behind Claude Code's estimate;
+- retries: each launch is its own attempt, with nothing marking it as a retry of another (attempts that share a
+  `job_id` are not necessarily retries);
+- human corrections, unless someone writes an `intervention` event;
+- reasoning tokens, cache write retention, and a separate start time (`at` is when the row was written, in local time
+  with its offset).
+
 ## The report
 
 ```sh
@@ -60,7 +72,18 @@ report checks their shape, not that they are true.
 - `evidence` for `actual`: `invoice` or `provider_console`.
 - `event`: `intervention` or `triage`; `source`: `manual` or `synthetic`. Human corrections are not detected
   automatically: only events written this way are counted.
-- A synthetic or manual attempt row is `{"row": "attempt", "schema": 2, "attempt_id": …}` with the fields above.
+- A synthetic or manual attempt row is `{"row": "attempt", "schema": 2, "attempt_id": …}` with the fields above. Its
+  cost and basis must agree: a number with `"cost_basis": "cli_estimate"`, or a null or absent `cost_usd` with
+  `"unknown"` or no basis. Anything else, `actual` and `subscription` included, is rejected: a charge or subscription
+  use goes in a `billing` row.
+
+### Groups
+
+`by_step`, `by_task`, `by_purpose`, `by_job_id`, `by_skill_version`, `by_cohort`, `by_assignment`,
+`by_requested_model`, `by_actual_model` and `by_task_model_skill` (task, actual model and skill version together) each
+put every attempt the filters kept in exactly one group, with `unknown` for a missing value. Do not add one grouping to
+another. A group gives the estimate (`cost_usd_estimate`) and attested `billing` separately. Groups give no cost per
+verified job: a group can hold only some of a job's attempts.
 
 ### Rules
 

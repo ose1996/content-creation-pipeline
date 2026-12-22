@@ -49,7 +49,9 @@ class ReleaseReadsDotsCopyFromTheCard(ReleaseTest):
 
 class UsageIsRecorded(unittest.TestCase):
     def setUp(self):
-        self.log = Path(tempfile.mkdtemp()) / "usage.jsonl"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log = Path(tmp.name) / "usage.jsonl"
         p = mock.patch.object(common, "USAGE_LOG", self.log)
         p.start()
         self.addCleanup(p.stop)
@@ -69,11 +71,13 @@ class UsageIsRecorded(unittest.TestCase):
         rec = json.loads(self.log.read_text())
         self.assertEqual((rec["cost_usd"], rec["cache_write"], rec["cache_read"], rec["output"]), (0.15, 18793, 12015, 4))
 
-    def test_non_json_output_is_passed_through_unrecorded(self):
+    def test_non_json_output_is_passed_through_and_recorded_with_unknown_cost(self):
         with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, stdout="boom", stderr="e")):
             r = common.claude_cli(["claude", "-p", "--output-format", "text"], "hi", 30)
         self.assertEqual((r.returncode, r.stdout, r.stderr), (1, "boom", "e"))
-        self.assertFalse(self.log.exists())
+        [line] = self.log.read_text().splitlines()
+        rec = json.loads(line)
+        self.assertEqual((rec["cost_usd"], rec["cost_basis"], rec["error"]), (None, "unknown", True))
 
     def test_summary_today_week_and_by_step(self):
         from datetime import datetime, timedelta
@@ -159,7 +163,9 @@ class CallsAreTrimmed(unittest.TestCase):
         self.assertEqual(self.flags("", env={"WATCH_CLAUDE_FULL": "1"}), [])
 
     def test_allowed_tools_are_unchanged(self):
-        with mock.patch.object(common, "user_mcp_servers", return_value=self.LOCAL), \
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(common, "USAGE_LOG", Path(tmp) / "usage.jsonl"), \
+                mock.patch.object(common, "user_mcp_servers", return_value=self.LOCAL), \
                 mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="x", stderr="")) as run:
             common.claude_cli(["claude", "-p", "--output-format", "text", "--allowedTools", "Read"], "hi", 30)
         cmd = run.call_args[0][0]
