@@ -36,31 +36,36 @@ Record fields:
 | `handoff` | pending reserved | must equal the snapshot's |
 | `expiresAt` | pending reserved | ISO 8601 with a zone |
 | `coverage` | pending reserved | `none`, `covered` or `unknown` |
-| `review` | pending reserved | `{kind, reviewer, author, revision, verdict}` |
+| `review` | pending reserved, where the category requires review | `{kind, reviewer, author, revision, verdict}` |
 
 The page never normalizes an action or target for you. One that is not already normalized is malformed.
 
 ## Categories and required review
 
-Every reserved category needs an independent review: `reviewer` differs from `author` (the implementer, for code;
-compared ignoring case and outer spaces), `review.revision` equals the record's revision, `verdict` is `passed`.
+Where a category requires an independent review, `reviewer` differs from `author` (the implementer, for code;
+compared ignoring case and outer spaces), `review.revision` equals the record's revision and `verdict` is `passed`.
+These names are recorded text. Nothing authenticates them.
 
-| `action` | Meaning | `review.kind` | Revision form |
+| `action` | Meaning | Required `review.kind` | Revision form |
 | --- | --- | --- | --- |
 | `scope` | new scope or material expansion | `plan-review` of that plan revision | token |
 | `push-main` | push to main | `commit-review` of that commit | 40-character SHA |
 | `deploy` | deployment, including activating code | `commit-review` of that commit | 40-character SHA |
-| `restart` | Watcher restart | `commit-review` of the commit it activates | 40-character SHA |
+| `restart` | Watcher restart that activates code | `commit-review` of the commit it activates | 40-character SHA |
 | `skill-activation` | activating a skill | `version-review` of the pinned version | `1.2.3` |
-| `spend` | additional spend or quota | `request-review` of the fixed request | token |
-| `publication` | publication or distribution | `request-review` of the fixed request | token |
-| `routing-change` | selector, lead, role or approval-rule change | `request-review` of the fixed request | token |
-| `data-cleanup` | live data cleanup or deletion | `request-review` of the fixed request | token |
-| `live-access` | live service or test access | `request-review` of the fixed request | token |
+| `restart-no-code` | Watcher restart with no code change | none | token (fixed request) |
+| `spend` | additional spend or quota | none | token (fixed request) |
+| `publication` | publication or distribution | none | token (fixed request) |
+| `routing-change` | selector, lead, role or approval-rule change | none | token (fixed request) |
+| `data-cleanup` | live data cleanup or deletion | none | token (fixed request) |
+| `live-access` | live service or test access | none | token (fixed request) |
 
-`AGENTS.md` sets the review rules for plans, commits and skills. It does not name a review for spend, publication,
-routing changes, cleanup or live access, so this prototype takes the cautious choice and requires a reviewed, fixed
-request. Confirm that before any integration.
+A category with no required review still needs the owner's decision and every other check: reason, evidence, fixed
+and current revision, environment, handoff, expiry and coverage. Any `review` on such a record is ignored and not
+shown.
+
+Use `restart-no-code` only when the restart activates no code change; if unsure, use `restart`. The page cannot check
+this: it trusts the action the record states.
 
 Not reserved, so shown under Activity: `routine`, `editorial` (including Dot's editorial work), `technical`,
 `approved-repair` (repairs inside approved scope) and `local-merge`. Any other action is unknown: it goes to
@@ -80,7 +85,7 @@ The steps run in this order.
 4. **Finished records.** A record that is not `pending` goes to History. It overrides pending records with the same
    action, target, revision and environment under any ID, whatever their handoff or expiry.
 5. **Eligibility.** A pending reserved record reaches Needs you only if it is complete, unexpired, for the active
-   environment and handoff, at the current revision, not covered, and reviewed as above. If any pending copy of the
+   environment and handoff, at the current revision, not covered, and reviewed where its category requires it. If any pending copy of the
    request says it is `covered`, the request is blocked. A blocked record goes to Activity with its reason.
 6. **Once each.** The same action, target, revision and environment appears once. Among eligible copies the lowest
    ID (plain character order) is shown. A genuinely new current revision is a new request.

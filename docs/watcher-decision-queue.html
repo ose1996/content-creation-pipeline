@@ -67,15 +67,16 @@ var DecisionQueue = (function () {
   function rule(label, review, revision) { return { label: label, review: review, revision: revision }; }
   var RESERVED = {
     "scope": rule("New scope or material expansion", "plan-review", TOKEN),
-    "spend": rule("Additional spend or quota", "request-review", TOKEN),
+    "spend": rule("Additional spend or quota", null, TOKEN),
     "push-main": rule("Push to main", "commit-review", SHA),
     "deploy": rule("Deployment", "commit-review", SHA),
-    "restart": rule("Watcher restart", "commit-review", SHA),
+    "restart": rule("Watcher restart that activates code", "commit-review", SHA),
+    "restart-no-code": rule("Watcher restart with no code change", null, TOKEN),
     "skill-activation": rule("Skill activation", "version-review", PINNED),
-    "publication": rule("Publication or distribution", "request-review", TOKEN),
-    "routing-change": rule("Selector, lead, role or approval-rule change", "request-review", TOKEN),
-    "data-cleanup": rule("Live data cleanup or deletion", "request-review", TOKEN),
-    "live-access": rule("Live service or test access", "request-review", TOKEN)
+    "publication": rule("Publication or distribution", null, TOKEN),
+    "routing-change": rule("Selector, lead, role or approval-rule change", null, TOKEN),
+    "data-cleanup": rule("Live data cleanup or deletion", null, TOKEN),
+    "live-access": rule("Live service or test access", null, TOKEN)
   };
 
   function has(object, key) { return Object.prototype.hasOwnProperty.call(object, key); }
@@ -157,6 +158,7 @@ var DecisionQueue = (function () {
     if (current[0] !== r.revision) return "Revision is stale or superseded.";
     if (r.coverage === "covered") return "Already covered by an existing approval.";
     if (r.coverage !== "none") return "Existing approval coverage is unknown.";
+    if (!need.review) return null;  // the fixed request is what the owner decides on
     var v = r.review;
     if (!isObject(v)) return "Required independent review is missing.";
     if (v.kind !== need.review) return "Review is the wrong kind; " + need.review + " is required.";
@@ -182,7 +184,9 @@ var DecisionQueue = (function () {
       id: r.id, title: text(r.title) ? r.title : r.id, category: RESERVED[r.action].label,
       action: r.action, target: r.target, revision: r.revision, environment: r.environment, handoff: r.handoff,
       reason: r.reason, evidence: r.evidence.summary, reference: r.evidence.reference, expiresAt: r.expiresAt,
-      review: r.review.kind + " by " + r.review.reviewer + " (author " + r.review.author + "), revision " + r.review.revision,
+      review: !RESERVED[r.action].review ? "Not required for this category."
+        : r.review.kind + " by " + r.review.reviewer + " (author " + r.review.author + "), revision " + r.review.revision +
+          ". Recorded names, not authenticated.",
       merged: merged
     };
   }
@@ -275,9 +279,9 @@ function fixtures(now) {
   function spend(id, extra) {
     var r = record(id, {
       title: "Raise the sample render allowance", action: "spend", target: "sample-allowance", revision: "request-2",
-      reason: "The fictional allowance runs out this week.",
-      review: { kind: "request-review", reviewer: "Sample Reviewer", author: "Sample Builder", revision: "request-2", verdict: "passed" }
+      reason: "The fictional allowance runs out this week."
     });
+    delete r.review;  // a spend request needs no independent review
     Object.keys(extra || {}).forEach(function (k) { r[k] = extra[k]; });
     return r;
   }

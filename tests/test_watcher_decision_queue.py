@@ -92,18 +92,53 @@ assert.deepStrictEqual(counts(run([base()], {currentRevisions:two})), [0,1,0,1])
 assert.deepStrictEqual(counts(run([base(), rec({id:"Z", target:"other", reason:""})])), [1,1,0,1]);
 """)
 
-    def test_every_reserved_category_needs_its_review(self):
+    def test_categories_that_require_review(self):
         self.js(r"""
 const forms = {"commit-review":"a".repeat(40), "version-review":"1.2.3"};
-const actions = Object.keys(DecisionQueue.RESERVED);
-assert.strictEqual(actions.length, 10);
+const actions = Object.keys(DecisionQueue.RESERVED).filter(a => DecisionQueue.RESERVED[a].review);
+assert.deepStrictEqual(actions.sort(), ["deploy", "push-main", "restart", "scope", "skill-activation"]);
 for (const action of actions) {
-  const kind = DecisionQueue.RESERVED[action].review, revision = forms[kind] || "request-9";
+  const kind = DecisionQueue.RESERVED[action].review, revision = forms[kind] || "plan-9";
   const review = {kind, reviewer:"R", author:"A", revision, verdict:"passed"};
   const extra = {currentRevisions:[{action, target:"sample-board", revision}]};
   assert.strictEqual(run([rec({action, revision, review})], extra).needs.length, 1, action);
   assert.strictEqual(run([rec({action, revision, review:null})], extra).needs.length, 0, action);
 }
+""")
+
+    def test_fixed_requests_reach_owner_without_review(self):
+        self.js(r"""
+const actions = ["data-cleanup", "live-access", "publication", "restart-no-code", "routing-change", "spend"];
+assert.deepStrictEqual(Object.keys(DecisionQueue.RESERVED).filter(a => !DecisionQueue.RESERVED[a].review).sort(), actions);
+for (const action of actions) {
+  const fixed = extra => rec(Object.assign({action, revision:"request-9", review:undefined}, extra));
+  const current = {currentRevisions:[{action, target:"sample-board", revision:"request-9"}]};
+  const q = run([fixed()], current);
+  assert.deepStrictEqual(counts(q), [1,0,0,0], action);
+  assert.strictEqual(q.needs[0].review, "Not required for this category.");
+  for (const extra of [{reason:""}, {evidence:null}, {coverage:"unknown"}, {coverage:"covered"}, {handoff:"OLD"},
+      {environment:"elsewhere"}, {expiresAt:"2030-01-01T12:00:00Z"}]) {
+    assert.deepStrictEqual(counts(run([fixed(extra)], current)), [0,1,0,1], action + JSON.stringify(extra));
+  }
+  assert.deepStrictEqual(counts(run([fixed()], {currentRevisions:[]})), [0,1,0,1], action);
+}
+const sample = DecisionQueue.project(fixtures(NOW).expiring.snapshot, NOW).needs.find(c => c.action === "spend");
+assert.strictEqual(sample.review, "Not required for this category.");
+""")
+
+    def test_restart_review_depends_on_code_activation(self):
+        self.js(r"""
+const current = (action, revision) => ({currentRevisions:[{action, target:"sample-board", revision}]});
+const sha = base().revision;
+const code = extra => run([rec(Object.assign({action:"restart"}, extra))], current("restart", sha));
+assert.deepStrictEqual(counts(code({review:undefined})), [0,1,0,1]);
+assert.match(code({review:undefined}).activity[0].reason, /review is missing/);
+assert.deepStrictEqual(counts(code()), [1,0,0,0]);
+assert.match(code().needs[0].review, /not authenticated/);
+assert.deepStrictEqual(counts(run([rec({action:"restart", revision:"request-9", review:undefined})],
+  current("restart", "request-9"))), [0,1,0,1]);
+assert.deepStrictEqual(counts(run([rec({action:"restart-no-code", revision:"request-9", review:undefined})],
+  current("restart-no-code", "request-9"))), [1,0,0,0]);
 """)
 
     def test_precedence_duplicates_and_new_revisions(self):
