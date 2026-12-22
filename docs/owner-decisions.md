@@ -1,14 +1,15 @@
 # Owner decisions (OF-023 / OF-024)
 
-Two separate things are documented here. **Skill approvals** (below) is a real record of the owner's decision, off by
-default. **The offline core** (the rest of this file) is fictional only and stays unconnected to it.
+Three things are documented here. **Skill approvals** and **engineering approvals** (below) are real records of the
+owner's decisions, each off by default with its own switch and store. **The offline core** (the rest of this file) is
+fictional only and stays unconnected to them.
 
 ## Skill approvals (`engine/owner_approvals.py`)
 
 One action, `skill-discovery`: the owner approves **private offline evaluation of one exact tree digest, within
 existing authorized limits**. It never means install, activation, publication, network or spending, and no code path
-here has any of those effects. General scope, commit, release, publication and skill-activation approval are not
-covered.
+here has any of those effects. Starting a plan and deploying are "Engineering approvals" below. Publication,
+skill activation and the other reserved decisions still need the owner directly.
 
 **Switch.** `"dashboard": {"owner_approvals_enabled": true}`, exactly `true`; default `false`. A written
 `"enabled": false` in the same section turns it off too. Off, the page route, its links, submissions, every command
@@ -136,6 +137,106 @@ aren't counted. With no verified lead record, or a store that can't be read (an 
 Set the switch to `false` and go back to the previous commit. Keep the database: it is the record.
 
 Tests: `python -m unittest tests.test_owner_approvals` (temporary stores and synthetic candidates only).
+
+## Engineering approvals (`engine/engineering_approvals.py`)
+
+For decisions that need the owner. Routine work, fixes and local integration merges inside an approved scope keep their
+standing authority and are not queued. Two actions, hardcoded:
+
+| Action | A recorded approval means |
+| --- | --- |
+| `scope` | Start the one displayed plan revision, within its stated limits. Never deployment, spending, live access or role changes, whatever the plan says. |
+| `deploy` | One local fast-forward of the running checkout's branch from the shown base to the one shown commit. No push to main and no restart. |
+
+**Nothing is executed.** No code here starts, merges or restarts anything, and nothing claims an action was done. The
+lead runs `show` immediately before acting, then acts under the existing rules and rechecks its own authority and
+conditions. A later direct instruction from the owner overrides any receipt.
+
+**A receipt authorizes nothing until the shared instructions (`AGENTS.md`) say that the lead may act on it.** That
+change is reviewed and approved by the owner on its own. It must also say that deploying a commit again after a
+rollback needs the owner's direct approval: after a rollback the checkout is at the base again, and `show` can't tell
+that apart from never having deployed.
+
+**Updating the checkout may change what the Watcher or later engine processes load, even without a restart.** The page
+says so on every deploy request.
+
+**Switch.** `"dashboard": {"engineering_approvals_enabled": true}`, exactly `true`; default `false`, and a written
+`"enabled": false` turns it off too. It uses the same checkpoint setting, `owner_approvals_checkpoint`, and the same
+page, password and session as skill approvals; neither switch turns the other on. Off, there is no route, link, status
+panel, command or store access.
+
+**Where.** `engineering-approvals.sqlite3` (0600) beside the skill store, with the same rules: explicit `init`, a mode
+marker and exact schema checked on every open, append-only tables, `DELETE` journal, bound to the profile and
+checkpoint path, its own lead records (24 h). Page and status reads open it read-only.
+
+### Lead commands
+
+```
+E=".venv/bin/python -B engine/engineering_approvals.py"
+$E init bodythesis          # once, when the owner has approved creating the real store
+$E lead bodythesis          # record or renew the lead for 24 h; after every succession
+$E queue-scope bodythesis of-000-example \
+    --synopsis "One line: what the plan changes" --limits "Its stated limits" \
+    --reviewer-model claude-opus-5-6 --reviewer-session <id> --author-session <id> --verdict approve \
+    --review-revision r1 --review-digest <sha256 of the plan file the reviewer saw>
+$E queue-deploy bodythesis --candidate <40-hex> --base <40-hex> --branch <current branch> \
+    --synopsis "What changes" --limits "What is not included" --checks "Tests run and their result" \
+    --reviewer-model <reported Codex model> --reviewer-session <id> --author-session <id> \
+    --implementer-session <id> --verdict approve --review-revision <the candidate>
+$E revalidate bodythesis <id>   # after expiry or a handoff change
+$E show bodythesis <id>         # immediately before acting: exit 0 only if approved now
+```
+
+**Plans** are read only from `workspace/approval-plans/<slug>.md` of the running checkout: a `0600` file of this user's,
+not a link or hard link, in real folders, UTF-8 text of at most 64 KiB, with no hit of the credential heuristic. The
+queued bytes are stored, shown whole and hashed; the live file must still match them. `scope` is supported only on the
+Codex lead's route, with a review by exactly `claude-opus-5-6`. There is no fallback model or role.
+
+**Reviews are what the lead reports.** The model, verdict, sessions, checks, synopsis and limits are shown as reported:
+nothing calls a model or proves who reviewed. The reviewer's session must differ from the author's and, for a commit,
+the implementer's. Only an approving review of exactly this plan digest or commit can be queued.
+
+**The checkout** is always the one this code runs from; no argument names another. At queueing, on the page, at the
+decision and at `show`: the branch is the expected one; `HEAD` is the base and not already the commit; both are commit
+objects and the commit descends from the base; the changed paths (no rename detection) are at most 200 and unchanged;
+no Git operation, grafts file or index lock is present; and nothing staged, unstaged, untracked **or ignored** is where
+the fast-forward would write or delete, file and folder conflicts included. Other local changes are left alone.
+Submodule changes are refused. Git is only read, with replace objects, lazy fetch, optional locks, hooks, the file
+monitor, external diff, textconv, user and system configuration and every transport off, and a 10-second limit. File
+contents are compared by hashing them here, so no configured clean or process filter runs. A checkout that relies on
+line-ending or other conversion for an affected file is held.
+
+### Requests and decisions
+
+One request per action, target and revision: a plan's file name and digest, or the checkout, branch and commit. The
+base is evidence, not identity.
+
+- Queueing the same again renews the binding and records nothing new.
+- A changed review or base on an undeclined request marks it superseded and creates one linked replacement, which needs
+  a new decision.
+- Other changed words (synopsis, limits) hold it until the original ones are queued again.
+- A changed plan file is a new request; undecided ones under that name are superseded. An approval of the earlier bytes
+  stays on record and applies only while the file has exactly those bytes.
+- **Declined is final**: for a plan digest under any file name, and for a commit on that checkout and branch whatever
+  the base or evidence.
+- A request expires after 7 days or with the lead's handoff. `revalidate` renews it, undecided or approved, only while
+  everything it rests on still holds. It never creates or changes a decision.
+
+Deciding works as for skills: session, CSRF token, password again, and a signed 10-minute form bound to this store,
+action, request, evidence and binding, so a form for one store is refused by the other. The same choice sent again with
+the original form returns the recorded receipt and adds nothing. The receipt names the store and action.
+
+**The status page** shows only the number recorded as pending, or unavailable. It reads the store and the recorded
+lead's expiry: no Git, plan file or selector, and nothing is renewed. A request that would show as held on the approvals
+page can still be in that count.
+
+**Limits.** The same as skill approvals: a record, not tamper protection, under one macOS user; the service trusts the
+current lead record and never reads the vault, while `show` reads the actual checkpoint. `show` is a check at one
+moment; the checkout can change before the lead acts.
+
+**Turning it off.** Set the switch to `false` and go back to the previous code. Keep both databases.
+
+Tests: `python -m unittest tests.test_engineering_approvals` (temporary stores, a throwaway checkout, synthetic plans).
 
 ## Offline core
 

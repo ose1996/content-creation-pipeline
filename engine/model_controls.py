@@ -10,6 +10,7 @@ settings store through model_policy and launches nothing: a choice applies to th
 
 With "owner_approvals_enabled" on, the same page and sign-in also record the owner's skill approvals
 (owner_approvals.py, docs/owner-decisions.md). Off, that page, its link and its store don't exist.
+"engineering_approvals_enabled" does the same, separately, for engineering approvals (engineering_approvals.py).
 
 No password, token, request or raw error is ever printed or logged."""
 from __future__ import annotations
@@ -203,6 +204,12 @@ def approvals():
     """owner_approvals, imported when asked for, because it imports this module. Importing it opens nothing."""
     import owner_approvals
     return owner_approvals
+
+
+def engineering():
+    """engineering_approvals, imported the same way."""
+    import engineering_approvals
+    return engineering_approvals
 
 
 def _sidecars(path: Path) -> None:
@@ -785,6 +792,77 @@ def approvals_body(items: list, forms: dict, message: str) -> str:
     return "".join(parts)
 
 
+# ---------- engineering approvals ----------
+
+def _engineering_item(item: dict, form: dict | None) -> str:
+    ea, r, bound = engineering(), item["evidence"]["bound"]["review"], item["evidence"]["bound"]
+    said, deploy = item["evidence"]["said"], item["action"] == "deploy"
+    expires = datetime.fromtimestamp(item["binding"]["expires"]).strftime("%b %-d %Y, %-I:%M %p")
+
+    def rows(pairs):
+        return "<ul>" + "".join(f"<li><b>{esc(k)}:</b> {esc(_visible(v)[0])}</li>" for k, v in pairs) + "</ul>"
+
+    if deploy:
+        checkout, branch = json.loads(item["target"])
+        title = f"Deploy {item['revision'][:12]} to {branch}"
+        target = [("Running checkout", checkout), ("Branch", branch), ("Expected base", bound["base"]),
+                  ("Exact commit", item["revision"])]
+        review = [("Commit review model", r["reviewer_model"]), ("Verdict", r["verdict"]),
+                  ("Reviewed commit", r["revision"]), ("Reviewer session", r["reviewer_session"]),
+                  ("Author session", r["author_session"]), ("Implementer session", r["implementer_session"]),
+                  ("Checks and tests", r["checks"])]
+        shown = (f'<details><summary>Changed paths ({len(bound["paths"])})</summary><ul>'
+                 + "".join(f"<li><code>{esc(_visible(p)[0])}</code></li>" for p in bound["paths"])
+                 + "</ul></details>")
+    else:
+        title = f"Start plan {item['target']}"
+        target = [("Plan file", "/".join(ea.PLANS) + f"/{item['target']}.md"), ("Plan SHA-256", item["revision"])]
+        review = [("Plan review model", r["reviewer_model"]), ("Verdict", r["verdict"]), ("Draft", r["draft"]),
+                  ("Reviewed SHA-256", r["revision"]), ("Reviewer session", r["reviewer_session"]),
+                  ("Author session", r["author_session"])]
+        text, hidden = _visible(item["plan"])
+        shown = (('<p class="wait">The plan has hidden characters; they are written out.</p>' if hidden else "")
+                 + f'<details{" open" if form else ""}><summary>The whole plan as queued</summary>'
+                 + f"<pre>{esc(text)}</pre></details>")
+    decided = item["receipt"]
+    body = (f'<h2>{esc(title)} <small>{esc(item["action"])} · {esc(item["state"])}</small></h2>'
+            f'<p>{esc(item["why"])}</p>'
+            f'<p><b>{esc(ea.ALLOWS[item["action"]])}</b></p>'
+            + (f'<p class="alert">{esc(ea.EFFECT)}</p>' if deploy else "")
+            + rows(target) + f'<p class="mute">Request {esc(item["id"])}'
+            + (f' replaces {esc(item["supersedes"])}' if item["supersedes"] else "")
+            + f". Queued {esc(item['created'])}. Expires {esc(expires)} unless the lead renews it.</p>"
+            + '<p class="mute">Reported by the lead, not checked here:</p>'
+            + rows([("Synopsis", said["synopsis"]), ("Limits", said["limits"]), *review]) + shown
+            + (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {esc(decided["at"])}. This says nothing about whether '
+               "it was done.</p>" if decided else ""))
+    if form:
+        what = "Approve deployment" if deploy else "Approve start"
+        # a disabled first button: Enter in the password field submits nothing, so a choice is always clicked
+        body += (f'<form method="post" action="/decide-engineering">{_hidden(**form)}<button disabled hidden></button>'
+                 f'{_password("password", "Your password again", "current-password", "password-" + item["id"])}'
+                 f'<p><button class="primary" name="choice" value="approved">{what}</button> '
+                 '<button name="choice" value="declined">Decline</button></p></form>')
+    return f'<section class="panel">{body}</section>'
+
+
+def engineering_body(items: list, forms: dict, message: str) -> str:
+    parts = [f'<p class="note" role="status">{esc(message)}</p>' if message else "",
+             '<p class="note">These are decisions only: nothing here starts, merges or restarts anything, and a later '
+             "direct instruction from you overrides a recorded one. What was checked on this Mac now is the state line "
+             "of each request.</p>"]
+    for heading, states in (("Waiting for your decision", ("pending",)), ("Approved", ("approved",)),
+                            ("Held or expired", ("held", "expired")), ("History", ("declined", "superseded"))):
+        found = [_engineering_item(i, forms.get(i["id"])) for i in items if i["state"] in states]
+        if not found:
+            continue
+        parts.append(f"<details><summary>{heading} ({len(found)})</summary>{''.join(found)}</details>"
+                     if heading == "History" else f"<h2>{heading}</h2>{''.join(found)}")
+    if not items:
+        parts.append("<p>Nothing has been queued.</p>")
+    return "".join(parts)
+
+
 # ---------- the service ----------
 
 def _digest(value: str) -> str:
@@ -966,9 +1044,11 @@ class Service(ThreadingHTTPServer):
     def challenge(self, sid: str, epoch: int, item: dict, expires: int | None = None) -> str:
         expires = expires or int(self.clock() + NONCE_TTL)
         binding = item["binding"]
-        bound = json.dumps(["skill-decision", _digest(sid), epoch, item["id"], item["revision"], item["digest"],
-                            item["evidence_digest"], binding["session"], binding["handoff"], binding["expires"],
-                            binding["seq"], expires])
+        # each store signs its own kind of form, so one is never accepted as the other
+        what = (["engineering-decision", item["store"], item["action"], item["id"], item["revision"]]
+                if "store" in item else ["skill-decision", item["id"], item["revision"], item["digest"]])
+        bound = json.dumps([*what, _digest(sid), epoch, item["evidence_digest"], binding["session"],
+                            binding["handoff"], binding["expires"], binding["seq"], expires])
         return f"{expires}." + hmac.new(self.secret, bound.encode(), "sha256").hexdigest()
 
     def check_challenge(self, value: str, sid: str, epoch: int, item: dict) -> bool:
@@ -1110,12 +1190,13 @@ class Handler(BaseHTTPRequestHandler):
             with s.lock:
                 message, session["flash"] = session["flash"], ""
             self.settings(200, session, message)
-        elif self.path == "/approvals" and self.approvals_on():
+        elif (self.path == "/approvals" and self.approvals_on()) \
+                or (self.path == "/engineering" and self.engineering_on()):
             session = s.session(self.sid())
             if not session:
                 self.go("/login")
                 return
-            self.approvals_page(session)
+            (self.approvals_page if self.path == "/approvals" else self.engineering_page)(session)
         else:
             self.reply(404, "Not found.\n", "text/plain; charset=utf-8")
 
@@ -1144,11 +1225,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self) -> None:
         if self.path not in ("/login", "/setup", "/save", "/retry", "/logout") \
-                and not (self.path == "/decide" and self.approvals_on()):
+                and not (self.path == "/decide" and self.approvals_on()) \
+                and not (self.path == "/decide-engineering" and self.engineering_on()):
             raise Refused(404, "Not found.")
         fields = self.form()
         {"/login": self.login, "/setup": self.setup_password, "/save": self.save, "/retry": self.save,
-         "/logout": self.logout, "/decide": self.decide}[self.path](fields)
+         "/logout": self.logout, "/decide": self.decide, "/decide-engineering": self.decide_engineering
+         }[self.path](fields)
 
     def only(self, fields: dict, *names: str) -> None:
         if set(fields) != set(names):
@@ -1262,22 +1345,44 @@ class Handler(BaseHTTPRequestHandler):
     def approvals_on(self) -> bool:
         return approvals().enabled(load_profile(self.server.name))
 
+    def engineering_on(self) -> bool:
+        return engineering().enabled(load_profile(self.server.name))
+
+    def links(self, here: str) -> str:
+        """The other pages this profile has on."""
+        pages = [("/", "Model settings", True)]
+        pages += [("/approvals", "Skill approvals", self.approvals_on()),
+                  ("/engineering", "Engineering approvals", self.engineering_on())]
+        return "".join(f'<p><a href="{to}">{text}</a></p>' for to, text, on in pages if on and to != here)
+
+    def shown(self, session: dict, here: str) -> tuple[str, str]:
+        """(the header of an approvals page, the message waiting for it)."""
+        with self.server.lock:
+            message, session["flash"] = session["flash"], ""
+        return (f'<p>Profile {esc(self.server.name)}</p>{self.links(here)}<form method="post" '
+                f'action="/logout">{_hidden(csrf=session["csrf"])}<button>Sign out</button></form>'), message
+
+    def engineering_page(self, session: dict) -> None:
+        s, sid = self.server, self.sid()
+        epoch = auth_state(s.name)[1]
+        items = engineering().listing(s.name, s.clock())
+        forms = {i["id"]: {"csrf": session["csrf"], "id": i["id"], "action": i["action"],
+                           "challenge": s.challenge(sid, epoch, i)} for i in items if i["state"] == "pending"}
+        header, message = self.shown(session, "/engineering")
+        self.page(200, "Engineering approvals", engineering_body(items, forms, message), header=header)
+
     def approvals_page(self, session: dict) -> None:
         s, sid = self.server, self.sid()
         epoch = auth_state(s.name)[1]
         items = approvals().listing(s.name, s.clock())
         forms = {i["id"]: {"csrf": session["csrf"], "id": i["id"], "challenge": s.challenge(sid, epoch, i)}
                  for i in items if i["state"] == "pending"}
-        with s.lock:
-            message, session["flash"] = session["flash"], ""
-        header = (f'<p>Profile {esc(s.name)}</p><p><a href="/">Model settings</a></p><form method="post" '
-                  f'action="/logout">{_hidden(csrf=session["csrf"])}<button>Sign out</button></form>')
+        header, message = self.shown(session, "/approvals")
         self.page(200, "Skill approvals", approvals_body(items, forms, message), header=header)
 
-    def decide(self, f: dict) -> None:
-        """The password again, then the sign-in store (held) and only then the decision's own transaction."""
+    def confirmed(self, f: dict, on) -> tuple:
+        """The signed-in session's decision with the password given again → the (epoch, credential) it matched."""
         s = self.server
-        self.only(f, "csrf", "id", "challenge", "choice", "password")
         self.signed_in(f)
         if f["choice"] not in ("approved", "declined"):
             raise Refused(400)
@@ -1292,8 +1397,15 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(401, "That password didn't match. Nothing was recorded.")
         with s.lock:
             s.attempts.clear()
-        if not self.approvals_on():  # the hash took a while
+        if not on():  # the hash took a while
             raise Refused(404, "Not found.")
+        return epoch, cred
+
+    def decide(self, f: dict) -> None:
+        """The password again, then the sign-in store (held) and only then the decision's own transaction."""
+        s = self.server
+        self.only(f, "csrf", "id", "challenge", "choice", "password")
+        epoch, cred = self.confirmed(f, self.approvals_on)
         oa, sid = approvals(), self.sid()
         with s.authorized(sid, f["csrf"], (epoch, cred)) as session:
             try:
@@ -1305,14 +1417,29 @@ class Handler(BaseHTTPRequestHandler):
             session["flash"] = f"{receipt['name']}: {receipt['choice']}, recorded for the exact digest shown."
         self.go("/approvals")
 
+    def decide_engineering(self, f: dict) -> None:
+        s = self.server
+        self.only(f, "csrf", "id", "action", "challenge", "choice", "password")
+        epoch, cred = self.confirmed(f, self.engineering_on)
+        oa, ea, sid = approvals(), engineering(), self.sid()
+        with s.authorized(sid, f["csrf"], (epoch, cred)) as session:
+            try:
+                receipt = oa.decide(s.name, f["id"], f["choice"],
+                                    lambda item: (f["action"] == item["action"]
+                                                  and s.check_challenge(f["challenge"], sid, epoch, item)),
+                                    s.clock, self.engineering_on, ea.BOOK)
+            except oa.Conflict as e:
+                raise Refused(409, str(e)) from None
+            session["flash"] = f"{receipt['action']}: {receipt['choice']}, recorded for the exact revision shown."
+        self.go("/engineering")
+
     def settings(self, status: int, session: dict, message: str = "", draft: dict | None = None) -> None:
         cfg, exe = load_profile(self.server.name), executable()
         snap = mp.snapshot(cfg, executable=exe)
         generated = datetime.now().strftime("%b %-d, %-I:%M:%S %p")
         body = settings_body(cfg, snap, history(cfg, self.server.clock()), session["csrf"], draft or {}, message, exe,
                              generated)
-        link = '<p><a href="/approvals">Skill approvals</a></p>' if self.approvals_on() else ""
-        header = (f'<p>Profile {esc(self.server.name)}</p>{link}<form method="post" action="/logout">'
+        header = (f'<p>Profile {esc(self.server.name)}</p>{self.links("/")}<form method="post" action="/logout">'
                   f'{_hidden(csrf=session["csrf"])}<button>Sign out</button></form>')
         self.page(status, "Model settings", body, header=header)
 

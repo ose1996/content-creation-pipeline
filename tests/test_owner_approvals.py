@@ -1,6 +1,7 @@
 """Skill approvals for private offline evaluation, from temporary stores and synthetic candidates only: a fictional
 checkout, checkpoint, lead session, password and skill. The page is a loopback server on a spare port."""
 import contextlib
+import importlib.util
 import io
 import hashlib
 import json
@@ -538,6 +539,42 @@ class Store(Fixture):
             for command in (("lead",), ("init",), ("show", SKILL), ("revalidate", SKILL)):
                 code, _, err = self.command(*command)
                 self.assertEqual((code, "off in this profile" in err), (1, True), command)
+
+
+class EarlierStore(Fixture):
+    """A store written by the code before the store kinds were added (commit BASE) is read unchanged."""
+    BASE = "50fa531f8d99e469f7cd42531bd305020006c36d"
+
+    def test_it_opens_validates_and_stays_byte_for_byte(self):
+        got = subprocess.run(["git", "show", f"{self.BASE}:engine/owner_approvals.py"], cwd=ROOT, capture_output=True)
+        if got.returncode:
+            self.skipTest("the earlier commit isn't in this clone")
+        source = self.root / "earlier" / "earlier_owner_approvals.py"
+        source.parent.mkdir()
+        source.write_bytes(got.stdout)
+        spec = importlib.util.spec_from_file_location("earlier_owner_approvals", source)
+        earlier = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(earlier)
+        mc.init("p")
+        with mock.patch.object(earlier, "canonical_root", lambda: self.repo):
+            earlier.init("p", earlier.verify_lead("p"), self.now)
+            lead = earlier.verify_lead("p")
+            decided = earlier.queue_skill("p", SKILL, lead, FIELDS, self.now)["id"]
+            receipt = earlier.decide("p", decided, "approved", lambda item: True, lambda: self.now, lambda: True)
+            self.put("SKILL.md", BODY, skill="other-skill")
+            pending = earlier.queue_skill("p", "other-skill", lead, FIELDS, self.now)["id"]
+
+        def schema():
+            with contextlib.closing(sqlite3.connect(f"{oa.store_path('p').as_uri()}?mode=ro", uri=True)) as con:
+                return con.execute("select sql from sqlite_master order by name").fetchall()
+
+        before = (schema(), oa.store_path("p").read_bytes())
+        self.assertEqual({i["id"]: (i["state"], i["receipt"]) for i in self.items()},
+                         {decided: ("approved", receipt), pending: ("pending", None)})
+        self.assertEqual(oa.show("p", SKILL, lead, lambda: self.now, lambda: True)["state"], "approved")
+        self.assertEqual(oa.summary(self.cfg, self.now), {"pending": 1, "problem": None})
+        self.assertEqual((schema(), oa.store_path("p").read_bytes()), before)
 
 
 class Page(Fixture):

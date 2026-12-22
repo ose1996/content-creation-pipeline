@@ -17,7 +17,10 @@ owner's signed-in model settings page (model_controls.py); these commands only q
 Every command needs "dashboard": {"owner_approvals_enabled": true} (and "enabled" not false), the trusted checkpoint's
 absolute path in "owner_approvals_checkpoint" (no default; the store is bound to it when created) and the interactive
 lead session that checkpoint names; --checkpoint may only repeat that path. Anyone who can
-write this user's files can change the store: it is a record, not tamper protection."""
+write this user's files can change the store: it is a record, not tamper protection.
+
+The store, lead record, receipt and decision functions take a Book, so engineering_approvals.py keeps its own store
+beside this one with the same rules. Without one they mean skill approvals."""
 from __future__ import annotations
 
 import argparse
@@ -35,6 +38,7 @@ import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
+from typing import Callable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
@@ -74,13 +78,25 @@ CHOICES = ("approved", "declined")
 BINDING_KINDS = ("submitted", "revalidated")
 KINDS = (*BINDING_KINDS, "held", "superseded", *CHOICES)
 LEAD_FIELDS = {"schema", "profile", "role", "session", "handoff", "written", "expires"}
-RECEIPT_FIELDS = {"proposal", "name", "profile", "digest", "revision", "evidence_digest", "choice", "handoff",
-                  "binding", "at", "scope"}
+DECISION_FIELDS = {"choice", "handoff", "binding", "at"}  # a receipt is these and its proposal's fixed fields
 SESSION_VARIABLE = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID"}
 
 
 class Conflict(Exception):
     """A decision that no longer applies. The message is fixed words."""
+
+
+class Book(NamedTuple):
+    """One kind of approval: its own store file, and what differs about its proposals."""
+    label: str  # "Skill approvals"
+    file: str
+    mode: str  # the store's immutable marker
+    statements: tuple
+    enabled: Callable  # (profile) → is the switch on
+    item: Callable  # (connection, profile, proposal ID) → the validated proposal or None
+    read: Callable  # (connection, proposal) → what is true now; the slow part of a decision
+    state: Callable  # (proposal, lead, now, what read said) → (state, why)
+    fields: Callable  # (profile, proposal) → the fixed fields of its receipt
 
 
 def enabled(cfg: dict) -> bool:
@@ -189,9 +205,8 @@ def _record_lead(con, name: str, lead: dict, now: float) -> None:
     con.execute("insert into leads (record) values (?)", (_json(record),))
 
 
-def _current_lead(con, name: str, now: float) -> dict | None:
-    """The last recorded lead, if every field is good, it hasn't run out and it agrees with the selector. No vault is
-    read here."""
+def _recorded_lead(con, name: str, now: float) -> dict | None:
+    """The last recorded lead, if every field is good and it hasn't run out. Only the store is read."""
     row = con.execute("select record from leads order by seq desc limit 1").fetchone()
     try:
         got = json.loads(row[0])
@@ -199,11 +214,19 @@ def _current_lead(con, name: str, now: float) -> dict | None:
               and got["profile"] == name and got["role"] in SESSION_VARIABLE
               and all(type(got[k]) is str and IDENT.fullmatch(got[k]) for k in ("session", "handoff"))
               and type(got["written"]) is int and type(got["expires"]) is int
-              and got["expires"] - got["written"] == LEAD_TTL and got["written"] - 60 <= now < got["expires"]
-              and got["role"] == read_selector())
-    except (mc.Unavailable, ValueError, TypeError, KeyError):
+              and got["expires"] - got["written"] == LEAD_TTL and got["written"] - 60 <= now < got["expires"])
+    except (ValueError, TypeError, KeyError):
         return None
     return {k: got[k] for k in ("role", "session", "handoff")} if ok else None
+
+
+def _current_lead(con, name: str, now: float) -> dict | None:
+    """The recorded lead, if it also agrees with the selector. No vault is read here."""
+    lead = _recorded_lead(con, name, now)
+    try:
+        return lead if lead and lead["role"] == read_selector() else None
+    except mc.Unavailable:
+        return None
 
 
 def _bound(con, name: str) -> None:
@@ -212,29 +235,30 @@ def _bound(con, name: str) -> None:
         raise mc.Unavailable("the profile's checkpoint isn't the one this store was created with")
 
 
-def _authority(name: str, lead: dict) -> None:
+def _authority(name: str, lead: dict, book: Book | None = None) -> None:
     """The switch is still on and this session is still that lead: asked again around every write."""
-    if not enabled(mc.load_profile(name)):
-        raise mc.Unavailable("skill approvals are off in this profile")
+    book = book or SKILLS
+    if not book.enabled(mc.load_profile(name)):
+        raise mc.Unavailable(f"{book.label.lower()} are off in this profile")
     if verify_lead(name) != lead:
         raise mc.Unavailable("the lead changed; nothing was written")
 
 
 @contextlib.contextmanager
-def _lead_write(name: str, lead: dict, now: float):
+def _lead_write(name: str, lead: dict, now: float, book: Book | None = None):
     """One write transaction by the current lead, which renews the lead record with it. The same lock as a decision's,
     so no decision reads a lead record that is being replaced."""
-    _authority(name, lead)  # before the store is even opened for writing
-    with _store(name, write=True) as con:
-        _authority(name, lead)
+    _authority(name, lead, book)  # before the store is even opened for writing
+    with _store(name, write=True, book=book) as con:
+        _authority(name, lead, book)
         _record_lead(con, name, lead, now)
         yield con
-        _authority(name, lead)  # before the commit: anything that changed rolls it all back
+        _authority(name, lead, book)  # before the commit: anything that changed rolls it all back
         _bound(con, name)
 
 
-def record_lead(name: str, lead: dict, now: float) -> None:
-    with _lead_write(name, lead, now):
+def record_lead(name: str, lead: dict, now: float, book: Book | None = None) -> None:
+    with _lead_write(name, lead, now, book):
         pass
 
 
@@ -382,23 +406,24 @@ STATEMENTS = (
 )
 
 
-def store_path(name: str) -> Path:
-    return mc.auth_dir(name) / STORE
+def store_path(name: str, book: Book | None = None) -> Path:
+    return mc.auth_dir(name) / (book or SKILLS).file
 
 
 def _at(now: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
 
 
-def init(name: str, lead: dict, now: float) -> None:
+def init(name: str, lead: dict, now: float, book: Book | None = None) -> None:
     """The one explicit creation of the real store, with its first lead record. One that exists is only validated, and
     the lead renewed."""
-    _authority(name, lead)
+    book = book or SKILLS
+    _authority(name, lead, book)
     pin = pinned(mc.load_profile(name))
     folder = mc._folder(name)
-    path = store_path(name)
+    path = store_path(name, book)
     if os.path.lexists(path):
-        record_lead(name, lead, now)
+        record_lead(name, lead, now, book)
         return
     fd, tmp = tempfile.mkstemp(dir=folder, prefix=".new-", suffix=".sqlite3")  # 0600 from creation
     os.close(fd)
@@ -407,27 +432,28 @@ def init(name: str, lead: dict, now: float) -> None:
             con.execute("pragma journal_mode = delete")
             con.execute("pragma synchronous = full")
             con.execute("begin")
-            for s in STATEMENTS:
+            for s in book.statements:
                 con.execute(s)
-            con.execute("insert into meta values (1, ?, 1, ?, ?)", (MODE, name, pin))
+            con.execute("insert into meta values (1, ?, 1, ?, ?)", (book.mode, name, pin))
             _record_lead(con, name, lead, now)
             con.execute("commit")
-        _authority(name, lead)
+        _authority(name, lead, book)
         if pinned(mc.load_profile(name)) != pin:
             raise mc.Unavailable("the profile's checkpoint changed; nothing was created")
         with contextlib.suppress(FileExistsError):
             os.link(tmp, path)
     finally:
         os.unlink(tmp)
-    with _store(name):
+    with _store(name, book=book):
         pass
 
 
 @contextlib.contextmanager
-def _store(name: str, write: bool = False, timeout: float = 1):
+def _store(name: str, write: bool = False, timeout: float = 1, book: Book | None = None):
     """The validated store in one transaction. Never creates a file; anything raised inside rolls back. A reader can't
     recover an interrupted write, so it says unavailable until a writer has."""
-    path = store_path(name)
+    book = book or SKILLS
+    path = store_path(name, book)
     mc._folder(name)
     if not os.path.lexists(path):
         raise mc.Unavailable("the approvals store isn't initialized")
@@ -445,8 +471,8 @@ def _store(name: str, write: bool = False, timeout: float = 1):
         got = {tuple(sql.lower().split()) for (sql,) in con.execute("select sql from sqlite_master where sql is not null")
                if not sql.lower().startswith("create table sqlite_")}
         # the mode marker is checked on every open: a fictional or other profile's store is never used
-        if (got != {tuple(s.lower().split()) for s in STATEMENTS}
-                or con.execute("select id, mode, schema, profile from meta").fetchall() != [(1, MODE, 1, name)]):
+        if (got != {tuple(s.lower().split()) for s in book.statements}
+                or con.execute("select id, mode, schema, profile from meta").fetchall() != [(1, book.mode, 1, name)]):
             raise mc.Unavailable("the approvals store isn't valid")
         _bound(con, name)
         yield con
@@ -500,17 +526,23 @@ def _receipt(con, pid: str, events: list, fixed: dict) -> dict | None:
         _require(not decisions)
         return None
     got = json.loads(row[0])
-    _require(type(got) is dict and set(got) == RECEIPT_FIELDS and len(decisions) == 1)
+    _require(type(got) is dict and set(got) == set(fixed) | DECISION_FIELDS and len(decisions) == 1)
     event = decisions[0]
     before = [e for e in events if e["kind"] in BINDING_KINDS and e["seq"] < event["seq"]]
     at = datetime.strptime(got["at"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
     _require(all(got[k] == v and type(got[k]) is type(v) for k, v in fixed.items())
-             and fixed["digest"] is not None and got["choice"] in CHOICES and before
+             and fixed.get("digest", "") is not None and got["choice"] in CHOICES and before
              and got["binding"] == _binding(before[-1]) and got["handoff"] == got["binding"]["handoff"]
              and at < got["binding"]["expires"]
              and (event["kind"], event["at"], event.get("handoff"), event.get("binding"), event.get("receipt"))
              == (got["choice"], got["at"], got["handoff"], got["binding"]["seq"], _sha(row[0].encode())))
     return got
+
+
+def _fields(profile: str, item: dict) -> dict:
+    """What a skill receipt says about its proposal."""
+    return {"proposal": item["id"], "name": item["name"], "profile": profile, "digest": item["digest"],
+            "revision": item["revision"], "evidence_digest": item["evidence_digest"], "scope": ALLOWS}
 
 
 def _item(con, profile: str, pid: str) -> dict | None:
@@ -531,9 +563,9 @@ def _item(con, profile: str, pid: str) -> dict | None:
         events = _events(con, pid)
         _require(events and events[0]["kind"] == "submitted")
         binding = _binding([e for e in events if e["kind"] in BINDING_KINDS][-1])
-        receipt = _receipt(con, pid, events, {"proposal": pid, "name": name, "profile": profile, "digest": digest,
-                                              "revision": revision, "evidence_digest": evidence_digest,
-                                              "scope": ALLOWS})
+        receipt = _receipt(con, pid, events, _fields(profile, {"id": pid, "name": name, "digest": digest,
+                                                               "revision": revision,
+                                                               "evidence_digest": evidence_digest}))
     except (ValueError, KeyError, TypeError, AttributeError, IndexError):
         raise mc.Unavailable("the approvals store isn't valid") from None
     return {"id": pid, "name": name, "digest": digest, "revision": revision, "evidence": evidence,
@@ -762,16 +794,29 @@ def revalidate(name: str, skill: str, lead: dict, now: float) -> list:
 
 # ---------- deciding (the owner's page) and reading a decision (the lead) ----------
 
-def decide(name: str, pid: str, choice: str, matches, clock, on) -> dict:
+def _read(con, item: dict) -> str | None:
+    """The candidate's bytes now, with the stored snapshot checked."""
+    live = live_digest(item["name"])
+    if item["digest"] is not None:  # a source link has no bytes; its state refuses it below
+        _stored(con, item["digest"])
+    return live
+
+
+SKILLS = Book("Skill approvals", STORE, MODE, STATEMENTS, enabled, _item, _read, effective, _fields)
+
+
+def decide(name: str, pid: str, choice: str, matches, clock, on, book: Book | None = None) -> dict:
     """Record the signed-in owner's decision, once. The caller holds the sign-in store (always taken first). matches:
     whether the request's signed form was made for that proposal and binding, for this session, and hasn't expired.
     on: whether the profile's switch is still on."""
+    book = book or SKILLS
+    off = f"{book.label} are off. Nothing was recorded."
     if choice not in CHOICES:
         raise Conflict("That isn't a choice.")
     if not on():
-        raise Conflict("Skill approvals are off. Nothing was recorded.")
-    with _store(name, write=True) as con:
-        item = _item(con, name, pid)
+        raise Conflict(off)
+    with _store(name, write=True, book=book) as con:
+        item = book.item(con, name, pid)
         if not item:
             raise Conflict("There is no such proposal.")
         stale = "The proposal changed or the form expired. Reload and check it again."
@@ -784,24 +829,21 @@ def decide(name: str, pid: str, choice: str, matches, clock, on) -> dict:
         if not matches(item):
             raise Conflict(stale)
         lead = _current_lead(con, name, clock())
-        live = live_digest(item["name"])
-        if item["digest"] is not None:  # a source link has no bytes; its state refuses it below
-            _stored(con, item["digest"])
+        live = book.read(con, item)
         # those took time: everything that can run out or change is asked again, now
         if not on():
-            raise Conflict("Skill approvals are off. Nothing was recorded.")
+            raise Conflict(off)
         _bound(con, name)
         now = clock()
-        state, why = effective(item, _current_lead(con, name, now), now, live)
+        state, why = book.state(item, _current_lead(con, name, now), now, live)
         if state != "pending":
             raise Conflict(why + " Nothing was recorded.")
         if _current_lead(con, name, now) != lead:
             raise Conflict("The lead changed. Nothing was recorded.")
         if not matches(item):  # the signed form may have expired meanwhile
             raise Conflict(stale)
-        receipt = {"proposal": pid, "name": item["name"], "profile": name, "digest": item["digest"],
-                   "revision": item["revision"], "evidence_digest": item["evidence_digest"], "choice": choice,
-                   "handoff": item["handoff"], "binding": item["binding"], "at": _at(now), "scope": ALLOWS}
+        receipt = {**book.fields(name, item), "choice": choice, "handoff": item["handoff"], "binding": item["binding"],
+                   "at": _at(now)}
         text = _json(receipt)
         con.execute("insert into receipts values (?, ?)", (pid, text))
         _event(con, pid, choice, now, {"handoff": item["handoff"], "binding": item["binding"]["seq"],

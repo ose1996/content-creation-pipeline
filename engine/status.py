@@ -48,7 +48,8 @@ def running(root: Path) -> list[dict]:
     out = []
     for line in r.stdout.splitlines():
         m = re.search(r"engine/(\w+\.py)\s+\S+\s*(\w+)?", line)
-        if not m or m[1] in ("status.py", "model_controls.py", "owner_approvals.py") or str(root) not in line:
+        if not m or m[1] in ("status.py", "model_controls.py", "owner_approvals.py",
+                              "engineering_approvals.py") or str(root) not in line:
             continue
         step = STEPS.get(m[1], m[1])
         if isinstance(step, dict):
@@ -523,6 +524,24 @@ def skill_approvals(cfg: dict, now: float) -> dict | None:
     return out
 
 
+def engineering_approvals(cfg: dict, now: float) -> dict | None:
+    """How many engineering requests are recorded as waiting, when that switch is on: the approvals store only, no Git,
+    plan file or process. Unreadable or without a current lead record is "unavailable", never zero."""
+    try:
+        import engineering_approvals as ea
+        if not ea.enabled(cfg):
+            return None
+        out = ea.summary(cfg, now)
+    except Exception:  # noqa: BLE001  (never breaks the page)
+        out = {"pending": None, "problem": "unavailable"}
+    try:
+        import model_controls
+        out["link"] = model_controls.open_page(cfg["name"]).as_uri()
+    except Exception:  # noqa: BLE001
+        out["link"] = ""
+    return out
+
+
 def usage_by_task() -> dict | None:
     """The local usage log by task and actual model (today and the last 7 days); None when it can't be worked out."""
     try:
@@ -575,6 +594,9 @@ def data(cfg: dict) -> dict:
     waiting = skill_approvals(cfg, now)
     if waiting:
         out["approvals"] = waiting
+    waiting = engineering_approvals(cfg, now)
+    if waiting:
+        out["engineering"] = waiting
     for row in rows:
         if pr and pr.get("post") and (row["id"] == pr["post"] or str(row["id"]).startswith(pr["post"] + "#")):
             row.update(status="Rendering" + (f" v{row['v']}" if row.get("v") else ""), tone="wait")  # rendering now
@@ -705,6 +727,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <p class=mute id=shown role=status></p><ul id=items></ul></section>
 <aside id=rail>
 <section id=s-approvals hidden><h2 tabindex=-1>Skill approvals</h2><div id=approvals></div></section>
+<section id=s-engineering hidden><h2 tabindex=-1>Engineering approvals</h2><div id=engineering></div></section>
 <section id=s-models hidden><h2 tabindex=-1>Model settings</h2><div id=models></div></section>
 <section id=s-backlog hidden><h2 tabindex=-1>Recorded review backlog</h2><div id=backlog></div></section>
 <section id=s-sources hidden><h2 tabindex=-1>Watcher checks</h2><ul id=sources></ul></section>
@@ -921,6 +944,14 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
       (a.link ? `<p>${link(a.link, "Open the approvals page", settingsPage)} <small>then Skill approvals</small></p>` : ""));
   };
 
+  const engineering = a => {
+    $("s-engineering").hidden = !a;
+    if (!a) return;
+    put("engineering", (a.problem || !isNum(a.pending) ? "<p class=bad>Unavailable: the recorded count can't be read.</p>"
+      : `<p><b class=big>${a.pending}</b> recorded as pending</p><p><small>Checked when you open the page.</small></p>`) +
+      (a.link ? `<p>${link(a.link, "Open the approvals page", settingsPage)} <small>then Engineering approvals</small></p>` : ""));
+  };
+
   const usage = u => {
     const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n);
     // a call that didn't report a figure is never counted as zero
@@ -954,6 +985,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     showBoard(d.board);
     models(d.models);
     approvals(d.approvals);
+    engineering(d.engineering);
     usage(d.usage);
     text("title", (d.name || "Unnamed") + " watcher");
     document.title = (d.name || "Unnamed") + " watcher";

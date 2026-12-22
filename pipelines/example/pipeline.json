@@ -95,10 +95,11 @@
   }
  },
  "dashboard": {
-  "note": "Off. Adds the Needs, Working, Waiting and Technical trouble board to workspace/<name>/status.html. model_settings_enabled: the owner's manual model choices (docs/model-controls.md), a separate switch. owner_approvals_enabled: the owner's approval of discovered skills for private offline evaluation (docs/owner-decisions.md), another separate switch. owner_approvals_checkpoint: for that switch, the absolute path of the one checkpoint file naming the lead session (no default).",
+  "note": "Off. Adds the Needs, Working, Waiting and Technical trouble board to workspace/<name>/status.html. model_settings_enabled: the owner's manual model choices (docs/model-controls.md), a separate switch. owner_approvals_enabled: the owner's approval of discovered skills for private offline evaluation (docs/owner-decisions.md), another separate switch. engineering_approvals_enabled: the owner's approval of a reviewed plan's start or of one local deployment (docs/owner-decisions.md), its own switch. owner_approvals_checkpoint: for either approvals switch, the absolute path of the one checkpoint file naming the lead session (no default).",
   "enabled": false,
   "model_settings_enabled": false,
   "owner_approvals_enabled": false,
+  "engineering_approvals_enabled": false,
   "owner_approvals_checkpoint": ""
  },
  "alerts": {

@@ -254,6 +254,11 @@ receipt that several rows claim is joined to none of them. Nothing is ranked, an
 answer 404 and nothing links to them. A change to this code needs the model settings service restarted
 (`engine/install-model-controls.sh <pipeline>`); the watcher is not involved.
 
+**Engineering approvals.** With `dashboard.engineering_approvals_enabled` on, a separate switch and store, the same
+service also serves `/engineering` and `POST /decide-engineering`: the owner's approval to start one exact reviewed plan,
+or for one local fast-forward to one exact reviewed commit (docs/owner-decisions.md). Opening that page reads the plan
+files and, read-only, the running checkout's Git state. Nothing is executed. Off, both answer 404.
+
 ## The verified planner read
 
 `engine/routine_planner.py` applies the choice only when `routine_planner.verified_read` is `true`
