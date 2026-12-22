@@ -27,6 +27,7 @@ import os
 import re
 import sqlite3
 import sys
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -120,6 +121,33 @@ def standing(cfg: dict) -> dict | None:
             or dest.get("adapter") != "drive":
         return None
     return s
+
+
+def live(cfg: dict) -> dict:
+    """The profile as it is on disk now. A long piece of work asks again at every point where something is sent, so a
+    changed or withdrawn setting is seen at once. A profile that can't be read holds the work. A config without a
+    profile folder (a test's) is its own current profile."""
+    if not cfg.get("dir") or not cfg.get("name"):
+        return cfg
+    try:
+        return common.pipeline(cfg["name"], create=False)
+    except (SystemExit, Exception):  # noqa: BLE001
+        raise Blocked("route") from None
+
+
+def policy(cfg: dict) -> dict:
+    """What a standing request was accepted under, compared again later: activation, reviewer, channel and the one
+    destination. Caps and the locker-room setting are read fresh each time instead."""
+    s = standing(cfg) or {}
+    d = (settings(cfg).get("playback") or {}).get("destination")
+    d = d if isinstance(d, dict) else {}
+    return {"activated": s.get("activated"), "reviewer": s.get("reviewer"), "channel": channel(cfg),
+            "folder_id": d.get("folder_id"), "folder_name": d.get("folder_name"),
+            "owner": str(d.get("owner") or "").strip().casefold()}
+
+
+def standing_rec(rec: dict) -> bool:
+    return bool(rec.get("standing") or (rec.get("params") or {}).get("standing"))
 
 
 def fixed_row(cfg: dict, pid: str) -> bool:
@@ -302,28 +330,42 @@ def interval(text: str) -> list[float] | None:
     return t if t and t[0] < t[1] else None
 
 
-STRICT = re.compile(r"^(Source|Interval):[ \t]*(\S.*?)[ \t]*$")
+STRICT = re.compile(r"^(Source|Interval):[ ]*(\S.*?)[ ]*$")
 STRICT_INTERVAL = re.compile(r"\d{2}:[0-5]\d:[0-5]\d-\d{2}:[0-5]\d:[0-5]\d")
+
+
+def plain(text: str) -> bool:
+    """Only printable characters, plain spaces and newlines: no tab, carriage return, other line or paragraph
+    separators, odd spaces or invisible format characters that could make one line read two ways."""
+    return all(c == "\n" or (unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp") and
+                             (c == " " or unicodedata.category(c) != "Zs")) for c in text)
 
 
 def strict(cfg: dict, row: dict, out: dict) -> None:
     """A standing playback request is read exactly or not at all: the Entry is "<reviewer> request: playback", the
     Details hold one "Source:" and one "Interval: HH:MM:SS-HH:MM:SS" line and nothing else, and a later Reply line of
-    either kind corrects it. Nothing is guessed, merged or partly read; each fault is a plain question for the row."""
+    either kind corrects it. Nothing is guessed, merged, stripped or partly read (a backslash or a control character is
+    a fault, never removed); the Reply can't change the kind. Each fault is a plain question for the row."""
     bad, got = [], {}
     want = f"{common.reviewer(cfg)} request: playback"
-    if row["entry"].replace("\\", "").strip() != want:
+    if row["entry"].strip(" ") != want:
         bad.append(f"The Entry must be exactly \"{want}\"")
+    if not plain(row["entry"]) or not plain(row["details"]):
+        bad.append("The Entry and Details can't hold tabs, carriage returns or hidden characters")
     for block, where in ((row["details"], "Details"), (row["reply_user"], "Reply")):
         seen: dict = {}
-        for line in block.replace("\\", "").splitlines():
-            if not line.strip() or (where == "Reply" and not STRICT.match(line.strip())):
+        for line in block.split("\n"):
+            text = line.strip(" ")
+            m = STRICT.match(text)
+            if not text or (where == "Reply" and not m):
                 continue  # a reply may say anything else; only Source and Interval lines and the confirmation count
-            m = STRICT.match(line.strip())
             if not m:
                 bad.append("Details may hold only one \"Source: <ID or file name>\" line and one "
                            "\"Interval: HH:MM:SS-HH:MM:SS\" line")
                 break
+            if not plain(m[2]):
+                bad.append(f"{m[1]} can't hold tabs, carriage returns or hidden characters")
+                continue
             seen.setdefault(m[1], []).append(m[2])
         for k, values in seen.items():
             if len(values) > 1:
@@ -341,9 +383,9 @@ def strict(cfg: dict, row: dict, out: dict) -> None:
     elif not STRICT_INTERVAL.fullmatch(span) or interval(span) is None:
         bad.append("Interval must be HH:MM:SS-HH:MM:SS with the end after the start")
         span = None
-    bad = list(dict.fromkeys(bad))
-    out.update(source=src, candidate=None, ref=None,
-               interval=interval(span) if span and STRICT_INTERVAL.fullmatch(span) else None, problems=bad)
+    out.update(source=src, candidate=None, ref=None, kind="playback", problems=list(dict.fromkeys(bad)),
+               confirm=any(CONFIRMED.match(x) for x in row["reply_user"].split("\n")),
+               interval=interval(span) if span and STRICT_INTERVAL.fullmatch(span) else None)
 
 
 def parse(cfg: dict, row: dict, pid: str | None = None) -> dict:
@@ -411,13 +453,22 @@ def refusal(cfg: dict, rec: dict, row: dict) -> tuple[str, str] | None:
         return "closed", "Withdrawn: the request line was removed"
     if row["status"] != "Open":
         return "held", "The row isn't Open"
-    if standing_row(cfg, rec["row"], row):  # only the configured reviewer, only after activation, no opt-in list
+    if standing_rec(rec) or standing_row(cfg, rec["row"], row):
+        # Standing mode never falls back to the fixed path: if it is off or changed, the request waits.
         s = standing(cfg)
+        if s is None or fixed_row(cfg, rec["row"]) or "playback" not in (settings(cfg).get("operations") or []) \
+                or request_kind(cfg, row) != "playback":
+            return "held", "Standing playback is off or changed for this row; nothing falls back to another path"
+        if rec.get("policy") and rec["policy"] != policy(cfg):
+            return "held", "The activation, reviewer, channel or destination changed since this request was accepted"
         if row["who"] != s["reviewer"]:
             return "held", "The row isn't from the configured reviewer"
         if (seconds(row.get("created")) or 0) < seconds(s["activated"]):
             return "held", "The row was created before standing playback was activated"
-    elif not opted(cfg, rec["row"], row):
+        if row["for"] not in {"Production", rec.get("for_set")}:  # never Everyone; only a handoff this worker made
+            return "held", "The row isn't addressed to production"
+        return None
+    if not opted(cfg, rec["row"], row):
         return "held", "The row isn't new or opted in"
     if row["for"] not in {"Production", "Everyone", rec.get("for_set")}:
         return "held", "The row isn't addressed to production"
@@ -427,18 +478,31 @@ def refusal(cfg: dict, rec: dict, row: dict) -> tuple[str, str] | None:
 def new_record(cfg: dict, pid: str, row: dict) -> dict:
     p = parse(cfg, row, pid)
     at = stamp()
-    return {"id": "dr-" + hashlib.sha256(pid.encode()).hexdigest()[:8], "row": pid, "revision": 1,
+    extra = {"standing": True, "policy": policy(cfg)} if p.get("standing") else {}
+    return {**extra, "id": "dr-" + hashlib.sha256(pid.encode()).hexdigest()[:8], "row": pid, "revision": 1,
             "digest": digest(row), "kind": p["kind"], "params": p, "state": "queued", "owner": "production",
             "next_action": "answer on the next run", "created": row.get("created"), "received": at, "updated": at,
             "tries": 0, "next_try": None, "polled": at, "blocker": None, "pending_reply": None, "replies": 0,
             "evidence": {}, "result": "", "ack_at": None, "delivered_at": None, "confirmed_at": None, "done_at": None}
 
 
+def confirmed_by_reviewer(cfg: dict, rec: dict, row: dict) -> bool:
+    """A standing delivery is confirmed only by the reviewer's own "Playback confirmed" line written after the delivery
+    marker that is actually on the row, for the revision that was delivered, with nothing waiting to be sent."""
+    s, got, op = standing(cfg), rec["evidence"].get("delivery"), rec.get("delivery_op")
+    if not (s and got and op and rec.get("delivered_revision") == rec["revision"] and rec["pending_reply"] is None
+            and row["who"] == s["reviewer"] and op in row["reply"]):
+        return False
+    tail = row["reply"].split(op, 1)[1]
+    return any(CONFIRMED.match(x) for x in tail.split("\n") if not x.lstrip().startswith(OURS))
+
+
 def observe(cfg: dict, con: sqlite3.Connection, rec: dict, row: dict) -> None:
     """A row as it reads now. Changed content is a new revision: earlier history stays, unsent words are dropped."""
     rec["polled"] = stamp()
     if (row["gone"] or row["status"] == "Done") and rec["state"] != "done":
-        if rec["evidence"].get("delivery") and parse(cfg, row, rec["row"])["confirm"]:
+        if rec["evidence"].get("delivery") and (confirmed_by_reviewer(cfg, rec, row) if standing_rec(rec)
+                                                else parse(cfg, row, rec["row"])["confirm"]):
             rec["confirmed_at"] = stamp()
         rec["closed_by_hand"] = rec["state"] == "needs_ose"
         rec.update(state="done", owner="none", next_action="none", blocker=None, pending_reply=None,
@@ -452,11 +516,25 @@ def observe(cfg: dict, con: sqlite3.Connection, rec: dict, row: dict) -> None:
     p = parse(cfg, row, rec["row"])
     old = rec["params"]
     same = all(p[k] is None or p[k] == old.get(k) for k in ("source", "candidate", "ref", "interval"))
+    if standing_rec(rec) and rec["evidence"].get("delivery"):
+        # nothing but the exact delivered request, confirmed after its marker, completes it; any other edit that leaves
+        # the request as it was is only recorded, and a correction is a new revision
+        same = not p["problems"] and p["source"] == old.get("source") and p["interval"] == old.get("interval")
+        if same:
+            rec["digest"] = d
+            if confirmed_by_reviewer(cfg, rec, row):
+                rec.update(state="confirming", owner="production", next_action="record the confirmed playback",
+                           pending_reply=None, tries=0, next_try=None, blocker=None)
+                rec.pop("unsent", None)
+                save(con, rec, "confirmation read")
+            else:
+                save(con, rec, "edited; delivery unchanged")
+            return
     rec.update(revision=rec["revision"] + 1, digest=d, pending_reply=None, tries=0, next_try=None,
                blocker=None)
     rec.pop("unsent", None)
     rec.pop("pin", None)  # a pin belongs to one revision; a changed row is pinned again before anything is made
-    if p["confirm"] and same and rec["evidence"].get("delivery"):
+    if p["confirm"] and same and rec["evidence"].get("delivery") and not standing_rec(rec):
         rec.update(state="confirming", owner="production", next_action="record the confirmed playback")
     else:
         rec.update(params=p, kind=p["kind"], state="queued", owner="production", next_action="answer on the next run",
@@ -783,7 +861,9 @@ def ask(cfg: dict, rec: dict, question: str) -> None:
 def playback(cfg: dict, rec: dict, con: sqlite3.Connection | None = None) -> None:
     import dot_playback
     p = rec["params"]
-    if p.get("standing") and standing(cfg) is not None and not fixed_row(cfg, rec["row"]):
+    if standing_rec(rec):
+        if standing(cfg) is None or fixed_row(cfg, rec["row"]) or not p.get("standing"):
+            raise Blocked("route")  # never answered by the fixed path
         return standing_playback(cfg, rec, con)
     if not p["source"] or not p["interval"]:
         ask(cfg, rec, "Which recording and interval? Add \"Source: <ID>\" and \"Interval: HH:MM:SS-HH:MM:SS\".")
@@ -832,11 +912,12 @@ def standing_playback(cfg: dict, rec: dict, con: sqlite3.Connection | None) -> N
                 save(con, rec, "pinned", f"{pin['source']} {pin['sha256'][:12]} {clock(pin['interval'][0])}-"
                                          f"{clock(pin['interval'][1])}")
 
-        def gate():
-            row = read_row(cfg, rec["row"])
-            if refusal(cfg, rec, row) or digest(row) != rec["digest"]:
+        def gate():  # the profile and the row as they are at this moment
+            now = live(cfg)
+            row = read_row(now, rec["row"])
+            if refusal(now, rec, row) or digest(row) != rec["digest"]:
                 raise Changed()
-            dot_playback.check_pin(cfg, pin, rec["row"], rec["revision"], p)
+            dot_playback.check_pin(now, pin, rec["row"], rec["revision"], p)
 
         got = dot_playback.deliver(cfg, pin["source"], {"path": pin["path"], "sha256": pin["sha256"]}, *pin["interval"],
                                    request=rec["id"], gate=gate, row=rec["row"], standing=pin)
@@ -869,6 +950,8 @@ def sent(cfg: dict, rec: dict) -> None:
     rec["for_set"] = rec["pending_reply"]["for"]
     if rec["pending_reply"].get("verify"):
         rec["blocker"] = None
+    if rec["pending_reply"].get("verify"):
+        rec["delivery_op"], rec["delivered_revision"] = rec["pending_reply"]["op"], rec["revision"]
     rec["pending_reply"], rec["tries"] = None, 0
     rec.pop("unsent", None)
     rec["ack_at"] = rec["ack_at"] or stamp()
@@ -880,6 +963,7 @@ def send(cfg: dict, rec: dict) -> bool:
     never written twice, and nothing is written over a row that changed or is no longer authorized."""
     import notion_api
     pr = rec["pending_reply"]
+    cfg = live(cfg)  # what was sent is judged on the profile as it is now
     row = read_row(cfg, rec["row"])
     if pr["op"] not in row["reply"]:
         if refusal(cfg, rec, row) or digest(row) != rec["digest"]:
@@ -960,6 +1044,12 @@ def admit(cfg: dict, con: sqlite3.Connection, rec: dict, row: dict, now: float) 
 def work(cfg: dict, con: sqlite3.Connection, rec: dict, now: float) -> None:
     due = seconds(rec.get("next_try"))
     if due is not None and now < due:
+        return
+    try:
+        cfg = live(cfg)
+    except Exception as e:  # noqa: BLE001
+        category = failed(cfg, rec, e, now)
+        save(con, rec, "profile not read", BLOCKERS[category][1])
         return
     if rec["state"] not in (*ANSWERABLE, "held") and not rec["pending_reply"]:
         polled = seconds(rec.get("polled"))

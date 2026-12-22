@@ -21,6 +21,7 @@ import dot_drive
 import footage
 import locker_room
 import source_review_media as media
+import dot_requests
 from dot_requests import Blocked, Busy, now_s, seconds, stamp
 
 PIN_FILE = ".dot-destination"
@@ -96,11 +97,33 @@ def standing_config(cfg: dict) -> dict:
     return {"max_seconds": longest, "max_bytes": cap, "locker": s.get("require_locker_check") is not False}
 
 
-def _roots(cfg: dict) -> list[Path]:
-    """Where this pipeline's original recordings are kept: its inbox, its lives and its B-roll cache. Never its
-    renders, never another pipeline's folders."""
-    ws = cfg["data"].parent
-    return [Path(os.path.realpath(ws / d)) for d in ("inbox", "lives", "broll-cache")]
+MANAGED = ("inbox", "lives", "broll-cache")
+
+
+def managed(cfg: dict, p: Path) -> Path | None:
+    """The file's place inside this pipeline's own original-recording folders, walked one name at a time from the
+    pipeline's real folder: a link anywhere on the way (a folder that is a link included), a ".." or a place outside
+    inbox, lives and broll-cache (another pipeline, renders) is refused. A file that isn't there yet still has its
+    place, so "offline" can be told apart from "unknown"."""
+    ws = Path(os.path.realpath(cfg["data"].parent))
+    rel = None
+    for base in (cfg["data"].parent, ws):
+        try:
+            rel = p.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None or not rel.parts or rel.parts[0] not in MANAGED or ".." in rel.parts:
+        return None
+    cur = ws
+    for part in rel.parts:
+        cur = cur / part
+        try:
+            if stat.S_ISLNK(os.lstat(cur).st_mode):
+                return None
+        except OSError:
+            break
+    return ws.joinpath(*rel.parts)
 
 
 def _json(p: Path) -> dict:
@@ -115,15 +138,16 @@ def catalog(cfg: dict) -> list[dict]:
     """Every recording the pipeline's own records name, read on demand, so a new one needs no setup: lives (live.json),
     ingests (data/sources/*/manifest.json) and B-roll (broll-library.json). One entry per file, with the IDs and the
     names it answers to. A record pointing outside the managed folders is not trusted and is left out."""
-    data, roots, found = cfg["data"], _roots(cfg), {}
+    data, found = cfg["data"], {}
     extra = {k.lower(): [str(a).lower() for a in (v.get("aliases") or [])] for k, v in
              ((cfg.get("dot_requests") or {}).get("sources") or {}).items() if isinstance(v, dict)}
 
     def add(sid, path, *names):
         p = Path(str(path or ""))
-        real = os.path.realpath(p)
-        if not p.is_absolute() or p.suffix.lower() not in VIDEO or not any(Path(real).is_relative_to(r) for r in roots):
+        place = managed(cfg, p) if p.is_absolute() and p.suffix.lower() in VIDEO else None
+        if place is None:
             return
+        p, real = place, str(place)
         e = found.setdefault(real, {"ids": [], "names": set(), "path": p, "real": real})
         e["ids"].append(sid) if sid not in e["ids"] else None
         e["names"].update(str(n).lower() for n in (sid, p.name, *names) if n)
@@ -161,7 +185,7 @@ def resolve(cfg: dict, name: str) -> dict:
         m = os.lstat(e["path"])
     except OSError:
         m = None
-    if m is None or not stat.S_ISREG(m.st_mode) or os.path.realpath(e["path"]) != e["real"]:
+    if m is None or not stat.S_ISREG(m.st_mode):
         raise OutOfBounds(f"The original of {e['ids'][0]} isn't available on this Mac right now (offline or missing). "
                           "Reply once it is back, or give another recording.")
     return {"id": e["ids"][0], "path": e["path"], "stat": m}
@@ -179,10 +203,14 @@ def pin_standing(cfg: dict, row: str, revision: int, name: str, start: float, en
         raise OutOfBounds(f"An excerpt is at most {conf['max_seconds']:g} s and is never shortened. Give a shorter one.")
     found = resolve(cfg, name)
     _, man = recording(cfg, found["id"], {"path": str(found["path"])})
+    if not man.get("has_audio", True):
+        raise OutOfBounds(f"{found['id']} has no audio track, so playback with its original synced audio isn't "
+                          "possible. Give another recording.")
     duration = float(man.get("duration_s") or 0)
     if not 0 <= start < end <= duration + 0.05:
         raise OutOfBounds(f"The interval isn't inside the recording ({duration:.0f} s). Give another interval.")
-    return {"row": row, "revision": revision, "source": found["id"], "path": str(found["path"]),
+    return {"row": row, "revision": revision, "source": found["id"], "name": str(name), "path": str(found["path"]),
+            "policy": dot_requests.policy(cfg),
             "sha256": autoedit.file_sha256(found["path"]), "identity": _identity(found["stat"]),
             "interval": [start, end], "at": stamp()}
 
@@ -191,14 +219,35 @@ def check_pin(cfg: dict, pin: dict, row: str, revision: int, params: dict) -> No
     """The pin still describes this row revision and this very file. A changed recording, a re-pointed name or a
     revoked standing mode stops the work; nothing is re-pinned silently."""
     standing_config(cfg)
+    if pin.get("policy") != dot_requests.policy(cfg):
+        raise Blocked("destination")
     if pin.get("row") != row or pin.get("revision") != revision or pin.get("interval") != params.get("interval"):
         raise Blocked("grant")
-    try:
-        found = resolve(cfg, pin["source"])
+    try:  # both the stable ID and the name that was asked for must still mean this very file
+        found = [resolve(cfg, n) for n in dict.fromkeys([pin["source"], pin.get("name") or pin["source"]])]
     except OutOfBounds:
         raise Blocked("source-changed") from None
-    if str(found["path"]) != pin["path"] or _identity(found["stat"]) != pin["identity"]:
+    if any(str(f["path"]) != pin["path"] or f["id"] != pin["source"] or _identity(f["stat"]) != pin["identity"]
+           for f in found):
         raise Blocked("source-changed")
+
+
+def hold(cfg: dict, route: dot_drive.Route, pin: dict, start: float, end: float, cap: int) -> None:
+    """Right before bytes move: the profile now still allows exactly this. Anything lowered, switched off or re-pointed
+    since the work began stops the transfer; the request then waits (it never moves to another path)."""
+    now = dot_requests.live(cfg)
+    conf = standing_config(now)
+    rules, dest = _rules(now), _rules(now).get("destination") or {}
+    if rules.get("enabled") is not True or dest.get("adapter") != "drive" or dot_requests.fixed_row(now, pin["row"]) \
+            or "playback" not in (dot_requests.settings(now).get("operations") or []):
+        raise Blocked("route")
+    if (dest.get("folder_id"), dest.get("folder_name"), str(dest.get("owner") or "").strip().casefold()) != \
+            (route.folder_id, route.folder_name, route.owner) or pin.get("policy") != dot_requests.policy(now):
+        raise Blocked("destination")
+    if end - start > conf["max_seconds"] or conf["max_bytes"] < cap:
+        raise Blocked("storage")
+    if conf["locker"] and not locker_room.enabled(now):
+        raise Blocked("unverified")
 
 
 def authorized(cfg: dict, delivery: dict, row: str) -> dot_drive.Route | None:
@@ -386,6 +435,9 @@ def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, reque
     if autoedit.file_sha256(source) != pinned:
         raise Blocked("source-changed")
     has_audio = bool(man.get("has_audio", True))
+    if standing is not None and not has_audio:
+        raise OutOfBounds(f"{sid} has no audio track, so playback with its original synced audio isn't possible. "
+                          "Give another recording.")
     if route:
         route.preflight()  # fails closed before anything is encoded
     key = footage.key([media.SCHEMA, pinned, start, end, has_audio])
@@ -398,9 +450,14 @@ def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, reque
         made = make(cfg, store, work, source, start, end, cap=cap, has_audio=has_audio, pinned=pinned, key=key,
                     request=request)
         name = f"dot-{hashlib.sha256(key.encode()).hexdigest()[:16]}.mp4"
-        gate()
+        def guarded():  # the caller's gate, then the profile as it is on disk at this very point
+            gate()
+            if standing is not None:
+                hold(cfg, route, standing, start, end, cap)
+
+        guarded()
         if route:
-            sent = route.put(store / made["file"], made["sha256"], name, cap, request, gate=gate)
+            sent = route.put(store / made["file"], made["sha256"], name, cap, request, gate=guarded)
         else:
             upload(cfg, store / made["file"], made["sha256"], folder, name, cap, request)
             sent = {}
