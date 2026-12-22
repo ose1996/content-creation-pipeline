@@ -221,7 +221,8 @@ nonces, a CSRF token per session, `HttpOnly` `SameSite=Lax` cookie, a strict con
 `GET`, small form-encoded bodies only, and 10 sign-in or setup attempts per 5 minutes. Sessions end after 60 idle
 minutes, 8 hours, sign-out, a reset or a restart.
 
-The folders above the store must be real folders that no other account can change, the log and an existing launchd file
+The sign-in store must use SQLite's `delete` rollback journal; one switched to WAL is refused, not converted. The
+folders above the store must be real folders that no other account can change, the log and an existing launchd file
 must be private files of this user's, and the installer leaves alone a launchd file whose label or command isn't this
 service's.
 
@@ -242,7 +243,9 @@ still the one the page showed. The planner's budget is shown, not editable.
 
 History covers this profile only: usage rows that name the pipeline, and planner reads joined to its receipts by action
 ID. Rows that name no pipeline are counted apart. Each row counts once; a planner read is "ok" only with a well-formed
-verified receipt that agrees with it. A missing, unreadable, malformed or disagreeing receipt leaves it unknown, and a
+verified receipt that agrees with it: the requested and main model, exactly that one model in the usage breakdown and
+the selection revision, wherever the row reports them. A missing, unreadable, malformed or disagreeing receipt leaves it
+unknown, and a
 receipt that several rows claim is joined to none of them. Nothing is ranked, and these are ordinary runs, not a controlled comparison.
 
 ## The verified planner read

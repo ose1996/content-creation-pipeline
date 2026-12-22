@@ -103,10 +103,13 @@ def _private(path: Path, folder: bool = False) -> None:
         raise Unavailable("the sign-in folder or a file in it isn't private to this user")
 
 
-def _ancestry(leaf: Path, create: bool = False) -> None:
+def _ancestry(leaf: Path, create: bool = False, partial: bool = False) -> None:
     """Every folder from the root down to leaf is a real folder (no link) that no other account can swap: this user's or
-    root's, and writable by others only when it is root's sticky folder. create: make the missing ones, 0700."""
+    root's, and writable by others only when it is root's sticky folder. create: make the missing ones, 0700, each under
+    parents already checked. partial: check the ones that exist and stop at the first that doesn't."""
     for path in [*reversed(leaf.parents), leaf]:
+        if partial and not os.path.lexists(path):
+            return
         try:
             if create and not os.path.lexists(path):
                 with contextlib.suppress(FileExistsError):
@@ -162,8 +165,7 @@ def check_plist(name: str) -> None:
     """A launchd file already at this service's path must be its own: a private regular file of this user's with
     exactly this label and command. An absent one passes. Anything else is left alone."""
     path = plist_path(name)
-    if os.path.lexists(path.parent):
-        _ancestry(path.parent)
+    _ancestry(path.parent, partial=True)  # also before the installer makes a missing LaunchAgents folder
     if not os.path.lexists(path):
         return
     refused = Unavailable("a launchd file at this service's path isn't this service's; it was left alone")
@@ -238,6 +240,9 @@ def _auth(name: str, write: bool = False, timeout: float = 1):
     try:
         con = sqlite3.connect(f"{path.as_uri()}?mode={'rw' if write else 'ro'}", uri=True, timeout=timeout,
                               isolation_level=None)
+        # only a rollback journal makes an open read hold a reset back (authorized()); WAL wouldn't
+        if con.execute("pragma journal_mode").fetchone()[0] != "delete":
+            raise Unavailable("the sign-in store isn't valid")
         if write:
             con.execute("pragma synchronous = full")
         con.execute("begin immediate" if write else "begin")
@@ -265,6 +270,7 @@ def init_auth(name: str) -> None:
         os.close(fd)
         try:
             with contextlib.closing(sqlite3.connect(tmp, isolation_level=None)) as con:
+                con.execute("pragma journal_mode = delete")
                 con.execute("begin")
                 for s in STATEMENTS:
                     con.execute(s)
@@ -381,6 +387,35 @@ def receipts(cfg: dict) -> tuple[dict, int] | None:
     return out, bad
 
 
+_REPORTED = (("models", common.clean_models), ("requested_model", common.model_name), ("main_model", common.model_name),
+             ("selection_revision", lambda v: common.amount(v, whole=True)))
+
+
+def _garbled() -> set:
+    """Attempt IDs whose row reports a model or revision that can't be read. The loader leaves such a field out, which
+    must not pass for not reported."""
+    out = set()
+    for line in common.USAGE_LOG.read_bytes().split(b"\n"):
+        try:
+            r = json.loads(line.decode("utf-8"))
+            if any(r.get(k) is not None and read(r[k]) is None for k, read in _REPORTED):
+                out.add(common.ident(r.get("attempt_id")))
+        except (ValueError, RecursionError, AttributeError):
+            continue
+    return out - {None}
+
+
+def _contradicts(a: dict, receipt: dict) -> bool:
+    """Whether what a usage row reports disagrees with its receipt. A verified read reports exactly one model."""
+    if a["requested_model"] not in (None, receipt["requested"]):
+        return True
+    if receipt["status"] != "verified":
+        return False
+    return (a["main_model"] not in (None, receipt["actual"])
+            or (a["models"] is not None and set(a["models"]) != {receipt["actual"]})
+            or (receipt["revision"] is not None and a["selection_revision"] not in (None, receipt["revision"])))
+
+
 def history(cfg: dict, now: float | None = None) -> dict:
     """This profile's attempts: rows that name it, and planner reads joined to its receipts by action ID. A planner read
     is "ok" only with a valid verified receipt that agrees with its own row. A receipt is joined to one row at most; an
@@ -394,13 +429,15 @@ def history(cfg: dict, now: float | None = None) -> dict:
         out["receipts_problem"] = True
     known, out["malformed"] = got or ({}, 0)
     try:
-        data = lm.load([common.USAGE_LOG]) if common.USAGE_LOG.exists() else {"attempt": {}, "legacy": []}
+        data, garbled = {"attempt": {}, "legacy": []}, set()
+        if common.USAGE_LOG.exists():
+            data, garbled = lm.load([common.USAGE_LOG]), _garbled()
     except (OSError, ValueError):
         out["problem"] = "the usage log can't be read"
         return out
     today = datetime.fromtimestamp(now or time.time())
     until, since = f"{today:%Y-%m-%d}", f"{today - timedelta(days=6):%Y-%m-%d}"
-    rows = list(data["attempt"].values()) + data["legacy"]
+    rows = [{**a, "garbled": aid in garbled} for aid, a in data["attempt"].items()] + data["legacy"]
 
     def planner(a) -> bool:
         return a["task"] == "planner-read" or a["policy_task"] == mp.PLANNER
@@ -424,8 +461,7 @@ def history(cfg: dict, now: float | None = None) -> dict:
                       "missing" if action not in known else "malformed" if receipt is None else receipt["status"])
             if receipt:
                 joined.add(action)
-                if a["requested_model"] not in (None, receipt["requested"]) or (
-                        status == "verified" and a["models"] and receipt["actual"] not in a["models"]):
+                if a.get("garbled") or _contradicts(a, receipt):
                     status, receipt = "mismatch", None
         task = mp.PLANNER if planner(a) else a["policy_task"]
         main = a["main_model"] or (receipt["actual"] if receipt else None)
@@ -685,6 +721,7 @@ class Service(ThreadingHTTPServer):
         self.lock = threading.RLock()
         self.tokens: dict = {}
         self.issued = 0.0
+        self.broken = False
         self.nonces: dict = {}
         self.sessions: dict = {}
         self.attempts: list = []
@@ -733,8 +770,17 @@ class Service(ThreadingHTTPServer):
                 self.sync(epoch)
             except Unavailable:
                 self.tokens.clear()
-                boot.unlink(missing_ok=True)
+                self.sessions.clear()
+                # remove the stale page only through a folder that still checks out, never through a redirected one
+                with contextlib.suppress(Unavailable, OSError):
+                    _folder(self.name)
+                    _private(boot)
+                    boot.unlink()
+                if not self.broken:
+                    print("model settings service: the sign-in store can't be used", file=sys.stderr)
+                self.broken = True
                 return
+            self.broken = False
             if state == "initialized":
                 self.tokens.clear()
                 boot.unlink(missing_ok=True)

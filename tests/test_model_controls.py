@@ -442,6 +442,72 @@ class Web(Temp):
         self.cfg["routine_planner"]["model"] = "claude-other"
         self.assertEqual(self.save(csrf, mp.PLANNER, "", self.revision(mp.PLANNER))[0], 400)
 
+    def test_a_usage_row_that_contradicts_a_verified_receipt_stays_unknown(self):
+        now = datetime.fromtimestamp(self.clock.now).strftime("%Y-%m-%dT%H:%M:%S+0000")
+        cases = {"agrees": {"main_model": SONNET, "selection_revision": 7}, "silent": {"models": None},
+                 "main": {"main_model": OPUS}, "several": {"models": {SONNET: {}, HAIKU: {}}},
+                 "other": {"models": {OPUS: {}}}, "revision": {"selection_revision": 8},
+                 "garbled": {"models": {"not a model": {}}}}
+        self.log.write_text("".join(json.dumps(
+            {"row": "attempt", "schema": 2, "attempt_id": action, "at": now, "step": "sync", "outcome": "ok",
+             "error": False, "cost_usd": 0.1, "cost_basis": "cli_estimate", "seconds": 5, "task": "planner-read",
+             "job_id": action, "pipeline": "p", "requested_model": SONNET, "models": {SONNET: {}}, **more}) + "\n"
+            for action, more in cases.items()))
+        self.cfg["data"].mkdir(exist_ok=True)
+        with contextlib.closing(sqlite3.connect(self.cfg["data"] / mc.RECEIPTS)) as con, con:
+            con.execute("create table planner_read (action text primary key, requested_model, actual_model, status, "
+                        "reason, latency_ms, estimated_cost_usd, selection_revision)")
+            con.executemany("insert into planner_read values (?, ?, ?, 'verified', null, 5, 0.1, 7)",
+                            [(action, SONNET, SONNET) for action in cases])
+        h = mc.history(self.cfg, self.clock.now)
+        self.assertEqual(sum(r["n"] for r in h["rows"]), 7)
+        self.assertEqual(sum(r["ok"] for r in h["rows"]), 2)
+        self.assertEqual(sum(r["unknown"] for r in h["rows"]), 5)
+        self.assertEqual(sum(r["receipts"].get("mismatch", 0) for r in h["rows"]), 5)
+        self.assertEqual(round(sum(r["cost"] for r in h["rows"]), 2), 0.7)
+        self.assertEqual(set(h["observed"]), {(mp.PLANNER, SONNET)})
+        self.assertIn(OPUS, {r["main"] for r in h["rows"]})  # what the row reported is kept, not counted as success
+        self.assertEqual(h["without_usage"], {})
+
+    def test_a_wal_sign_in_store_is_refused_and_never_converted(self):
+        csrf, _ = self.sign_in()
+
+        def mode(set_to=None):
+            with contextlib.closing(sqlite3.connect(mc.auth_path("p"))) as con:
+                return con.execute("pragma journal_mode" + (f" = {set_to}" if set_to else "")).fetchone()[0]
+
+        self.assertEqual(mode(), "delete")
+        self.assertEqual(mode("wal"), "wal")
+        for use in (lambda: mc.auth_state("p"), lambda: mc.reset("p"), lambda: mc.init_auth("p"),
+                    lambda: mc.set_password("p", PASSWORD, 1)):
+            with self.assertRaises(mc.Unavailable):
+                use()
+        self.assertEqual(self.save(csrf, "pending-edit-direction", OPUS, 0)[0], 503)
+        self.assertEqual(self.row("pending-edit-direction")["revision"], 0)
+        self.assertEqual(mode(), "wal")
+
+    def test_a_redirected_folder_is_never_written_or_cleared_through(self):
+        self.sign_in()
+        mc.reset("p")
+        self.s.maintain()
+        top, moved = self.root / "private", self.root / "moved"
+        top.rename(moved)
+        top.symlink_to(moved)
+        foreign = moved / "ModelControls" / "p" / "bootstrap.html"
+        kept = foreign.read_text()
+        self.s.sessions["x"] = {}
+        self.s.maintain()
+        self.s.maintain()
+        self.assertEqual(foreign.read_text(), kept)
+        self.assertEqual((self.s.tokens, self.s.sessions), ({}, {}))
+        self.assertEqual(self.said.getvalue().count("can't be used"), 1)
+        top.unlink()
+        moved.rename(top)
+        path = mc.auth_path("p")
+        path.write_bytes(b"broken")  # a bad store in a good folder: the stale page does go
+        self.s.maintain()
+        self.assertFalse((mc.auth_dir("p") / "bootstrap.html").exists())
+
     def test_an_unusable_password_hash_or_epoch_never_serves(self):
         with mock.patch.object(mc.hashlib, "scrypt", side_effect=ValueError("unsupported")):
             with self.assertRaises(mc.Unavailable):
@@ -603,6 +669,21 @@ class Command(Temp):
             path.symlink_to(self.root / "real.plist")
             with self.assertRaises(mc.Unavailable):
                 mc.check_plist("p")
+
+    def test_a_linked_parent_of_a_missing_launchd_folder_is_refused(self):
+        home, elsewhere = self.root / "home", self.root / "elsewhere"
+        home.mkdir(mode=0o700)
+        elsewhere.mkdir(mode=0o700)
+        with mock.patch.dict(os.environ, {"HOME": str(home)}):
+            mc.check_plist("p")  # nothing below home yet
+            (home / "Library").symlink_to(elsewhere)
+            with self.assertRaises(mc.Unavailable):
+                mc.check_plist("p")
+            (home / "Library").unlink()
+            (home / "Library").symlink_to(self.root / "nowhere")  # dangling
+            with self.assertRaises(mc.Unavailable):
+                mc.check_plist("p")
+        self.assertEqual(list(elsewhere.iterdir()), [])
 
     def test_the_installer_leaves_a_file_it_does_not_own(self):
         repo, home, bin_ = self.root / "repo", self.root / "home", self.root / "bin"
