@@ -26,7 +26,7 @@
   "draft_hours_ahead": 24
  },
  "routine_planner": {
-  "note": "Both off (docs/task-model-choice.md). verified_read: the periodic planner read takes the server's own answer, checked as a whole, not a model's copy of it; a failed check keeps the last snapshot. model_choice (only with verified_read): alternate two Claude models you are entitled to; model is a full model ID, worst_cost/max_cost and worst_quota/max_quota are whole numbers in one unit each, check is planner-raw-v1.",
+  "note": "Both off (docs/task-model-choice.md). verified_read: the periodic planner read takes the server's own answer, checked as a whole, not a model's copy of it; a failed check keeps the last snapshot. model_choice (only with verified_read): alternate two Claude models you are entitled to; model is a full Claude model ID (no alias, no other vendor), worst_cost/max_cost and worst_quota/max_quota are whole numbers in one unit each, check is planner-raw-v1.",
   "verified_read": false,
   "model_choice": {
    "enabled": false,

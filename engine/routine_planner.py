@@ -28,6 +28,18 @@ DAYS_AHEAD = 60
 STORE = "model-choice.sqlite3"
 MODEL_FAULTS = ("no_read", "wrong_scope", "unexpected_tool_use")  # the model didn't make the one call it was told to
 HELD = object()
+STATES = ("PENDING", "PUBLISHED", "AWAITING_CONFIRMATION")  # the provider statuses the engine and its fixtures know
+
+
+def claude_model(v) -> bool:
+    """Whether v is a full Claude model ID that names one fixed model: claude-<family>-<version> with its date, or,
+    from version 4.6 on, without one. Aliases (sonnet, ...-4-5, ...-latest) and other vendors' models aren't."""
+    if not isinstance(v, str):
+        return False
+    if re.fullmatch(r"claude-3(-[57])?-(opus|sonnet|haiku)-[0-9]{8}", v):
+        return True
+    m = re.fullmatch(r"claude-(?:fable|opus|sonnet|haiku)-([0-9])(?:-([0-9]{1,2}))?(-[0-9]{8})?", v)
+    return bool(m) and (m[3] is not None or (int(m[1]), int(m[2] or 0)) >= (4, 6))
 
 
 def read(cfg: dict, action: str | None, ordinary) -> dict | None:
@@ -54,7 +66,7 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
         return None
     assigned = _assign(cfg, section.get("model_choice"), action)
     if assigned is HELD:
-        print("metricool: this run's planner read was already started; it isn't made again")
+        print("metricool: this run's planner read was already started, or whether it was can't be known; no call")
         return None
     selector, model, arm, version = assigned
     want = {"brandId": cfg["metricool"]["brand_id"], "timezone": common.tz_name(cfg),
@@ -65,12 +77,34 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
             why, text, events = supervised.strict_call(want, model)
         except Exception:  # noqa: BLE001
             why, text, events = "cli_failed", None, []
+    if not why and not _whole(events):
+        why = "unreadable_stream"
     posts = None if why else entries(text)
     if why or posts is None:
         print(f"metricool: the verified planner read failed ({why or 'the answer failed its check'})")
     if selector:
         _record(selector, action, why, posts, events, int((time.monotonic() - t0) * 1000))
     return posts
+
+
+def _result(events: list) -> dict | None:
+    """The CLI's one result event when it is also the last one, else None."""
+    done = [e for e in events if e.get("type") == "result"]
+    return done[0] if len(done) == 1 and done[0] is events[-1] else None
+
+
+def _whole(events: list) -> bool:
+    """The stream ran to one successful end, and the one tool result in it is text from start to finish. Asked only of
+    this periodic read: supervised.verified_result, which releases use, is unchanged."""
+    end = _result(events)
+    if not end or end.get("subtype") != "success" or end.get("is_error") is not False:
+        return False
+    got = [c for e in events if e.get("type") == "user" for c in supervised._content(e) if c.get("type") == "tool_result"]
+    if len(got) != 1:
+        return False
+    c = got[0].get("content")
+    return isinstance(c, str) or (isinstance(c, list) and bool(c) and all(
+        isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in c))
 
 
 def _assign(cfg: dict, conf, action: str | None):
@@ -81,6 +115,9 @@ def _assign(cfg: dict, conf, action: str | None):
         return none
     try:
         arms = [conf["default"], conf["alternate"]]
+        if not all(claude_model(a["model"]) for a in arms):
+            print("metricool: routine_planner.model_choice needs full Claude model IDs; reading with the ordinary model")
+            return none
         policy = choice.Policy(TASK, conf["policy_version"], *[choice.Arm(a["model"], SKILL) for a in arms],
                                conf["check"])
         facts = choice.Facts(CHECK, conf.get("max_cost"), conf.get("max_quota"), *[
@@ -91,14 +128,14 @@ def _assign(cfg: dict, conf, action: str | None):
         return none
     selector = choice.Selector(cfg["data"].resolve() / STORE, enabled=True)
     decision = selector.decide(action, policy, facts)
-    if decision.arm is None:  # the same action under other settings
-        return HELD if decision.started else none
-    start = selector.mark_started(action)  # on disk before the launch
-    if start.reason == "already_started":
-        return HELD
-    if not start.first:
-        print(f"metricool: no model was chosen ({start.reason}); reading with the ordinary model")
+    if decision.reason == "invalid_request":  # settings the store never takes: nothing was looked up or kept
+        print("metricool: routine_planner.model_choice is incomplete; reading with the ordinary model")
         return none
+    if decision.arm is None or decision.reason == "store_unavailable":  # whether it already ran can't be known
+        return HELD
+    start = selector.mark_started(action)  # on disk before the launch
+    if not start.first:  # already started, or the start couldn't be stored: no launch either way
+        return HELD
     if not start.compared:
         print(f"metricool: the models aren't compared ({start.reason}); reading with the ordinary model")
         return selector, None, None, None
@@ -109,11 +146,10 @@ def _assign(cfg: dict, conf, action: str | None):
 def _record(selector, action: str, why: str | None, posts: dict | None, events: list, latency_ms: int) -> None:
     """What this read showed. Only the model not making its one call counts against it: a provider, sign-in, network,
     timeout or data problem leaves the verdict unknown. Cost isn't recorded here (the attempt log has the estimate)."""
-    done = [e for e in events if e.get("type") == "result"]
-    reply = done[-1] if done else {}
+    reply = _result(events) or {}
     used = common.clean_models(reply.get("modelUsage"))
     actual = next(iter(used)) if used and len(used) == 1 else None
-    failed = why in MODEL_FAULTS and bool(done) and not reply.get("is_error")
+    failed = why in MODEL_FAULTS and reply.get("is_error") is False
     verdict = choice.PASSED if posts is not None else choice.FAILED if failed else choice.UNKNOWN
     started = any(e.get("type") == "system" and e.get("subtype") == "init" for e in events)
     known = {"verified": verdict, "latency_ms": latency_ms, "actual_skill": SKILL if started else None,
@@ -162,7 +198,7 @@ def _entry(p) -> bool:
     for x in providers:
         if not (isinstance(x, dict) and isinstance(x.get("network"), str)
                 and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", x["network"]) and isinstance(x.get("status"), str)
-                and x["status"] and _optional(x, "detailedStatus", str) and _optional(x, "publicUrl", str)):
+                and x["status"] in STATES and _optional(x, "detailedStatus", str) and _optional(x, "publicUrl", str)):
             return False
     if len({x["network"] for x in providers}) != len(providers):
         return False

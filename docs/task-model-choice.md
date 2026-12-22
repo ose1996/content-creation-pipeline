@@ -105,9 +105,14 @@ makes on its timer comes through it. A release's reads, every planner write and 
 
 **The check (`planner-raw-v1`).** The CLI's events show exactly one call with exactly the brand, timezone and dates; the
 result is one complete JSON page; every entry has a unique uuid, a publication time with no offset, `draft`, `text` and
-at least one provider with a network and status; no field sync reads has the wrong type; no key or uuid is repeated.
-Other fields are ignored. Status values are not checked against a list. Anything else is unreadable: sync keeps its
-snapshot, reports the trouble as before and makes **no fallback call**.
+at least one provider with a network and a status that is `PENDING`, `PUBLISHED` or `AWAITING_CONFIRMATION`; no field
+sync reads has the wrong type; no key or uuid is repeated. Other fields are ignored. The CLI's stream must end in its one
+result event, a successful one, and the one tool result must be text only. Anything else is unreadable: sync keeps its
+snapshot, reports the trouble as before and makes **no fallback call**. These stream and status rules are this periodic
+read's alone: the reads a release makes are checked as before.
+
+Only those three statuses are known to the engine and its fixtures. A live planner holding any other state (a failed or
+publishing entry, say) is held until that state is reviewed and added.
 
 **Before turning `verified_read` on.** None of this has run against the live service. The read covers 30 days back to 60
 ahead: if the CLI truncates that answer or saves it to a file, or the live entries differ from the shape above, every
@@ -115,11 +120,15 @@ read is held and the snapshot goes stale. The pinned Metricool server must be co
 
 **Choice.** The action ID is a hash of the pipeline and the due run's stamp. It is stored as started, in
 `workspace/<name>/model-choice.sqlite3`, before the launch; a run already started is not read again until the next due
-run (`--force` counts as a new one). If the store can't be used, the read is made with the default model and nothing is
-recorded. The outcome keeps the reported model (unknown when the reply names none or several), skill `none`, the check
+run (`--force` counts as a new one). If the store can't be read or written, or holds the run under other settings, whether
+the run already started can't be known: no call is made and the snapshot is kept. With `model_choice` off or incomplete
+the store isn't used and the verified read is made with the default model. The outcome keeps the reported model (unknown when the reply names none or several), skill `none`, the check
 and the elapsed time. The verdict is `failed` only when the model didn't make its one call as told; provider, sign-in,
 network, timeout and data problems are `unknown`. No cost is stored: the attempt log has Claude Code's estimate under the
 same job ID. This says nothing about charges, or about quality beyond the check.
 
 `entitled`, the worst cases and the maxima are what you state in the profile; nothing verifies them or reserves quota.
-Use full model IDs: a reply that reports another name than the one asked for counts as `non_success`.
+Each arm's `model` must be a full Claude model ID: `claude-<family>-<version>-<date>`, or without the date from version
+4.6 on. Aliases, GPT and Codex names and suffixed forms are refused (the run reads with the default model and isn't
+compared). The check is of the form only, not that the model exists. A reply that reports another name than the one asked
+for counts as `non_success`.

@@ -259,12 +259,15 @@ class RawCheck(unittest.TestCase):
             self.assertIsNone(routine_planner.entries(text), text[:80])
 
 
-class VerifiedRead(Temp):
+SONNET, HAIKU = "claude-sonnet-5-5", "claude-haiku-4-5-20251001"
+
+
+class PlannerStubs(Temp):
     def setUp(self):
         super().setUp()
         arm = lambda m: {"model": m, "entitled": True, "worst_cost": 1, "worst_quota": 1}  # noqa: E731
         self.conf = {"enabled": True, "policy_version": "v1", "check": "planner-raw-v1", "max_cost": 2, "max_quota": 2,
-                     "default": arm("model-a"), "alternate": arm("model-b")}
+                     "default": arm(SONNET), "alternate": arm(HAIKU)}
         self.cfg = {"name": "p", "data": self.dir, "metricool": {"brand_id": "9", "timezone": "UTC"},
                     "routine_planner": {"verified_read": True, "model_choice": self.conf}}
         self.commands, self.answer, self.used = [], json.dumps({"data": [entry()]}), None
@@ -272,20 +275,21 @@ class VerifiedRead(Temp):
         self.patch(supervised, "common_claude", lambda: "claude")
         self.patch(subprocess, "run", self.cli)
         self.ordinary = mock.Mock(return_value={"old": {}})
+        self.shape = lambda events: events
 
     def cli(self, cmd, input, **kw):
         self.commands.append(cmd)
         want = json.loads(next(x for x in input.splitlines() if x.startswith("{")))
         model = cmd[cmd.index("--model") + 1] if "--model" in cmd else "model-default"
-        out = lines(
+        events = [
             {"type": "system", "subtype": "init", "tools": [supervised.READ_TOOL], "permissionMode": supervised.MODE,
              "mcp_servers": [{"name": "metricool", "status": "connected"}]},
             {"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": "t", "name": supervised.READ_TOOL, "input": want}]}},
             {"type": "user", "message": {"content": [
                 {"type": "tool_result", "tool_use_id": "t", "content": self.answer}]}},
-            result(modelUsage={self.used or model: {}}))
-        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            result(modelUsage={self.used or model: {}})]
+        return subprocess.CompletedProcess(cmd, 0, stdout=lines(*self.shape(events)), stderr="")
 
     def read(self, action):
         return routine_planner.read(self.cfg, action, self.ordinary)
@@ -293,6 +297,7 @@ class VerifiedRead(Temp):
     def record(self, action):
         return routine_planner.choice.Selector(self.dir.resolve() / routine_planner.STORE, enabled=True).record(action)
 
+class VerifiedRead(PlannerStubs):
     def test_off_or_invalid_keeps_the_ordinary_read(self):
         for section in (None, {}, {"verified_read": False, "model_choice": self.conf}, {"verified_read": "yes"}, []):
             self.cfg["routine_planner"] = section
@@ -313,9 +318,9 @@ class VerifiedRead(Temp):
         self.read("j-1")
         self.read("j-2")
         self.assertIsNone(self.read("j-2"))  # already started: no second launch
-        self.assertEqual([c[c.index("--model") + 1] for c in self.commands], ["model-a", "model-b"])
+        self.assertEqual([c[c.index("--model") + 1] for c in self.commands], [SONNET, HAIKU])
         got = self.record("j-2")
-        self.assertEqual((got["result"], got["actual_model"], got["actual_skill"]), ("success", "model-b", "none"))
+        self.assertEqual((got["result"], got["actual_model"], got["actual_skill"]), ("success", HAIKU, "none"))
         self.assertEqual([(r["job_id"], r["assignment"]) for r in self.rows()],
                          [("j-1", "default"), ("j-2", "alternate")])
 
@@ -330,6 +335,63 @@ class VerifiedRead(Temp):
         self.assertIsNone(self.read("j-1"))
         self.assertEqual(self.commands, [])
         self.ordinary.assert_not_called()
+
+
+class Refusals(PlannerStubs):
+    """The verified read's own refusals."""
+
+    def test_only_full_claude_ids_are_compared(self):
+        for good in (SONNET, HAIKU, "claude-opus-4-6", "claude-3-5-sonnet-20241022", "claude-sonnet-4-20250514"):
+            self.assertTrue(routine_planner.claude_model(good), good)
+        bad = ("sonnet", "claude-sonnet-4-5", "claude-3-5-sonnet-latest", "gpt-5", "codex-mini",
+               "claude-opus-5-5[1m]", "claude-opus", 5)
+        for name in bad:
+            self.assertFalse(routine_planner.claude_model(name), name)
+        self.conf["alternate"]["model"] = "gpt-5"
+        self.assertEqual(list(self.read("j-1")), ["u-1"])
+        self.assertEqual(len(self.commands), 1)
+        self.assertNotIn("--model", self.commands[0])
+        self.ordinary.assert_not_called()
+
+    def test_an_unknown_start_makes_no_call(self):
+        store = self.dir / routine_planner.STORE
+        store.write_bytes(b"not a database" * 100)
+        self.assertIsNone(self.read("j-1"))
+        store.unlink()
+        failed = routine_planner.choice.Start(False, None, False, "store_unavailable")
+        with mock.patch.object(routine_planner.choice.Selector, "mark_started", lambda *a: failed):
+            self.assertIsNone(self.read("j-2"))
+        self.conf["check"] = "other"
+        self.assertIsNone(self.read("j-2"))  # stored but unstarted, now under other settings
+        self.assertEqual(self.commands, [])
+        self.ordinary.assert_not_called()
+
+    def test_unfinished_or_nontext_streams_are_held(self):
+        def tool(content):
+            def shape(events):
+                events[2]["message"]["content"][0]["content"] = content
+                return events
+            return shape
+        text = {"type": "text", "text": self.answer}
+        shapes = [lambda e: e[:-1], lambda e: e + [e[-1]], lambda e: e[:-1] + [dict(e[-1], is_error=True)],
+                  lambda e: e[:-1] + [dict(e[-1], subtype="error_max_turns")], lambda e: e + [{"type": "system"}],
+                  tool([text, {"type": "resource_link", "uri": "file:///x"}]), tool([text, "more"]),
+                  tool([{"type": "image"}])]
+        for n, shape in enumerate(shapes):
+            self.shape = shape
+            self.assertIsNone(self.read(f"j-{n}"), n)
+        self.assertEqual(len(self.commands), len(shapes))  # one call each, no second read
+        self.shape = tool([text])
+        self.assertEqual(list(self.read("j-ok")), ["u-1"])
+        self.ordinary.assert_not_called()
+
+    def test_an_unknown_provider_status_is_held(self):
+        for status_ in ("ERROR", "pending", "NEW_STATE"):
+            got = {"data": [entry(providers=[{"network": "tiktok", "status": status_}])]}
+            self.assertIsNone(routine_planner.entries(json.dumps(got)), status_)
+        for status_ in routine_planner.STATES:
+            got = {"data": [entry(providers=[{"network": "tiktok", "status": status_}])]}
+            self.assertIsNotNone(routine_planner.entries(json.dumps(got)), status_)
 
 
 if __name__ == "__main__":
