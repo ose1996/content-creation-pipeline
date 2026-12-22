@@ -450,7 +450,8 @@ def receive(cfg: dict) -> list[str]:
             print(f"{f['name']}: could not copy it completely yet; will retry")
             from logbook import trouble
             trouble(cfg, f"file:{f['name']}", f"copying the voiceover {f['name']} from Drive", "the copy stays incomplete",
-                    after_min=60, unblock="check the upload finished in Drive. Production picks it up by itself.")
+                    after_min=60, unblock="check the upload finished in Drive. Production picks it up by itself.",
+                    contact_class="operational")
             continue
         from logbook import trouble_cleared
         trouble_cleared(cfg, f"file:{f['name']}", f"copying the voiceover {f['name']} from Drive")
@@ -597,7 +598,7 @@ def match_all(cfg: dict, st: dict, cards: list[dict]) -> None:
             t.update(status="failed", why=str(e)[-300:])
             log(cfg, tid, "Question", f"Voiceover couldn't be read: {t['original']}",
                 f"{t['original']} ({t['kind']}): {t['why']}. The original is unchanged in the voiceover folder's "
-                "Processed subfolder.", status="Open", for_="creator")
+                "Processed subfolder.", status="Open", for_="creator", contact_class="technical")
             continue
         t["match"] = match_take(cfg, t, cards)
     bound = {t["match"]["card"] for tid, t in st["takes"].items() if tid not in fresh
@@ -642,12 +643,14 @@ def match_all(cfg: dict, st: dict, cards: list[dict]) -> None:
         near = ", ".join(f"'{n}' {s:.0%}" for s, n in m.get("near") or []) or "none"  # lift fit
         log(cfg, tid, "Question", f"Voiceover waiting for its card ({m['status']}): {t['original']}",
             f"{m['why']}. Heard at the start: \"{m['heard_start'][:220]}\". Closest cards by lifts: {near}. " + fix,
-            status="Open", for_="creator")
+            status="Open", for_="creator",  # a new take is the creator's own to make
+            contact_class="owner-relay" if m["status"] == "incomplete" else "operational")
     elif unsure:  # one question for the whole batch; the matched recordings above keep moving
         lines = [f"- {t['original']} [{tid}]: {m['status']}: {m['why']}. Starts: \"{m['heard_start'][:90]}\""
                  for tid, t, m in unsure]
         log(cfg, unsure[0][0], "Question", f"{len(unsure)} voiceovers waiting for their cards",
-            "\n".join(lines)[:1600] + "\n" + fix, status="Open", for_="creator")
+            "\n".join(lines)[:1600] + "\n" + fix, status="Open", for_="creator",
+            contact_class="owner-relay" if any(m["status"] == "incomplete" for _, _, m in unsure) else "operational")
 
 
 RESET = ("match", "version", "posted", "plan", "sig", "revision", "footage_gaps", "why", "asked", "shots")
@@ -687,7 +690,8 @@ def rehome(cfg: dict, st: dict, cards: list[dict]) -> None:
             t["move_asked"] = m.get("card")
             log(cfg, tid, "Question", f"Rendered voiceover on the wrong card? {t['original']}",
                 f"It is {t['status']} on '{old}', but " + f"'{m.get('card_title')}' fits its hook better" + ". Nothing was moved or changed (its render and "
-                "anything in Metricool stay as they are): say what to do.", card=cur, status="Open", for_="creator")
+                "anything in Metricool stay as they are): say what to do.", card=cur, status="Open", for_="creator",
+                contact_class="owner-relay")
 
 
 # ---------- 3. plan ----------
@@ -1734,7 +1738,7 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
         except Exception as e:  # noqa: BLE001
             t.update(status="blocked", sig=sig, why=str(e)[-300:])
             log(cfg, tid, "Held", f"Voiceover plan failed: {card['title']}", str(e)[-500:], card=card["url"],
-                status="Open", for_="creator")
+                status="Open", for_="creator", contact_class="technical")
             continue
         t["sig"] = sig
         d = Path(t["local"]).parent
@@ -1748,7 +1752,7 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
                   ("Before this plan can be posted:\n- " if asks else "These can't be done as asked:\n- ")
                   + "\n- ".join(plan["blockers"]), card=card["url"], for_="reviewer" if asks else "creator",
                   unblock="fix what's listed (on the card or in the footage). Production plans this again by itself "
-                          "whenever the card or the B-roll library changes.")
+                          "whenever the card or the B-roll library changes.", contact_class="operational")
             print(f"{t['original']}: blocked ({len(plan['blockers'])})")
         elif posting:
             post(cfg, t, plan, (card.get("version") or 0) + 1)
@@ -1762,7 +1766,7 @@ def plan_takes(cfg: dict, st: dict, cards: list[dict], posting: bool) -> None:
             "written; the other recordings went ahead:\n" + "\n".join(
                 f"- {c['title']} ({t['original']}): {', '.join(m)}" for _, t, c, m in gaps)
             + "\nUpload a set to the B-roll folder, or change the lifts on the card; production plans it on its next run.",
-            status="Open", for_="creator")
+            status="Open", for_="creator", contact_class="owner-relay")
 
 
 REVISE_PHYSIQUE = """the opener is the newest usable moving front-pose footage at normal speed over the whole spoken hook,

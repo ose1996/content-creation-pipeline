@@ -1012,7 +1012,7 @@ def decisions(cfg: dict, st: dict) -> int:
             from logbook import trouble
             print(f"live {short_name(lv)} {c['id']}: {dec} not done yet ({str(e)[-300:]}); will retry")
             trouble(cfg, f"{lv['sid']}#{c['id']}", f"acting on {dec} for live moment \"{c['title']}\"", str(e)[-400:],
-                    for_="creator")
+                    for_="creator", contact_class="technical")
         save(cfg, st)
     return done
 
@@ -1976,7 +1976,7 @@ def decide(cfg: dict, st: dict) -> int:
             done += 1
         except Exception as e:  # noqa: BLE001
             print(f"live {short_name(lv)} {c['id']}: {dec} not done yet ({str(e)[-300:]}); will retry")
-            trouble(cfg, ref, what, str(e)[-400:], for_="creator")
+            trouble(cfg, ref, what, str(e)[-400:], for_="creator", contact_class="technical")
             common.clip_stage(ref, dec.lower(), "retry: " + str(e)[-120:], t0)
         save(cfg, st)
     return done
@@ -2452,9 +2452,10 @@ def work(cfg: dict) -> None:
                 if n >= TRIES:
                     lv["status"] = "failed"
                     blocked(cfg, sid, f"Live {short_name(lv)} stopped at the {stage} step", str(e)[-600:], for_="creator",
+                            contact_class="technical",
                             unblock="tell the creator: the cause needs a look; the live stays in workspace lives.")
                 else:
-                    trouble(cfg, sid, f"live {stage}", str(e)[-400:], for_="creator")
+                    trouble(cfg, sid, f"live {stage}", str(e)[-400:], for_="creator", contact_class="technical")
                 save(cfg, st)
                 break
             save(cfg, st)

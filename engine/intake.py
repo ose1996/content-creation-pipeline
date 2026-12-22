@@ -85,7 +85,8 @@ def receive(cfg: dict, drive_in: Path, fetch=None, dest: Path | None = None) -> 
             print(f"{f.name}: no Drive file ID yet (still uploading?); will retry")
             from logbook import trouble
             trouble(cfg, f"file:{f.name}", f"picking up {f.name} from the Drive inbox", "Drive shows no file ID yet",
-                    after_min=60, unblock="check the upload finished in Drive. Production picks it up by itself.")
+                    after_min=60, unblock="check the upload finished in Drive. Production picks it up by itself.",
+                    contact_class="operational")
             continue
         from logbook import trouble_cleared
         trouble_cleared(cfg, f"file:{f.name}", f"picking up {f.name} from the Drive inbox")
@@ -98,7 +99,8 @@ def receive(cfg: dict, drive_in: Path, fetch=None, dest: Path | None = None) -> 
                 print(f"{f.name}: could not copy it completely yet; will retry")
                 from logbook import trouble
                 trouble(cfg, f"file:{f.name}", f"copying {f.name} from the Drive inbox", "the copy stays incomplete",
-                        after_min=60, unblock="check the upload finished in Drive. Production picks it up by itself.")
+                        after_min=60, unblock="check the upload finished in Drive. Production picks it up by itself.",
+                        contact_class="operational")
                 continue
             trouble_cleared(cfg, f"file:{f.name}", f"copying {f.name} from the Drive inbox")
             st["drive"][did] = {"original": f.name, "local": local.name, "bytes": local.stat().st_size,
@@ -171,7 +173,7 @@ def transcribe(cfg: dict, run_ingest=None) -> dict:
                      f"Production stopped retrying. The copy is {cfg['inbox'] / f.name} on the Mac, and the original is in "
                      f"the Drive inbox's Processed folder. Last error: {rec['error'][-300:]}. Fix the cause, then reply "
                      "here or re-run intake.py transcribe; nothing else happens to this video meanwhile.",
-                     status="Open", for_="creator")
+                     status="Open", for_="creator", contact_class="technical")
             else:
                 rec["next_try"] = (now() + timedelta(minutes=BACKOFF_MIN[min(rec["attempts"], len(BACKOFF_MIN)) - 1])
                                    ).isoformat(timespec="seconds")

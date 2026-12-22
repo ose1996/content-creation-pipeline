@@ -662,7 +662,7 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                     common.clip_stage(sid, "package", "posted", t0)
             except Exception as e:  # noqa: BLE001  (this post only)
                 print(f"{sid}: FAILED package {str(e)[-300:]}; will retry")
-                trouble(cfg, sid, what, str(e)[-400:], card=card_for(con, sid))
+                trouble(cfg, sid, what, str(e)[-400:], card=card_for(con, sid), contact_class="technical")
                 common.clip_stage(sid, "package", "retry: " + str(e)[-120:], t0)
             continue
         dmeta = json.loads((con.execute("select meta from drafts where source_id = ?", (sid,)).fetchone() or ["{}"])[0]

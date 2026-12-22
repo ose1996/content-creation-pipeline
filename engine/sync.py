@@ -28,8 +28,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import creator, pipeline, reviewer  # noqa: E402
-from logbook import (beat, blocked, blocking, card_for, emit, hold_legacy, hold_package, is_blocked,  # noqa: E402,F401
-                     legacy_live, live_route, package_held, packaged, status_props, trouble, trouble_cleared, unblocked)
+from logbook import (beat, bind_route, blocked, blocking, card_for, contact, contact_for, emit,  # noqa: E402,F401
+                     hold_legacy, hold_package, is_blocked, legacy_live, live_route, owner_relay_waiting, package_held,
+                     packaged, status_props, trouble, trouble_cleared, unblocked)
 from release import (local_time, read_planner, release, release_package, set_schedule,  # noqa: E402
                      spacing_hours)
 from publish import LOOKUP_FAILED, PLANNER_LOOKBACK_DAYS, json_in, run_claude  # noqa: E402
@@ -160,6 +161,14 @@ def prop_value(ptype: str, v):
     raise ValueError(f"property type {ptype} isn't written by code")
 
 
+class NotSent(ValueError):
+    """Refused here, before any request that could create something left this machine."""
+
+
+class Unconfirmed(RuntimeError):
+    """A routed row given to the model write whose outcome isn't proven: only finding it settles it."""
+
+
 def write_by_api(cfg: dict, item: dict, schema: dict) -> None:
     """One outbox item through the Notion API (no model): a new log row, or property updates on a page."""
     import notion_api
@@ -173,9 +182,18 @@ def write_by_api(cfg: dict, item: dict, schema: dict) -> None:
                          {"properties": {k: prop_value(types[k], v) for k, v in item["props"].items()}})
         return
     op = f"[log {item['op']}]" if item.get("op") else ""  # its identity, so an interrupted send can be found again
-    if op and item.get("tried") and notion_api.query(cfg, page_id(cfg["notion"]["log_open_view"].split("?")[0]), {
-            "filter": {"property": "Details", "rich_text": {"contains": op}}}):
-        return  # it arrived, only the confirmation was lost
+
+    def readback() -> list:
+        return notion_api.query(cfg, page_id(cfg["notion"]["log_open_view"].split("?")[0]),
+                                {"filter": {"property": "Details", "rich_text": {"contains": op}}})
+
+    if op and (item.get("tried") or item.get("modeled")):
+        if found := readback():
+            if item.get("contact"):
+                bind_route(cfg, item["op"], found)
+            return  # it arrived, only the confirmation was lost
+        if item.get("modeled"):  # not found isn't proof it won't arrive: never created again
+            raise Unconfirmed("the model write's outcome isn't proven")
     vals = {"Entry": item.get("entry"), "Who": "Production", "For": item.get("for"), "Type": item.get("type"),
             "Status": item.get("status"), "Details": "\n".join(x for x in (item.get("details"), op) if x),
             "Ref": item.get("ref")}
@@ -183,9 +201,17 @@ def write_by_api(cfg: dict, item: dict, schema: dict) -> None:
         vals["Card"] = [item["card"]]
     missing = [k for k in vals if k not in schema]
     if missing:
-        raise ValueError(f"the log has no property {missing}")
-    notion_api.create_page(cfg, page_id(cfg["notion"]["log_open_view"].split("?")[0]),
-                           {k: prop_value(schema[k], v) for k, v in vals.items() if v is not None})
+        raise NotSent(f"the log has no property {missing}")
+    try:
+        props = {k: prop_value(schema[k], v) for k, v in vals.items() if v is not None}
+    except ValueError as e:
+        raise NotSent(str(e)) from e
+    notion_api.create_page(cfg, page_id(cfg["notion"]["log_open_view"].split("?")[0]), props)
+    if item.get("contact"):  # the row's ID, from the API's own readback; without it the row stays unclassified
+        try:
+            bind_route(cfg, item["op"], readback())
+        except Exception:  # noqa: BLE001  (the row is created: never a reason to send it again)
+            print("log: a contact route couldn't be tied to its row; it stays unclassified")
 
 
 def flush_by_api(cfg: dict, box: Path) -> int:
@@ -212,9 +238,12 @@ def flush_by_api(cfg: dict, box: Path) -> int:
                                        for x in left))
             write_by_api(cfg, it, schema)
         except Exception as e:  # noqa: BLE001
-            print(f"log: one item left for " + ("the next sync" if common.one_pass(cfg) else "the Claude write")
+            print(f"log: one item left for " + ("the next sync" if common.one_pass(cfg) or it.get("modeled")
+                                               else "the Claude write")
                   + f" ({str(e)[:150]})")
-            if first:
+            if first and it.get("contact") and isinstance(e, NotSent):  # surely not sent: the model write may
+                box.write_text("".join(json.dumps(x, ensure_ascii=False) + "\n" for x in left))
+            elif first:
                 it["tried"] = True
             continue
         left.remove(it)
@@ -240,9 +269,20 @@ def flush(cfg: dict) -> None:
     if common.one_pass(cfg):  # a write whose fate is unknown is never repeated by a model: it waits, and is looked up
         n = len([x for x in box.read_text().splitlines() if x.strip()])
         trouble(cfg, "production-log-send", "sending log rows and card updates to Notion",
-                f"{n} item(s) couldn't be sent through the Notion API; they stay queued")
+                f"{n} item(s) couldn't be sent through the Notion API; they stay queued", contact_class="technical")
         return
     items = [json.loads(x) for x in box.read_text().splitlines() if x.strip()]
+    held = [i for i in items if i.get("contact") and (i.get("tried") or i.get("modeled"))]  # never the model again
+    items = [i for i in items if i not in held]
+    keep = "".join(json.dumps(i, ensure_ascii=False) + "\n" for i in held)
+    if not items:
+        _held_rows(cfg, held)
+        return
+    for r in items:
+        if r.get("contact"):  # so that a later API send finds what the model wrote
+            r["modeled"] = True
+    if any(i.get("contact") for i in items):
+        box.write_text("".join(json.dumps(i, ensure_ascii=False) + "\n" for i in held + items))
     rows = [i for i in items if "update" not in i]
     updates = [{"page": i["update"], "props": i["props"]} for i in items if "update" in i]
     for r in rows:  # the card's Production status follows the latest row that sets it
@@ -250,7 +290,8 @@ def flush(cfg: dict) -> None:
             updates.append({"page": r["card"], "props": status_props(cfg, r)})
     log = cfg["notion"]["log"]
     out = run_claude(FLUSH_PROMPT.format(log=log, log_id=log.split("//")[-1], rows=json.dumps(
-        [{k: r.get(k) for k in ("entry", "for", "type", "status", "details", "ref", "card")} for r in rows],
+        [{k: ("\n".join(x for x in (r.get(k), f"[log {r['op']}]") if x) if k == "details" and r.get("contact")
+              else r.get(k)) for k in ("entry", "for", "type", "status", "details", "ref", "card")} for r in rows],
         ensure_ascii=False), updates=json.dumps(updates, ensure_ascii=False)), tools=NOTION_W, timeout=900)
     res = json_in(out)
     if res.get("created", 0) < len(rows):
@@ -258,8 +299,17 @@ def flush(cfg: dict) -> None:
         return
     with open(cfg["data"] / "outbox-sent.jsonl", "a") as f:
         f.write("".join(json.dumps(dict(i, sent=now()), ensure_ascii=False) + "\n" for i in items))
-    box.write_text("")
+    box.write_text(keep)
     print(f"log: {len(rows)} row(s), {len(updates)} card update(s) sent" + (f"; errors {res['errors']}" if res.get("errors") else ""))
+    _held_rows(cfg, held)
+
+
+def _held_rows(cfg: dict, held: list) -> None:
+    """Report rows that wait for the API's readback (after the outbox is written, so the report isn't lost)."""
+    if held:
+        trouble(cfg, "production-log-send", "sending log rows and card updates to Notion",
+                f"{len(held)} item(s) couldn't be confirmed through the Notion API; they stay queued",
+                contact_class="technical")
 
 
 # ---------- 2. inbox ----------
@@ -1026,6 +1076,14 @@ def spacing_cleared(cfg: dict, con: sqlite3.Connection, r: dict) -> str | None:
     return f"Not cleared: {why}. Production asks again on the next release attempt if the spacing still applies."
 
 
+def follow_up(cfg: dict, who: str | None, legacy: str, *said) -> str:
+    """For on a question production can't finish. Off, or the reviewer's own question: legacy. Opted in: the reviewer,
+    or the creator when the whole text is protected or the setup is unusable."""
+    if not contact(cfg)["on"] or who == reviewer(cfg):
+        return legacy
+    return contact_for(cfg, creator(cfg), "operational", *said)
+
+
 def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
     try:
         res = read_views(cfg)
@@ -1036,7 +1094,8 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                                  tools=NOTION_Q, timeout=600))
     if res.get("error"):
         print(f"log: could not read Notion ({str(res['error'])[:200]}); will retry")
-        trouble(cfg, "production-log", "reading the Production log and decisions", str(res["error"]))
+        trouble(cfg, "production-log", "reading the Production log and decisions", str(res["error"]),
+                contact_class="technical")
         (cfg["data"] / ".sync-inbox").unlink(missing_ok=True)
         return
     trouble_cleared(cfg, "production-log", "reading the Production log and decisions")
@@ -1059,6 +1118,10 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
     for r in rows:
         r["Entry"] = (r.get("Entry") or "").replace("\\[", "[").replace("\\]", "]")
         r["Ref"] = re.sub(r"\\([\\_*#\[\]`~])", r"\1", r.get("Ref") or "")  # Notion markdown escapes "src\_…"
+    waiting_relays = [r for r in rows if owner_relay_waiting(cfg, r)]  # (3) a reply never closes an owner relay
+    for r in waiting_relays:
+        print(f"log: '{r['Entry'][:60]}' stays open: it waits for the creator's decision, not a log reply")
+    rows = [r for r in rows if r not in waiting_relays]
     if common.one_pass(cfg) and rows:  # rows about a live candidate join it: no model, no second analysis or card
         import live
         st, left = live.load(cfg), []
@@ -1074,7 +1137,7 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                     note = live.propose_format(cfg, con, r)
                 except Exception as e:  # noqa: BLE001  (this row stays open and is tried again)
                     print(f"log: couldn't write down the format ({str(e)[-200:]}); will retry")
-                    trouble(cfg, r["url"], "writing down a reusable format", str(e)[-400:])
+                    trouble(cfg, r["url"], "writing down a reusable format", str(e)[-400:], contact_class="technical")
                     continue
                 props = {"Status": "Done", "Reply": f"Production: {note}"} if note else live.coalesce(cfg, st, r)
             if props:
@@ -1177,25 +1240,35 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 print(f"log: answered '{r.get('Entry')}'")
             elif kind == "decision":  # facts only; the decision stays open with whoever makes it
                 who = cre if ans.get("decision_for") == cre else rev
+                # the model's label never sends protected text, or an unusable setup's question, away from the creator
+                if contact(cfg)["on"] and contact_for(cfg, cre, "operational", r.get("Entry"), r.get("Details"),
+                                                      r.get("Reply"), text) == cre:
+                    who = cre
                 queue_update(cfg, r["url"], {"For": who, "Reply": f"Production (facts): {text}\nDecision left to {who}."})
                 print(f"log: '{r.get('Entry')}' passed to {who}")
             elif kind == "blocked":  # production can't do it: say so, with the reason, on the row and the card
                 why = (ans.get("why") or text or "production's records show it can't do this").strip()
                 unblock = (ans.get("unblock") or "").strip()
                 asker = r.get("Who") if r.get("Who") in (rev, cre) else rev
-                queue_update(cfg, r["url"], {"For": asker, "Reply": f"Production (blocked): {why}"
+                follow = follow_up(cfg, r.get("Who"), asker, r.get("Entry"), r.get("Details"), why, unblock, text)
+                queue_update(cfg, r["url"], {"For": follow, "Reply": f"Production (blocked): {why}"
                                              + (f"\nTo unblock: {unblock}" if unblock else "")})
+                moved = follow != asker  # opted in: the new row goes where this one does
                 blocked(cfg, ref or r["url"], f"Can't do: {r.get('Entry')}"[:180], why,
                         card=card_for(con, ref) if ref else None, unblock=unblock,
-                        for_="reviewer" if asker == rev else "creator")
+                        for_="creator" if moved or asker != rev else "reviewer",
+                        contact_class="operational" if moved and follow == rev else None)
                 print(f"log: '{r.get('Entry')}' blocked: {why[:150]}")
             elif kind == "request":  # production acts through the card; the row stays open until it's delivered
-                queue_update(cfg, r["url"], {"For": r.get("Who") if r.get("Who") in (rev, cre) else rev,
+                asker = r.get("Who") if r.get("Who") in (rev, cre) else rev
+                queue_update(cfg, r["url"], {"For": follow_up(cfg, r.get("Who"), asker, r.get("Entry"),
+                                                              r.get("Details"), text),
                                              "Reply": f"Production (status): {text}\nNot done yet: production acts on "
                                                       "this through the card. Close this row once it's delivered."})
                 print(f"log: '{r.get('Entry')}' acknowledged as a request; left open")
             else:  # the records don't fully answer it: stays open
-                queue_update(cfg, r["url"], {"For": rev if r.get("Who") != rev else cre,
+                queue_update(cfg, r["url"], {"For": follow_up(cfg, r.get("Who"), rev if r.get("Who") != rev else cre,
+                                                              r.get("Entry"), r.get("Details"), text),
                                              "Reply": f"Production (facts): {text or 'The records do not show this.'}\n"
                                                       "Not resolved: production's records don't fully answer this."})
                 print(f"log: '{r.get('Entry')}' left open: records don't fully answer it")
@@ -1212,7 +1285,8 @@ def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     posts = read_planner(cfg, 60)
     if posts is None:
         print("metricool: could not read the planner; will retry")
-        trouble(cfg, "metricool", "reading the Metricool planner", "the planner couldn't be read")
+        trouble(cfg, "metricool", "reading the Metricool planner", "the planner couldn't be read",
+                contact_class="technical")
         return snap
     trouble_cleared(cfg, "metricool", "reading the Metricool planner")
     owner, media_ref = {}, {}  # uuid -> post ref, media -> post ref
@@ -1471,7 +1545,7 @@ def run(cfg: dict, force: bool) -> None:
             inbox(cfg, con, snap)
     except Exception as e:  # noqa: BLE001
         print(f"sync FAILED {str(e)[-300:]}")
-        trouble(cfg, "sync", "the Notion and Metricool sync", str(e)[-400:],
+        trouble(cfg, "sync", "the Notion and Metricool sync", str(e)[-400:], contact_class="protected",  # may be sign-in
                 unblock="if the error is about Claude's sign-in or usage limit, run `claude setup-token` or wait for the "
                         "limit to reset. Production keeps retrying by itself and clears this once it works.")
     else:
