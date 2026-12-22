@@ -144,32 +144,6 @@ console.log(JSON.stringify(seen));
         self.assertEqual(then, "")
         self.assertIn("RELOAD FAILED", again)  # an onload that delivered nothing counts as a failure
 
-    def test_filter_keeps_alerts_and_counts_what_it_shows(self):
-        items = [item("n", "needs"), item("disk", "needs", alert=True), item("w", "working"), item("t", "trouble"),
-                 item("d", "done", age=5)]
-        out = run_page(self, f"""
-window.showStatus({json.dumps(snapshot(board=board(items)))});
-const shown = () => [...els.items.innerHTML.matchAll(/<li class="q[^"]*" data-k="i:([^"]+)"( hidden)?>/g)]
-  .filter(m => !m[2]).map(m => m[1]);
-const out = [[shown(), els.shown.textContent]];
-els.filters.on({{target: {{closest: s => s === "[data-f]" ? {{dataset: {{f: "waiting"}}}} : null}}}});
-out.push([shown(), els.shown.textContent]);
-els.q.on({{target: {{value: "nothing like it"}}}});
-out.push([shown(), els.shown.textContent]);
-console.log(JSON.stringify(out));
-""")
-        self.assertEqual(out[0][0], ["n", "disk", "t", "w"])  # completed items wait behind their toggle
-        self.assertIn("4 of 5", out[0][1])
-        for shown, count in out[1:]:
-            self.assertEqual(shown, ["disk", "t"])
-            self.assertIn("2 of 5", count)
-        empty = run_page(self, f"""
-window.showStatus({json.dumps(snapshot(board=board([item("n", "needs")])))});
-els.q.on({{target: {{value: "zzz"}}}});
-console.log(JSON.stringify(els.items.innerHTML));
-""")
-        self.assertIn("No items match", empty)
-
     def test_unrecorded_values_are_unknown_not_zero(self):
         calls = {"calls": 2, "cost_usd": 0, "tokens": 40, "cost_unknown": 2, "tokens_unknown": 1}
         b = board([item("n", "needs")])
@@ -300,6 +274,89 @@ class Board(unittest.TestCase):
         self.assertNotIn("<img", items)
         self.assertIn("&lt;img", items)
         self.assertIn("STALE", alarm)
+
+
+class Review(unittest.TestCase):
+    """OF-017 review fixes: alerts under filters, unrecorded counters, render titles, mobile usage labels."""
+    setUp = Board.setUp
+
+    def test_decision_and_request_incidents_mark_their_rows(self):
+        rec = {"id": "R1", "state": "needs_ose", "kind": "facts", "owner": "ose", "next_action": "n", "result": "",
+               "revision": 1, "row": ROW, "tries": 0, "timeline": []}
+        incidents = [{"key": k, "message": "message " + k, "needs": True}
+                     for k in ("decision:p1", "request:R1", "decision:gone", "disk")]
+        (self.cfg["data"] / "health.json").write_text(json.dumps(
+            {"decisions": {"p1": {"entry": "E", "since": 1}}, "incidents": incidents}))
+        (self.cfg["data"] / "broll-library.json").write_text(json.dumps(
+            {"clips": [{"file": "a"}, {"file": "b", "segments": []}]}))
+        with mock.patch("dot_requests.records", return_value=[rec]):
+            out = status.data(self.cfg)
+        got = {x["id"]: (x["alert"], x["system"]) for x in out["board"]["items"]}
+        self.assertEqual(got, {"decision-p1": (True, False), "R1": (True, False), "decision:gone": (True, True),
+                               "disk": (True, True)})
+        self.assertEqual([c["usable"] for c in out["broll"]], [0, None])
+        with mock.patch("dot_requests.records", side_effect=ValueError("unreadable")):
+            out = status.data(self.cfg)
+        self.assertIsNone(out["board"]["metrics"]["unresolved"])
+        self.assertIn("request:R1", [x["id"] for x in out["board"]["items"] if x["alert"]])
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_filters_show_matches_only_and_the_alert_summary_stays(self):
+        items = [item(f"d{i}", "needs", alert=True) for i in range(13)]
+        items += [item("disk", "needs", alert=True, system=True), item("w", "working")]
+        out = run_page(self, f"""
+window.showStatus({json.dumps(snapshot(board=board(items)))});
+const shown = () => [...els.items.innerHTML.matchAll(/<li class="q[^"]*" data-k="i:([^"]+)"( hidden)?>/g)]
+  .filter(m => !m[2]).map(m => m[1]);
+const state = () => [shown(), els.shown.textContent, els.alerts.innerHTML, els.items.innerHTML, els.alerts.hidden];
+const press = (id, sel, data) => els[id].on({{target: {{closest: s => s === sel ? {{dataset: data}} : null}}}});
+press("filters", "[data-f]", {{f: "working"}});
+const out = [state()];
+els.q.on({{target: {{value: "nothing like it"}}}});
+out.push(state());
+press("alerts", "[data-alerts]", {{}});
+out.push(state());
+console.log(JSON.stringify(out));
+""")
+        working, none, affected = out
+        self.assertEqual(working[0], ["w"])
+        self.assertIn("1 match of 15", working[1])
+        self.assertEqual(none[0], [])
+        self.assertIn("No items match", none[3])
+        self.assertIn("Clear filter", none[3])
+        for _, _, summary, _, hidden in out:
+            self.assertFalse(hidden)
+            self.assertIn("14 alerts", summary)
+            self.assertIn("title disk", summary)
+            self.assertNotIn("title d0", summary)  # decisions are counted, not repeated
+        self.assertIn("14 not in these results", none[2])
+        self.assertEqual(sorted(affected[0]), sorted([f"d{i}" for i in range(13)] + ["disk"]))
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_titles_in_progress_and_zero_counters_say_what_was_recorded(self):
+        b = board([])
+        b["metrics"] = {"alerts_sent": 0, "unresolved": None, "interventions": 2, "false_alerts": 0}
+        zero = {"calls": 0, "cost_usd": 0, "tokens": 0, "cost_unknown": 0, "tokens_unknown": 0}
+        d = snapshot(board=b, progress={"post": "src_abc123", "pct": 40, "label": "Encoding"},
+                     posts=[{"id": "src_abc123", "v": 1, "title": "Cable row", "status": "s", "tone": "wait",
+                             "file": "", "updated": "", "card": ""}],
+                     broll=[{"file": "a", "what": "x", "usable": None}],
+                     usage={"today": zero, "week": zero, "steps": {}})
+        out = run_page(self, f"window.showStatus({json.dumps(d)});\n"
+                             "console.log(JSON.stringify(['now','use','totals','backlog','remote','broll']"
+                             ".map(i => els[i].innerHTML)));")
+        now, use, totals, backlog, remote, broll = out
+        self.assertIn("Cable row", now)
+        self.assertNotIn("src_abc123", now)
+        self.assertIn("none recorded", use)
+        self.assertNotIn("$0", use)
+        for text in ("Notifications sent</dt><dd>none recorded", "Unresolved requests</dt><dd>unknown",
+                     "Founder interventions</dt><dd>2 recorded"):
+            self.assertIn(text, totals)
+        self.assertIn("none recorded", backlog)
+        self.assertIn("none recorded", remote)
+        self.assertIn("usable ranges unknown", broll)
+        self.assertIn("#steps thead{display:table-header-group}", status.PAGE)  # column names stay on a phone
 
 
 if __name__ == "__main__":

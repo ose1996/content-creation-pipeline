@@ -353,15 +353,15 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
                                + (" (standing)" if r.get("standing") else ""),
                       "owner": owners.get(r["owner"], "Production"), "next": r["next_action"], "result": r["result"],
                       "age": _age(dot_requests.seconds(r.get("received")), done or now),
-                      "attempt": local(r.get("next_try")), "revision": r["revision"], "proof": proof(r),
+                      "attempt": local(r.get("next_try")), "revision": r["revision"], "proof": proof(r), "alert": False, "system": False,
                       "link": "https://app.notion.com/p/" + dot_requests.page_id(r["row"]),
                       "timeline": [{"when": local(e["at"]), "what": e["step"], "note": e["note"],
                                     "revision": e["revision"]} for e in r["timeline"][-30:]]})
 
-    def plain_item(key, bucket_, title, owner, next_, since=None, link="", result="", alert=False):
+    def plain_item(key, bucket_, title, owner, next_, since=None, link="", result="", alert=False, system=False):
         items.append({"id": key, "bucket": bucket_, "title": title, "owner": owner, "next": next_, "result": result,
                       "age": _age(since, now), "attempt": "", "revision": None, "link": link, "timeline": [],
-                      "proof": "", "alert": alert})
+                      "proof": "", "alert": alert, "system": system})
 
     for pid, v in (health.get("decisions") or {}).items():
         plain_item("decision-" + pid, "needs", v.get("entry") or "Decision in the Production log", ose,
@@ -370,16 +370,27 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
         if i["key"].startswith(("request:", "decision:", "trouble:")):
             continue
         plain_item(i["key"], "needs" if i["needs"] else "trouble", i["message"], ose if i["needs"] else
-                   "Technical queue", "see the message", alert=True)
+                   "Technical queue", "see the message", alert=True, system=True)
+    # a decision or request incident is about a row already listed: that row is the alert
+    listed = {x["id"]: x for x in items}
+    for i in health.get("incidents") or []:
+        kind, _, ref = i["key"].partition(":")
+        if kind not in ("decision", "request"):
+            continue
+        row = listed.get("decision-" + ref if kind == "decision" else ref)
+        if row is None:
+            plain_item(i["key"], "needs", i["message"], ose, "see the message", alert=True, system=True)
+        elif row["bucket"] != "done":
+            row["alert"] = True
     for k, a in (health.get("alerts") or {}).items():
         if not a.get("delivered"):
             plain_item("alert-" + k, "trouble", "A notification couldn't be shown: " + a.get("message", ""),
-                       "Technical queue", "it is tried again", a.get("at"), alert=True)
+                       "Technical queue", "it is tried again", a.get("at"), alert=True, system=True)
     for t in watcher_health.trouble_items(cfg):
         who, why, step = dot_requests.BLOCKERS[t["category"]]
         plain_item("trouble-" + t["key"], "needs" if who == "ose" else "trouble", f"{t['what']}: {why}",
                    ose if who == "ose" else "Technical queue", step, t["since"],
-                   alert=True)
+                   alert=True, system=True)
 
     stale_min = watcher_health.rules(cfg)["heartbeat_stale_min"]
     logbook.beat(cfg, "dashboard")
@@ -411,7 +422,7 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
             "remote": dot_drive.inventory(cfg), "inventory": cfg.get("_inventory"),
             "test_alert": health.get("test_alert"),
             "metrics": {"ack_min": mean("received", "ack_at"), "delivery_min": mean("received", "delivered_at"),
-                        "unresolved": sum(1 for r in recs if r["state"] != "done"),
+                        "unresolved": None if unreadable else sum(1 for r in recs if r["state"] != "done"),
                         **watcher_health.metrics(health)}}
 
 
@@ -469,7 +480,7 @@ def data(cfg: dict) -> dict:
     if lp.exists():
         clips = [c for c in json.loads(lp.read_text()).get("clips", []) if not c.get("archived")]
         out["broll"] = [{"file": c["file"], "what": c.get("exercise") or c.get("outfit") or "?",
-                         "usable": len(c.get("segments") or [])} for c in clips[-8:][::-1]]
+                         "usable": len(c["segments"] or []) if "segments" in c else None} for c in clips[-8:][::-1]]
     if log.exists():
         with open(log, "rb") as fh:
             fh.seek(max(0, log.stat().st_size - 60000))
@@ -493,74 +504,94 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Watcher status</title>
 <style>
-:root{color-scheme:light dark;--page:light-dark(#f4f6fc,#090c16);--card:light-dark(#fff,#11162a);--ink:light-dark(#0d1020,#e9ecf5);
---mute:light-dark(#4a4f5c,#a9b0c6);--zone:light-dark(#eef2ff,#1a2142);--line:light-dark(#d5dcf3,#2a3360);--cob:light-dark(#1240e0,#8aa2ff);
---oncob:light-dark(#fff,#090c16);--ok:light-dark(#08703a,#4fd18b);--bad:light-dark(#b8130b,#ff7a70);--wait:light-dark(#8a5200,#ffb84d);
---s1:light-dark(#1240e0,#5b7cf0);--s2:light-dark(#00957f,#12998c);--s3:light-dark(#c2620a,#c2701c)}
+:root{color-scheme:light dark;--page:light-dark(#f3f5fb,#090c16);--card:light-dark(#fff,#11162a);--ink:light-dark(#0d1020,#e9ecf5);
+--mute:light-dark(#4a4f5c,#a9b0c6);--zone:light-dark(#e9eeff,#1a2142);--line:light-dark(#d5dcf3,#2a3360);--rule:light-dark(#e8ebf6,#1e2644);
+--cob:light-dark(#1240e0,#8aa2ff);--oncob:light-dark(#fff,#090c16);--ok:light-dark(#08703a,#4fd18b);--bad:light-dark(#b8130b,#ff7a70);
+--wait:light-dark(#8a5200,#ffb84d);--s1:light-dark(#1240e0,#5b7cf0);--s2:light-dark(#00957f,#12998c);--s3:light-dark(#c2620a,#c2701c)}
 *{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
 body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 ::selection{background:var(--cob);color:var(--oncob)}
 a{color:var(--cob);text-underline-offset:3px}a:hover{text-decoration-thickness:2px}
 :focus-visible{outline:2px solid var(--cob);outline-offset:2px}
-header{background:#1240e0;color:#fff;padding:14px 20px}header>div{max-width:1280px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 24px}
-h1{margin:0;font-size:22px;letter-spacing:-.015em}header p{margin:0;color:#dfe6ff}
-h2{font-size:16px;margin:0 0 8px;letter-spacing:-.005em}h3{font-size:13px;margin:0}
-main{max-width:1320px;margin:0 auto;padding:16px 20px 32px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+header{background:#1240e0;color:#fff;padding:16px 20px}header :focus-visible{outline-color:#fff}
+header>div{max-width:1280px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 24px}
+.brand{display:flex;align-items:center;gap:12px}.brand svg{flex:none}
+h1{margin:0;font-size:24px;letter-spacing:-.02em;line-height:1.2}header p{margin:0;color:#dfe6ff;font-size:13px}
+h2{font-size:19px;margin:0 0 10px;letter-spacing:-.015em;line-height:1.25}h3{font-size:14px;margin:0}
+main{max-width:1320px;margin:0 auto;padding:20px 20px 40px;display:grid;grid-template-columns:minmax(0,1fr);gap:24px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px}
 #alarm{background:var(--bad);color:var(--page);padding:10px 20px;font-weight:600}
-ul{list-style:none;margin:0;padding:0}small,.mute{color:var(--mute);font-size:13px}p{margin:6px 0 0}
-.nowp{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 32px;align-items:start}
-.now{font-size:17px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.now small{font-weight:400}
-.idle{color:var(--mute);font-weight:500}
+ul{list-style:none;margin:0;padding:0}small,.mute{color:var(--mute);font-size:13px}p{margin:8px 0 0}
+.nowp{background:var(--zone);border-radius:12px;padding:14px 20px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,340px);gap:8px 40px;align-items:start}
+.nowp h2{font-size:13px;color:var(--mute);margin:0 0 4px;letter-spacing:0}
+.now{font-size:18px;font-weight:600;display:flex;align-items:center;gap:10px;flex-wrap:wrap}.now small{font-weight:400}
+.idle{color:var(--mute);font-weight:500;font-size:16px}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--cob);animation:p 1.4s infinite}@keyframes p{50%{opacity:.3}}
-.beat{display:flex;flex-wrap:wrap;gap:2px 18px;color:var(--mute);font-size:13px}.beat b{color:var(--ink);font-weight:500}
-.work{display:grid;grid-template-columns:minmax(0,1fr) 344px;gap:16px;align-items:start}
+.beat li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;font-size:13px}.beat span{color:var(--mute);text-align:right}
+.work{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:32px;align-items:start}
 .work.noboard{grid-template-columns:minmax(0,1fr)}
-.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}#filters{display:flex;flex-wrap:wrap;gap:6px}
-button,input{font:inherit;color:inherit;border:1px solid var(--line);background:var(--card);border-radius:999px;min-height:32px;padding:4px 12px}
-button{cursor:pointer}button:hover{border-color:var(--cob)}button:active{background:var(--zone)}
-button[aria-pressed=true]{background:var(--cob);border-color:var(--cob);color:var(--oncob);font-weight:600}
-button b{margin-left:4px}input{flex:1 1 180px;caret-color:var(--cob)}input::placeholder{color:var(--mute)}
-.group{display:flex;align-items:center;gap:8px;padding:14px 0 4px;border-bottom:1px solid var(--line)}.group button{font-weight:600}
-.q{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;align-items:start;border-bottom:1px solid var(--line)}
-.q summary{cursor:pointer;padding:7px 0;list-style-position:outside;margin-left:16px}.q summary:hover .t{color:var(--cob)}
-.t{display:block;font-weight:600}.q details:not([open]) .t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
-.meta{display:block;color:var(--mute);font-size:13px}.meta b{color:var(--ink);font-weight:500}
+#board h2{font-size:22px}
+button,input{font:inherit;color:inherit;border:1px solid var(--line);background:var(--card);border-radius:8px;min-height:32px;padding:4px 12px}
+button{cursor:pointer}button:hover{border-color:var(--cob);color:var(--cob)}button:active{background:var(--zone)}
+.tools{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:flex-end;justify-content:space-between;border-bottom:1px solid var(--line)}
+#filters{display:flex;flex-wrap:wrap;gap:0 2px}
+#filters button{border:0;border-bottom:3px solid transparent;border-radius:0;background:none;padding:6px 8px;color:var(--mute);font-size:13px}
+#filters button:hover{color:var(--ink);border-bottom-color:var(--line)}
+#filters button[aria-pressed=true]{color:var(--cob);border-bottom-color:var(--cob);font-weight:600}#filters b{margin-left:3px;color:var(--ink)}
+.search{position:relative;flex:1 1 200px;max-width:280px;margin-bottom:6px}.search svg{position:absolute;left:10px;top:50%;transform:translateY(-50%);color:var(--mute);pointer-events:none}
+input{width:100%;padding-left:32px;caret-color:var(--cob)}input::placeholder{color:var(--mute)}
+#alerts{display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px;background:var(--card);border:1px solid var(--bad);border-radius:8px;padding:8px 12px;margin-bottom:10px}
+#alerts>div{flex:1 1 240px}#alerts strong{color:var(--bad)}#alerts li{font-size:13px}
+.group{display:flex;align-items:center;gap:8px;padding:22px 0 6px;border-bottom:2px solid var(--line)}
+.group h3{color:var(--cob)}.group button{font-weight:700;border:0;padding:0;background:none;color:var(--cob)}
+.group b.count,.group button b{display:inline-block;min-width:24px;text-align:center;background:var(--zone);color:var(--ink);border-radius:6px;padding:0 6px;font-size:12px;margin-left:4px}
+.q{display:grid;grid-template-columns:minmax(0,1fr) 72px;gap:0 12px;align-items:start;border-bottom:1px solid var(--rule)}
+.q summary{cursor:pointer;list-style-position:outside;padding:10px 0;margin-left:16px}.q summary:hover .t{color:var(--cob)}
+.sum{display:grid;grid-template-columns:minmax(0,1fr) 148px;gap:2px 16px}
+.t{font-weight:600;font-size:15px;grid-column:1}.q details:not([open]) .t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.next{grid-column:1;font-size:13px}.who{grid-column:2;grid-row:1/span 2;color:var(--mute);font-size:13px;text-align:right}.who b{display:block;color:var(--ink);font-weight:500}
 .q.alert .t::before{content:"Alert · ";color:var(--bad)}
-.open{padding:8px 0;white-space:nowrap;font-size:13px}.body{padding:0 0 10px 16px}.body li{margin-top:3px}
-.empty{padding:14px 0;color:var(--mute)}
-#rail{padding-top:4px;padding-bottom:4px}#rail>section{padding:10px 0;border-bottom:1px solid var(--line)}#rail>section:last-child{border:0}
+.open{padding:10px 0;white-space:nowrap;font-size:13px;text-align:right}.body{padding:0 0 12px 16px}.body li{margin-top:3px}
+.empty{padding:20px 0;color:var(--mute)}
+#rail>section{padding:0 0 16px;margin-bottom:16px;border-bottom:1px solid var(--line)}#rail>section:last-child{border:0}#rail h2{font-size:16px;margin-bottom:8px}
 .work.noboard #rail{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:0 32px}
-dl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;margin:0}dt{color:var(--mute)}dd{margin:0;text-align:right;font-weight:600}
+#sources li{display:grid;grid-template-columns:8px minmax(0,1fr) 78px 76px;gap:8px;align-items:center;padding:3px 0;font-size:13px}
+#sources i{width:8px;height:8px;border-radius:50%;background:var(--ok)}#sources .stale i{background:var(--wait);border-radius:1px}#sources .unavailable i{background:var(--bad);border-radius:0;transform:rotate(45deg)}
+#sources .age{text-align:right;color:var(--mute)}#sources .state{color:var(--ok)}#sources .stale .state{color:var(--wait)}#sources .unavailable .state{color:var(--bad)}
+dl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;margin:0}dt{color:var(--mute)}dd{margin:0;text-align:right;font-weight:600}
 .big{font-size:20px;letter-spacing:-.01em}
-.stack{display:flex;gap:2px;height:12px;margin:4px 0 8px}.stack i{border-radius:3px;min-width:2px}
+.stack{display:flex;gap:2px;height:12px;margin:6px 0 10px}.stack i{border-radius:3px;min-width:2px}
 .key{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}.s1{background:var(--s1)}.s2{background:var(--s2)}.s3{background:var(--s3)}
 summary{cursor:pointer}
-table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px 7px 0;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:12px;color:var(--mute);font-weight:600}.n{white-space:nowrap}#steps td,#steps th{padding:3px 6px 3px 0;font-size:13px}
-.ok{color:var(--ok)}.bad,.stale{color:var(--bad)}.wait{color:var(--wait)}.off{color:var(--mute)}.st{font-weight:600}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:9px 10px 9px 0;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font-size:12px;color:var(--mute);font-weight:600;border-bottom-color:var(--line)}.n{white-space:nowrap}#steps td,#steps th{padding:4px 6px 4px 0;font-size:13px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.wait{color:var(--wait)}.off{color:var(--mute)}.st{font-weight:600}
 .file{font:12px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;color:var(--mute)}
-.bar{height:8px;background:var(--zone);border-radius:4px;margin:4px 0;overflow:hidden}.bar i{display:block;height:100%;background:var(--cob);border-radius:0 4px 4px 0;transition:width .25s ease-out}
-.nowbar{flex-basis:100%;max-width:520px;font-size:13px;font-weight:400}
+.bar{height:8px;background:var(--card);border:1px solid var(--line);border-radius:4px;margin:4px 0;overflow:hidden}.bar i{display:block;height:100%;background:var(--cob);border-radius:0 4px 4px 0;transition:width .25s ease-out}
+.nowbar{flex-basis:100%;max-width:560px;font-size:13px;font-weight:400}
 .cand td:first-child{padding-left:20px}
-.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;align-items:start}.three li{margin-bottom:5px}
-@media(max-width:900px){.work{grid-template-columns:minmax(0,1fr)}.three,.nowp{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:700px){main{padding:12px}header{padding:12px}button,input{min-height:44px}
-thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid var(--line)}td{border:0;padding:1px 0}td:empty{display:none}
-.cand td:first-child{padding-left:12px}.cand td{padding-left:12px}#steps tr{display:table-row}#steps td{display:table-cell}
-.q{grid-template-columns:minmax(0,1fr)}.open{padding:0 0 10px 16px}}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px;align-items:start}.three li{margin-bottom:7px}.three h2{font-size:16px}
+@media(max-width:980px){.work{grid-template-columns:minmax(0,1fr)}.three,.nowp{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:700px){main{padding:12px;gap:16px}header{padding:12px}.panel{padding:14px}button,input,#filters button{min-height:44px}.search{max-width:none}
+thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid var(--rule)}td{border:0;padding:1px 0}td:empty{display:none}
+td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summary{min-height:44px}
+.cand td{padding-left:12px}.cand td:first-child{padding-left:12px}
+#steps thead{display:table-header-group}#steps tr{display:table-row}#steps td{display:table-cell;border-bottom:1px solid var(--rule)}
+.q{grid-template-columns:minmax(0,1fr)}.sum{grid-template-columns:minmax(0,1fr)}.who{grid-column:1;grid-row:auto;text-align:left}.who b{display:inline;margin-right:6px}
+.open{padding:0 0 4px 16px;text-align:left}.open a{display:inline-flex;align-items:center;min-height:44px;min-width:88px}}
 @media(prefers-reduced-motion:reduce){.dot{animation:none}.bar i{transition:none}}
 </style></head><body>
-<header><div><h1 id=title>Watcher status</h1><p id=upd>Loading…</p></div></header>
+<header><div><div class=brand><svg width=34 height=30 viewBox="0 0 34 30" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><rect x=2 y=3 width=30 height=20 rx=4 /><path d="M7 13h4l3-6 5 12 3-6h5M12 27h10"/></svg><h1 id=title>Watcher status</h1></div><p id=upd>Loading…</p></div></header>
 <div id=alarm role=alert hidden></div>
 <main>
-<section class="panel nowp" aria-labelledby=nowh><div><h2 id=nowh tabindex=-1>Right now</h2><ul id=now></ul></div><ul class=beat id=beat aria-label="Age of each check"></ul></section>
+<section class=nowp aria-labelledby=nowh><div><h2 id=nowh tabindex=-1>Right now</h2><ul id=now></ul></div><ul class=beat id=beat aria-label="Age of each check"></ul></section>
 <div class=work id=work>
 <section class=panel id=board hidden aria-labelledby=qh><h2 id=qh tabindex=-1>Queue</h2>
-<div class=tools><div id=filters role=group aria-label="Filter the queue"></div><input id=q type=search aria-label="Search the queue" placeholder="Search title, owner or next step"></div>
+<div id=alerts hidden></div>
+<div class=tools><div id=filters role=group aria-label="Filter the queue"></div><div class=search><svg width=15 height=15 viewBox="0 0 16 16" fill=none stroke=currentColor stroke-width=1.8 stroke-linecap=round aria-hidden=true><circle cx=7 cy=7 r=4.5 /><path d="M10.5 10.5 14 14"/></svg><input id=q type=search aria-label="Search the queue" placeholder="Search the queue"></div></div>
 <p class=mute id=shown role=status></p><ul id=items></ul></section>
-<aside class=panel id=rail>
-<section id=s-backlog hidden><h2 tabindex=-1>Review backlog</h2><div id=backlog></div></section>
+<aside id=rail>
+<section id=s-backlog hidden><h2 tabindex=-1>Recorded review backlog</h2><div id=backlog></div></section>
 <section id=s-sources hidden><h2 tabindex=-1>Watcher checks</h2><ul id=sources></ul></section>
 <section><h2 tabindex=-1>Claude usage</h2><div id=use></div><details><summary><small>Today by step</small></summary><table id=steps></table></details>
 <p><small>Cost is Claude Code's API-price estimate for the watcher's headless calls, not your bill.</small></p></section>
@@ -645,8 +676,7 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
     const a = $("alarm");
     a.hidden = !msg;
     text("alarm", msg);  // only on a change, so it isn't announced again every refresh
-    if (last) text("upd", (s === null ? "Snapshot age unknown" : "Snapshot " + (s < 60 ? "under 1 min" : dur(Math.floor(s / 60))) + " old") +
-      " · written " + (last.updated || "at an unknown time") + " · reloads every 30 s");
+    if (last) text("upd", (s === null ? "Snapshot age unknown" : "Snapshot " + (s < 60 ? "under 1 min" : dur(Math.floor(s / 60))) + " old") + " · " + (last.updated || "time unknown"));
     else if (msg) text("upd", "No snapshot loaded");
     text("nowh", !msg ? "Right now" : "At the last snapshot");
   };
@@ -657,8 +687,18 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
   const queue = b => {
     const order = ["needs", "trouble", "working", "waiting", "done"], q = search.trim().toLowerCase();
     const isAlert = x => x.alert || x.bucket === "trouble";
-    const match = x => isAlert(x) || ((filter === "all" || filter === x.bucket) && (x.bucket !== "done" || showDone || filter === "done" || q)
-      && (!q || [x.title, x.owner, x.next].join(" ").toLowerCase().includes(q)));
+    const match = x => (filter === "all" || filter === x.bucket || (filter === "alerts" && isAlert(x)))
+      && (x.bucket !== "done" || showDone || filter === "done" || q)
+      && (!q || [x.title, x.owner, x.next].join(" ").toLowerCase().includes(q));
+    // the alert summary sits outside the list, so no filter or search can take it away
+    const alerts = b.items.filter(isAlert), outside = alerts.filter(x => !match(x)).length;
+    const mine = alerts.filter(x => x.bucket === "needs").length;
+    const named = alerts.filter(x => x.system || x.bucket === "trouble");
+    $("alerts").hidden = !alerts.length;
+    put("alerts", !alerts.length ? "" : `<div data-k=sum><strong>${alerts.length} alert${alerts.length === 1 ? "" : "s"}</strong>` +
+      ` · ${mine} in ${esc(b.names.needs)}, ${alerts.length - mine} other` + (outside ? ` · ${outside} not in these results` : "") +
+      `<ul>${named.map((x, i) => `<li data-k="a${i}">${esc(x.title)}</li>`).join("")}</ul></div>` +
+      `<button type=button data-k=view data-alerts aria-pressed="${filter === "alerts"}">${filter === "alerts" ? "Back to all items" : "View affected items"}</button>`);
     const count = k => b.items.filter(x => x.bucket === k).length;
     put("filters", ["all", ...order].map(k => `<button type=button data-k="${k}" data-f="${k}" aria-pressed="${filter === k}">` +
       `${esc(k === "all" ? "All" : b.names[k])} <b>${k === "all" ? b.items.length : count(k)}</b></button>`).join(""));
@@ -669,18 +709,18 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
       if (!list.length) return "";
       const forced = filter === "done" || !!q;  // then there is nothing to toggle
       const head = k === "done"
-        ? `<li class=group${key("h:done")}${filter === "all" || filter === "done" || q ? "" : " hidden"}><h3>` +
+        ? `<li class=group${key("h:done")}${(forced ? list.some(match) : filter === "all") ? "" : " hidden"}><h3>` +
           (forced ? esc(b.names[k]) : `<button type=button data-done aria-expanded="${showDone}">${esc(b.names[k])} <b>${list.length}</b></button>`) +
           `</h3><small>newest 15 at most</small></li>`
-        : `<li class=group${key("h:" + k)}${list.some(match) ? "" : " hidden"}><h3>${esc(b.names[k])}</h3><small>${list.length}</small></li>`;
+        : `<li class=group${key("h:" + k)}${list.some(match) ? "" : " hidden"}><h3>${esc(b.names[k])}</h3><b class=count>${list.length}</b></li>`;
       return head + list.map(x => {
         const show = match(x);
         visible += show;
         const min = isNum(x.age) ? x.age + (k === "done" ? 0 : elapsedMin()) : null;
         const age = min === null ? "age unknown" : (k === "done" ? "took " : k === "needs" || k === "waiting" ? "waiting " : "open ") + dur(min);
         return `<li class="q${isAlert(x) ? " alert" : ""}"${key("i:" + x.id)}${show ? "" : " hidden"}><details><summary>` +
-          `<span class=t>${esc(x.title)}</span><span class=meta><b>Next: ${esc(x.next || "unknown")}</b> · ${esc(x.owner || "owner unknown")} · ${age}` +
-          `${x.attempt ? " · next try " + esc(x.attempt) : ""}</span></summary><div class=body>` +
+          `<span class=sum><span class=t>${esc(x.title)}</span><span class=next>Next: ${esc(x.next || "unknown")}` +
+          `${x.attempt ? " · next try " + esc(x.attempt) : ""}</span><span class=who><b>${esc(x.owner || "owner unknown")}</b>${age}</span></span></summary><div class=body>` +
           (x.proof ? `<div><b>${esc(x.proof)}</b></div>` : "") + (x.result ? `<div>Latest: ${esc(x.result)}</div>` : "") +
           (x.revision === null || x.revision === undefined ? "" : `<small>Revision ${esc(x.revision)}</small>`) +
           `<ul>${(x.timeline || []).map(t => `<li><small>${esc(t.when)} · revision ${esc(t.revision)}</small> ${esc(t.what)}` +
@@ -689,9 +729,11 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
       }).join("");
     }).join("");
     const filtered = filter !== "all" || !!q;
-    put("items", rows + (!b.items.length ? `<li class=empty${key("empty")}>Nothing in the queue.</li>`
+    put("items", rows + (!b.items.length ? `<li class=empty${key("empty")}>No queue items recorded.</li>`
       : !visible && filtered ? `<li class=empty${key("empty")}>No items match this filter. <button type=button data-clear>Clear filter</button></li>` : ""));
-    text("shown", `Showing ${visible} of ${b.items.length} items` + (filtered ? ". Alerts always stay visible." : ""));
+    const unread = (b.sources || []).some(s => s.what === "Requests" && s.state === "unavailable");
+    text("shown", (filtered ? `${visible} match${visible === 1 ? "" : "es"} of ${b.items.length} recorded items`
+      : `${b.items.length} recorded items`) + (unread ? ". Requests couldn't be read, so counts are incomplete." : ""));
   };
 
   const showBoard = b => {
@@ -700,14 +742,14 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
     $("work").className = b ? "work" : "work noboard";
     if (!b) return;
     queue(b);
-    const rv = b.reviews || {}, v = n => isNum(n) ? n : "unknown";
-    put("backlog", `<dl><dt>Posts waiting for review</dt><dd class=big>${v(rv.posts)}</dd>` +
-      `<dt>Open candidates in listed lives</dt><dd class=big>${v(rv.candidates)}</dd></dl>`);
+    const rv = b.reviews || {}, v = n => isNum(n) ? n : "unknown", seen = n => !isNum(n) ? "unknown" : n ? n + " recorded" : "none recorded";
+    put("backlog", `<dl><dt>Posts waiting for review</dt><dd>${seen(rv.posts)}</dd>` +
+      `<dt>Open candidates in listed lives</dt><dd>${seen(rv.candidates)}</dd></dl>`);
     put("sources", (b.sources || []).map((s, i) => {  // ages are worked out now, not when written
       const d = isNum(s.at) ? Date.now() / 1000 - s.at : null;
       const min = d === null || d < -60 ? null : Math.max(0, Math.floor(d / 60));
       const state = min !== null && s.limit !== null && min > s.limit ? "stale" : s.state;
-      return `<li data-k="s${i}" class="${state === "ok" ? "" : "stale"}"><b>${esc(s.what)}</b> · ${min === null ? "time unknown" : ago(min)} · ${esc(state)}</li>`;
+      return `<li data-k="s${i}" class="${esc(state)}"><i aria-hidden=true></i><b>${esc(s.what)}</b><span class=age>${min === null ? "time unknown" : ago(min)}</span><span class=state>${esc(state)}</span></li>`;
     }).join(""));
     const base = b.baseline;
     let bank = "<small>Unknown: no baseline recorded.</small>";
@@ -715,7 +757,7 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
       const parts = [["s1", "Banked", base.banked], ["s2", "Carded", base.carded], ["s3", "Undecided", base.undecided_proposals]];
       const whole = parts.every(p => isNum(p[2])) && parts.reduce((n, p) => n + p[2], 0) === base.rows;
       const said = parts.map(p => `${v(p[2])} ${p[1].toLowerCase()}`).join(", ");
-      bank = !base.rows ? "<small>No historical rows.</small>" : `<p><b class=big>${base.rows}</b> historical rows</p>` +
+      bank = !base.rows ? "<small>No historical rows recorded.</small>" : `<p><b class=big>${base.rows}</b> historical rows</p>` +
         (whole ? `<div class=stack role=img aria-label="${esc(said)}">` + parts.filter(p => p[2]).map(p =>
           `<i class=${p[0]} style="flex:${p[2]} 1 0" title="${esc(p[1] + ": " + p[2])}"></i>`).join("") + "</div>" : "") +
         "<dl>" + parts.map(p => `<dt><span class="key ${p[0]}"></span>${p[1]}</dt><dd>${v(p[2])}</dd>`).join("") +
@@ -729,7 +771,7 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
       || "<li><small>No delivery recorded in the listed requests.</small></li>");
     const r = b.remote || [], inv = b.inventory, c = b.cleanup, t = b.test_alert;
     put("remote", "<b>Drive copies recorded:</b> " + (r.map(x => `${esc(x.name)} (${x.bytes > 0 ? size(x.bytes) : "size unknown"}, ${esc(x.state || "state unknown")}` +
-      `${x.verified_at ? ", verified " + esc(x.verified_at) : ""})`).join("; ") || "none") + ". Cleanup never removes them.");
+      `${x.verified_at ? ", verified " + esc(x.verified_at) : ""})`).join("; ") || "none recorded") + ". Cleanup never removes them.");
     put("cleanup", (!c ? "Cleanup: no run recorded." : c.unavailable ? "Cleanup: record unavailable."
       : `<b>Cleanup (${esc(c.mode)})</b> ${esc(c.at)}: removed ${v(c.removed)} file(s), ${isNum(c.bytes) ? size(c.bytes) : "size unknown"}; ` +
         `${v(c.eligible)} eligible, ${v(c.errors)} error(s). Kept: ` +
@@ -737,9 +779,9 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
       (inv ? ` Dry run: ${v(inv.eligible)} local file(s), ${isNum(inv.eligible_bytes) ? size(inv.eligible_bytes) : "size unknown"} eligible; ` +
         `${v(inv.listed)} listed. Nothing removed.` : ""));
     const m = b.metrics || {}, mins = n => isNum(n) ? n + " min" : "not measured";
-    put("totals", `<dl><dt>Unresolved requests</dt><dd>${v(m.unresolved)}</dd><dt>Average acknowledgement</dt><dd>${mins(m.ack_min)}</dd>` +
-      `<dt>Average delivery</dt><dd>${mins(m.delivery_min)}</dd><dt>Notifications sent</dt><dd>${v(m.alerts_sent)}</dd>` +
-      `<dt>Founder interventions recorded</dt><dd>${v(m.interventions)}</dd><dt>Alerts marked false</dt><dd>${v(m.false_alerts)}</dd></dl>` +
+    put("totals", `<dl><dt>Unresolved requests</dt><dd>${seen(m.unresolved)}</dd><dt>Average acknowledgement</dt><dd>${mins(m.ack_min)}</dd>` +
+      `<dt>Average delivery</dt><dd>${mins(m.delivery_min)}</dd><dt>Notifications sent</dt><dd>${seen(m.alerts_sent)}</dd>` +
+      `<dt>Founder interventions</dt><dd>${seen(m.interventions)}</dd><dt>Alerts marked false</dt><dd>${seen(m.false_alerts)}</dd></dl>` +
       (t ? `<p>Test notification ${t.accepted ? "accepted by macOS" : "failed"}.</p>` : ""));
   };
 
@@ -749,8 +791,9 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
     const part = (v, n, missing, f) => !v || !isNum(n) || (v.calls && missing >= v.calls && !n) ? "unknown" : (missing ? "at least " : "") + f(n);
     const usd = v => part(v, v && v.cost_usd, v && v.cost_unknown, n => "$" + n.toFixed(2));
     const toks = v => part(v, v && v.tokens, v && v.tokens_unknown, tok);
-    const row = (name, v) => `<dt>${name}</dt><dd class=big>${usd(v)}</dd><dt><small>${v ? esc(v.calls) : "unknown"} calls · ${toks(v)} tokens` +
-      `${v && v.cost_unknown ? " · " + esc(v.cost_unknown) + " without a cost" : ""}</small></dt><dd></dd>`;
+    const row = (name, v) => v && !v.calls ? `<dt>${name}</dt><dd>none recorded</dd><dt></dt><dd></dd>`
+      : `<dt>${name}</dt><dd class=big>${usd(v)}</dd><dt><small>${v ? esc(v.calls) : "unknown"} calls · ${toks(v)} tokens` +
+        `${v && v.cost_unknown ? " · " + esc(v.cost_unknown) + " without a cost" : ""}</small></dt><dd></dd>`;
     put("use", "<dl>" + row("Today", u && u.today) + row("Last 7 days", u && u.week) + "</dl>");
     const steps = Object.entries((u && u.steps) || {}).sort((a, b) => b[1].cost_usd - a[1].cost_usd), key = keys();
     put("steps", steps.length ? "<thead><tr><th>Step</th><th>Calls</th><th>Tokens</th><th>Est. cost</th></tr></thead><tbody>" +
@@ -764,25 +807,26 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
     text("title", (d.name || "Unnamed") + " watcher");
     document.title = (d.name || "Unnamed") + " watcher";
     const pr = d.progress;
-    const nowbar = pr ? `<div class=nowbar>${bar(pr.pct, (pr.post ? pr.post + " · " : "") + pr.label, "Render progress")}</div>` : "";
+    const prog = p => pr && pr.post && (p.id === pr.post || String(p.id).startsWith(pr.post + "#"));
+    const rendering = [...(d.posts || []), ...(d.voiceovers || [])].find(prog);
+    const nowbar = pr ? `<div class=nowbar>${bar(pr.pct, (rendering ? rendering.title + " · " : "") + pr.label, "Render progress")}</div>` : "";
     put("now", !d.now ? "<li class='now idle'>Current work unknown</li>"
       : d.now.length ? d.now.map((x, i) => `<li class=now data-k="n${i}"><span class=dot></span>${esc(x.what)} <small>since ${esc(x.since)}</small></li>`).join("") +
         (nowbar ? `<li class=now data-k=pr>${nowbar}</li>` : "")
       : d.busy || pr ? `<li class=now><span class=dot></span>Busy${nowbar}</li>`
       : "<li class='now idle'>Idle: waiting for new videos, card changes or replies</li>");
     const el = elapsedMin();
-    put("beat", (d.beat || []).map((b, i) => `<li data-k="b${i}"><b>${esc(b.what)}</b> ${isNum(b.min) ? ago(b.min + el) : "time unknown"}</li>`).join(""));
-    const prog = p => pr && pr.post && (p.id === pr.post || String(p.id).startsWith(pr.post + "#"));
+    put("beat", (d.beat || []).map((b, i) => `<li data-k="b${i}"><b>${esc(b.what)}</b><span>${isNum(b.min) ? ago(b.min + el) : "time unknown"}</span></li>`).join(""));
     const under = (p, key) => prog(p) ? `<tr${key("p:" + p.id)}><td colspan=4>${bar(pr.pct, pr.label, "Render progress")}</td></tr>` : "";
     const none = what => `<tr><td colspan=4>${what}</td></tr>`;
     const status = p => `<span class="st ${esc(p.tone)}">${esc(p.status)}</span>`;
     let key = keys();
     put("posts", (d.posts || []).map(p => `<tr${key(p.id + "/" + p.v)}><td>${esc(p.title)}</td><td>${status(p)}` +
       (p.file ? `<div class=file>${esc(p.file)}</div>` : "") + `</td><td class=n>${esc(p.updated)}</td><td>${link(p.card, "card")}</td></tr>` +
-      under(p, key)).join("") || none("No posts yet."));
+      under(p, key)).join("") || none("No posts recorded."));
     key = keys();
     put("vo", (d.voiceovers || []).map(p => `<tr${key(p.id)}><td>${esc(p.title)}<div class=file>${esc(p.file)}</div></td><td>${status(p)}</td>` +
-      `<td class=n>${esc(p.updated)}</td><td>${link(p.card, "card")}</td></tr>` + under(p, key)).join("") || none("No voiceovers yet."));
+      `<td class=n>${esc(p.updated)}</td><td>${link(p.card, "card")}</td></tr>` + under(p, key)).join("") || none("No voiceovers recorded."));
     key = keys();
     put("lives", (d.lives || []).map(p => `<tr${key(p.id)}><td>${esc(p.title)}</td><td>${status(p)}</td><td class=n>${esc(p.updated)}</td>` +
       `<td>${link(p.review, "review")}</td></tr>` +
@@ -791,13 +835,13 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
         `<td><span class="st ${c.open ? "wait" : "ok"}">${esc(c.decision)}</span></td><td></td>` +
         `<td>${c.card ? link(c.card, "card") : link(c.row, "row")}</td></tr>`).join("") +
       (p.banked ? `<tr class=cand${key("b:" + p.id)}><td colspan=4><small>${esc(p.banked)} more moment(s) banked by production, with reasons in Live candidates</small></td></tr>` : "")
-    ).join("") || none("No livestreams yet."));
+    ).join("") || none("No livestreams recorded."));
     key = keys();
-    put("act", (d.activity || []).map(a => `<li${key(a.when + " " + a.text)}><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>Nothing yet.</li>");
+    put("act", (d.activity || []).map(a => `<li${key(a.when + " " + a.text)}><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>No activity recorded.</li>");
     key = keys();
-    put("ready", (d.ready || []).map(r => `<li${key(r.file)}><span class=file>${esc(r.file)}</span> <small>${isNum(r.min) ? ago(r.min + el) : "time unknown"}</small></li>`).join("") || "<li>Empty.</li>");
+    put("ready", (d.ready || []).map(r => `<li${key(r.file)}><span class=file>${esc(r.file)}</span> <small>${isNum(r.min) ? ago(r.min + el) : "time unknown"}</small></li>`).join("") || "<li>None recorded.</li>");
     key = keys();
-    put("broll", (d.broll || []).map(c => `<li${key(c.file)}>${esc(c.file)}: ${esc(c.what)} <small>${esc(c.usable)} usable</small></li>`).join("") || "<li>Empty.</li>");
+    put("broll", (d.broll || []).map(c => `<li${key(c.file)}>${esc(c.file)}: ${esc(c.what)} <small>${isNum(c.usable) ? c.usable + " usable" : "usable ranges unknown"}</small></li>`).join("") || "<li>None recorded.</li>");
   };
 
   const paint = () => {
@@ -815,6 +859,10 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
   $("filters").addEventListener?.("click", e => {
     const b = e.target.closest("[data-f]");
     if (b) { filter = b.dataset.f; paint(); }
+  });
+  $("alerts").addEventListener?.("click", e => {
+    if (!e.target.closest("[data-alerts]")) return;
+    filter = filter === "alerts" ? "all" : "alerts"; search = ""; $("q").value = ""; paint();
   });
   $("items").addEventListener?.("click", e => {
     if (e.target.closest("[data-done]")) { showDone = !showDone; paint(); }
