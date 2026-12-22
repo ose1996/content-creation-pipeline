@@ -85,6 +85,38 @@ Off unless the destination says so. It needs `RCLONE_REMOTE` (a `drive` remote w
 
 `engine/install-watcher.sh` also checks that rclone can list the folder by ID (errors go to `data/drive-check.err`). For a single existing row, use [dot-pilot.md](dot-pilot.md) instead of changing a profile.
 
+## Standing private playback
+
+A separate mode (`dot_requests.standing`, off by default) for the reviewer's routine "let me watch this part": any recording of the pipeline, found on demand, delivered to the one pinned owner-only Drive folder. It changes nothing for fixed grants or the pilot: the row a `destination.grant` names stays on that path, and with the mode off nothing below applies.
+
+```json
+"standing": {"enabled": true, "activated": "2026-12-22T09:00:00-05:00", "reviewer": "<people.reviewer>",
+ "folder_id": "<the playback destination's folder ID>", "folder_name": "<its exact name>", "owner": "<its approved account>",
+ "max_bytes": 5000000000, "max_seconds": 120, "require_locker_check": true}
+```
+
+It also needs `dot_requests.enabled`, `"playback"` in `operations`, `playback.enabled` with the Drive destination above (its `folder_id`, `folder_name` and `owner` must equal the standing ones; there is no second folder), `channel.log_database`, and `broll.locker_room_exclusion` on. `expires` and `grant` aren't needed and aren't consulted.
+
+**A request** is a new row in the pinned Production log: Open, Who = the reviewer, For = Production, created at or after `activated` (older rows and `opt_in_rows` never count). The request ID is the row's Notion page ID.
+
+```
+Entry:   Dot request: playback
+Details: Source: <recording ID, alias or exact file name>
+         Interval: 00:27:12-00:28:25
+```
+
+The Entry is exactly `<reviewer> request: playback`; Details hold one `Source:` and one `Interval: HH:MM:SS-HH:MM:SS` line and nothing else. A later Reply line `Source:` or `Interval:` corrects it (a new revision), and `Playback confirmed` closes it. Free text is never read. A wrong Entry, an extra line or field, a repeated or missing field, a path or link as Source, or an end that isn't after the start gets a plain question on the same row; nothing is guessed or partly read.
+
+**The source** is looked up when asked, among this pipeline's own records: lives (`live.json`), ingests (`data/sources/*/manifest.json`) and B-roll (`broll-library.json`), by whole-name, case-insensitive match on the stable ID, an alias (`sources.<id>.aliases`, a live's original name) or the file name. New recordings need no profile change. Only files inside this pipeline's `inbox`, `lives` and `broll-cache` count: no paths, links, other pipelines, symlinks or rendered outputs. Not found, found twice (for different files), or its original offline gets a question on the row.
+
+**Pinned before rendering.** For each row revision the handler saves the file, its full SHA-256 and identity (size, modification time, inode) and the exact interval in `dot-requests.db`, then makes the excerpt only from that. A retry re-checks the pin; a changed or moved original, a changed row or a switched-off mode ends it with nothing delivered. At most `max_seconds` (never above 120; exactly 120 is allowed, longer is never shortened), inside the recording's real length, original audio, length and sync checked, under the normal render lock. If another owner holds it the request waits and the lock is left alone.
+
+**Locker room.** The excerpt is checked with the OF-013 locker-room rule (mirrors included). Another person in shirtless locker-room footage is a plain refusal asking for another interval; a check that can't be sure blocks and retries. With the check off, standing playback refuses to run unless `require_locker_check` is set false by a person.
+
+**Delivery** is the Drive route above: pinned folder and account, owner-only checks, checksums, a saved file ID so a replay makes no second copy, the cap, and no sharing change. Account, folder, pin, source identity and the row are checked again right before the upload and before the link is written to the same row. The board shows the request as "(standing)" and "Verified in Drive, not yet confirmed" until the watcher reads `Playback confirmed` on the row; the board only displays that record.
+
+**Roll out:** keep it off; set up the Drive destination as in [dot-pilot.md](dot-pilot.md) (the check by `install-watcher.sh` covers the folder); fill `standing`; check `inventory`; set `enabled` and `activated` together, approved by the creator; watch the board for the first request. **Turn off:** set `standing.enabled` to false. Open standing rows are held with no further work, nothing in Drive is changed or removed, and fixed grants are unaffected.
+
 ## How it runs
 
 `sync.py` records new requests (about every 10 minutes). `watch.sh` then runs `dot_requests.py run` before taking the render lock. Each request has an ID, revision, history, owner, next action and retry time in `workspace/<name>/data/dot-requests.db`. Before answering, the row is read again; before and after writing a reply it is read back, so a write whose result is unknown is never repeated blindly. Retries back off (`retry.backoff_min`) and stay at the last step.

@@ -138,7 +138,10 @@ def _digests(path: Path) -> tuple[int, str]:
 class Route:
     """The one approved folder and account. Every check fails closed."""
 
-    def __init__(self, cfg: dict, dest: dict):
+    def __init__(self, cfg: dict, dest: dict, standing: bool = False):
+        """standing: the OF-016 standing mode. Same folder and account, no expiry date and no per-clip grant: what may be
+        sent is decided by the pin the request's handler saved for that row revision (see authorize)."""
+        self.standing = standing
         self.cfg, self.grant = cfg, dest.get("grant") if isinstance(dest.get("grant"), dict) else {}
         self.remote = str((cfg.get("env") or {}).get("RCLONE_REMOTE") or "").rstrip(":")
         self.folder_id, self.folder_name = str(dest.get("folder_id") or ""), str(dest.get("folder_name") or "")
@@ -152,11 +155,21 @@ class Route:
 
     def current(self) -> None:
         """The access hasn't run out. Asked again wherever time has passed since the last answer."""
+        if self.standing:
+            return
         if self.until is None or self.until <= now_s():
             raise Blocked("expired")
 
-    def authorize(self, row: str | None, sid: str, sha: str, start: float, end: float) -> None:
-        """Exactly the preauthorized log row, recording, hash and interval."""
+    def authorize(self, row: str | None, sid: str, sha: str, start: float, end: float, pinned: dict | None = None) -> None:
+        """Exactly the preauthorized log row, recording, hash and interval. A standing route takes no grant: it requires
+        the pin saved for this row revision to name exactly this row, recording, hash and interval, and a fixed route
+        never accepts a pin."""
+        if self.standing or pinned is not None:
+            if not self.standing or not row or not isinstance(pinned, dict) or pinned.get("row") != row \
+                    or pinned.get("source") != sid or pinned.get("sha256") != sha or len(sha) != 64 \
+                    or pinned.get("interval") != [start, end]:
+                raise Blocked("grant")
+            return
         g = self.grant
         span = dot_requests.interval(str(g.get("interval") or ""))
         if not row or page_id(str(g.get("row") or "")) != row or g.get("source") != sid or g.get("sha256") != sha \

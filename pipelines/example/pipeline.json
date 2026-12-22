@@ -55,6 +55,18 @@
    "retention_days": 14,
    "max_bytes_per_run": 0
   },
+  "standing": {
+   "note": "Off. Standing private playback (docs/dot-requests.md): any recording of this pipeline, on request, to the one pinned owner-only Drive folder below (which must be the playback destination's own folder, with adapter drive). enabled and activated (a dated time with a zone) are set together by a person; rows created before activated are never read. reviewer must be people.reviewer. max_seconds never exceeds 120. No per-clip grant and no expiry date. The locker-room check (broll.locker_room_exclusion) must be on unless require_locker_check is set false.",
+   "enabled": false,
+   "activated": "",
+   "reviewer": "",
+   "folder_id": "",
+   "folder_name": "",
+   "owner": "",
+   "max_bytes": 0,
+   "max_seconds": 120,
+   "require_locker_check": true
+  },
   "playback": {
    "enabled": false,
    "destination": {

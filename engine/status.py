@@ -349,7 +349,8 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
         done = dot_requests.seconds(r.get("done_at"))
         stuck = (r.get("unsent") or r.get("unread")) and r["tries"] >= r.get("max_tries", 0)
         items.append({"id": r["id"], "bucket": "trouble" if stuck else bucket.get(r["state"], "trouble"),
-                      "title": f"{r['id']}: {r['kind'] if r['kind'] in dot_requests.OPERATIONS else 'request'}",
+                      "title": f"{r['id']}: {r['kind'] if r['kind'] in dot_requests.OPERATIONS else 'request'}"
+                               + (" (standing)" if r.get("standing") else ""),
                       "owner": owners.get(r["owner"], "Production"), "next": r["next_action"], "result": r["result"],
                       "age": _age(dot_requests.seconds(r.get("received")), done or now),
                       "attempt": local(r.get("next_try")), "revision": r["revision"], "proof": proof(r),

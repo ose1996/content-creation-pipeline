@@ -19,15 +19,17 @@ import common
 import dot_cleanup
 import dot_drive
 import footage
+import locker_room
 import source_review_media as media
-from dot_requests import Blocked, Busy, now_s, seconds
+from dot_requests import Blocked, Busy, now_s, seconds, stamp
 
 PIN_FILE = ".dot-destination"
 VIDEO = (".mp4", ".mov", ".m4v")
 
 
 class OutOfBounds(ValueError):
-    """The requested interval can't be cut from this recording; the message asks for another."""
+    """The request can't be carried out as written (an interval that doesn't fit, a recording that is missing or
+    ambiguous); the message is the reviewer-facing question for the same row."""
 
 
 class Excluded(Exception):
@@ -72,14 +74,151 @@ def local_test(cfg: dict, dest: dict) -> Path:
 ADAPTERS = {"local-test": local_test}   # folders on this Mac: the only ones cleanup may ever remove a copy from
 
 
+# ---------- standing playback (OF-016) ----------
+
+def standing_config(cfg: dict) -> dict:
+    """The standing settings that are in force: the mode is on, and it names the very folder and account the existing
+    playback route is pinned to. No second folder exists. The cap in seconds never exceeds the excerpt maximum."""
+    import dot_requests
+    s = dot_requests.standing(cfg)
+    dest = _rules(cfg).get("destination") or {}
+    if s is None:
+        raise Blocked("route")
+    if str(s.get("folder_id") or "") != str(dest.get("folder_id") or "") \
+            or str(s.get("folder_name") or "") != str(dest.get("folder_name") or "") \
+            or str(s.get("owner") or "").strip().casefold() != str(dest.get("owner") or "").strip().casefold():
+        raise Blocked("destination")
+    try:
+        longest = min(float(s.get("max_seconds") or media.MAX_SECONDS), float(media.MAX_SECONDS))
+        cap = int(s.get("max_bytes") or 0)
+    except (TypeError, ValueError):
+        raise Blocked("route") from None
+    return {"max_seconds": longest, "max_bytes": cap, "locker": s.get("require_locker_check") is not False}
+
+
+def _roots(cfg: dict) -> list[Path]:
+    """Where this pipeline's original recordings are kept: its inbox, its lives and its B-roll cache. Never its
+    renders, never another pipeline's folders."""
+    ws = cfg["data"].parent
+    return [Path(os.path.realpath(ws / d)) for d in ("inbox", "lives", "broll-cache")]
+
+
+def _json(p: Path) -> dict:
+    try:
+        v = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+    return v if isinstance(v, dict) else {}
+
+
+def catalog(cfg: dict) -> list[dict]:
+    """Every recording the pipeline's own records name, read on demand, so a new one needs no setup: lives (live.json),
+    ingests (data/sources/*/manifest.json) and B-roll (broll-library.json). One entry per file, with the IDs and the
+    names it answers to. A record pointing outside the managed folders is not trusted and is left out."""
+    data, roots, found = cfg["data"], _roots(cfg), {}
+    extra = {k.lower(): [str(a).lower() for a in (v.get("aliases") or [])] for k, v in
+             ((cfg.get("dot_requests") or {}).get("sources") or {}).items() if isinstance(v, dict)}
+
+    def add(sid, path, *names):
+        p = Path(str(path or ""))
+        real = os.path.realpath(p)
+        if not p.is_absolute() or p.suffix.lower() not in VIDEO or not any(Path(real).is_relative_to(r) for r in roots):
+            return
+        e = found.setdefault(real, {"ids": [], "names": set(), "path": p, "real": real})
+        e["ids"].append(sid) if sid not in e["ids"] else None
+        e["names"].update(str(n).lower() for n in (sid, p.name, *names) if n)
+        e["names"].update(extra.get(str(sid).lower(), []))
+
+    for sid, lv in (_json(data / "live.json").get("lives") or {}).items():
+        if isinstance(lv, dict):
+            add(sid, lv.get("local"), lv.get("original"))
+    for man in sorted((data / "sources").glob("*/manifest.json")) if (data / "sources").is_dir() else []:
+        m = _json(man)
+        add(str(m.get("source_id") or man.parent.name), m.get("path"), m.get("filename"))
+    for clip in _json(data / "broll-library.json").get("clips") or []:
+        name = str((clip or {}).get("file") or "").split("#")[0] if isinstance(clip, dict) else ""
+        if name and "/" not in name and "\\" not in name:
+            add("broll:" + name, ws_path(cfg, "broll-cache") / name)
+    return list(found.values())
+
+
+def ws_path(cfg: dict, name: str) -> Path:
+    return cfg["data"].parent / name
+
+
+def resolve(cfg: dict, name: str) -> dict:
+    """The one recording a stable ID, alias or file name means; otherwise the question to ask. Matching is whole-name
+    and case-insensitive. Two different files for one name is never resolved by guessing."""
+    want = str(name or "").strip().lower()
+    hits = [e for e in catalog(cfg) if want and want in e["names"]]
+    if not hits:
+        raise OutOfBounds(f"I can't find a recording called \"{name}\". Give its recording ID, or its exact file name.")
+    if len(hits) > 1:
+        ids = ", ".join(sorted(e["ids"][0] for e in hits)[:6])
+        raise OutOfBounds(f"\"{name}\" matches more than one recording ({ids}). Give one recording ID.")
+    e = hits[0]
+    try:
+        m = os.lstat(e["path"])
+    except OSError:
+        m = None
+    if m is None or not stat.S_ISREG(m.st_mode) or os.path.realpath(e["path"]) != e["real"]:
+        raise OutOfBounds(f"The original of {e['ids'][0]} isn't available on this Mac right now (offline or missing). "
+                          "Reply once it is back, or give another recording.")
+    return {"id": e["ids"][0], "path": e["path"], "stat": m}
+
+
+def _identity(m: os.stat_result) -> list[int]:
+    return [m.st_size, m.st_mtime_ns, m.st_ino]
+
+
+def pin_standing(cfg: dict, row: str, revision: int, name: str, start: float, end: float) -> dict:
+    """Resolve the source and fix, for this row revision, exactly which file (full SHA-256 and identity) and which
+    interval may be rendered. Bounds are checked against the real duration. Nothing is rendered or sent here."""
+    conf = standing_config(cfg)
+    if end - start > conf["max_seconds"]:
+        raise OutOfBounds(f"An excerpt is at most {conf['max_seconds']:g} s and is never shortened. Give a shorter one.")
+    found = resolve(cfg, name)
+    _, man = recording(cfg, found["id"], {"path": str(found["path"])})
+    duration = float(man.get("duration_s") or 0)
+    if not 0 <= start < end <= duration + 0.05:
+        raise OutOfBounds(f"The interval isn't inside the recording ({duration:.0f} s). Give another interval.")
+    return {"row": row, "revision": revision, "source": found["id"], "path": str(found["path"]),
+            "sha256": autoedit.file_sha256(found["path"]), "identity": _identity(found["stat"]),
+            "interval": [start, end], "at": stamp()}
+
+
+def check_pin(cfg: dict, pin: dict, row: str, revision: int, params: dict) -> None:
+    """The pin still describes this row revision and this very file. A changed recording, a re-pointed name or a
+    revoked standing mode stops the work; nothing is re-pinned silently."""
+    standing_config(cfg)
+    if pin.get("row") != row or pin.get("revision") != revision or pin.get("interval") != params.get("interval"):
+        raise Blocked("grant")
+    try:
+        found = resolve(cfg, pin["source"])
+    except OutOfBounds:
+        raise Blocked("source-changed") from None
+    if str(found["path"]) != pin["path"] or _identity(found["stat"]) != pin["identity"]:
+        raise Blocked("source-changed")
+
+
 def authorized(cfg: dict, delivery: dict, row: str) -> dot_drive.Route | None:
     """No service call. A Drive delivery may still be told to this row: the route is on and unexpired, the recording is
-    still approved with that hash, and the grant still names exactly this row, recording, hash and interval."""
+    still approved with that hash, and the grant still names exactly this row, recording, hash and interval. A
+    standing delivery instead needs the mode still on, its pin to name this row and the file as it was pinned."""
     if delivery.get("adapter") != "drive":
         return None
     dest = _rules(cfg).get("destination") or {}
     if _rules(cfg).get("enabled") is not True or dest.get("adapter") != "drive":
         raise Blocked("route")
+    if delivery.get("standing"):
+        pin = delivery["standing"]
+        standing_config(cfg)
+        route = dot_drive.Route(cfg, dest, standing=True)
+        route.authorize(row, delivery.get("source"), delivery.get("source_sha256"), *delivery["interval"], pinned=pin)
+        check_pin(cfg, pin, row, pin.get("revision"), {"interval": delivery["interval"]})
+        if delivery.get("folder_id") != route.folder_id:
+            raise Blocked("destination")
+        return route
     route = dot_drive.Route(cfg, dest)
     sid, sha = delivery.get("source"), delivery.get("source_sha256")
     if (((cfg.get("dot_requests") or {}).get("sources") or {}).get(sid) or {}).get("sha256") != sha:
@@ -146,12 +285,13 @@ def upload(cfg: dict, excerpt: Path, digest: str, folder: Path, name: str, cap: 
 
 def recording(cfg: dict, sid: str, entry: dict) -> tuple[Path, dict]:
     """The approved recording and what is known of it."""
+    safe = "/" not in sid and "\\" not in sid and sid not in ("", ".", "..")
     try:
         live = (json.loads((cfg["data"] / "live.json").read_text()).get("lives") or {}).get(sid) or {}
     except (OSError, ValueError):
         live = {}
     try:
-        man = json.loads((cfg["data"] / "sources" / sid / "manifest.json").read_text())
+        man = json.loads((cfg["data"] / "sources" / sid / "manifest.json").read_text()) if safe else {}
     except (OSError, ValueError):
         man = {}
     path = Path(str(entry.get("path") or live.get("local") or ""))
@@ -204,16 +344,23 @@ def make(cfg: dict, store: Path, work: Path, source: Path, start: float, end: fl
 
 
 def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, request: str | None = None,
-            gate=lambda: None, row: str | None = None) -> dict:
+            gate=lambda: None, row: str | None = None, standing: dict | None = None) -> dict:
     """gate: called right before delivery; it raises when the request may no longer be delivered. row: the log row
-    asking, which the Drive route requires to be the preauthorized one."""
+    asking, which the Drive route requires to be the preauthorized one. standing: the pin of a standing request; only
+    the Drive route takes it, and then the pinned file and interval are all that may be made."""
     rules = _rules(cfg)
     if rules.get("enabled") is not True:
         raise Blocked("route")
     dest = rules.get("destination") or {}
     adapter, route = ADAPTERS.get(dest.get("adapter")), None
+    longest, cap = float(media.MAX_SECONDS), int(rules.get("max_bytes") or 0)
+    if standing is not None:
+        conf = standing_config(cfg)
+        longest, cap = conf["max_seconds"], conf["max_bytes"]
+        if conf["locker"] and not locker_room.enabled(cfg):
+            raise Blocked("unverified")  # standing playback never goes out without the locker-room check
     if dest.get("adapter") == "drive":
-        route = dot_drive.Route(cfg, dest)
+        route = dot_drive.Route(cfg, dest, standing=standing is not None)
     elif not adapter:
         raise Blocked("route")
     folder = adapter(cfg, dest) if adapter else None
@@ -221,14 +368,13 @@ def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, reque
     if len(pinned) != 64:
         raise Blocked("source-approval")
     if route:
-        route.authorize(row, sid, pinned, start, end)
+        route.authorize(row, sid, pinned, start, end, pinned=standing)
     source, man = recording(cfg, sid, entry)
     duration = float(man.get("duration_s") or 0)
     if not 0 <= start < end <= duration + 0.05:
         raise OutOfBounds(f"The interval isn't inside the recording ({duration:.0f} s). Give another interval.")
-    if end - start > media.MAX_SECONDS:
-        raise OutOfBounds(f"An excerpt is at most {media.MAX_SECONDS} s and is never shortened. Give a shorter one.")
-    cap = int(rules.get("max_bytes") or 0)
+    if end - start > longest:
+        raise OutOfBounds(f"An excerpt is at most {longest:g} s and is never shortened. Give a shorter one.")
     floor = float((cfg.get("alerts") or {}).get("min_free_gb", 2)) * 1e9
     if cap <= 0 or shutil.disk_usage(cfg["data"]).free < floor \
             or (folder and shutil.disk_usage(folder).free < floor):
@@ -259,4 +405,5 @@ def deliver(cfg: dict, sid: str, entry: dict, start: float, end: float, *, reque
             upload(cfg, store / made["file"], made["sha256"], folder, name, cap, request)
             sent = {}
     return {"file": name, "sha256": made["sha256"], "seconds": made["checks"]["seconds"], "checks": made["checks"],
-            "source": sid, "source_sha256": pinned, "interval": [start, end], "adapter": dest["adapter"], **sent}
+            "source": sid, "source_sha256": pinned, "interval": [start, end], "adapter": dest["adapter"],
+            **({"standing": standing} if standing is not None else {}), **sent}

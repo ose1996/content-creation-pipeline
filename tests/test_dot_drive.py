@@ -13,8 +13,21 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import autoedit  # noqa: E402
+import common  # noqa: E402
 import dot_drive  # noqa: E402
+import dot_requests as dr  # noqa: E402
+import footage  # noqa: E402
+import ingest  # noqa: E402
 from dot_requests import Blocked  # noqa: E402
+from test_dot_requests import Base  # noqa: E402
+
+try:
+    import imageio_ffmpeg
+    FFMPEG = Path(imageio_ffmpeg.get_ffmpeg_exe())
+except (ImportError, RuntimeError):
+    FFMPEG = None
 
 OWNER = "creator@example.test"
 FOLDER = "folder-0000000001"
@@ -328,6 +341,259 @@ class Installer(unittest.TestCase):
         root, r = self.check(True)
         self.assertEqual(r.returncode, 1)
         self.assertEqual((root / "workspace/t/data/drive-check.err").read_text().strip(), "refused")
+
+
+# ---------- OF-016 standing playback: real excerpts from synthetic media, a fake Drive and a fake Notion ----------
+
+MEDIA = {}
+
+
+def setUpModule():
+    if not FFMPEG:
+        return
+    global _TMP
+    _TMP = tempfile.TemporaryDirectory()
+    for name, seconds in (("a", 200), ("b", 60), ("c", 30)):
+        out = Path(_TMP.name).resolve() / f"{name}.mp4"
+        subprocess.run([str(FFMPEG), "-v", "error", "-f", "lavfi", "-i", f"color=c=black:s=64x64:r=15:d={seconds}",
+                        "-f", "lavfi", "-i", f"aevalsrc=if(lt(mod(t\\,7)\\,1)\\,0.5*sin(2*PI*440*t)\\,0):s=16000:d={seconds}",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(out)],
+                       check=True)
+        MEDIA[name] = out
+
+
+def tearDownModule():
+    if FFMPEG:
+        _TMP.cleanup()
+
+
+ROW2 = "4339a9fc328e81a9aec5e1e7ba5d0002"
+ROW3 = "4339a9fc328e81a9aec5e1e7ba5d0003"
+ACTIVE = "2026-12-20T00:00:00+00:00"
+
+
+@unittest.skipUnless(FFMPEG, "FFmpeg is required")
+class Standing(Base):
+    def setUp(self):
+        super().setUp()
+        self.cfg.update(env={"RCLONE_REMOTE": "gdrive"}, broll={"locker_room_exclusion": True})
+        d = self.cfg["dot_requests"]
+        d.update(since="", operations=["playback"], sources={},
+                 playback={"enabled": True, "max_bytes": 1, "destination": {
+                     "adapter": "drive", "folder_id": FOLDER, "folder_name": "OF-015 test", "owner": OWNER,
+                     "expires": "", "grant": {}}},
+                 standing={"enabled": True, "activated": ACTIVE, "reviewer": "Dot", "folder_id": FOLDER,
+                           "folder_name": "OF-015 test", "owner": OWNER, "max_bytes": 50_000_000, "max_seconds": 120})
+        ws = self.root
+        for name in ("inbox", "lives", "broll-cache"):
+            (ws / name).mkdir()
+        shutil.copy(MEDIA["a"], ws / "lives" / "a.mp4")
+        shutil.copy(MEDIA["b"], ws / "inbox" / "b.mp4")
+        shutil.copy(MEDIA["c"], ws / "broll-cache" / "c.mp4")
+        data = self.cfg["data"]
+        (data / "live.json").write_text(json.dumps({"lives": {"src_a": {
+            "local": str(ws / "lives" / "a.mp4"), "original": "Leg Day Live.mp4"}}}))
+        for sid, name, dur in (("src_a", "a.mp4", 200), ("src_b", "b.mp4", 60)):
+            (data / "sources" / sid).mkdir(parents=True)
+            (data / "sources" / sid / "manifest.json").write_text(json.dumps({
+                "source_id": sid, "path": str(ws / ("lives" if sid == "src_a" else "inbox") / name),
+                "filename": name, "duration_s": dur, "has_audio": True}))
+        (data / "broll-library.json").write_text(json.dumps({"clips": [{"file": "c.mp4#1"}, {"file": "c.mp4#2"}]}))
+        self.drive = FakeDrive()
+        self.drive.patch(self)
+        self.verdict = mock.patch.object(common, "people_clear", return_value=(True, ""))
+        self.people = self.verdict.start()
+        self.addCleanup(self.verdict.stop)
+        for p in (mock.patch.object(footage, "ROOT", self.root), mock.patch.object(footage.autoedit, "FFMPEG", FFMPEG),
+                  mock.patch.object(ingest, "FFMPEG", FFMPEG), mock.patch.object(common, "USAGE_LOG", self.root / "u.jsonl")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def request(self, source="a.mp4", span="00:00:10-00:00:20", pid=ROW, **row):
+        r = self.notion.add(pid=pid, entry="Dot request: playback", details=f"Source: {source}\nInterval: {span}", **row)
+        dr.intake(self.cfg, [r])
+
+    def rec(self, pid=ROW):
+        return next(r for r in dr.records(self.cfg) if r["row"] == pid)
+
+    def later(self, hours=2):
+        dr.run(self.cfg, now=dr.now_s() + hours * 3600)
+
+    def said(self, pid=ROW):
+        return self.notion.rows[pid]["Reply"]
+
+    def test_any_recording_by_id_alias_or_filename_to_one_private_file_each(self):
+        import status
+        self.request("src_b", "00:00:05-00:00:15", ROW)
+        self.request("Leg Day Live.mp4", "00:01:00-00:01:12", ROW2)
+        self.request("broll:c.mp4", "00:00:01-00:00:09", ROW3)
+        dr.run(self.cfg)
+        for pid, source in ((ROW, "src_b"), (ROW2, "src_a"), (ROW3, "broll:c.mp4")):
+            r = self.rec(pid)
+            got = r["evidence"]["delivery"]
+            self.assertEqual((r["state"], got["source"], got["adapter"]), ("delivered", source, "drive"))
+            self.assertEqual((r["pin"]["sha256"], r["pin"]["row"]), (got["source_sha256"], pid))
+            self.assertEqual(got["checks"]["sync"], "verified")
+            self.assertIn(got["link"], self.said(pid))
+            self.assertEqual((self.notion.rows[pid]["For"], self.notion.rows[pid]["Status"]), ("Dot", "Open"))
+        self.assertEqual((self.drive.uploads, len(self.drive.videos())), (3, 3))
+        self.assertAlmostEqual(self.rec(ROW2)["evidence"]["delivery"]["seconds"], 12, delta=0.2)
+        self.assertEqual(sorted(p.name for p in (self.root / "lives").iterdir()), ["a.mp4"])
+        self.assertFalse((self.root / "workspace" / ".render.lock").exists())
+        board = status.data(self.cfg)["board"]["items"]
+        self.assertTrue(all("(standing)" in x["title"] and "not yet confirmed" in x["proof"] for x in board))
+        self.later()  # a replay finds the same files and adds nothing
+        self.assertEqual((self.drive.uploads, len(self.drive.videos()), len(self.notion.writes)), (3, 3, 3))
+        self.notion.rows[ROW]["Reply"] += "\nPlayback confirmed"
+        self.later(4)
+        r = self.rec()
+        self.assertEqual((r["state"], self.notion.rows[ROW]["Status"], bool(r["confirmed_at"])), ("done", "Done", True))
+        self.assertEqual(self.drive.uploads, 3)
+
+    def test_exactly_120_seconds_is_allowed_and_more_is_never_shortened(self):
+        self.request("a.mp4", "00:00:10-00:02:10", ROW)
+        self.request("a.mp4", "00:00:10-00:02:11", ROW2)
+        dr.run(self.cfg)
+        self.assertEqual(self.rec(ROW)["state"], "delivered")
+        self.assertAlmostEqual(self.rec(ROW)["evidence"]["delivery"]["seconds"], 120, delta=0.2)
+        self.assertEqual((self.rec(ROW2)["state"], self.drive.uploads), ("waiting_dot", 1))
+        self.assertIn("never shortened", self.said(ROW2))
+        self.assertNotIn("pin", self.rec(ROW2))
+
+    def test_outside_the_recording_ambiguous_missing_and_escaping_sources_ask(self):
+        ws, data = self.root, self.cfg["data"]
+        shutil.copy(MEDIA["c"], ws / "inbox" / "dup.mp4")
+        shutil.copy(MEDIA["c"], ws / "lives" / "dup.mp4")
+        outside = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, outside, True)
+        shutil.copy(MEDIA["c"], outside / "out.mp4")
+        os.symlink(outside / "out.mp4", ws / "inbox" / "link.mp4")
+        for sid, path in (("src_d1", ws / "inbox" / "dup.mp4"), ("src_d2", ws / "lives" / "dup.mp4"),
+                          ("src_gone", ws / "inbox" / "gone.mp4"), ("src_link", ws / "inbox" / "link.mp4"),
+                          ("src_out", outside / "out.mp4")):
+            (data / "sources" / sid).mkdir()
+            (data / "sources" / sid / "manifest.json").write_text(json.dumps({
+                "source_id": sid, "path": str(path), "filename": path.name, "duration_s": 30}))
+        cases = [("b.mp4", "00:00:50-00:01:10", "isn't inside the recording"),
+                 ("dup.mp4", "00:00:01-00:00:05", "more than one"),
+                 ("gone.mp4", "00:00:01-00:00:05", "offline or missing"), ("link.mp4", "00:00:01-00:00:05", "can't find"),
+                 ("out.mp4", "00:00:01-00:00:05", "can't find"), ("nothing.mp4", "00:00:01-00:00:05", "can't find")]
+        pids = []
+        for i, (source, span, words) in enumerate(cases):
+            pid = f"4339a9fc328e81a9aec5e1e7ba5d01{i:02d}"
+            pids.append(pid)
+            self.request(source, span, pid)
+            dr.run(self.cfg)
+            self.assertEqual(self.rec(pid)["state"], "waiting_dot", source)
+            self.assertIn(words, self.said(pid), source)
+        self.assertEqual([m for m, _ in self.drive.calls if m != "GET"], [])
+        self.notion.rows[pids[0]]["Reply"] += "\nSource: src_a\nInterval: 00:00:50-00:01:10"
+        self.later()
+        self.assertEqual(self.rec(pids[0])["state"], "delivered")  # a correction on the same row is accepted
+
+    def test_only_exact_requests_from_the_reviewer_after_activation(self):
+        self.request(pid=ROW, created="2026-12-19T23:59:59.000Z")
+        self.request(pid=ROW2, who="Ose")
+        self.request(pid=ROW3, for_="Ose")
+        dr.run(self.cfg)
+        self.assertEqual([r["state"] for r in dr.records(self.cfg)], [])  # none of the three was recorded
+        ok = "Interval: 00:00:10-00:00:20"
+        bad = {"4339a9fc328e81a9aec5e1e7ba5d0201": dict(details=f"Source: a.mp4\n{ok}\nNote: hi"),
+               "4339a9fc328e81a9aec5e1e7ba5d0202": dict(details=f"Source: a.mp4\nSource: b.mp4\n{ok}"),
+               "4339a9fc328e81a9aec5e1e7ba5d0203": dict(details="Source: a.mp4"),
+               "4339a9fc328e81a9aec5e1e7ba5d0204": dict(details="Source: a.mp4\nInterval: 00:00:20-00:00:10"),
+               "4339a9fc328e81a9aec5e1e7ba5d0205": dict(details=f"Source: ../a.mp4\n{ok}"),
+               "4339a9fc328e81a9aec5e1e7ba5d0206": dict(details=f"Source: https://x.test/a.mp4\n{ok}"),
+               "4339a9fc328e81a9aec5e1e7ba5d0207": dict(details="Source: a.mp4\nInterval: 0:10-0:20"),
+               "4339a9fc328e81a9aec5e1e7ba5d0208": dict(entry="Dot request: playback please", details=f"Source: a.mp4\n{ok}")}
+        for pid, row in bad.items():
+            dr.intake(self.cfg, [self.notion.add(pid=pid, **{"entry": "Dot request: playback", **row})])
+        dr.run(self.cfg)
+        for pid in bad:
+            self.assertEqual(self.rec(pid)["state"], "waiting_dot", pid)
+            self.assertIn("I need one detail", self.said(pid))
+        self.assertEqual(self.drive.uploads, 0)
+
+    def test_locker_room_exclusion_and_uncertainty(self):
+        self.people.return_value = (False, "Another person")
+        self.request()
+        dr.run(self.cfg)
+        self.assertEqual((self.rec()["state"], self.drive.uploads), ("waiting_dot", 0))
+        self.assertIn("another person is visible", self.said())
+        self.notion.rows[ROW]["Reply"] += "\nInterval: 00:00:30-00:00:40"
+        self.people.return_value = (None, "unknown")
+        self.later()
+        self.assertEqual((self.rec()["state"], self.drive.uploads), ("retry", 0))
+        self.people.return_value = (True, "")
+        self.cfg["broll"] = {}  # the check itself switched off: standing playback refuses to run unchecked
+        self.later(4)
+        self.assertEqual((self.rec()["blocker"]["category"], self.drive.uploads), ("unverified", 0))
+
+    def test_revoking_standing_or_changing_the_original_stops_the_work(self):
+        self.request()
+        self.drive.fail = ["cut"] * 5
+        dr.run(self.cfg)
+        pin = self.rec()["pin"]
+        self.assertEqual((self.rec()["state"], self.drive.uploads), ("retry", 0))
+        self.assertEqual(pin["sha256"], autoedit.file_sha256(self.root / "lives" / "a.mp4"))
+        os.utime(self.root / "lives" / "a.mp4", (1, 1))  # the file isn't what was pinned
+        self.later()
+        r = self.rec()
+        self.assertEqual((r["pin"], r["blocker"]["category"], self.drive.uploads), (pin, "source-changed", 0))
+        self.cfg["dot_requests"]["standing"]["enabled"] = False  # scope revoked
+        self.later(6)
+        self.assertEqual((self.rec()["state"], self.drive.uploads), ("held", 0))
+        self.cfg["dot_requests"]["standing"].update(enabled=True, folder_id="other-folder-01")
+        self.later(8)
+        self.assertEqual((self.rec()["blocker"]["category"], self.drive.uploads), ("destination", 0))
+
+    def test_a_changed_row_is_a_new_revision_and_a_new_pin(self):
+        self.request()
+        dr.run(self.cfg)
+        first = self.rec()["pin"]
+        self.notion.rows[ROW]["Details"] = "Source: a.mp4\nInterval: 00:00:30-00:00:40"
+        self.later()
+        r = self.rec()
+        self.assertEqual((r["revision"], r["pin"]["interval"], r["pin"]["revision"]), (2, [30.0, 40.0], 2))
+        self.assertNotEqual(first["interval"], r["pin"]["interval"])
+        self.assertEqual(self.drive.uploads, 2)
+
+    def test_the_render_lock_is_left_to_its_owner(self):
+        lock = self.root / "workspace" / ".render.lock"
+        lock.mkdir(parents=True)
+        self.request()
+        dr.run(self.cfg)
+        self.assertEqual((self.rec()["state"], self.drive.uploads, lock.is_dir()), ("retry", 0, True))
+        self.assertIn("pin", self.rec())
+        lock.rmdir()
+        self.later()
+        self.assertEqual(self.rec()["state"], "delivered")
+
+    def test_a_standing_route_takes_a_pin_and_a_fixed_route_never_does(self):
+        cfg = {"data": self.root / "data", "env": {"RCLONE_REMOTE": "gdrive"}}
+        pin = {"row": ROW, "source": "src_a", "sha256": SHA, "interval": [1.0, 2.0]}
+        route = dot_drive.Route(cfg, destination(expires="", grant={}), standing=True)
+        route.authorize(ROW, "src_a", SHA, 1.0, 2.0, pinned=pin)
+        for args in ((ROW, "src_a", SHA, 1.0, 3.0), (ROW2, "src_a", SHA, 1.0, 2.0), (ROW, "src_b", SHA, 1.0, 2.0),
+                     (ROW, "src_a", "d" * 64, 1.0, 2.0)):
+            with self.assertRaises(Blocked):
+                route.authorize(*args, pinned=pin)
+        with self.assertRaises(Blocked):
+            route.authorize(ROW, "src_a", SHA, 1.0, 2.0)  # no pin, no delivery
+        fixed = dot_drive.Route(cfg, destination())
+        with self.assertRaises(Blocked):
+            fixed.authorize(ROW, "src_l2", SHA, 1632.0, 1705.0, pinned=pin)
+        fixed.authorize(ROW, "src_l2", SHA, 1632.0, 1705.0)  # the fixed grant works as before
+
+    def test_the_fixed_grant_row_stays_on_the_fixed_path(self):
+        self.cfg["dot_requests"]["playback"]["destination"].update(
+            expires="2099-01-01T00:00:00+00:00",
+            grant={"row": ROW, "source": "src_x", "sha256": SHA, "interval": "00:00:10-00:00:20"})
+        self.cfg["dot_requests"]["since"] = "2026-12-01T00:00:00+00:00"
+        self.request(created="2026-12-10T00:00:00.000Z")  # before activation: the fixed rules decide, not standing
+        dr.run(self.cfg)
+        r = self.rec()
+        self.assertEqual((r["blocker"]["category"], "pin" in r, self.drive.uploads), ("source-approval", False, 0))
 
 
 if __name__ == "__main__":
