@@ -923,6 +923,87 @@ class LocalLink(Client):
             self.assertEqual(self.save(csrf, "broll-tag-refine", OPUS, 0)[0], 503)
         self.assertIsNone(self.row("broll-tag-refine")["selected"])
 
+    def test_a_mode_changed_inside_the_save_rolls_it_back(self):
+        csrf = self.pair()
+        real = mp._row
+        path = mp.store_path(self.cfg)
+
+        def flips(*args):
+            self.cfg["dashboard"]["owner_auth_mode"] = mc.PASSWORD_MODE
+            return real(*args)
+
+        def rows():
+            with contextlib.closing(sqlite3.connect(path)) as con:
+                return [con.execute(f"select * from {t}").fetchall() for t in ("meta", "selection")]
+
+        def refused(model, revision):
+            self.restart(mc.LINK_MODE)
+            csrf = self.pair()
+            before = rows()
+            with mock.patch.object(mp, "_row", flips):
+                self.assertEqual(self.save(csrf, "broll-tag-refine", model, revision)[0], 503)
+            self.assertEqual(rows(), before)
+
+        refused(OPUS, 0)  # the first choice: nothing is written
+        self.restart(mc.LINK_MODE)
+        csrf = self.pair()
+        self.assertEqual(self.save(csrf, "broll-tag-refine", OPUS, 0)[0], 303)
+        revision = self.row("broll-tag-refine")["revision"]
+        refused(SONNET, revision)
+        refused(OPUS, revision)  # the same choice again changes nothing, and is still refused
+        self.assertEqual(mp.save(self.cfg, "broll-tag-refine", OPUS, revision), revision)  # no callback: as before
+        called = []
+        mp.save(self.cfg, "broll-tag-refine", OPUS, revision, before_commit=lambda: called.append(1) or False)
+        self.assertEqual(called, [1])  # what it returns is ignored
+
+    def test_only_a_missing_setting_means_the_password(self):
+        for cfg in ({}, {"dashboard": {}}, {"dashboard": {"owner_auth_mode": "password"}}):
+            self.assertEqual(mc.auth_mode(cfg), mc.PASSWORD_MODE)
+        for cfg in (None, [], {"dashboard": None}, {"dashboard": "on"}, {"dashboard": {"owner_auth_mode": None}}):
+            with self.assertRaises(mc.Unavailable, msg=cfg):
+                mc.auth_mode(cfg)
+
+    def test_an_unreadable_profile_ends_everything_until_a_restart(self):
+        self.pair()
+        with mock.patch.object(mc, "load_profile", side_effect=mc.Unavailable("the profile can't be loaded")):
+            self.assertEqual(self.call("GET", "/")[0], 503)
+        self.s.maintain()  # readable again
+        self.assertEqual((self.s.sessions, self.s.tokens), ({}, {}))
+        self.assertFalse((self.dir / "bootstrap.html").exists())
+        self.assertEqual(self.call("GET", "/")[0], 503)
+
+    def test_a_bootstrap_file_that_stopped_being_private_loses_its_token(self):
+        boot = self.dir / "bootstrap.html"
+        for use in ("pair", "maintain"):
+            self.s.maintain()
+            fields = self.pair_fields()
+            os.chmod(boot, 0o644)
+            if use == "maintain":
+                with self.assertRaises(OSError):
+                    self.s.maintain()
+                self.assertFalse(boot.exists())
+            self.assertEqual(self.call("POST", "/pair", fields)[0], 403)
+            self.assertEqual((self.s.tokens, boot.exists()), ({}, False))
+
+    def test_a_mode_changed_during_the_password_hash_writes_and_signs_in_nothing(self):
+        real = mc._hash
+
+        def flips(password, salt):
+            self.cfg["dashboard"]["owner_auth_mode"] = mc.LINK_MODE
+            return real(password, salt)
+
+        self.restart(None)
+        fields, before = self.setup_fields(), mc.auth_path("p").read_bytes()
+        with mock.patch.object(mc, "_hash", side_effect=flips):
+            self.assertEqual(self.call("POST", "/setup", fields)[0], 503)
+        self.assertEqual(mc.auth_path("p").read_bytes(), before)
+        self.restart(None)
+        self.assertTrue(mc.set_password("p", PASSWORD, 1))
+        fields = self.login_fields()
+        with mock.patch.object(mc, "_hash", side_effect=flips):
+            status, headers, _ = self.call("POST", "/login", fields)
+        self.assertEqual((status, "Set-Cookie" in headers, self.s.sessions), (503, False, {}))
+
     def test_a_password_being_set_or_reset_ends_link_sessions(self):
         for change in (lambda: self.assertTrue(mc.set_password("p", PASSWORD, 1)), lambda: mc.reset("p")):
             self.s.maintain()

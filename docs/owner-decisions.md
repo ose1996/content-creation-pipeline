@@ -142,9 +142,9 @@ receipt means a session opened by the private link decided, not that the owner p
 
 ### Turning it off
 
-Set the switch to `false` and go back to the previous commit. Keep the database: it is the record. **Code from before
-`auth_method` refuses a whole store that holds a receipt with it** (either mode, either store), so after such a decision
-keep the newer code with the switch off, or accept that the older page shows that store as unavailable.
+Rolling back means setting the switch to `false` (and the sign-in mode back to `password` if wanted) **with the current
+code**. Keep the database: it is the record. Earlier code gives no read guarantee: it may refuse a whole store holding a
+newer receipt. Current code still reads older records.
 
 Tests: `python -m unittest tests.test_owner_approvals` (temporary stores and synthetic candidates only).
 
@@ -191,7 +191,7 @@ $E queue-scope bodythesis of-000-example \
     --review-revision r1 --review-digest <sha256 of the plan file the reviewer saw>
 $E queue-deploy bodythesis --candidate <40-hex> --base <40-hex> --branch <current branch> \
     --synopsis "What changes" --limits "What is not included" --checks "Tests run and their result" \
-    --reviewer-model <reported Codex model> --reviewer-session <id> --author-session <id> \
+    --reviewer-engine codex --reviewer-model <the Codex model used> --reviewer-session <id> --author-session <id> \
     --implementer-session <id> --verdict approve --review-revision <the candidate>
 $E revalidate bodythesis <id>   # after expiry or a handoff change
 $E show bodythesis <id>         # immediately before acting: exit 0 only if approved now
@@ -203,14 +203,19 @@ queued bytes are stored, shown whole and hashed; the live file must still match 
 Codex lead's route, with a review by exactly `claude-opus-5-6`. There is no fallback model or role.
 
 **Reviews are what the lead reports.** The model, verdict, sessions, checks, synopsis and limits are shown as reported:
-nothing calls a model or proves who reviewed. The reviewer's session must differ from the author's and, for a commit,
+nothing calls a model or proves who reviewed. A commit review must be reported as engine `codex` with its model and
+session; a Claude model or another role is refused. The reviewer's session must differ from the author's and, for a commit,
 the implementer's. Only an approving review of exactly this plan digest or commit can be queued.
 
 **The checkout** is always the one this code runs from; no argument names another. At queueing, on the page, at the
 decision and at `show`: the branch is the expected one; `HEAD` is the base and not already the commit; both are commit
 objects and the commit descends from the base; the changed paths (no rename detection) are at most 200 and unchanged;
-no Git operation, grafts file or index lock is present; and nothing staged, unstaged, untracked **or ignored** is where
-the fast-forward would write or delete, file and folder conflicts included. Other local changes are left alone.
+no Git operation (sequencer and bisect included), grafts file or index lock is present, asked again with the branch
+and `HEAD` after the slower checks; no changed path or folder above one has two spellings that differ only by case or
+Unicode form; and nothing staged, unstaged, untracked **or ignored** is where
+the fast-forward would write or delete, file and folder conflicts and empty folders where a file must go included. A
+tracked folder may become a file only if it holds nothing but what the commit removes. Other local changes are left
+alone.
 Submodule changes are refused. Git is only read, with replace objects, lazy fetch, optional locks, hooks, the file
 monitor, external diff, textconv, user and system configuration and every transport off, and a 10-second limit. File
 contents are compared by hashing them here, so no configured clean or process filter runs. A checkout that relies on
@@ -222,9 +227,10 @@ One request per action, target and revision: a plan's file name and digest, or t
 base is evidence, not identity.
 
 - Queueing the same again renews the binding and records nothing new.
-- A changed review or base on an undeclined request marks it superseded and creates one linked replacement, which needs
-  a new decision.
-- Other changed words (synopsis, limits) hold it until the original ones are queued again.
+- A changed review or base on an undeclined **deploy** request marks it superseded and creates one linked replacement,
+  which needs a new decision.
+- Any other changed evidence (a plan's review, a synopsis, limits) holds the request until the original is queued
+  again.
 - A changed plan file is a new request; undecided ones under that name are superseded. An approval of the earlier bytes
   stays on record and applies only while the file has exactly those bytes.
 - **Declined is final**: for a plan digest under any file name, and for a commit on that checkout and branch whatever
@@ -244,7 +250,8 @@ page can still be in that count.
 current lead record and never reads the vault, while `show` reads the actual checkpoint. `show` is a check at one
 moment; the checkout can change before the lead acts.
 
-**Turning it off.** Set the switch to `false` and go back to the previous code. Keep both databases.
+**Turning it off.** Set the switch to `false` with the current code. Keep both databases; earlier code gives no read
+guarantee for newer records.
 
 Tests: `python -m unittest tests.test_engineering_approvals` (temporary stores, a throwaway checkout, synthetic plans).
 

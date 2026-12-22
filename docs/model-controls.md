@@ -216,9 +216,10 @@ damaged `auth.sqlite3` yourself and run the installer.
 
 ### Signing in without a password
 
-`"dashboard": {"owner_auth_mode": "local-link"}`. Unset or `"password"` is the password mode above; any other value, or
-a `dashboard` section that isn't an object, is refused. The service takes the mode when it starts. If the profile then
-says otherwise, every session and link ends and every route refuses until a restart, even if the setting is put back.
+`"dashboard": {"owner_auth_mode": "local-link"}`. A missing setting or `"password"` is the password mode above; any
+other value, `null`, or a `dashboard` entry that isn't an object is refused. The service takes the mode when it starts.
+If the profile then says otherwise or can't be read, every session and link ends and every route refuses until a
+restart, even if the profile is put back. Password setup and sign-in ask again after the password hash.
 
 **The tradeoff.** There is no password, so **any program running as your macOS user can read the link, sign in and
 decide**: Codex, Claude workers, headless engine calls and the Watcher included. They could approve their own requests.
@@ -242,9 +243,12 @@ answer 404 (and `/pair` does in the password mode).
 **The sign-in store is left alone.** No password is created, changed or removed. It can be uninitialized or hold a
 password, which works again on return to the password mode. A password being set, or a `reset`, ends link sessions.
 
-**Remaining gap.** The mode is read again after the slow checks of a decision, just before its receipt is written, and
-just before a model setting is saved. A profile edit between that read and the database commit isn't seen. For model
-settings the read is before the settings store's own transaction, not inside it.
+**Remaining gap.** The mode is read again inside the write transaction, after the slow checks: before a decision's
+receipt is written, and last before a model setting (or an unchanged one) is committed. The profile is a file edited
+outside the service's lock, so an edit between that read and the commit isn't seen.
+
+**Rolling back** is switching the mode back to `password` (and restarting this service) with the current code. Keep the
+databases: earlier code may refuse newer records.
 
 Changing the mode takes the profile setting and a restart of this service
 (`engine/install-model-controls.sh <pipeline>`), not of the watcher.

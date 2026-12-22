@@ -11,7 +11,7 @@ immediately before acting. Decisions are recorded on the owner's signed-in page 
       --reviewer-model claude-opus-5-6 --reviewer-session ID --author-session ID --verdict approve
       --review-revision T --review-digest SHA256                        workspace/approval-plans/<slug>.md
   python3 engine/engineering_approvals.py queue-deploy <pipeline> --candidate SHA --base SHA --branch NAME
-      --synopsis T --limits T --checks T --reviewer-model T --reviewer-session ID --author-session ID
+      --synopsis T --limits T --checks T --reviewer-engine codex --reviewer-model T --reviewer-session ID --author-session ID
       --implementer-session ID --verdict approve --review-revision SHA
   python3 engine/engineering_approvals.py revalidate <pipeline> <id>    renew after expiry or a handoff change
   python3 engine/engineering_approvals.py show <pipeline> <id>          exit 0 only when approved now
@@ -31,6 +31,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -49,6 +50,7 @@ ALLOWS = {
 }
 EFFECT = "Updating the checkout may change what the Watcher or later engine processes load, even without a restart."
 PLAN_REVIEWER = "claude-opus-5-6"  # the only plan review route supported here: the Codex lead's
+COMMIT_REVIEWER = "codex"  # commit review is Codex's under either lead
 PLANS = ("workspace", "approval-plans")
 MAX_PLAN, MAX_PATHS, MAX_BLOB = 64 * 1024, 200, 16 * 1024 * 1024
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -56,7 +58,7 @@ BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
 GIT_PATH = "/usr/local/bin:/usr/bin:/bin"
 # in .git, any of these means a fast-forward isn't safe or ancestry can't be trusted
 GIT_BUSY = ("index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
-            "info/grafts")
+            "sequencer", "BISECT_START", "info/grafts")
 
 
 def enabled(cfg: dict) -> bool:
@@ -169,6 +171,27 @@ def _same_as_base(path: Path, mode: str, oid: str) -> bool:
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == oid
 
 
+def _fold(path: str) -> str:
+    """How a case- and form-insensitive filesystem may compare two spellings."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", path).casefold())
+
+
+def _prefixes(path: str) -> list:
+    parts = path.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+
+
+def _unambiguous(tree: list, changes: list) -> None:
+    """No changed path, or folder above one, is spelled two ways that could be the same file: across the commit's whole
+    tree and what it removes. A file becoming a folder under the same spelling is fine."""
+    spellings: dict = {}
+    for path in (*tree, *(p for p, _, _, new in changes if new == "000000")):
+        for prefix in _prefixes(path):
+            spellings.setdefault(_fold(prefix), set()).add(prefix)
+    if any(len(spellings[_fold(prefix)]) > 1 for path, *_ in changes for prefix in _prefixes(path)):
+        raise mc.Unavailable("two path names differ only by case or form")
+
+
 def _unreadable(error: OSError):
     raise error  # os.walk would skip a folder it can't list
 
@@ -177,6 +200,7 @@ def _clear(root: Path, changes: list) -> None:
     """Nothing staged, unstaged, untracked or ignored is where the fast-forward would write or delete. changes:
     (path, old mode, old object, new mode). Other local changes are left alone."""
     removed = {path for path, _, _, new in changes if new == "000000"}
+    emptied = {prefix for path in removed for prefix in _prefixes(path)[:-1]}  # folders above a removed file
     dirty = mc.Unavailable("local files or changes are in the way of the fast-forward")
     for path, old, oid, new in changes:
         if "160000" in (old, new):
@@ -184,9 +208,10 @@ def _clear(root: Path, changes: list) -> None:
         parts = path.split("/")
         if any(p in ("", ".", "..") or p.casefold() == ".git" for p in parts):
             raise mc.Unavailable("an unexpected path is changed")
-        for i in range(1, len(parts)):
-            prefix = "/".join(parts[:i])
+        for i, prefix in enumerate(_prefixes(path)[:-1]):
             st = _lstat(root / prefix)
+            if st and parts[i] not in os.listdir(root.joinpath(*parts[:i])):
+                raise dirty  # on disk under another spelling
             if st and not stat.S_ISDIR(st.st_mode) and prefix not in removed:
                 raise dirty
         if old != "000000":
@@ -196,15 +221,25 @@ def _clear(root: Path, changes: list) -> None:
         st = _lstat(root / path)
         if st is None:
             continue
-        if not stat.S_ISDIR(st.st_mode):
+        if not stat.S_ISDIR(st.st_mode) or path not in emptied:  # an empty or unrelated folder is in the way too
             raise dirty
-        seen = 0  # a directory becoming a file: everything in it must be going away
+        # a tracked folder becoming a file: every folder and file in it must be one the removals account for
         for folder, folders, files in os.walk(root / path, onerror=_unreadable):
-            links = [d for d in folders if os.path.islink(os.path.join(folder, d))]
-            for name in (*files, *links):
-                seen += 1
-                if seen > MAX_PATHS or Path(folder, name).relative_to(root).as_posix() not in removed:
+            for name in (*folders, *files):
+                full = Path(folder, name)
+                holds = name in folders and not full.is_symlink()
+                if full.relative_to(root).as_posix() not in (emptied if holds else removed):
                     raise dirty
+
+
+def _head(root: Path, branch: str) -> str:
+    """HEAD, only with the checkout on branch and no Git operation under way."""
+    if any(os.path.lexists(root / ".git" / name) for name in GIT_BUSY):
+        raise mc.Unavailable("a Git operation is in progress or history is altered")
+    code, ref = _git(root, "symbolic-ref", "-q", "HEAD", codes=(0, 1))
+    if code or ref.decode("utf-8", "replace").strip() != f"refs/heads/{branch}":
+        raise mc.Unavailable("the checkout isn't on the expected branch")
+    return _git(root, "rev-parse", "--verify", "HEAD")[1].decode().strip()
 
 
 def checkout_facts(root: Path, branch: str, base: str, candidate: str) -> list:
@@ -213,12 +248,7 @@ def checkout_facts(root: Path, branch: str, base: str, candidate: str) -> list:
     if not (SHA.fullmatch(base) and SHA.fullmatch(candidate) and BRANCH.fullmatch(branch)):
         raise mc.Unavailable("commits are full 40-character IDs and the branch a plain name")
     mc._ancestry(root)
-    if any(os.path.lexists(root / ".git" / name) for name in GIT_BUSY):
-        raise mc.Unavailable("a Git operation is in progress or history is altered")
-    code, ref = _git(root, "symbolic-ref", "-q", "HEAD", codes=(0, 1))
-    if code or ref.decode("utf-8", "replace").strip() != f"refs/heads/{branch}":
-        raise mc.Unavailable("the checkout isn't on the expected branch")
-    head = _git(root, "rev-parse", "--verify", "HEAD")[1].decode().strip()
+    head = _head(root, branch)
     if head == candidate:
         raise mc.Unavailable("the checkout is already at this commit; deploying it again needs the owner's direct "
                              "approval")
@@ -239,17 +269,20 @@ def checkout_facts(root: Path, branch: str, base: str, candidate: str) -> list:
         raise mc.Unavailable("the commit changes no file")
     if len(changes) > MAX_PATHS:
         raise mc.Unavailable("the commit changes too many paths to check")
+    _unambiguous(_names(_git(root, "ls-tree", "-r", "-z", "--name-only", "--full-tree", candidate)[1]), changes)
     if _git(root, "ls-files", "-u", "-z")[1]:
         raise mc.Unavailable("the index has unresolved conflicts")
     staged = _names(_git(root, "diff-index", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff",
                          "HEAD")[1])
-    touched = [path.casefold() + "/" for path, *_ in changes]
-    if any(t.startswith(s.casefold() + "/") or (s.casefold() + "/").startswith(t) for s in staged for t in touched):
+    touched = [_fold(path) + "/" for path, *_ in changes]
+    if any(t.startswith(_fold(s) + "/") or (_fold(s) + "/").startswith(t) for s in staged for t in touched):
         raise mc.Unavailable("staged changes are in the way of the fast-forward")
     try:
         _clear(root, changes)
     except OSError:
         raise mc.Unavailable("an affected file can't be read") from None
+    if _head(root, branch) != head:  # those reads took time
+        raise mc.Unavailable("the checkout changed while it was being checked")
     return [path for path, *_ in changes]
 
 
@@ -426,8 +459,9 @@ def _said(fields: dict) -> dict:
 
 def _submit(name: str, action: str, target: str, revision: str, bound: dict, said: dict, plan: str | None, lead: dict,
             now: float) -> dict:
-    """One request per action, target and revision. A changed base or review replaces it with a linked one that needs a
-    new decision; other changed words hold it until the original ones come back. Declined is final."""
+    """One request per action, target and revision. A deployment's changed base or review replaces it with a linked one
+    that needs a new decision; any other changed evidence, a plan's review included, holds it until the original comes
+    back. Declined is final."""
     body = oa._json({"bound": bound, "said": said})
     evidence_digest = oa._sha(body.encode())
     with oa._lead_write(name, lead, now, BOOK) as con:
@@ -443,7 +477,7 @@ def _submit(name: str, action: str, target: str, revision: str, bound: dict, sai
         if plan is not None:
             con.execute("insert or ignore into plans values (?, ?)", (revision, plan))
             _plan(con, revision)
-        if head and head["evidence"]["bound"] == bound:
+        if head and (action == "scope" or head["evidence"]["bound"] == bound):
             pid = head["id"]
             if head["evidence_digest"] != evidence_digest:
                 result = "held"
@@ -483,9 +517,12 @@ def queue_scope(name: str, slug: str, lead: dict, fields: dict, now: float) -> d
 def queue_deploy(name: str, lead: dict, fields: dict, now: float) -> dict:
     """Only for the running checkout: there is no setting or argument for another one."""
     candidate, base, branch = (str(fields.get(k) or "") for k in ("candidate", "base", "branch"))
+    if (fields.get("reviewer_engine") != COMMIT_REVIEWER
+            or str(fields.get("reviewer_model") or "").strip().lower().startswith("claude")):
+        raise mc.Unavailable("a commit review has to be a Codex session's, not Claude's or another role's")
     review = _review({**fields, "reviewed": fields.get("review_revision")}, lead,
                      ("author_session", "implementer_session"), candidate)
-    review["checks"] = oa._text(fields.get("checks"), "checks")
+    review.update(checks=oa._text(fields.get("checks"), "checks"), reviewer_engine=COMMIT_REVIEWER)
     root = oa.canonical_root()
     paths = checkout_facts(root, branch, base, candidate)
     return _submit(name, "deploy", oa._json([str(root), branch]), candidate,
@@ -554,7 +591,8 @@ def _parser() -> argparse.ArgumentParser:
         flags = () if not command.startswith("queue") else (
             "--synopsis", "--limits", "--reviewer-model", "--reviewer-session", "--author-session", "--verdict",
             "--review-revision", *(("--review-digest",) if command == "queue-scope" else
-                                   ("--candidate", "--base", "--branch", "--checks", "--implementer-session")))
+                                   ("--candidate", "--base", "--branch", "--checks", "--implementer-session",
+                                    "--reviewer-engine")))
         for flag in flags:
             p.add_argument(flag, required=True)
     return parser

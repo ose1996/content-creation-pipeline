@@ -101,11 +101,17 @@ def load_profile(name: str) -> dict:
 
 
 def auth_mode(cfg: dict) -> str:
-    """How the owner signs in. Nothing set means the password; anything else unexpected is refused."""
-    section = cfg.get("dashboard") if isinstance(cfg, dict) else None
-    mode = section.get("owner_auth_mode", PASSWORD_MODE) if isinstance(section, dict) else PASSWORD_MODE
-    if (section is not None and not isinstance(section, dict)) or mode not in (PASSWORD_MODE, LINK_MODE):
-        raise Unavailable("dashboard.owner_auth_mode or the dashboard section is malformed")
+    """How the owner signs in. Only a missing setting or dashboard section means the password; anything else
+    unexpected, null included, is refused."""
+    refused = Unavailable("dashboard.owner_auth_mode or the dashboard section is malformed")
+    if not isinstance(cfg, dict):
+        raise refused
+    section = cfg.get("dashboard", {})
+    if not isinstance(section, dict):
+        raise refused
+    mode = section.get("owner_auth_mode", PASSWORD_MODE)
+    if mode not in (PASSWORD_MODE, LINK_MODE):
+        raise refused
     return mode
 
 
@@ -328,14 +334,17 @@ def _hash(password: str, salt: bytes) -> bytes:
     return hashlib.scrypt(password.encode(), salt=salt, maxmem=MAXMEM, **SCRYPT)
 
 
-def set_password(name: str, password: str, expected_epoch: int) -> bool:
+def set_password(name: str, password: str, expected_epoch: int, check=None) -> bool:
     """Only from the uninitialized marker of exactly expected_epoch → True, checked inside the write transaction; False
-    when a password is already set or a reset came in between."""
+    when a password is already set or a reset came in between. check: called there, before anything is written;
+    raising refuses."""
     salt = secrets.token_bytes(16)
     digest = _hash(password, salt)
     with _auth(name, write=True) as (con, state, epoch, _):
         if state != "uninitialized" or epoch != expected_epoch:
             return False
+        if check:
+            check()
         con.execute("insert into credential values (1, ?, ?, ?, ?, ?, ?)",
                     (salt, digest, SCRYPT["n"], SCRYPT["r"], SCRYPT["p"], SCRYPT["dklen"]))
         con.execute("update meta set state = 'initialized'")
@@ -856,7 +865,8 @@ def _engineering_item(item: dict, form: dict | None, password: bool) -> str:
         title = f"Deploy {item['revision'][:12]} to {branch}"
         target = [("Running checkout", checkout), ("Branch", branch), ("Expected base", bound["base"]),
                   ("Exact commit", item["revision"])]
-        review = [("Commit review model", r["reviewer_model"]), ("Verdict", r["verdict"]),
+        review = [("Commit review engine", r["reviewer_engine"]), ("Commit review model", r["reviewer_model"]),
+                  ("Verdict", r["verdict"]),
                   ("Reviewed commit", r["revision"]), ("Reviewer session", r["reviewer_session"]),
                   ("Author session", r["author_session"]), ("Implementer session", r["implementer_session"]),
                   ("Checks and tests", r["checks"])]
@@ -979,19 +989,18 @@ class Service(ThreadingHTTPServer):
         return (state, epoch) if self.mode == LINK_MODE else epoch
 
     def check_mode(self) -> None:
-        """The profile still asks for the mode this service started in. Once it hasn't, nothing works until a
-        restart. An unreadable profile refuses."""
-        cfg = load_profile(self.name)
+        """The profile still asks for the mode this service started in. Once it hasn't, or once it couldn't be read,
+        nothing works until a restart."""
         try:
-            same = auth_mode(cfg) == self.mode
-        except Unavailable:
+            same = auth_mode(load_profile(self.name)) == self.mode
+        except Exception:  # noqa: BLE001  (unreadable or malformed: fail closed)
             same = False
         with self.lock:
             if same and not self.moved:
                 return
             self.moved = True
             self.forget()
-        raise Unavailable("the sign-in mode changed; the service needs a restart")
+        raise Unavailable("the sign-in mode changed or couldn't be read; the service needs a restart")
 
     def forget(self) -> None:
         """Every token and session ends, and the bootstrap file this run wrote goes where it can."""
@@ -1004,6 +1013,24 @@ class Service(ThreadingHTTPServer):
         with contextlib.suppress(Unavailable, OSError):
             _folder(self.name)
             (auth_dir(self.name) / "bootstrap.html").unlink()
+
+    def distrust_unsafe_boot(self) -> bool:
+        """A bootstrap file that isn't this user's own regular 0600 file may have been read or replaced: its tokens
+        end and it is removed (a link itself, never what it points to)."""
+        boot = auth_dir(self.name) / "bootstrap.html"
+        try:
+            st = os.lstat(boot)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            st = None
+        if (st and stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o600
+                and st.st_nlink == 1):
+            return False
+        with self.lock:
+            self.tokens.clear()
+        self.drop_boot()
+        return True
 
     def token_key(self, purpose: str, mark, token: str) -> str:
         """A token is good for one purpose, mode, profile, credential state and run of this service."""
@@ -1054,13 +1081,13 @@ class Service(ThreadingHTTPServer):
                 page = _local_page("Open model settings", f"{self.origin}/login", True)
             else:
                 now = self.clock()
+                if self.distrust_unsafe_boot():
+                    raise OSError("the bootstrap file wasn't private")
                 self.tokens = {h: t for h, t in self.tokens.items() if t[0] == mark and t[1] > now}
-                if not self.tokens or now - self.issued >= TOKEN_ROTATE or not boot.exists() or boot.is_symlink():
+                if not self.tokens or now - self.issued >= TOKEN_ROTATE or not boot.exists():
                     token = secrets.token_urlsafe(32)
                     url = f"{self.origin}/{'pair' if link else 'setup'}#{token}"
                     try:
-                        if boot.is_symlink():
-                            raise OSError("the bootstrap file is a link")
                         _write(boot, _redirect_page("Open model settings", url) if link else
                                _local_page("Set up model settings", url, False))
                     except OSError:  # no usable file: no token works
@@ -1352,6 +1379,7 @@ class Handler(BaseHTTPRequestHandler):
                 s.sync(mark)
                 if not s.use_nonce("pair", mark, f["nonce"], once=False):
                     raise Refused(403, "That link expired. Open Model settings from the status page again.")
+                s.distrust_unsafe_boot()
                 got, now = s.token_key("pair", mark, f["token"]), s.clock()
                 if not any([hmac.compare_digest(got, h) and until > now for h, (_, until) in s.tokens.items()]):
                     if not s.allow_attempt():
@@ -1420,9 +1448,13 @@ class Handler(BaseHTTPRequestHandler):
         if not good:
             self.login_page(401, "That password didn't match.")
             return
-        with s.lock:
+        with s.lock:  # the hash took a while: the store and the mode are asked again before a session exists
+            if auth_state(s.name)[1:] != (epoch, cred):
+                raise Refused(401, "The sign-in changed. Try again.")
+            s.check_mode()
             s.attempts.clear()
-        self.go("/", self.cookie(s.start_session(epoch), ABSOLUTE_S))
+            sid = s.start_session(epoch)
+        self.go("/", self.cookie(sid, ABSOLUTE_S))
 
     def setup_password(self, f: dict) -> None:
         s = self.server
@@ -1436,6 +1468,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refused(403, "That form expired. Open Model settings from the status page again.")
             if not s.allow_attempt():
                 raise Refused(429, "Too many attempts. Wait a few minutes.")
+            s.distrust_unsafe_boot()
             got, now = s.token_key("setup", epoch, f["token"]), s.clock()
             if not any([hmac.compare_digest(got, h) and of == epoch and until > now
                         for h, (of, until) in s.tokens.items()]):
@@ -1445,7 +1478,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.setup_page(400, f"Both entries must match and be {PASSWORD_MIN} to {PASSWORD_MAX} characters.",
                                 f["token"])
                 return
-            if not set_password(s.name, password, epoch):
+            if not set_password(s.name, password, epoch, s.check_mode):  # the hash took a while
                 raise Refused(409, "The sign-in was reset or a password is already set. Nothing was changed.")
             s.tokens.clear()
             s.maintain()
@@ -1479,6 +1512,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.go(f"/#{f['task']}")
 
+    def still_allowed(self) -> None:
+        """Asked inside the settings store's write transaction, under the service lock: reads the profile only."""
+        self.server.check_mode()
+        if mp.enabled(load_profile(self.server.name)) is not True:
+            raise Refused(403, "Model settings are off or malformed in this profile. Nothing was saved.")
+
     def change(self, f: dict, retry: bool, exe: str, session: dict) -> str | None:
         """One checked compare-and-set of a task's choice → why nothing was saved, when the page should be shown
         again."""
@@ -1500,8 +1539,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if retry and row["revision"] == revision and not (row["hold"] or row["marker"]):
                 raise Refused(409, "Nothing is held or running for that task, so there is nothing to retry.")
-            self.server.check_mode()  # after the slow checks, as near the write as this module gets
-            new = mp.save(cfg, task, model, revision, retry=retry)
+            new = mp.save(cfg, task, model, revision, retry=retry, before_commit=self.still_allowed)
         except mp.StaleRevision:
             return "That task changed since this page was loaded. Nothing was saved; check it and save again."
         except mp.StoreError as e:

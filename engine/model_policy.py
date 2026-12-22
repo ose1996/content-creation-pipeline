@@ -419,10 +419,13 @@ def _blocked(con, task: str, model: str, revision: int) -> str | None:
     return _running(*marker) if marker else None
 
 
-def save(cfg: dict, task: str, model: str | None, expected_revision: int, retry: bool = False) -> int:
+def save(cfg: dict, task: str, model: str | None, expected_revision: int, retry: bool = False, *,
+         before_commit=None) -> int:
     """The owner's choice for one task the pipeline runs (None: the default) → its revision. expected_revision: the
     task's revision as the owner saw it (0: never set), else StaleRevision. The same choice again changes nothing
-    unless retry, which keeps the choice under a new revision and so lifts its hold. Launches nothing."""
+    unless retry, which keeps the choice under a new revision and so lifts its hold. Launches nothing.
+    before_commit: called last inside the write transaction, also when nothing changes. Raising refuses the save and
+    rolls it all back; what it returns is ignored. It must not open a store."""
     _eligible(task)
     if inactive(cfg, task):
         raise ValueError("not a task this pipeline runs")
@@ -437,6 +440,8 @@ def save(cfg: dict, task: str, model: str | None, expected_revision: int, retry:
         if retry and model != old:
             raise ValueError("a retry keeps the selection")
         if not retry and model == old:
+            if before_commit:
+                before_commit()
             return current
         con.execute("update meta set revision = revision + 1")
         revision = con.execute("select revision from meta").fetchone()[0]
@@ -446,6 +451,8 @@ def save(cfg: dict, task: str, model: str | None, expected_revision: int, retry:
                         (model, revision, action, task))
         else:
             con.execute("insert into selection values (?, ?, ?, ?)", (task, model, revision, action))
+        if before_commit:
+            before_commit()
     return revision
 
 

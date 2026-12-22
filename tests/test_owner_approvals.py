@@ -325,6 +325,12 @@ class Store(Fixture):
             self.approve(pid)
         self.assertEqual(seen, ["waited"])
 
+    def test_a_repeated_choice_keeps_the_original_sign_in_method(self):
+        pid = self.queue()["id"]
+        first = self.approve(pid)
+        again = oa.decide("p", pid, "approved", lambda item: True, lambda: self.now, lambda: True, None, "local-link")
+        self.assertEqual((again, again["auth_method"], len(self.rows("receipts"))), (first, "password", 1))
+
     def test_a_damaged_or_contradicted_receipt_is_refused(self):
         pid = self.queue()["id"]
         good = self.approve(pid)

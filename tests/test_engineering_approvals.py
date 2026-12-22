@@ -92,6 +92,7 @@ class Fixture(to.Fixture):
         fields = {**SAID, "candidate": self.candidate, "base": self.base, "branch": "main", "checks": "3 tests passed",
                   "reviewer_model": "codex-reported", "reviewer_session": "reviewer-0002",
                   "author_session": "author-0001", "implementer_session": "implementer-1", "verdict": "approve",
+                  "reviewer_engine": "codex",
                   "review_revision": over.get("candidate", self.candidate), **over}
         return ea.queue_deploy("p", self.lead(), fields, self.now)
 
@@ -212,13 +213,12 @@ class Store(Fixture):
             ea.revalidate("p", first, self.lead(), self.now)
         self.assertEqual(self.scope()["result"], "revalidated")
         self.assertEqual(self.state(first), "approved")
-        second = self.scope(reviewer_session="reviewer-0009")
-        self.assertEqual((second["result"], self.state(first), self.state(second["id"])),
-                         ("replaced", "superseded", "pending"))
-        self.assertEqual(self.item(second["id"])["supersedes"], first)
-        self.held(first, "superseded")
-        third = self.scope()  # the first review again: a new link in the chain, needing a new decision
-        self.assertEqual((third["result"], self.item(third["id"])["generation"]), ("replaced", 3))
+        other = self.scope(reviewer_session="reviewer-0009")  # a plan's changed review holds the same request
+        self.assertEqual((other["id"], other["result"], self.state(first)), (first, "held", "held"))
+        with self.assertRaisesRegex(mc.Unavailable, "nothing to renew"):
+            ea.revalidate("p", first, self.lead(), self.now)
+        self.assertEqual((self.scope(review_revision="r2")["result"], len(self.table("proposals"))), ("held", 1))
+        self.assertEqual((self.scope()["result"], self.state(first)), ("revalidated", "approved"))
         self.git("checkout", "-q", "work")
         self.write("extra.txt", "x\n")
         tip = self.commit("on top of the candidate")
@@ -231,6 +231,8 @@ class Store(Fixture):
         self.assertEqual((moved["result"], self.state(deploy), self.state(moved["id"])),
                          ("replaced", "superseded", "pending"))
         self.assertEqual(self.item(moved["id"])["supersedes"], deploy)
+        again = self.deploy(candidate=tip, base=self.candidate, reviewer_session="reviewer-0009")
+        self.assertEqual((again["result"], self.item(again["id"])["generation"]), ("replaced", 3))
 
     def test_a_decline_is_final_across_evidence_bases_and_names(self):
         pid, deploy = self.scope()["id"], self.deploy()["id"]
@@ -322,6 +324,55 @@ class Store(Fixture):
         self.write("old/mine.log", "ignored, in a folder that has to become a file\n")
         blocked()
 
+    def test_a_commit_review_has_to_be_codexs(self):
+        for over in ({"reviewer_engine": "claude"}, {"reviewer_engine": None}, {"reviewer_engine": "lead"},
+                     {"reviewer_model": "claude-opus-5-6"}):
+            with self.assertRaisesRegex(mc.Unavailable, "Codex session"):
+                self.deploy(**over)
+        self.assertEqual(self.table("proposals"), [])
+        self.assertEqual(self.item(self.deploy()["id"])["evidence"]["bound"]["review"]["reviewer_engine"], "codex")
+
+    def test_folders_and_path_spellings_that_are_ambiguous_hold(self):
+        pid = self.deploy()["id"]
+        self.approve(pid)
+        # empty or unrelated folders where a file has to go, nested in the tracked one too
+        for made, top in (("old/empty", "old/empty"), ("old/a/b", "old/a"), ("new/file.txt", "new")):
+            (self.repo / made).mkdir(parents=True)
+            self.held(pid, "in the way")
+            shutil.rmtree(self.repo / top)
+        (self.repo / "a-dir" / "x").mkdir(parents=True)  # one nowhere near the commit stays
+        self.assertEqual(self.show_id(pid)["state"], "approved")  # the tracked folder may still become a file
+        (self.repo / "NEW").mkdir()
+        if (self.repo / "new").exists():  # a case-insensitive filesystem
+            self.held(pid, "in the way")
+        (self.repo / "NEW").rmdir()
+        add = ("000000", "0" * 40, "100644")
+        for tree, changed in ((["X", "x"], ["X", "x"]), (["d/a", "D/b"], ["D/b"]),
+                              (["caf\u00e9", "cafe\u0301"], ["cafe\u0301"]), (["KEEP.txt", "keep.txt"], ["KEEP.txt"])):
+            with self.assertRaisesRegex(mc.Unavailable, "case or form", msg=tree):
+                ea._unambiguous(tree, [(p, *add) for p in changed])
+        ea._unambiguous(["old", "X", "x"], [("old", *add), ("old/inner.txt", "100644", "0" * 40, "000000")])
+
+    def test_a_checkout_that_moves_or_gets_busy_during_the_checks_holds(self):
+        pid = self.deploy()["id"]
+        self.approve(pid)
+        real = ea._clear
+        git = self.repo / ".git"
+        for drift, why in (((lambda: (git / "BISECT_START").write_text("x")), "in progress"),
+                           ((lambda: (git / "sequencer").mkdir()), "in progress"),
+                           ((lambda: self.git("checkout", "-q", "-b", "elsewhere")), "expected branch"),
+                           ((lambda: self.git("commit", "-q", "--allow-empty", "-m", "moved")), "changed while")):
+            def then(*args, drift=drift):
+                real(*args)
+                drift()
+
+            with mock.patch.object(ea, "_clear", then):
+                self.held(pid, why)
+            (git / "BISECT_START").unlink(missing_ok=True)
+            shutil.rmtree(git / "sequencer", ignore_errors=True)
+            self.git("checkout", "-q", "main")
+            self.git("reset", "-q", "--hard", self.base)
+
     def test_git_checks_run_no_filter_monitor_or_hook(self):
         marker = self.root / "ran"
         script = self.write("workspace/run.sh", f"#!/bin/sh\ntouch {marker}\ncat\n")
@@ -409,7 +460,8 @@ class Store(Fixture):
         self.assertEqual((code, json.loads(out)["state"]), (0, "approved"), err)
         code, out, err = self.run_cli("queue-deploy", *common, "--review-revision", self.candidate, "--candidate",
                                   self.candidate, "--base", self.base, "--branch", "main", "--checks", "c",
-                                  "--implementer-session", "implementer-1")
+                                  "--reviewer-model", "codex-reported",
+                                  "--implementer-session", "implementer-1", "--reviewer-engine", "codex")
         self.assertEqual(code, 0, err)
         for command in (("lead",), ("init",), ("revalidate", pid)):
             self.assertEqual(self.run_cli(*command)[0], 0, command)
