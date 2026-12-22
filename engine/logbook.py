@@ -552,3 +552,72 @@ def card_for(con: sqlite3.Connection, ref: str) -> str | None:
         return None
     c = (json.loads((r or [None])[0] or "{}") or {}).get("card")
     return c.split("?")[0] if c else None
+
+
+# ---------- resolved voiceover holds: eligibility only (off by default; nothing calls this and nothing is closed) ----------
+
+HOLD_KINDS = ("voiceover-plan", "voiceover-qa")
+HOLD_FRESH_S = 60  # the row must have been read this recently
+
+
+def hold_digest(entry: str, details: str) -> str:
+    return hashlib.sha256(json.dumps([entry, details], ensure_ascii=False).encode()).hexdigest()
+
+
+def hold_ineligible(cfg: dict, hold: dict, publication: dict, row: dict, outbox: list | None, now: float) -> str | None:
+    """Why a voiceover plan or QA hold's log row may not be closed, or None when every proof is there. Pure: it reads
+    only its arguments and the profile, and writes nothing. Anything missing or unreadable is a reason.
+    Notion has no conditional update, so a person's edit between a read and a write can't be excluded: an eligible
+    answer is not permission to write (docs/production-contact.md)."""
+    from dot_requests import page_id, seconds
+    sec = cfg.get("production_contact")
+    if not (isinstance(sec, dict) and sec.get("resolve_holds") is True):
+        return "closing resolved holds is off"
+    try:
+        def version(v) -> bool:
+            return type(v) is int and v > 0
+
+        if hold["kind"] not in HOLD_KINDS or not re.fullmatch(r"[0-9a-f]{12}", hold["op"]) \
+                or not re.fullmatch(r"vo_[0-9a-f]+", hold["source"]) or not page_id(hold["card"]) \
+                or not (isinstance(hold["issue"], str) and hold["issue"]) or not version(hold["version"]) \
+                or not page_id(hold["row"]):
+            return "the hold has no exact identity"
+        if publication["source"] != hold["source"] or page_id(publication["card"]) != page_id(hold["card"]):
+            return "the publication is another source or card"
+        if publication["resolves"] != hold["issue"]:
+            return "nothing links the publication to this issue"
+        if not version(publication["version"]) or publication["version"] <= hold["version"] \
+                or publication["render_version"] != publication["version"]:
+            return "not an exact later version"
+        held_at, verified_at = seconds(hold["at"]), seconds(publication["verified_at"])
+        if held_at is None or verified_at is None or not held_at < verified_at <= now:
+            return "the publication wasn't verified after the hold"
+        intended, ids = publication["intended"], publication["platform_ids"]
+        if not intended or len(set(intended)) != len(intended) or set(ids) != set(intended) \
+                or not all(isinstance(v, str) and v.strip() for v in ids.values()):
+            return "not every intended platform is verified with an ID"
+        read_at = seconds(row["read_at"])
+        log_db = page_id((cfg.get("notion") or {}).get("log_open_view"))
+        if not log_db or page_id(row["database"]) != log_db or page_id(row["id"]) != page_id(hold["row"]):
+            return "not the pinned log row"
+        if read_at is None or not 0 <= now - read_at <= HOLD_FRESH_S:
+            return "the row wasn't just read"
+        if row["status"] != "Open" or row["who"] != "Production":
+            return "the row isn't an open production row"
+        if f"[log {hold['op']}]" not in row["details"] \
+                or hold_digest(row["entry"], row["details"]) != hold["content_sha256"]:
+            return "the row's content changed"
+        if row["reply"] != "" or row["comments"] != []:
+            return "someone followed up on the row"
+        if not hold["author"] or not (row["created_by"] == row["edited_by"] == hold["author"]) \
+                or row["edited_at"] != hold["edited_at"] or not hold["edited_at"]:
+            return "the row was edited"
+        if not isinstance(outbox, list):
+            return "the outbox couldn't be read"
+        for item in outbox:
+            if item.get("op") == hold["op"] or item.get("ref") == hold["source"] \
+                    or ("update" in item and page_id(item["update"]) in (page_id(hold["row"]), page_id(hold["card"]))):
+                return "something for it is still unsent"
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return "evidence is missing or unreadable"
+    return None

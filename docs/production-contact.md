@@ -71,3 +71,21 @@ unclassified, as are all older rows. A record failure never blocks, delays or re
 may have arrived is retried only through the API, which reads it back first. A row the model write sends has no bound ID.
 
 Turning the switch off or changing the reviewer changes no existing row. The status page reads only local records.
+
+## Resolved voiceover holds (eligibility only)
+
+`production_contact.resolve_holds` (off, separate from `enabled`) is read by one pure function,
+`logbook.hold_ineligible`. **Nothing calls it and nothing is closed.** It answers "eligible" only when every item below
+is proven: an exact voiceover plan or QA hold (op, row, source, card, issue, failed version); a publication of the same
+source and card that names that issue, at a higher version rendered exactly, verified after the hold with an ID for
+every intended platform; and the pinned log row just read, still Open, unchanged, unedited, with no reply or comment,
+and nothing for it left in the outbox.
+
+Two things are missing before any automatic `Done`:
+
+- Notion has no proven conditional update, so a person's reply or edit between the last read and the write can't be
+  excluded. Its edit time is also rounded to the minute, and on a shared account the editor doesn't identify a person.
+- Production records neither a hold identity nor a link from a later version to the issue it resolves, so real records
+  can't meet the proof today.
+
+A write path needs an authorized race policy or a safe mechanism, those two records, and its own release decision.

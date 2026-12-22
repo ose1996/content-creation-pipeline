@@ -100,8 +100,9 @@
   "persist_min": 30
  },
  "production_contact": {
-  "note": "Off. New open notices that would go to the creator go to people.reviewer for follow-up instead, for the call sites listed in docs/production-contact.md; safety, security, device and sign-in notices stay direct. people.creator and people.reviewer must both be set and differ.",
-  "enabled": false
+  "note": "Off. New open notices that would go to the creator go to people.reviewer for follow-up instead, for the call sites listed in docs/production-contact.md; safety, security, device and sign-in notices stay direct. people.creator and people.reviewer must both be set and differ. resolve_holds: a separate switch for the eligibility check of resolved voiceover holds; nothing is closed.",
+  "enabled": false,
+  "resolve_holds": false
  },
  "speaker": "the creator",
  "people": {
