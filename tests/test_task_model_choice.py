@@ -149,7 +149,8 @@ class Choice(unittest.TestCase):
         self.assertEqual(record("a", verified="passed", actual_model="unknown"), "recorded")
         self.assertEqual(self.selector.record("a")["result"], "unknown")
         for _ in range(2):
-            self.assertEqual(record("a", verified="passed", actual_model="model-a", cost=3), "recorded")
+            ran = {"actual_model": "model-a", "actual_skill": "skill-1", "actual_check": "check-1"}
+            self.assertEqual(record("a", verified="passed", cost=3, **ran), "recorded")
         self.assertEqual(self.selector.record("a")["result"], "success")
         self.assertEqual(record("a", verified="failed", latency_ms=9), "conflict")
         self.assertIsNone(self.selector.record("a")["latency_ms"])
@@ -183,6 +184,74 @@ class Choice(unittest.TestCase):
             self.assertFalse(selector.stop())
             self.assertEqual(selector.record_outcome("a", cost=1), "store_unavailable")
             self.assertIsNone(selector.record("a"))
+
+
+class Provenance(unittest.TestCase):
+    setUp, decide = Choice.setUp, Choice.decide
+
+    def run_action(self, action, policy=POLICY, **outcome):
+        self.decide(action, policy)
+        self.selector.mark_started(action)
+        self.assertEqual(self.selector.record_outcome(action, **outcome), "recorded")
+        return self.selector.record(action)
+
+    def test_success_needs_the_pinned_model_skill_and_check(self):
+        # One new task type per case, so every action is the default arm: model-a, skill-1, check-1.
+        ran = {"verified": "passed", "actual_model": "model-a", "actual_skill": "skill-1", "actual_check": "check-1"}
+        cases = [
+            ({}, "success"),
+            ({"actual_skill": "skill-2"}, "non_success"),
+            ({"actual_skill": None}, "unknown"),
+            ({"actual_skill": "unknown"}, "unknown"),
+            ({"actual_check": None}, "unknown"),
+            ({"actual_check": "check-2"}, "unknown"),
+            ({"actual_check": "check-2", "verified": "failed"}, "unknown"),
+            ({"verified": "failed"}, "non_success"),
+        ]
+        for number, (change, result) in enumerate(cases):
+            record = self.run_action(f"a{number}", replace(POLICY, task_type=f"t{number}"), **{**ran, **change})
+            self.assertEqual(record["result"], result, change)
+        self.assertEqual(self.selector.record_outcome("a0", actual_skill="skill-2"), "conflict")
+        self.assertEqual(self.selector.record_outcome("a2", actual_skill="skill-1"), "recorded")
+        self.assertEqual(self.selector.record("a2")["result"], "success")
+        self.assertEqual(self.selector.record_outcome("a1", actual_check="x y"), "invalid_request")
+
+    def test_pins_persist_through_withdrawal_and_policy_cohorts(self):
+        second = Policy("summary", "v2", Arm("model-a", "skill-2"), Arm("model-a", "skill-3"), "check-2")
+        facts = Facts("check-2", 10, 10, replace(SEEN_A, skill="skill-2"), replace(SEEN_A, skill="skill-3"))
+        self.decide("a")
+        self.decide("waiting")
+        self.assertEqual(self.decide("new-a", second, facts).arm, "default")
+        self.assertEqual(self.decide("new-b", second, facts).arm, "alternate")
+        self.selector.mark_started("new-b")
+        self.assertTrue(self.selector.stop())
+        keys = ("policy_version", "check_pin", "assigned_model", "assigned_skill", "requested_model", "requested_skill")
+        waiting = self.selector.record("waiting")
+        self.assertEqual(
+            tuple(waiting[k] for k in keys), ("v1", "check-1", "model-b", "skill-1", "model-a", "skill-1")
+        )
+        withdrawn = self.selector.record("new-a")
+        self.assertEqual(
+            tuple(withdrawn[k] for k in keys), ("v2", "check-2", "model-a", "skill-2", "model-a", "skill-2")
+        )
+        # A started alternate with the same model is judged by its own skill and check, also after stop.
+        self.assertEqual(
+            self.selector.record_outcome(
+                "new-b", verified="passed", actual_model="model-a", actual_skill="skill-3", actual_check="check-2"
+            ),
+            "recorded",
+        )
+        done = self.selector.record("new-b")
+        self.assertEqual((done["requested_skill"], done["result"]), ("skill-3", "success"))
+
+    def test_withdrawn_alternate_takes_the_default_skill(self):
+        policy = replace(POLICY, alternate=Arm("model-a", "skill-2"))
+        facts = replace(FACTS, alternate=replace(SEEN_A, skill="skill-2"))
+        self.decide("a", policy, facts)
+        self.decide("b", policy, facts)
+        self.selector.stop()
+        record = self.selector.record("b")
+        self.assertEqual((record["assigned_skill"], record["requested_skill"]), ("skill-2", "skill-1"))
 
 
 if __name__ == "__main__":

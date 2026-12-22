@@ -28,8 +28,10 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS actions (
         action_id TEXT PRIMARY KEY, task_type TEXT NOT NULL, policy_version TEXT NOT NULL, digest TEXT NOT NULL,
         assigned TEXT NOT NULL, effective TEXT NOT NULL, compared INTEGER NOT NULL, reason TEXT NOT NULL,
-        default_model TEXT, requested_model TEXT, started INTEGER NOT NULL,
-        verified TEXT NOT NULL DEFAULT 'unknown', actual_model TEXT, fallback_model TEXT,
+        check_pin TEXT, default_model TEXT, default_skill TEXT, assigned_model TEXT, assigned_skill TEXT,
+        requested_model TEXT, requested_skill TEXT, started INTEGER NOT NULL,
+        verified TEXT NOT NULL DEFAULT 'unknown', actual_model TEXT, actual_skill TEXT, actual_check TEXT,
+        fallback_model TEXT,
         cost INTEGER, latency_ms INTEGER)""",
 )
 
@@ -135,7 +137,8 @@ def _row(db, action_id):
 
 def _withdraw(db, reason, where, params):
     db.execute(
-        "UPDATE actions SET effective = 'default', requested_model = default_model, compared = 0, reason = ? "
+        "UPDATE actions SET effective = 'default', requested_model = default_model, "
+        "requested_skill = default_skill, compared = 0, reason = ? "
         "WHERE started = 0 AND compared = 1 AND " + where,
         (reason, *params),
     )
@@ -143,6 +146,19 @@ def _withdraw(db, reason, where, params):
 
 def _decision(row):
     return Decision(row["effective"], bool(row["compared"]), row["reason"], bool(row["started"]))
+
+
+def _result(record):
+    ran = [(record["actual_" + name], record["requested_" + name]) for name in ("model", "skill")]
+    if record["fallback_model"] or any(actual and actual != requested for actual, requested in ran):
+        return "non_success"
+    if record["actual_check"] != record["check_pin"]:  # a verdict from another or an unknown check does not count
+        return UNKNOWN
+    if record["verified"] == FAILED:
+        return "non_success"
+    if record["verified"] == PASSED and all(actual == requested for actual, requested in ran):
+        return "success"
+    return UNKNOWN
 
 
 class Selector:
@@ -221,13 +237,30 @@ class Selector:
             admitted = db.execute("SELECT admitted FROM policies WHERE " + where, key).fetchone()[0]
             arm = ALTERNATE if admitted % 2 else DEFAULT
             db.execute("UPDATE policies SET admitted = admitted + 1 WHERE " + where, key)
-        default_pin = _pin(policy.default)
-        default_model = default_pin[0] if default_pin else None
-        requested = policy.alternate.model if arm == ALTERNATE else default_model
-        db.execute(
-            "INSERT INTO actions (action_id, task_type, policy_version, digest, assigned, effective, compared, "
-            "reason, default_model, requested_model, started) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (action_id, *key, digest, arm, arm, compared, reason or "assigned", default_model, requested, attempted),
+        default_pin, alternate_pin, check_pin = pins
+        default_model, default_skill = default_pin or (None, None)
+        model, skill = alternate_pin if arm == ALTERNATE else (default_model, default_skill)
+        values = {
+            "action_id": action_id,
+            "task_type": policy.task_type,
+            "policy_version": policy.version,
+            "digest": digest,
+            "assigned": arm,
+            "effective": arm,
+            "compared": compared,
+            "reason": reason or "assigned",
+            "check_pin": check_pin,
+            "default_model": default_model,
+            "default_skill": default_skill,
+            "assigned_model": model,
+            "assigned_skill": skill,
+            "requested_model": model,
+            "requested_skill": skill,
+            "started": attempted,
+        }
+        db.execute(  # column names are the fixed keys above
+            f"INSERT INTO actions ({', '.join(values)}) VALUES ({', '.join('?' * len(values))})",
+            tuple(values.values()),
         )
         return _decision(_row(db, action_id))
 
@@ -277,7 +310,15 @@ class Selector:
             return False
 
     def record_outcome(
-        self, action_id, verified=UNKNOWN, actual_model=None, fallback_model=None, cost=None, latency_ms=None
+        self,
+        action_id,
+        verified=UNKNOWN,
+        actual_model=None,
+        fallback_model=None,
+        cost=None,
+        latency_ms=None,
+        actual_skill=None,
+        actual_check=None,
     ):
         """Fill in what is now known about a started action. A known value is never overwritten.
 
@@ -288,6 +329,8 @@ class Selector:
         given = {
             "verified": None if verified == UNKNOWN else verified,
             "actual_model": None if actual_model == UNKNOWN else actual_model,
+            "actual_skill": None if actual_skill == UNKNOWN else actual_skill,
+            "actual_check": None if actual_check == UNKNOWN else actual_check,
             "fallback_model": fallback_model,
             "cost": cost,
             "latency_ms": latency_ms,
@@ -296,6 +339,8 @@ class Selector:
         valid = {
             "verified": lambda value: value in (PASSED, FAILED),
             "actual_model": _is_id,
+            "actual_skill": _is_id,
+            "actual_check": _is_id,
             "fallback_model": _is_id,
             "cost": _is_count,
             "latency_ms": _is_count,
@@ -335,11 +380,5 @@ class Selector:
         record["compared"], record["started"] = bool(record["compared"]), bool(record["started"])
         record["result"] = None  # not part of the comparison
         if record["compared"]:
-            actual, requested = record["actual_model"], record["requested_model"]
-            if record["fallback_model"] or (actual and actual != requested) or record["verified"] == FAILED:
-                record["result"] = "non_success"
-            elif record["verified"] == PASSED and actual == requested:
-                record["result"] = "success"
-            else:
-                record["result"] = UNKNOWN
+            record["result"] = _result(record)
         return record
