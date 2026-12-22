@@ -30,6 +30,7 @@ import shlex
 import sys
 import time
 import uuid
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -248,6 +249,17 @@ def claude_cli(cmd: list, prompt: str, timeout: int):
     return subprocess.CompletedProcess(r.args, r.returncode, stdout=text, stderr=r.stderr)
 
 
+def log_day(at) -> str | None:
+    """The day a usage log row's time starts with, when it is a real YYYY-MM-DD date; else None."""
+    if not isinstance(at, str) or not re.match(r"[0-9]{4}-[0-9]{2}-[0-9]{2}(?:$|[T ])", at):
+        return None
+    try:
+        date.fromisoformat(at[:10])
+    except ValueError:
+        return None
+    return at[:10]
+
+
 def usage_summary(now: float | None = None) -> dict:
     """Claude use recorded by the watcher: today (local), the last 7 days, and today's split by step. cost_usd and
     tokens add up only what calls reported; a call that reported no cost (or not every token count) is counted in
@@ -260,14 +272,14 @@ def usage_summary(now: float | None = None) -> dict:
     out = {"today": blank(), "week": blank(), "steps": {}}
 
     def add(v: dict, r: dict) -> None:
-        cost, toks = r.get("cost_usd"), [r.get(k) for k in TOKEN_KEYS]
+        cost, toks = amount(r.get("cost_usd")), [amount(r.get(k), whole=True) for k in TOKEN_KEYS]
         v["calls"] += 1
-        if isinstance(cost, (int, float)):
+        if cost is not None:
             v["cost_usd"] += cost
         else:
             v["cost_unknown"] += 1
-        v["tokens"] += sum(x for x in toks if isinstance(x, (int, float)))
-        v["tokens_unknown"] += not all(isinstance(x, (int, float)) for x in toks)
+        v["tokens"] += sum(x for x in toks if x is not None)
+        v["tokens_unknown"] += any(x is None for x in toks)
     try:
         lines = USAGE_LOG.read_text(errors="replace").splitlines()
     except OSError:  # no log yet, or one that can't be read
@@ -279,12 +291,14 @@ def usage_summary(now: float | None = None) -> dict:
             continue
         if not isinstance(r, dict):
             continue
-        day = str(r.get("at") or "")[:10]
-        for key, ok in (("week", day >= week), ("today", day == today)):
+        day = log_day(r.get("at"))
+        if day is None:  # a row with no real date belongs to no period
+            continue
+        for key, ok in (("week", week <= day <= today), ("today", day == today)):
             if ok:
                 add(out[key], r)
         if day == today:
-            add(out["steps"].setdefault(str(r.get("step") or "?"), blank()), r)
+            add(out["steps"].setdefault(ident(r.get("step")) or "?", blank()), r)
     for v in [out["today"], out["week"], *out["steps"].values()]:
         v["cost_usd"] = round(v["cost_usd"], 2)
         v["complete"] = not (v["cost_unknown"] or v["tokens_unknown"])

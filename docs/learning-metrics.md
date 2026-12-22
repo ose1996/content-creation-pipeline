@@ -38,14 +38,15 @@ with common.attempt_context(job_id="job-1", task="captions", skill_version="v2")
 | `planner-read` | the periodic planner read (not the reads a release makes) | the due run |
 | `notion-read-fallback` | the views read through Claude when the API can't | the due run |
 | `log-answer` | answering a Production log row | the row |
-| `log-write-fallback` | queued rows written through Claude | the rows' operation markers, when they have them |
+| `log-write-fallback` | queued rows written through Claude | the operation markers, only when **every** item in the batch has one |
 
-A job ID says which operation a call was for. It is not proof that the operation succeeded, and two attempts that share
+A pipeline with no name, or an operation with part of its identity missing, gets no job ID. A job ID says which operation a call was for. It is not proof that the operation succeeded, and two attempts that share
 one are not necessarily retries. Every other call has no task or job ID; skill versions, effort and cohorts stay
 **unknown**, and with no receipts cost per verified job is unavailable.
 
 The status page shows, besides its totals, attempts by task and actual model for today and the last 7 days, with
-reported tokens, Claude Code's estimate and the median time. It reads only this Mac's log, which every pipeline shares.
+reported tokens, Claude Code's estimate and the median time. A row counts only with a real date no later than today (the
+last 7 days start six days ago), and a count or cost that isn't a finite number from 0 to 1e15 is unknown. It reads only this Mac's log, which every pipeline shares.
 Failed launches are counted as calls with unknown cost and tokens.
 
 ## Not recorded

@@ -193,6 +193,47 @@ class StatusGroups(Temp):
 
 
 
+class HostileRows(Temp):
+    def test_bad_numbers_dates_and_steps(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        ahead = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
+        good = {"at": today + "T01:00:00", "step": "sync", "cost_usd": 0.5, "input": 1, "cache_write": 1,
+                "cache_read": 1, "output": 1}
+        bad = [dict(good, cost_usd=v, input=v, step="not a step")
+               for v in (True, -1, float("nan"), float("inf"), int("9" * 400), 1e16)]
+        bad[0]["step"] = [["x"]]  # not even a legacy row to the grouped view, which counts it as left out
+        excluded = [dict(good, at=v) for v in (ahead + "T01:00:00", "9999-99-99", today + "junk", [today], None)]
+        self.log.write_text("".join(json.dumps(r) + "\n" for r in [good, *bad, *excluded]))
+        u = common.usage_summary()
+        for period in ("today", "week"):
+            self.assertEqual({k: u[period][k] for k in ("calls", "cost_usd", "tokens", "cost_unknown",
+                                                        "tokens_unknown")},
+                             {"calls": 7, "cost_usd": 0.5, "tokens": 22, "cost_unknown": 6, "tokens_unknown": 6})
+        self.assertEqual(sorted(u["steps"]), ["?", "sync"])
+        json.dumps(u, allow_nan=False)
+        got = status.usage_by_task()
+        self.assertEqual([sum(g["attempts"] for g in got[p]) for p in ("today", "week")], [6, 6])
+        json.dumps(got, allow_nan=False)
+
+
+class BatchIdentity(unittest.TestCase):
+    def test_a_mixed_batch_or_unnamed_pipeline_has_no_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = []
+
+            def call(*a, **k):
+                seen.append(common._ATTEMPT.get().get("job_id"))
+                return '{"created": 0}'
+            box = Path(tmp) / "outbox.jsonl"
+            with mock.patch.object(sync, "flush_by_api", lambda *a: 0), mock.patch.object(sync, "run_claude", call):
+                for name, items in (("p", [{"op": "a"}, {"entry": "x"}]), ("p", [{"op": "a"}, {"op": 5}]),
+                                    ("", [{"op": "a"}]), (7, [{"op": "a"}]), ("p", [{"op": "a"}, {"op": "b"}])):
+                    box.write_text("".join(json.dumps(i) + "\n" for i in items))
+                    sync.flush({"name": name, "data": Path(tmp), "notion": {"log": "c://x"}})
+        self.assertEqual(seen[:4], [None] * 4)
+        self.assertTrue(seen[4].startswith("j-"))
+
+
 # ---------- the optional verified planner read and model choice ----------
 def entry(uuid="u-1", **more):
     return dict({"uuid": uuid, "id": 7, "publicationDate": {"dateTime": "2026-12-23T12:00:00", "timezone": "UTC"},

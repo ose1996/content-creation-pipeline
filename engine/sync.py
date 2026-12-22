@@ -124,7 +124,10 @@ def due(cfg: dict, name: str, minutes: int, force: bool) -> bool:
 
 def job(cfg: dict, *operation) -> str | None:
     """The attempt log's job ID of one operation of this pipeline, or None when part of its identity is missing."""
-    return None if None in operation else common.job_ref(cfg.get("name") or "", *operation)
+    name = cfg.get("name")
+    if not isinstance(name, str) or not name.strip() or None in operation or "" in operation:
+        return None
+    return common.job_ref(name, *operation)
 
 
 def cycle(cfg: dict, name: str) -> int | None:
@@ -303,8 +306,9 @@ def flush(cfg: dict) -> None:
         if r.get("prod_status") and r.get("card") and not r.get("prod_queued"):
             updates.append({"page": r["card"], "props": status_props(cfg, r)})
     log = cfg["notion"]["log"]
-    ops = sorted(str(i["op"]) for i in items if i.get("op")) or None
-    with common.attempt_context(task="log-write-fallback", job_id=job(cfg, "log-write", ops and ",".join(ops))):
+    ops = [i.get("op") for i in items]  # the batch is one operation only if every item in it says which it is
+    ops = ",".join(sorted(ops)) if all(isinstance(o, str) and o for o in ops) else None
+    with common.attempt_context(task="log-write-fallback", job_id=job(cfg, "log-write", ops)):
         out = run_claude(FLUSH_PROMPT.format(log=log, log_id=log.split("//")[-1], rows=json.dumps(
             [{k: ("\n".join(x for x in (r.get(k), f"[log {r['op']}]") if x) if k == "details" and r.get("contact")
                   else r.get(k)) for k in ("entry", "for", "type", "status", "details", "ref", "card")} for r in rows],

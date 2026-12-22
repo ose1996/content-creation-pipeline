@@ -16,7 +16,7 @@ import re
 import sys
 from pathlib import Path
 
-from common import TOKEN_KEYS, amount, clean_models, ident, model_name
+from common import TOKEN_KEYS, amount, clean_models, ident, log_day, model_name
 
 # What a trusted caller may offer as proof of a verified effect. A model's claim or an exit status is not proof.
 RECEIPT_EVIDENCE = ("destination_readback", "operator_confirmation", "artifact_check")
@@ -321,7 +321,8 @@ def usage_groups(path, today: str, since: str) -> dict:
     def groups(keep) -> list:
         by: dict = {}
         for a in rows:
-            if keep((a["at"] or "")[:10]):
+            day = log_day(a["at"])
+            if day and keep(day):
                 key = (TASK_NAMES.get(a["task"], "Unclassified"), _actual_model(a) or "unknown")
                 by.setdefault(key, []).append(a)
         out = []
@@ -337,7 +338,7 @@ def usage_groups(path, today: str, since: str) -> dict:
                         "alternate": sum(1 for a in v if a["assignment"] == "alternate")})
         return out
 
-    return {"today": groups(lambda day: day == today), "week": groups(lambda day: day >= since),
+    return {"today": groups(lambda day: day == today), "week": groups(lambda day: since <= day <= today),
             "skipped": sum(len(data[k]) for k in ("malformed", "torn_final_lines", "rejected", "conflicts"))}
 
 
