@@ -26,14 +26,14 @@
   "draft_hours_ahead": 24
  },
  "routine_planner": {
-  "note": "Both off (docs/task-model-choice.md). verified_read: the periodic planner read takes the server's own answer, checked as a whole, not a model's copy of it; a failed check keeps the last snapshot. model_choice (only with verified_read): alternate two Claude models you are entitled to; model is a full Claude model ID (no alias, no other vendor), worst_cost/max_cost and worst_quota/max_quota are whole numbers in one unit each, check is planner-raw-v1.",
+  "note": "Both off (docs/task-model-choice.md). verified_read: the periodic planner read takes the server's own answer, checked as a whole, not a model's copy of it; a failed check keeps the last snapshot. A verified read needs max_cost (the CLI's --max-budget-usd for one read, in whole US cents; an estimate, not a hard bill) and max_quota 1 (one launch per due run), else no call is made. model_choice (only with verified_read): alternate two Claude models you are entitled to; model is a full Claude model ID (no alias, no other vendor), worst_cost is in the same cents as max_cost and worst_quota in launches like max_quota, both whole numbers, check is planner-raw-v1.",
   "verified_read": false,
+  "max_cost": null,
+  "max_quota": null,
   "model_choice": {
    "enabled": false,
    "policy_version": "",
    "check": "planner-raw-v1",
-   "max_cost": null,
-   "max_quota": null,
    "default": {"model": "", "entitled": false, "worst_cost": null, "worst_quota": null},
    "alternate": {"model": "", "entitled": false, "worst_cost": null, "worst_quota": null}
   }

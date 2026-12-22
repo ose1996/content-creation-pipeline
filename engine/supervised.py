@@ -104,11 +104,12 @@ def window(cfg: dict, pk: dict) -> tuple[datetime, float, str, str]:
     return slot, near, day(slot - pad), day(slot + pad + timedelta(days=1))
 
 
-def command(conf_path: str, model: str | None = None) -> list:
+def command(conf_path: str, model: str | None = None, budget: str | None = None) -> list:
     return [common_claude(), "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
             "--disable-slash-commands", "--tools", "", "--strict-mcp-config", "--mcp-config", conf_path,
             "--allowedTools", READ_TOOL, "--disallowedTools", ",".join(DENIED), "--permission-mode", MODE,
-            "--max-turns", MAX_TURNS] + (["--model", model] if model else [])
+            "--max-turns", MAX_TURNS] + (["--model", model] if model else []) + (
+                ["--max-budget-usd", budget] if budget else [])
 
 
 def common_claude() -> str:
@@ -292,16 +293,17 @@ def strict_read(cfg: dict, pk: dict) -> tuple[str | None, str | None]:
     return why, text
 
 
-def strict_call(want: dict, model: str | None = None) -> tuple[str | None, str | None, list]:
+def strict_call(want: dict, model: str | None = None,
+                budget: str | None = None) -> tuple[str | None, str | None, list]:
     """One verified getScheduledPosts call with exactly want's brand, timezone and dates: (a REASONS key or None, the
     server's own answer or None, the CLI's events). The caller has checked server_problem. model: asked for by name,
-    else the CLI's own default."""
+    else the CLI's own default. budget: the CLI's --max-budget-usd, only when given."""
     fd, path = tempfile.mkstemp(suffix=".json")  # owner-only, and only the pinned entry: never the user's settings
     try:
         with os.fdopen(fd, "w") as f:
             json.dump({"mcpServers": {SERVER: dict(PINNED)}}, f)
         try:
-            code, out = spawn(command(path, model), PROMPT.format(args=json.dumps(want)), TIMEOUT_S)
+            code, out = spawn(command(path, model, budget), PROMPT.format(args=json.dumps(want)), TIMEOUT_S)
         except subprocess.TimeoutExpired:
             common.count_model({"error": True})
             return "timeout", None, []

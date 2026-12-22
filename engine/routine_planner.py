@@ -3,7 +3,8 @@
 
   verified_read   read the planner over supervised.strict_call and take the server's own answer, checked here as a
                   whole, instead of a model's copy of it. A read that fails any check is unreadable (None): sync keeps
-                  its snapshot, and no second read is made
+                  its snapshot, and no second read is made. It needs max_cost (the CLI's budget for the read, in whole
+                  US cents) and max_quota 1 (one launch per due run), else no call is made
   model_choice    with verified_read, alternate two configured Claude models across the reads that were going to run
                   (engine/task_model_choice.py). Anything incomplete or not allowed: the ordinary default model
 
@@ -59,12 +60,26 @@ def read(cfg: dict, action: str | None, ordinary) -> dict | None:
     return posts
 
 
+def _limits(section: dict) -> str | None:
+    """The CLI's --max-budget-usd for one read, or None unless max_cost is a whole number of cents above 0 and
+    max_quota is exactly 1."""
+    cents, quota = section.get("max_cost"), section.get("max_quota")
+    if type(cents) is not int or cents <= 0 or type(quota) is not int or quota != 1:
+        return None
+    return f"{cents // 100}.{cents % 100:02d}"
+
+
 def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
+    budget = _limits(section)
+    if not budget:
+        print("metricool: routine_planner needs max_cost (whole US cents above 0) and max_quota 1 for a verified read; "
+              "no call")
+        return None
     why = supervised.server_problem(cfg)
     if why:
         print(f"metricool: {supervised.REASONS[why]}")
         return None
-    assigned = _assign(cfg, section.get("model_choice"), action)
+    assigned = _assign(cfg, section, action)
     if assigned is HELD:
         print("metricool: this run's planner read was already started, or whether it was can't be known; no call")
         return None
@@ -74,7 +89,7 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
     t0 = time.monotonic()
     with common.attempt_context(task=TASK, job_id=action, assignment=arm, cohort=version):
         try:
-            why, text, events = supervised.strict_call(want, model)
+            why, text, events = supervised.strict_call(want, model, budget)
         except Exception:  # noqa: BLE001
             why, text, events = "cli_failed", None, []
     if not why and not _whole(events):
@@ -107,10 +122,11 @@ def _whole(events: list) -> bool:
         isinstance(x, dict) and x.get("type") == "text" and isinstance(x.get("text"), str) for x in c))
 
 
-def _assign(cfg: dict, conf, action: str | None):
+def _assign(cfg: dict, section: dict, action: str | None):
     """(the selector that holds this started action or None, the model to ask for or None for the ordinary one, the
     arm and policy version when this run is compared), or HELD when this action was already started."""
     none = (None, None, None, None)
+    conf = section.get("model_choice")
     if not action or not isinstance(conf, dict) or conf.get("enabled") is not True:
         return none
     try:
@@ -120,7 +136,7 @@ def _assign(cfg: dict, conf, action: str | None):
             return none
         policy = choice.Policy(TASK, conf["policy_version"], *[choice.Arm(a["model"], SKILL) for a in arms],
                                conf["check"])
-        facts = choice.Facts(CHECK, conf.get("max_cost"), conf.get("max_quota"), *[
+        facts = choice.Facts(CHECK, section["max_cost"], section["max_quota"], *[
             choice.ArmFacts(a["model"], SKILL, a.get("entitled") is True, True, a.get("worst_cost"),
                             a.get("worst_quota")) for a in arms])
     except (KeyError, TypeError, AttributeError):

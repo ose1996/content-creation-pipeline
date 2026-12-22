@@ -259,17 +259,18 @@ class RawCheck(unittest.TestCase):
             self.assertIsNone(routine_planner.entries(text), text[:80])
 
 
-SONNET, HAIKU = "claude-sonnet-5-5", "claude-haiku-4-5-20251001"
+SONNET, HAIKU = "claude-sonnet-5-6", "claude-haiku-5-5"
 
 
 class PlannerStubs(Temp):
     def setUp(self):
         super().setUp()
-        arm = lambda m: {"model": m, "entitled": True, "worst_cost": 1, "worst_quota": 1}  # noqa: E731
-        self.conf = {"enabled": True, "policy_version": "v1", "check": "planner-raw-v1", "max_cost": 2, "max_quota": 2,
+        arm = lambda m: {"model": m, "entitled": True, "worst_cost": 100, "worst_quota": 1}  # noqa: E731
+        self.conf = {"enabled": True, "policy_version": "v1", "check": "planner-raw-v1",
                      "default": arm(SONNET), "alternate": arm(HAIKU)}
         self.cfg = {"name": "p", "data": self.dir, "metricool": {"brand_id": "9", "timezone": "UTC"},
-                    "routine_planner": {"verified_read": True, "model_choice": self.conf}}
+                    "routine_planner": {"verified_read": True, "max_cost": 100, "max_quota": 1,
+                                        "model_choice": self.conf}}
         self.commands, self.answer, self.used = [], json.dumps({"data": [entry()]}), None
         self.patch(common, "user_mcp_servers", lambda: {"metricool": dict(supervised.PINNED)})
         self.patch(supervised, "common_claude", lambda: "claude")
@@ -306,12 +307,13 @@ class VerifiedRead(PlannerStubs):
                          (5, [], False))
 
     def test_incomplete_or_off_choice_reads_with_the_default_model(self):
-        for conf in (None, {"enabled": False}, {"enabled": True}, dict(self.conf, max_cost=None),
-                     dict(self.conf, check="other")):
+        over = dict(self.conf, default=dict(self.conf["default"], worst_cost=101))  # not admitted under the cap
+        for conf in (None, {"enabled": False}, {"enabled": True}, over, dict(self.conf, check="other")):
             self.cfg["routine_planner"]["model_choice"] = conf
             self.assertEqual(list(self.read(f"j-{len(self.commands)}")), ["u-1"])
         self.assertEqual(len(self.commands), 5)
         self.assertFalse(any("--model" in c for c in self.commands))
+        self.assertEqual([c[c.index("--max-budget-usd") + 1] for c in self.commands], ["1.00"] * 5)
         self.ordinary.assert_not_called()
 
     def test_arms_alternate_once_per_action_and_are_recorded(self):
@@ -323,6 +325,33 @@ class VerifiedRead(PlannerStubs):
         self.assertEqual((got["result"], got["actual_model"], got["actual_skill"]), ("success", HAIKU, "none"))
         self.assertEqual([(r["job_id"], r["assignment"]) for r in self.rows()],
                          [("j-1", "default"), ("j-2", "alternate")])
+
+    def test_missing_or_invalid_limits_make_no_call(self):
+        section = self.cfg["routine_planner"]
+        bad = [("max_cost", v) for v in (None, 0, -1, 1.5, 100.0, True, "100")]
+        bad += [("max_quota", v) for v in (None, 0, 2, 1.0, True, "1")]
+        for key, value in bad:
+            self.cfg["routine_planner"] = dict(section, **{key: value})
+            with mock.patch("builtins.print") as said:
+                self.assertIsNone(self.read("j-1"), (key, value))
+            self.assertIn("no call", said.call_args.args[0])
+        self.cfg["routine_planner"] = {"verified_read": True, "model_choice": self.conf}
+        self.assertIsNone(self.read("j-1"))
+        self.assertEqual((self.commands, (self.dir / routine_planner.STORE).exists()), ([], False))
+        self.ordinary.assert_not_called()
+
+    def test_the_budget_is_in_cents_and_only_given_when_asked(self):
+        self.cfg["routine_planner"].update(max_cost=205, model_choice=None)
+        self.read("j-1")
+        self.assertEqual(self.commands[0][-2:], ["--max-budget-usd", "2.05"])
+        self.assertNotIn("--max-budget-usd", supervised.command("conf.json"))
+        self.assertEqual(supervised.command("conf.json", SONNET)[-2:], ["--model", SONNET])
+
+    def test_a_mixed_model_reply_stays_unknown(self):
+        self.shape = lambda e: e[:-1] + [dict(e[-1], modelUsage={SONNET: {}, HAIKU: {}})]
+        self.assertEqual(list(self.read("j-1")), ["u-1"])
+        got = self.record("j-1")
+        self.assertEqual((got["actual_model"], got["result"], len(self.commands)), (None, "unknown", 1))
 
     def test_a_bad_answer_holds_without_a_fallback(self):
         self.answer = '{"data": [], "hasMore": true}'
@@ -392,6 +421,48 @@ class Refusals(PlannerStubs):
         for status_ in routine_planner.STATES:
             got = {"data": [entry(providers=[{"network": "tiktok", "status": status_}])]}
             self.assertIsNotNone(routine_planner.entries(json.dumps(got)), status_)
+
+
+class OneLaunchPerDueRun(PlannerStubs):
+    """Two ticks of sync.run inside one interval: whatever became of the read, it launched once."""
+
+    def test_a_failed_read_uses_up_its_due_run(self):
+        def budget(events):  # the whole answer arrived, then the CLI stopped at its budget
+            return events[:-1] + [dict(events[-1], subtype="error_max_budget_usd", is_error=True)]
+
+        def exits(cmd, input, **kw):  # a model the CLI or the service refuses
+            self.commands.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unknown model")
+
+        def slow(cmd, input, **kw):
+            self.commands.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, 1)
+
+        cases = {"budget": (self.cli, budget), "refused": (exits, None), "timeout": (slow, None),
+                 "rejected": (self.cli, lambda e: e[:2])}
+        for name in ("trouble", "trouble_cleared", "inbox", "flush"):
+            self.patch(sync, name, lambda *a, **k: None)
+        self.patch(sync, "planner_needed", lambda *a: True)
+        self.patch(sync, "metricool_every", lambda *a: 60)
+        self.patch(sync, "read_planner", self.ordinary)
+        root = self.dir
+        for name, (run, shape) in cases.items():
+            with self.subTest(name):
+                self.cfg["data"] = root / name
+                self.cfg["data"].mkdir()
+                snapshot = self.cfg["data"] / "metricool-snapshot.json"
+                snapshot.write_text('{"old": {"draft": true}}')
+                self.commands, self.shape = [], shape or (lambda e: e)
+                with mock.patch.object(subprocess, "run", run):
+                    sync.run(self.cfg, False)
+                    sync.run(self.cfg, False)
+                self.assertEqual(len(self.commands), 1)
+                self.assertEqual(json.loads(snapshot.read_text()), {"old": {"draft": True}})
+                store = routine_planner.choice.Selector(
+                    self.cfg["data"].resolve() / routine_planner.STORE, enabled=True)
+                job = sync.job(self.cfg, "planner-read", sync.cycle(self.cfg, "metricool"))
+                self.assertEqual(store.record(job)["result"], "unknown")
+        self.ordinary.assert_not_called()
 
 
 if __name__ == "__main__":

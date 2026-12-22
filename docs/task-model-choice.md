@@ -100,8 +100,20 @@ makes on its timer comes through it. A release's reads, every planner write and 
 | `verified_read` off or absent | the read is made as before, whatever `model_choice` says |
 | `verified_read` not `true` or `false` | as before, and the reason is printed |
 | `verified_read: true` | the pinned, strictly verified call of `engine/supervised.py`; the server's own answer is checked as a whole |
-| and `model_choice` off, incomplete or not allowed | the verified read with the CLI's default model |
+| and `max_cost` or `max_quota` missing or invalid | no call: the reason is printed and the snapshot is kept |
+| and `model_choice` off, incomplete or not allowed | the verified read with the CLI's default model, same limits |
 | and `model_choice` complete | the verified read with the assigned arm's `--model` |
+
+**Limits.** A verified read needs both, in `routine_planner` itself:
+
+- `max_cost`: a whole number of US cents above 0, passed to this read's CLI call as `--max-budget-usd` (`100` is
+  `1.00`). Claude Code 2.1.353's `--help` describes the flag as the maximum dollar amount to spend on API calls, with
+  `--print` only. Treat it as a stop threshold on the CLI's own cost estimate, not a hard limit on a bill. How it behaves
+  on a Max or Pro sign-in, where use counts against the plan's limits, hasn't been tried.
+- `max_quota`: exactly `1`, one launch per due run.
+
+A read stopped at its budget is unreadable even if its answer had already arrived. Like a timeout, a refused model or any
+other failure, it uses up its due run: nothing is retried before the next one. No other model call gets the flag.
 
 **The check (`planner-raw-v1`).** The CLI's events show exactly one call with exactly the brand, timezone and dates; the
 result is one complete JSON page; every entry has a unique uuid, a publication time with no offset, `draft`, `text` and
@@ -127,7 +139,8 @@ and the elapsed time. The verdict is `failed` only when the model didn't make it
 network, timeout and data problems are `unknown`. No cost is stored: the attempt log has Claude Code's estimate under the
 same job ID. This says nothing about charges, or about quality beyond the check.
 
-`entitled`, the worst cases and the maxima are what you state in the profile; nothing verifies them or reserves quota.
+`entitled` and the worst cases are what you state in the profile; nothing verifies them or reserves quota. An arm's
+`worst_cost` is in the cents of `max_cost`; the choice compares it with that cap.
 Each arm's `model` must be a full Claude model ID: `claude-<family>-<version>-<date>`, or without the date from version
 4.6 on. Aliases, GPT and Codex names and suffixed forms are refused (the run reads with the default model and isn't
 compared). The check is of the form only, not that the model exists. A reply that reports another name than the one asked
