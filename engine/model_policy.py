@@ -1,5 +1,5 @@
 """The owner's manual choice of model per engine task (docs/model-controls.md). Off unless the pipeline's pipeline.json
-says "model_settings_enabled": true. Nothing here chooses, compares, alternates or schedules a model, probes one or
+says "model_settings_enabled": true in its "dashboard" object (enabled()). Nothing here chooses, compares, alternates or schedules a model, probes one or
 launches an extra call: it only reads what the owner saved and checks what the next ordinary call really used.
 
   resolve(cfg, task, executable, baseline=None) -> Pin    once per logical operation, then pass the same Pin to every
@@ -76,7 +76,7 @@ TASKS = _rows()
 NO_MODEL = ("transcription", "drive-rclone", "notion-api", "renderer", "status-page")  # deterministic: no model at all
 
 REASONS = {
-    "policy_flag_malformed": "model_settings_enabled isn't true or false",
+    "policy_flag_malformed": "dashboard isn't an object, or its model_settings_enabled isn't true or false",
     "store_missing": "the model settings store hasn't been set up",
     "store_invalid": "the model settings store isn't valid or isn't private to this user",
     "store_unavailable": "the model settings store can't be read or written now",
@@ -137,6 +137,20 @@ _ISSUED: weakref.WeakSet = weakref.WeakSet()
 def issued(pin) -> bool:
     """Whether resolve() made this very object (a copy or a hand-built one isn't)."""
     return type(pin) is Pin and pin in _ISSUED
+
+
+def _invalid(pin) -> ModelPolicyHold:
+    """The hold for something resolve() didn't make. It names a catalog task or "?", never other text it carries."""
+    task = getattr(pin, "task", None)
+    return ModelPolicyHold(task if type(task) is str and task in TASKS else "?", "invalid_pin")
+
+
+def enabled(cfg: dict) -> bool | None:
+    """The one switch, dashboard.model_settings_enabled (also what a settings or status page asks): True, False (also
+    when the object or the flag is absent) or None when either is malformed. Nothing at the root counts."""
+    section = cfg.get("dashboard", {})
+    flag = section.get(FLAG, False) if isinstance(section, dict) else None
+    return flag if flag is True or flag is False else None
 
 
 # ---------- the CLI's version: read from its path, else asked once per process; never a model request ----------
@@ -354,12 +368,12 @@ def resolve(cfg: dict, task: str, executable: str, baseline: str | None = None) 
         raise ValueError("only the verified planner read has a baseline model")
     if baseline is not None and baseline not in MODELS:
         raise ModelPolicyHold(task, "model_not_allowed")
-    flag = cfg.get(FLAG, False)
+    flag = enabled(cfg)
     pipeline = common.ident(cfg.get("name"))
     source = "baseline" if baseline else "default"
     if flag is False:
         return _issue(Pin(task, t.label, pipeline, baseline, None, None, source, False))
-    if flag is not True:
+    if flag is None:
         raise ModelPolicyHold(task, "policy_flag_malformed")
     path = store_path(cfg)
     try:
@@ -381,7 +395,7 @@ def check(pin: Pin, executable: str) -> None:
     """Raise ModelPolicyHold unless this Pin may launch now: the CLI lists its model and no hold is saved for this
     task, model and selection revision. The choice itself isn't read again: a Pin stays as resolved."""
     if not issued(pin):
-        raise ModelPolicyHold(getattr(pin, "task", "?"), "invalid_pin")
+        raise _invalid(pin)
     if pin.model is None:
         return
     held = None
@@ -422,13 +436,12 @@ def access(task: str, model: str) -> str:
 def snapshot(cfg: dict, executable: str | None = None) -> dict:
     """Everything a settings page shows. Creates nothing; with the policy off the store isn't read. A task's
     "selected" None is the default; "problem" is why chosen models can't be read."""
-    flag = cfg.get(FLAG, False)
-    enabled = flag if flag is True or flag is False else None
-    out = {"pipeline": common.ident(cfg.get("name")), "enabled": enabled,
-           "problem": "policy_flag_malformed" if enabled is None else None, "store_revision": None,
+    on = enabled(cfg)
+    out = {"pipeline": common.ident(cfg.get("name")), "enabled": on,
+           "problem": "policy_flag_malformed" if on is None else None, "store_revision": None,
            "cli_version": cli_version(executable) if executable else None, "no_model": list(NO_MODEL), "tasks": []}
     rows, holds = {}, {}
-    if enabled:
+    if on:
         try:
             with _opened(store_path(cfg), cfg.get("name"), write=False) as con:
                 out["store_revision"] = con.execute("select revision from meta").fetchone()[0]
@@ -456,10 +469,12 @@ _FLAGS = ("--model", "--fallback-model")
 
 
 def run(cmd: list, prompt: str, timeout: int, pin: Pin):
-    """One launch of common.claude_cli with a Pin. With a model: stream-json, and the answer is returned only when every
-    main assistant message names exactly it (helper models in modelUsage prove nothing)."""
+    """One launch of common.claude_cli with a Pin. With a model: stream-json, and an exit-0 answer is returned only
+    from a whole stream ending in one successful result, when every main assistant message names exactly that model
+    (helper models in modelUsage prove nothing). A reported error with exit 0 comes back as a failure, without its
+    text."""
     if not issued(pin):
-        raise ModelPolicyHold(getattr(pin, "task", "?"), "invalid_pin")
+        raise _invalid(pin)
     if any(isinstance(c, str) and (c in _FLAGS or c.startswith(tuple(f + "=" for f in _FLAGS))) for c in cmd):
         raise ModelPolicyHold(pin.task, "conflicting_model_flag", pin.model, pin.selection_revision)
     meta = {"task": pin.label, "pipeline": pin.pipeline, "policy_task": pin.task,
@@ -484,19 +499,21 @@ def run(cmd: list, prompt: str, timeout: int, pin: Pin):
     done = [e for e in events if e.get("type") == "result"]
     reply = done[-1] if done else None
     whole = readable and len(done) == 1 and events[-1] is done[0]
-    failed = bool(r.returncode or (reply and (reply.get("is_error")
-                                              or str(reply.get("subtype") or "").startswith("error"))))
+    reported = bool(reply and (reply.get("is_error") is True or str(reply.get("subtype") or "").startswith("error")))
+    failed = bool(r.returncode) or reported
+    success = bool(whole and reply.get("subtype") == "success" and reply.get("is_error") is False
+                   and isinstance(reply.get("result"), str))
     main = [e for e in events if e.get("type") == "assistant" and not e.get("parent_tool_use_id")]
     said = [e["message"].get("model") if isinstance(e.get("message"), dict) else None for e in main]
     real = {m for m in said if common.model_name(m)}  # "<synthetic>" (the CLI's own error text) isn't a model ID
     problem = _refused(main, reply, r.stderr) if failed else None
     if not problem and real - {pin.model}:
         problem = "receipt_mismatch"
-    if not problem and not failed and not (whole and said and all(m == pin.model for m in said)):
+    if not problem and not failed and not (success and said and all(m == pin.model for m in said)):
         problem = "receipt_unverified"
     meta.update(main_model=next(iter(real)) if len(real) == 1 else None, policy_hold=problem)
-    outcome = ("nonzero_exit" if r.returncode else "reported_error" if failed else
-               "invalid_reply" if problem or not whole else "ok")
+    outcome = ("nonzero_exit" if r.returncode else "reported_error" if reported else
+               "invalid_reply" if problem else "ok")
     common.count_model(common._record_attempt(cmd, t0, outcome, reply, outcome != "ok", meta))
     if problem:
         try:
@@ -504,6 +521,8 @@ def run(cmd: list, prompt: str, timeout: int, pin: Pin):
         except StoreError:
             recorded = False
         raise ModelPolicyHold(pin.task, problem, pin.model, pin.selection_revision, recorded)
+    if reported and not r.returncode:  # an ordinary failure, whatever the exit status says
+        return subprocess.CompletedProcess(r.args, 1, stdout="", stderr="the model call reported an error")
     if reply is not None:
         text = reply.get("result") or ""
     else:  # a crash before the stream began says why in plain text; part of a stream is never passed on

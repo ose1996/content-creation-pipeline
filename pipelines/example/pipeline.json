@@ -32,7 +32,6 @@
   "max_cost": 100,
   "max_quota": 1
  },
- "model_settings_enabled": false,
  "notion": {
   "calendar": "",
   "statuses": [
@@ -96,8 +95,9 @@
   }
  },
  "dashboard": {
-  "note": "Off. Adds the Needs, Working, Waiting and Technical trouble board to workspace/<name>/status.html.",
-  "enabled": false
+  "note": "Off. Adds the Needs, Working, Waiting and Technical trouble board to workspace/<name>/status.html. model_settings_enabled: the owner's manual model choices (docs/model-controls.md), a separate switch.",
+  "enabled": false,
+  "model_settings_enabled": false
  },
  "alerts": {
   "note": "Off. One macOS notification per incident that only the creator can resolve; replaces the watcher's routine popups. min_free_gb: low disk; heartbeat_stale_min: silence that means the watcher stopped; grace_min: after a start or a sleep; persist_min: how long a disruption lasts before it alerts. The separate silence monitor is installed with engine/install-health.sh.",

@@ -36,7 +36,7 @@ class Temp(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = Path(tmp.name).resolve()
         self.exe = self.cli("2.1.353")
-        self.cfg = {"name": "p", "data": self.dir / "data", "model_settings_enabled": True}
+        self.cfg = {"name": "p", "data": self.dir / "data", "dashboard": {"model_settings_enabled": True}}
         self.log = self.dir / "usage.jsonl"
         for target, name, new in ((common, "USAGE_LOG", self.log), (publish, "CLAUDE", self.exe)):
             p = mock.patch.object(target, name, new)
@@ -76,16 +76,21 @@ class Temp(unittest.TestCase):
 
 class Resolving(Temp):
     def test_off_ignores_the_store_and_malformed_or_missing_holds(self):
-        for off in ({}, {"model_settings_enabled": False}):
+        for off in ({}, {"dashboard": {}}, {"dashboard": {"enabled": True, "model_settings_enabled": False}},
+                    {"model_settings_enabled": True}, {"model_settings_enabled": "yes"}):
             cfg = {"name": "p", "data": self.dir / "none", **off}
             self.assertEqual((mp.resolve(cfg, "cut-plan", "no-cli").model, mp.resolve(cfg, "cut-plan", "x").active),
                              (None, False))
             self.assertEqual(mp.resolve(cfg, mp.PLANNER, "no-cli", baseline=OPUS).model, OPUS)
             self.assertFalse((self.dir / "none").exists())
-        for bad in ("true", 1, None):
-            self.cfg["model_settings_enabled"] = bad
+        bad_flags = [{"model_settings_enabled": v} for v in ("true", 1, None)]
+        for bad in (None, True, [], "on", *bad_flags):
+            self.cfg["dashboard"] = bad
             self.held("policy_flag_malformed", lambda: mp.resolve(self.cfg, "cut-plan", self.exe))
-        self.cfg["model_settings_enabled"] = True
+            self.assertEqual((mp.snapshot(self.cfg)["enabled"], mp.snapshot(self.cfg)["problem"]),
+                             (None, "policy_flag_malformed"))
+        self.cfg["dashboard"] = {"model_settings_enabled": True}
+        self.assertIs(mp.enabled(self.cfg), True)
         self.held("store_missing", lambda: mp.resolve(self.cfg, "cut-plan", self.exe))
         self.assertEqual(mp.snapshot(self.cfg)["problem"], "store_missing")
         self.assertFalse(mp.store_path(self.cfg).exists())
@@ -253,6 +258,49 @@ class Launching(Temp):
             self.held("conflicting_model_flag",
                       lambda: common.claude_cli([self.exe, "-p", "--model", OPUS], "x", 1, pin=pin))
         self.assertEqual(len(self.launched), 3)
+
+    def test_a_reported_error_with_exit_0_is_an_ordinary_failure_without_its_text(self):
+        pin = self.chosen()
+        for n, end in enumerate((ended(is_error=True, result=SECRET), ended(subtype="error_max_turns", result=SECRET),
+                                 ended(subtype="error_during_execution", is_error=True)), 1):
+            with self.stub(said(SONNET), end):
+                r = common.claude_cli([self.exe, "-p"], "x", 1, pin=pin)
+            self.assertEqual((r.returncode, r.stdout), (1, ""))
+            self.assertNotIn(SECRET, r.stderr)
+            self.assertEqual((len(self.launched), len(self.rows())), (n, n))
+            self.assertEqual((self.rows()[-1]["outcome"], self.rows()[-1]["cost_usd"], self.rows()[-1]["policy_hold"]),
+                             ("reported_error", 0.5, None))
+        self.assertEqual(mp.resolve(self.cfg, "cut-plan", self.exe).model, SONNET)
+
+    def test_exit_0_without_one_whole_successful_result_holds(self):
+        def without(key):
+            return {k: v for k, v in ended().items() if k != key}
+        ends = ([without("subtype")], [without("is_error")], [without("result")], [ended(subtype="done")],
+                [ended(is_error="false")], [ended(is_error=None)], [ended(result=None)], [ended(), ended()],
+                [ended(), {"type": "system"}])
+        tasks = [t.key for t in mp.TASKS.values() if t.eligible]
+        mp.initialize(self.cfg)
+        for n, events in enumerate(ends):
+            task, revision = tasks[n % len(tasks)], 0
+            if n >= len(tasks):
+                revision = {t["key"]: t for t in mp.snapshot(self.cfg)["tasks"]}[task]["revision"]
+            mp.save(self.cfg, task, OPUS if revision else SONNET, revision)
+            pin = mp.resolve(self.cfg, task, self.exe)
+            with self.stub(said(pin.model), *events):
+                self.held("receipt_unverified", lambda: self.call(pin))
+            self.assertEqual((len(self.launched), len(self.rows())), (n + 1, n + 1))
+            self.assertEqual((self.rows()[-1]["outcome"], self.rows()[-1]["cost_usd"]), ("invalid_reply", 0.5))
+
+    def test_an_invalid_pin_names_no_text_of_its_own(self):
+        class Odd:
+            task = SECRET
+        forged = mp.Pin(SECRET, SECRET, "p", SONNET, 0, None, "override", False)
+        known = mp.Pin("cut-plan", "cut-plan", "p", SONNET, 0, None, "override", False)
+        for bad, task in ((forged, "?"), (Odd(), "?"), (object(), "?"), (known, "cut-plan")):
+            for call in (lambda: mp.check(bad, self.exe), lambda: common.claude_cli([self.exe, "-p"], "x", 1, pin=bad)):
+                got = self.held("invalid_pin", call)
+                self.assertEqual(got.task, task)
+                self.assertNotIn(SECRET, str(got))
 
     def test_the_report_reads_old_and_new_rows(self):
         pin = self.chosen()

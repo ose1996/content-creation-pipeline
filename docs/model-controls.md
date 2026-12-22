@@ -8,12 +8,18 @@ the usage log. A choice applies to the task's next natural run; saving it starts
 
 ## Switch
 
-`"model_settings_enabled"` in the pipeline's `pipeline.json`:
+`dashboard.model_settings_enabled` in the pipeline's `pipeline.json`, read by `model_policy.enabled(cfg)`; a settings or
+status page uses the same one. `dashboard.enabled` (the status board) is a separate switch, and a
+`model_settings_enabled` at the root is ignored.
+
+```json
+"dashboard": {"enabled": false, "model_settings_enabled": false}
+```
 
 | Value | Eligible tasks |
 | --- | --- |
-| absent or `false` (default) | as before; the store isn't read |
-| anything but `true` or `false` | held |
+| no `dashboard` or no flag, or `false` (default) | as before; the store isn't read |
+| `dashboard` not an object, or the flag not `true` or `false` | held |
 | `true`, store missing, invalid, not private or locked | held |
 | `true`, nothing chosen | Claude Code's default (no `--model`); the planner read keeps `routine_planner.model` |
 | `true`, a model chosen | that exact model, for that task only |
@@ -69,8 +75,10 @@ flags are as before. A command that already has `--model` or `--fallback-model` 
 
 ## Holds
 
-The answer is used only when the stream ends in its one result and every main assistant message names exactly the chosen
-model. Helper models in `modelUsage` are recorded and prove nothing. These are saved as holds for the task, model and
+An exit-0 answer is used only when the whole stream is readable, it ends in its one result with `subtype: "success"`,
+`is_error: false` and the answer's text, and every main assistant message names exactly the chosen model. A reported
+error with exit 0 becomes an ordinary failure (exit 1, no text) and saves no hold, unless it is a refusal or another
+model answered. A missing or other `subtype` or `is_error` is `receipt_unverified`. Each is one row in the log. Helper models in `modelUsage` are recorded and prove nothing. These are saved as holds for the task, model and
 selection revision, and the answer is discarded: `model_unavailable`, `access_denied`, `receipt_mismatch`,
 `receipt_unverified`. If the hold can't be saved, the answer is still discarded. Other failures (timeout, sign-in, usage
 limit, nonzero exit) behave as before.
@@ -98,4 +106,4 @@ mismatch is raised but not remembered.
 A launch with a pin adds `pipeline`, `policy_task`, `selection_revision`, `main_model` and `policy_hold` to its row in
 `claude-usage.jsonl`, and names `task`. No prompt or reply is kept. Older rows lack these fields and are read as before.
 `requested_model` is what was asked for; `main_model` and `actual_models` are what was reported; `main_model` is unknown
-for a default call. `cost_usd` is Claude Code's **estimate**, never a charge. `learning_metrics` takes `--pipeline`.
+for a default call. A history view shows `main_model` apart from the helper models in `actual_models`. `cost_usd` is Claude Code's **estimate**, never a charge. `learning_metrics` takes `--pipeline`.
