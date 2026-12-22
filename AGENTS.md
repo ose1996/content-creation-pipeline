@@ -23,7 +23,7 @@ orchestrator: codex
   backlog, vault checkpoints, reviews and delegation. Opening a session, or matching the selector, doesn't make it lead.
 - **Worker**: implements one delegation and reports to the lead. A Claude worker stays a worker under either selector.
   It never assigns itself work, delegates further or edits the vault.
-- **Plan reviewer**: `codex` leads → Claude Fable reviews plans. `claude` leads → the latest available Codex Astra does,
+- **Plan reviewer**: `codex` leads → Claude Opus 5.6 reviews plans. `claude` leads → the latest available Codex Astra does,
   resolved at review time from the authorized model catalog.
 - **Commit reviewer**: Codex, under either lead, in a session separate from the plan review and the implementation.
 
