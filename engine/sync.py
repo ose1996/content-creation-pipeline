@@ -1240,6 +1240,10 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
                 print(f"log: answered '{r.get('Entry')}'")
             elif kind == "decision":  # facts only; the decision stays open with whoever makes it
                 who = cre if ans.get("decision_for") == cre else rev
+                # the model's label never sends protected text, or an unusable setup's question, away from the creator
+                if contact(cfg)["on"] and contact_for(cfg, cre, "operational", r.get("Entry"), r.get("Details"),
+                                                      r.get("Reply"), text) == cre:
+                    who = cre
                 queue_update(cfg, r["url"], {"For": who, "Reply": f"Production (facts): {text}\nDecision left to {who}."})
                 print(f"log: '{r.get('Entry')}' passed to {who}")
             elif kind == "blocked":  # production can't do it: say so, with the reason, on the row and the card

@@ -21,6 +21,8 @@ from pathlib import Path
 
 CONTACT_CLASSES = ("operational", "technical", "owner-relay", "protected")  # closed: a call site names one or none
 ROUTES = "contact-routes"  # data/: one file per routed row, named by its op
+# a line of a relayed row's own Details: it only ever keeps that row open, and proves nothing about anyone
+OWNER_MARK = "[owner-relay] A log reply doesn't close this."
 # only ever makes a notice stay direct: safety, security, device and sign-in troubles reach the creator themselves
 PROTECTED = re.compile(r"safety|security|sign(?:ed)?[ -]?in\b|logged[ -]in|log[ -]in to|\blogin\b|password|credential|token|"
                        r"unauthori[sz]ed|forbidden|\bapi 40[13]\b|permission denied|not permitted|access was refused|"
@@ -139,12 +141,13 @@ def plain_notion(text) -> str:
 
 
 def owner_relay_waiting(cfg: dict, row: dict) -> bool:
-    """A production row whose owner relay a log reply may not close: it waits until a person closes it, or puts it back
-    with the creator. Told from the route records, by the row's ID or its op marker; a marker whose record can't be read
-    counts too. This only ever leaves a row open."""
-    import common
-    if row.get("Who") != "Production" or row.get("For") == common.creator(cfg):
+    """A production row whose owner relay a log reply may not close, whoever For names now: nothing production records
+    shows the creator's decision, so it waits until a person closes it. Told from the row's own marker line, or from the
+    route records by the row's ID or op; a record that can't be read counts too. This only ever leaves a row open."""
+    if row.get("Who") != "Production":
         return False
+    if OWNER_MARK in plain_notion(row.get("Details")).splitlines():
+        return True
     pid = re.search(r"([0-9a-f]{32})(?![0-9a-f])", str(row.get("url") or "").split("?")[0].replace("-", ""))
     if pid and (routes(cfg).get(pid[1]) or {}).get("class") == "owner-relay":
         return True
@@ -209,6 +212,8 @@ def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card:
                 row.pop("contact")
                 if not common.one_pass(cfg):
                     row.pop("op")
+    if row.get("contact") == "owner-relay":  # kept with the row itself, whatever becomes of the local record
+        row["details"] = f"{details[:1899 - len(OWNER_MARK)]}\n{OWNER_MARK}"
     with open(cfg["data"] / "outbox.jsonl", "a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 

@@ -46,7 +46,7 @@ mentions "safety bars" also stays with the creator.
 | `sync.py` the whole sync failing | protected | may be a sign-in |
 | `sync.py` supervised hand-off and its withdrawal | unclassed, direct | a person acts in Metricool |
 | `sync.py` release stopped or blocked after sign-off; size conflict | unclassed, direct | release and the creator's facts |
-| `sync.py` a question the answerer calls the creator's decision | unclassed, direct | a model's label decides nothing |
+| `sync.py` a question the answerer calls a decision | unclassed; the creator when it is the creator's, protected, or the setup is unusable | a model's label decides nothing |
 | `sync.py` the reviewer's own question passed to the creator | unchanged | sending it back would loop |
 | `script.py` two instructions conflict; approved but opener held | unclassed, direct | a log reply is used as the choice and isn't verified as the creator's |
 | `release.py`, `revise.py`, `dot_requests.py`, `watcher_health.py` alerts | untouched | not reserved, reviewer-facing already, or protected |
@@ -59,10 +59,18 @@ mentions "safety bars" also stays with the creator.
 | `watcher_health.decisions` | no creator alert; the status page lists it under its recorded class |
 | `sync.inbox` | unchanged: production's own rows are read only once they have a `Reply`, whatever `For` says |
 | `sync.inbox` reply handling | a reply is never a sign-off or approval, and who replied isn't verified |
-| `sync.inbox` on an `owner-relay` row | a reply neither closes it nor is used: it stays open and listed until a person closes it, or sets `For` back to the creator |
+| `sync.inbox` on an `owner-relay` row | a reply neither closes it nor is used: it stays open, whoever `For` names, until a person closes it |
+| `sync.inbox` answer labelled a decision | with the switch on, protected text or an unusable setup goes to the creator whatever the label says; otherwise as before |
 | `live.open_requests` | unchanged: skips production's own rows |
 | `dot_requests` intake | unchanged: production's notices carry no request marker |
 | release and sign-off checks | unchanged: they read the card and verified comments, never `For` |
+
+## Owner-relay marker
+
+A routed `owner-relay` row carries the line `[owner-relay] A log reply doesn't close this.` in its `Details`. It keeps
+the row open even if the local record is lost or `For` is reassigned. It only stops a reply from closing the row: it
+classifies nothing and proves nothing about who decided. Production records no evidence of the creator's decision, so a
+person closes the row.
 
 ## Route records
 

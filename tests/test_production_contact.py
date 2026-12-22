@@ -306,9 +306,24 @@ class OwnerRelay(Inbox):
         self.cfg["production_contact"] = {"enabled": False}
         self.assertEqual(self.inbox(row), [])
 
-    def test_put_back_with_the_creator_it_is_answered_as_before(self):
+    def test_a_lost_record_and_a_reassigned_row_stay_open_with_the_old_reply(self):
+        routed = self.notice("owner-relay", details="d" * 3000)
+        self.assertLessEqual(len(routed["details"]), 1900)
+        self.assertEqual(routed["details"].splitlines()[-1], logbook.OWNER_MARK)
+        (self.dir / "outbox.jsonl").unlink()
+        (self.dir / logbook.ROUTES / f"{routed['op']}.json").unlink()
+        details = f"{routed['details']}\n[log {routed['op']}]"
+        for who, text in (("Dot", details), ("Sam", details), ("Sam", details.replace("[", "\\[").replace("]", "\\]"))):
+            row = person(Who="Production", For=who, Ref="vo_1a", Reply="I'll ask", Details=text)
+            self.assertEqual(self.inbox(row), [], (who, text[-80:]))
+
+    def test_a_recorded_relay_stays_open_after_reassignment(self):
         row, _ = self.relay(For="Sam")
-        self.assertEqual(self.inbox(row)[0]["props"]["Status"], "Done")
+        self.assertEqual(self.inbox(row), [])
+
+    def test_only_a_relay_is_marked(self):
+        for cls in ("operational", "technical", None):
+            self.assertNotIn(logbook.OWNER_MARK, self.notice(cls)["details"])
 
     def test_unrecorded_it_goes_to_the_creator(self):
         with mock.patch.object(logbook, "_write_route", side_effect=OSError), \
@@ -340,6 +355,29 @@ class Unanswered(Inbox):
 
     def test_a_long_notice_is_checked_whole(self):
         self.assertEqual(self.notice(details="a" * 3000 + " password")["for"], "Sam")
+
+
+class ModelDecisions(Inbox):
+    def decided(self, row, decision_for):
+        (self.dir / "outbox.jsonl").unlink(missing_ok=True)
+        return self.inbox(row, "decision", decision_for)[0]["props"]["For"]
+
+    def test_protected_text_goes_to_the_creator_whatever_the_label(self):
+        row = person(Details="a" * 3000 + " my password stopped working")
+        for label in ("Dot", None, "Sam"):
+            self.assertEqual(self.decided(row, label), "Sam", label)
+        self.cfg["production_contact"] = {"enabled": False}
+        self.assertEqual(self.decided(row, "Dot"), "Dot")
+
+    def test_an_unusable_setup_goes_to_the_creator(self):
+        for reviewer in ("Production", " s-a-m "):
+            self.cfg["people"] = {"creator": "Sam", "reviewer": reviewer}
+            for label in (reviewer, None):
+                self.assertEqual(self.decided(person(), label), "Sam", (reviewer, label))
+        self.assertTrue((self.dir / ".contact-warning").exists())
+
+    def test_a_usable_setup_keeps_the_labelled_contact(self):
+        self.assertEqual((self.decided(person(), "Sam"), self.decided(person(), "Dot")), ("Sam", "Dot"))
 
 
 class Board(Case):
