@@ -1,0 +1,542 @@
+"""The owner's manual choice of model per engine task (docs/model-controls.md). Off unless the pipeline's pipeline.json
+says "model_settings_enabled": true. Nothing here chooses, compares, alternates or schedules a model, probes one or
+launches an extra call: it only reads what the owner saved and checks what the next ordinary call really used.
+
+  resolve(cfg, task, executable, baseline=None) -> Pin    once per logical operation, then pass the same Pin to every
+                                                          launch of it (publish.run_claude / common.claude_cli, pin=)
+  check(pin, executable)                                  before a launch made some other way
+  record_hold(pin, reason) -> bool                        after a launch made some other way failed its model check
+  initialize(cfg) / save(cfg, task, model, expected_revision, retry=False) / snapshot(cfg, executable=None)
+
+The store is one SQLite file per pipeline, <data>/model-settings/policy.sqlite3 (folder 0700, file 0600, this user's,
+rollback journal). Only initialize() creates it. Calls read it read-only; the one write a call makes is a hold."""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import subprocess
+import tempfile
+import time
+import weakref
+from dataclasses import dataclass
+from pathlib import Path
+
+import common
+
+FLAG = "model_settings_enabled"
+MODELS = ("claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-4-5-20251001")  # exact IDs only: no alias or variant
+# The models each Claude Code version's own catalog lists. A version that isn't here holds every explicit choice.
+CLI_CATALOG = {"2.1.353": MODELS}
+PLANNER = "verified-planner-read"
+BUSY_S = 0.5
+
+
+@dataclass(frozen=True)
+class Task:
+    key: str
+    label: str      # the "task" of its usage log rows
+    title: str
+    eligible: bool  # whether the owner may choose its model
+    reason: str     # why it can or can't
+
+
+_CHOOSE = "Its model may be chosen once its caller resolves a choice and handles a hold."
+_DECIDES = "Fixed: the reply decides what production records or does next."
+_COPY = "Fixed: approved text or what gets published depends on it."
+_RELEASE = "Fixed: it reads or changes what is scheduled or published."
+_EDIT = "Fixed: it directs an edit and no caller of it handles a model hold."
+
+
+def _rows() -> dict:
+    eligible = ((PLANNER, "planner-read", "Verified planner read"), ("footage-look", "footage-look", "Footage look"),
+                ("cut-plan", "cut-plan", "Cut plan"), ("broll-tag-refine", "broll-tag-refine", "B-roll tag refinement"),
+                ("live-scan", "live-scan", "Livestream scan"), ("live-sets", "live-sets", "Livestream sets"),
+                ("live-find", "live-find", "Livestream find"))
+    locked = (
+        (_DECIDES, "notion-read-fallback log-answer log-write-fallback notes-conflict card-review-read card-reconcile"),
+        (_COPY, "brief-match script-post video-payoff-check script-edit-plan script-bank captions-legacy"),
+        (_EDIT, "edit-direction broll-corrections still-check opener-cleanup voiceover-revision live-rework live-look "
+                "live-rep-count live-ending live-verify-lift"),
+        (_RELEASE, "legacy-metricool-draft legacy-media-swap legacy-planner-update legacy-notion-link "
+                   "legacy-planner-read legacy-set-schedule compare-topics strict-release-read strict-release-check "
+                   "strict-release-write strict-release-readback"),
+        ("Fixed: a safety check.", "locker-room-safety"))
+    out = {k: Task(k, label, title, True, _CHOOSE) for k, label, title in eligible}
+    for reason, keys in locked:
+        out.update({k: Task(k, k, k.replace("-", " ").capitalize(), False, reason) for k in keys.split()})
+    return out
+
+
+TASKS = _rows()
+NO_MODEL = ("transcription", "drive-rclone", "notion-api", "renderer", "status-page")  # deterministic: no model at all
+
+REASONS = {
+    "policy_flag_malformed": "model_settings_enabled isn't true or false",
+    "store_missing": "the model settings store hasn't been set up",
+    "store_invalid": "the model settings store isn't valid or isn't private to this user",
+    "store_unavailable": "the model settings store can't be read or written now",
+    "model_not_allowed": "the configured model isn't one of the allowed exact IDs",
+    "cli_unsupported": "this Claude Code version isn't in the model catalog",
+    "conflicting_model_flag": "the command already sets a model or output format of its own",
+    "invalid_pin": "the model choice didn't come from the policy",
+    "model_unavailable": "Claude Code said the chosen model isn't available to this account",
+    "access_denied": "access to the chosen model was denied",
+    "receipt_mismatch": "another model answered, so the answer was discarded",
+    "receipt_unverified": "which model answered couldn't be verified, so the answer was discarded",
+}
+HOLDS = ("model_unavailable", "access_denied", "receipt_mismatch", "receipt_unverified")  # stored until the owner acts
+
+
+class ModelPolicyHold(Exception):
+    """This task may not use a model now. Deliberately not a RuntimeError: an ordinary failure's retry or fallback must
+    not take it. The message holds fixed words and identifiers only."""
+
+    def __init__(self, task: str, reason: str, model: str | None = None, revision: int | None = None,
+                 recorded: bool | None = None):
+        self.task, self.reason, self.model, self.revision, self.recorded = task, reason, model, revision, recorded
+        super().__init__(f"model hold for {task}: {REASONS.get(reason, reason)}"
+                         + (" (the hold couldn't be saved)" if recorded is False else ""))
+
+
+class StaleRevision(Exception):
+    """The task's selection changed since it was read: nothing was saved."""
+
+    def __init__(self, current: int):
+        self.current = current
+        super().__init__(f"the selection is at revision {current}: read it again")
+
+
+class StoreError(Exception):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(REASONS[reason])
+
+
+@dataclass(frozen=True, eq=False)
+class Pin:
+    """One logical operation's model, fixed when resolved. model None: Claude Code's default (no --model). revision
+    and store are None when the policy is off. source: "override", "baseline" or "default"."""
+    task: str
+    label: str
+    pipeline: str | None
+    model: str | None
+    selection_revision: int | None
+    store: Path | None
+    source: str
+    active: bool
+
+
+_ISSUED: weakref.WeakSet = weakref.WeakSet()
+
+
+def issued(pin) -> bool:
+    """Whether resolve() made this very object (a copy or a hand-built one isn't)."""
+    return type(pin) is Pin and pin in _ISSUED
+
+
+# ---------- the CLI's version: read from its path, else asked once per process; never a model request ----------
+
+_VERSIONS: dict = {}
+
+
+def cli_version(executable: str) -> str | None:
+    try:
+        real = Path(os.path.realpath(shutil.which(executable) or executable))
+        st = real.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if (real.parent.name, real.parent.parent.name) == ("versions", "claude") and re.fullmatch(
+                r"\d+\.\d+\.\d+", real.name):
+            return real.name
+        key = (str(real), st.st_mtime_ns, st.st_size)
+        if key not in _VERSIONS:
+            r = subprocess.run([str(real), "--version"], capture_output=True, text=True, timeout=15)
+            m = re.match(r"(\d+\.\d+\.\d+) \(Claude Code\)", r.stdout.strip())
+            if r.returncode or not m:
+                return None
+            _VERSIONS[key] = m.group(1)
+        return _VERSIONS[key]
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def supported(model: str, executable: str) -> bool:
+    return model in CLI_CATALOG.get(cli_version(executable), ())
+
+
+# ---------- the store ----------
+
+SCHEMA = 1
+_LIST = ", ".join(f"'{m}'" for m in MODELS)
+STATEMENTS = (
+    "create table meta (id integer primary key check (id = 1), schema integer not null, pipeline text not null, "
+    "revision integer not null)",
+    f"create table selection (task text primary key, model text check (model is null or model in ({_LIST})), "
+    "revision integer not null check (revision > 0), action text not null check (action in ('set', 'retry')))",
+    "create table hold (task text not null, model text not null, revision integer not null, reason text not null, "
+    "at text not null, primary key (task, model, revision))",
+    "create table audit (seq integer primary key autoincrement, at text not null, task text not null, old_model text, "
+    "new_model text, revision integer not null, action text not null)",
+    "create trigger selection_added after insert on selection begin insert into audit (at, task, old_model, new_model, "
+    "revision, action) values (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), new.task, null, new.model, new.revision, "
+    "new.action); end",
+    "create trigger selection_changed after update on selection begin insert into audit (at, task, old_model, "
+    "new_model, revision, action) values (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), new.task, old.model, new.model, "
+    "new.revision, new.action); end",
+    "create trigger selection_kept before delete on selection begin select raise(abort, 'kept'); end",
+    "create trigger audit_no_update before update on audit begin select raise(abort, 'append-only'); end",
+    "create trigger audit_no_delete before delete on audit begin select raise(abort, 'append-only'); end",
+    "create trigger hold_no_update before update on hold begin select raise(abort, 'append-only'); end",
+    "create trigger hold_no_delete before delete on hold begin select raise(abort, 'append-only'); end",
+)
+
+
+def store_path(cfg: dict) -> Path:
+    return Path(cfg["data"]).absolute() / "model-settings" / "policy.sqlite3"
+
+
+def _private(path: Path, folder: bool = False) -> None:
+    """A real folder or file (no link) of this user's that no one else can use."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise StoreError("store_missing") from None
+    except OSError:
+        raise StoreError("store_unavailable") from None
+    kind = stat.S_ISDIR if folder else stat.S_ISREG
+    if not kind(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise StoreError("store_invalid")
+
+
+def _normal(sql: str) -> list:
+    return sql.lower().split()
+
+
+def _validate(con: sqlite3.Connection, pipeline: str) -> None:
+    got = {tuple(_normal(sql)) for (sql,) in con.execute("select sql from sqlite_master where sql is not null")
+           if not sql.lower().startswith("create table sqlite_")}
+    if got != {tuple(_normal(s)) for s in STATEMENTS}:
+        raise StoreError("store_invalid")
+    meta = con.execute("select schema, pipeline, revision from meta").fetchall()
+    if len(meta) != 1 or meta[0][:2] != (SCHEMA, pipeline) or type(meta[0][2]) is not int or meta[0][2] < 0:
+        raise StoreError("store_invalid")
+    for task, model, revision in con.execute("select task, model, revision from selection"):
+        if not (task in TASKS and TASKS[task].eligible and (model is None or model in MODELS)
+                and type(revision) is int and 0 < revision <= meta[0][2]):
+            raise StoreError("store_invalid")
+
+
+@contextlib.contextmanager
+def _opened(path: Path, pipeline: str, write: bool):
+    """The validated store in one transaction. mode=ro and mode=rw never create a file."""
+    if not common.ident(pipeline):
+        raise StoreError("store_invalid")
+    _private(path.parent, folder=True)
+    _private(path)
+    for extra in ("-journal", "-wal", "-shm"):
+        side = path.with_name(path.name + extra)
+        if os.path.lexists(side):
+            try:
+                _private(side)
+            except StoreError as e:
+                if e.reason != "store_missing":  # a journal that was just finished with
+                    raise
+    con = None
+    try:
+        con = sqlite3.connect(f"{path.as_uri()}?mode={'rw' if write else 'ro'}", uri=True, timeout=BUSY_S,
+                              isolation_level=None)
+        if con.execute("pragma journal_mode").fetchone()[0] != "delete":
+            raise StoreError("store_invalid")
+        con.execute("begin immediate" if write else "begin")
+        _validate(con, pipeline)
+        yield con
+        con.execute("commit")
+    except sqlite3.OperationalError as e:
+        busy = "locked" in str(e) or "busy" in str(e)
+        raise StoreError("store_unavailable" if busy else "store_invalid") from None
+    except sqlite3.Error:
+        raise StoreError("store_invalid") from None
+    finally:
+        if con is not None:
+            con.close()  # an open transaction is rolled back
+
+
+def initialize(cfg: dict) -> Path:
+    """Create the empty store for an authorized setup. An existing one is only validated: never overwritten or reset."""
+    path, pipeline = store_path(cfg), common.ident(cfg.get("name"))
+    if not pipeline:
+        raise StoreError("store_invalid")
+    path.parent.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.mkdir(path.parent, 0o700)
+        os.chmod(path.parent, 0o700)
+    except FileExistsError:
+        pass
+    _private(path.parent, folder=True)
+    if not os.path.lexists(path):
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".new-", suffix=".sqlite3")  # 0600 from creation
+        os.close(fd)
+        try:
+            with contextlib.closing(sqlite3.connect(tmp, isolation_level=None)) as con:
+                con.execute("pragma journal_mode = delete")
+                con.execute("begin")
+                for s in STATEMENTS:
+                    con.execute(s)
+                con.execute("insert into meta values (1, ?, ?, 0)", (SCHEMA, pipeline))
+                con.execute("commit")
+            with contextlib.suppress(FileExistsError):  # another setup got there first: validated below
+                os.link(tmp, path)
+        finally:
+            os.unlink(tmp)
+    with _opened(path, pipeline, write=False):
+        pass
+    return path
+
+
+def _eligible(task: str) -> Task:
+    t = TASKS.get(task)
+    if not t or not t.eligible:
+        raise ValueError("not a task whose model can be chosen")
+    return t
+
+
+def _row(con, task: str) -> tuple[str | None, int]:
+    got = con.execute("select model, revision from selection where task = ?", (task,)).fetchone()
+    return (got[0], got[1]) if got else (None, 0)
+
+
+def _held(con, task: str, model: str, revision: int) -> str | None:
+    got = con.execute("select reason from hold where task = ? and model = ? and revision = ?",
+                      (task, model, revision)).fetchone()
+    return None if not got else got[0] if got[0] in HOLDS else "store_invalid"
+
+
+def save(cfg: dict, task: str, model: str | None, expected_revision: int, retry: bool = False) -> int:
+    """The owner's choice for one task (None: the default) → its revision. expected_revision: the task's revision as
+    the owner saw it (0: never set), else StaleRevision. The same choice again changes nothing unless retry, which keeps
+    the choice under a new revision and so lifts its hold. Launches nothing."""
+    _eligible(task)
+    if model is not None and model not in MODELS:
+        raise ValueError("not an allowed model ID")
+    if type(expected_revision) is not int or type(retry) is not bool:
+        raise ValueError("a whole revision number and true or false")
+    with _opened(store_path(cfg), cfg.get("name"), write=True) as con:
+        old, current = _row(con, task)
+        if expected_revision != current:
+            raise StaleRevision(current)
+        if retry and model != old:
+            raise ValueError("a retry keeps the selection")
+        if not retry and model == old:
+            return current
+        con.execute("update meta set revision = revision + 1")
+        revision = con.execute("select revision from meta").fetchone()[0]
+        action = "retry" if retry else "set"
+        if current:
+            con.execute("update selection set model = ?, revision = ?, action = ? where task = ?",
+                        (model, revision, action, task))
+        else:
+            con.execute("insert into selection values (?, ?, ?, ?)", (task, model, revision, action))
+    return revision
+
+
+def resolve(cfg: dict, task: str, executable: str, baseline: str | None = None) -> Pin:
+    """The model for one logical operation of an eligible task. baseline: the planner read's profile model
+    (routine_planner.model), used when nothing is chosen; no other task has one. Raises ModelPolicyHold; ValueError for
+    a task whose model can't be chosen. A verified planner read must not launch on a Pin with no model."""
+    t = _eligible(task)
+    baseline = baseline or None
+    if baseline is not None and task != PLANNER:
+        raise ValueError("only the verified planner read has a baseline model")
+    if baseline is not None and baseline not in MODELS:
+        raise ModelPolicyHold(task, "model_not_allowed")
+    flag = cfg.get(FLAG, False)
+    pipeline = common.ident(cfg.get("name"))
+    source = "baseline" if baseline else "default"
+    if flag is False:
+        return _issue(Pin(task, t.label, pipeline, baseline, None, None, source, False))
+    if flag is not True:
+        raise ModelPolicyHold(task, "policy_flag_malformed")
+    path = store_path(cfg)
+    try:
+        with _opened(path, pipeline, write=False) as con:
+            chosen, revision = _row(con, task)
+    except StoreError as e:
+        raise ModelPolicyHold(task, e.reason) from None
+    pin = _issue(Pin(task, t.label, pipeline, chosen or baseline, revision, path, "override" if chosen else source, True))
+    check(pin, executable)
+    return pin
+
+
+def _issue(pin: Pin) -> Pin:
+    _ISSUED.add(pin)
+    return pin
+
+
+def check(pin: Pin, executable: str) -> None:
+    """Raise ModelPolicyHold unless this Pin may launch now: the CLI lists its model and no hold is saved for this
+    task, model and selection revision. The choice itself isn't read again: a Pin stays as resolved."""
+    if not issued(pin):
+        raise ModelPolicyHold(getattr(pin, "task", "?"), "invalid_pin")
+    if pin.model is None:
+        return
+    held = None
+    if pin.active:
+        try:
+            with _opened(pin.store, pin.pipeline, write=False) as con:
+                held = _held(con, pin.task, pin.model, pin.selection_revision)
+        except StoreError as e:
+            raise ModelPolicyHold(pin.task, e.reason, pin.model, pin.selection_revision) from None
+    if held:
+        raise ModelPolicyHold(pin.task, held, pin.model, pin.selection_revision)
+    if not supported(pin.model, executable):
+        raise ModelPolicyHold(pin.task, "cli_unsupported", pin.model, pin.selection_revision)
+
+
+def record_hold(pin: Pin, reason: str) -> bool:
+    """Save the hold of this Pin's task, model and selection revision. False: nothing to save it in (policy off or no
+    model). Raises StoreError when it can't be saved: don't use the answer either way."""
+    if not issued(pin) or reason not in HOLDS:
+        raise ValueError("not a hold")
+    if not pin.active or pin.model is None:
+        return False
+    with _opened(pin.store, pin.pipeline, write=True) as con:
+        con.execute("insert or ignore into hold values (?, ?, ?, ?, ?)",
+                    (pin.task, pin.model, pin.selection_revision, reason, time.strftime("%Y-%m-%dT%H:%M:%S%z")))
+    return True
+
+
+def access(task: str, model: str) -> str:
+    """What is known about using this model for this task: a label for the owner, not a permission or a ranking."""
+    if task == PLANNER and model == "claude-sonnet-5-6":
+        return "observed on this task, 2026-12-22"
+    return {"claude-sonnet-5-6": "not yet observed on this task",
+            "claude-opus-5-6": "seen in engineering sessions only, not on this task",
+            "claude-haiku-4-5-20251001": "listed by the installed Claude Code, never observed"}[model]
+
+
+def snapshot(cfg: dict, executable: str | None = None) -> dict:
+    """Everything a settings page shows. Creates nothing; with the policy off the store isn't read. A task's
+    "selected" None is the default; "problem" is why chosen models can't be read."""
+    flag = cfg.get(FLAG, False)
+    enabled = flag if flag is True or flag is False else None
+    out = {"pipeline": common.ident(cfg.get("name")), "enabled": enabled,
+           "problem": "policy_flag_malformed" if enabled is None else None, "store_revision": None,
+           "cli_version": cli_version(executable) if executable else None, "no_model": list(NO_MODEL), "tasks": []}
+    rows, holds = {}, {}
+    if enabled:
+        try:
+            with _opened(store_path(cfg), cfg.get("name"), write=False) as con:
+                out["store_revision"] = con.execute("select revision from meta").fetchone()[0]
+                rows = {t: (m, r) for t, m, r in con.execute("select task, model, revision from selection")}
+                holds = {(t, m, r): (why, at) for t, m, r, why, at in con.execute("select * from hold")}
+        except StoreError as e:
+            out["problem"] = e.reason
+    baseline = (cfg.get("routine_planner") or {}).get("model") if isinstance(cfg.get("routine_planner"), dict) else None
+    for t in TASKS.values():
+        row = {"key": t.key, "label": t.label, "title": t.title, "eligible": t.eligible, "reason": t.reason}
+        if t.eligible:
+            chosen, revision = rows.get(t.key, (None, 0))
+            own = baseline if t.key == PLANNER and baseline in MODELS else None
+            held = holds.get((t.key, chosen or own, revision))
+            row.update(selected=chosen, baseline=own, revision=revision,
+                       hold={"model": chosen or own, "reason": held[0], "at": held[1]} if held else None,
+                       models=[{"id": m, "access": access(t.key, m)} for m in MODELS])
+        out["tasks"].append(row)
+    return out
+
+
+# ---------- a launch with a Pin (common.claude_cli) ----------
+
+_FLAGS = ("--model", "--fallback-model")
+
+
+def run(cmd: list, prompt: str, timeout: int, pin: Pin):
+    """One launch of common.claude_cli with a Pin. With a model: stream-json, and the answer is returned only when every
+    main assistant message names exactly it (helper models in modelUsage prove nothing)."""
+    if not issued(pin):
+        raise ModelPolicyHold(getattr(pin, "task", "?"), "invalid_pin")
+    if any(isinstance(c, str) and (c in _FLAGS or c.startswith(tuple(f + "=" for f in _FLAGS))) for c in cmd):
+        raise ModelPolicyHold(pin.task, "conflicting_model_flag", pin.model, pin.selection_revision)
+    meta = {"task": pin.label, "pipeline": pin.pipeline, "policy_task": pin.task,
+            "selection_revision": pin.selection_revision, "main_model": None, "policy_hold": None}
+    if pin.model is None:
+        return common.run_json(cmd, prompt, timeout, meta)
+    if any(isinstance(c, str) and c.startswith("--output-format=") for c in cmd):
+        raise ModelPolicyHold(pin.task, "conflicting_model_flag", pin.model, pin.selection_revision)
+    check(pin, cmd[0])
+    cmd = [("stream-json" if i and cmd[i - 1] == "--output-format" else c) for i, c in enumerate(cmd)]
+    if "--output-format" not in cmd:
+        cmd[2:2] = ["--output-format", "stream-json"]
+    cmd += ([] if "--verbose" in cmd else ["--verbose"]) + ["--model", pin.model]
+    cmd += common.trim_flags(cmd)
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+    except BaseException as e:
+        common.count_model(common._record_attempt(cmd, t0, common._raised(e), None, True, meta))
+        raise
+    events, readable = _events(r.stdout)
+    done = [e for e in events if e.get("type") == "result"]
+    reply = done[-1] if done else None
+    whole = readable and len(done) == 1 and events[-1] is done[0]
+    failed = bool(r.returncode or (reply and (reply.get("is_error")
+                                              or str(reply.get("subtype") or "").startswith("error"))))
+    main = [e for e in events if e.get("type") == "assistant" and not e.get("parent_tool_use_id")]
+    said = [e["message"].get("model") if isinstance(e.get("message"), dict) else None for e in main]
+    real = {m for m in said if common.model_name(m)}  # "<synthetic>" (the CLI's own error text) isn't a model ID
+    problem = _refused(main, reply, r.stderr) if failed else None
+    if not problem and real - {pin.model}:
+        problem = "receipt_mismatch"
+    if not problem and not failed and not (whole and said and all(m == pin.model for m in said)):
+        problem = "receipt_unverified"
+    meta.update(main_model=next(iter(real)) if len(real) == 1 else None, policy_hold=problem)
+    outcome = ("nonzero_exit" if r.returncode else "reported_error" if failed else
+               "invalid_reply" if problem or not whole else "ok")
+    common.count_model(common._record_attempt(cmd, t0, outcome, reply, outcome != "ok", meta))
+    if problem:
+        try:
+            recorded = record_hold(pin, problem)
+        except StoreError:
+            recorded = False
+        raise ModelPolicyHold(pin.task, problem, pin.model, pin.selection_revision, recorded)
+    if reply is not None:
+        text = reply.get("result") or ""
+    else:  # a crash before the stream began says why in plain text; part of a stream is never passed on
+        text = "" if r.stdout.lstrip().startswith("{") else r.stdout
+    return subprocess.CompletedProcess(r.args, r.returncode, stdout=text, stderr=r.stderr)
+
+
+def _events(out: str | None) -> tuple[list, bool]:
+    """The stream's JSON objects, and whether there were any and every nonempty line was one."""
+    events, ok = [], True
+    for line in (out or "").splitlines():
+        if not line.strip():
+            continue
+        try:
+            e = json.loads(line)
+        except (ValueError, RecursionError):
+            e = None
+        if isinstance(e, dict):
+            events.append(e)
+        else:
+            ok = False
+    return events, ok and bool(events)
+
+
+def _refused(main: list, reply: dict | None, stderr: str | None) -> str | None:
+    """Whether a failed run failed because this account can't use the model. Anything else (sign-in, limits, network,
+    budget) is an ordinary failure. Only bounded text is looked at, and none of it is kept."""
+    status = (reply or {}).get("api_error_status")
+    if status == 403:
+        return "access_denied"
+    if status == 404 or any(e.get("error") == "model_not_found" for e in main):
+        return "model_unavailable"
+    said = f"{str((reply or {}).get('result') or '')[:600]}\n{(stderr or '')[-600:]}".lower()
+    if "issue with the selected model" in said or "may not have access to it" in said:
+        return "model_unavailable"
+    return None

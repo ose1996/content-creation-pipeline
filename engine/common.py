@@ -153,9 +153,11 @@ def _requested_model(cmd: list) -> str | None:
     return model_name(found)
 
 
-def _record_attempt(cmd: list, t0: float, outcome: str, reply: dict | None, error: bool) -> dict:
+def _record_attempt(cmd: list, t0: float, outcome: str, reply: dict | None, error: bool,
+                    extra: dict | None = None) -> dict:
     """Append one attempt to USAGE_LOG and return what count_model needs. Only numbers, fixed categories and short
-    identifiers are kept. Never raises: metering must not block the work or replace its result or exception."""
+    identifiers are kept. extra: a policy launch's own fields (model_policy.run), already validated. Never raises:
+    metering must not block the work or replace its result or exception."""
     rec = {"error": error}
     try:
         d = reply or {}
@@ -176,7 +178,8 @@ def _record_attempt(cmd: list, t0: float, outcome: str, reply: dict | None, erro
                "seconds": round(max(0.0, time.time() - t0), 1), "outcome": outcome, "error": error,
                "billing": billing(), "requested_model": _requested_model(cmd), "models": models,
                "actual_models": sorted(models) if models else None,
-               "model_status": "unknown" if not models else "single" if len(models) == 1 else "multiple"}
+               "model_status": "unknown" if not models else "single" if len(models) == 1 else "multiple",
+               **(extra or {})}
         line = json.dumps(row, allow_nan=False) + "\n"
         USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(USAGE_LOG, "a") as f:
@@ -220,10 +223,19 @@ def job_ref(*parts) -> str:
     return "j-" + digest(list(parts), 24)
 
 
-def claude_cli(cmd: list, prompt: str, timeout: int):
+def claude_cli(cmd: list, prompt: str, timeout: int, pin=None):
     """Run headless Claude (`claude -p ...`) with only what the call uses (trim_flags) and record each attempt, failed
     ones included (tokens and Claude Code's estimated cost, null when not reported), in USAGE_LOG, for the status page
-    and learning_metrics. Returns a CompletedProcess whose stdout is the reply text, as with --output-format text."""
+    and learning_metrics. Returns a CompletedProcess whose stdout is the reply text, as with --output-format text.
+    pin: the model_policy.Pin of an eligible task (docs/model-controls.md), which may raise ModelPolicyHold."""
+    if pin is not None:
+        import model_policy
+        return model_policy.run(cmd, prompt, timeout, pin)
+    return run_json(cmd, prompt, timeout)
+
+
+def run_json(cmd: list, prompt: str, timeout: int, extra: dict | None = None):
+    """claude_cli's launch with the one-object JSON reply, the model left as the command has it."""
     import subprocess
     cmd = [("json" if i and cmd[i - 1] == "--output-format" else c) for i, c in enumerate(cmd)]
     if "--output-format" not in cmd:
@@ -233,7 +245,7 @@ def claude_cli(cmd: list, prompt: str, timeout: int):
     try:
         r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
     except BaseException as e:
-        count_model(_record_attempt(cmd, t0, _raised(e), None, True))  # it ran, and what it used isn't known
+        count_model(_record_attempt(cmd, t0, _raised(e), None, True, extra))  # it ran, and what it used isn't known
         raise
     text, reply = r.stdout, None
     try:
@@ -245,7 +257,7 @@ def claude_cli(cmd: list, prompt: str, timeout: int):
     error = bool(r.returncode or (reply or {}).get("is_error"))
     outcome = ("nonzero_exit" if r.returncode else "invalid_reply" if reply is None else
                "reported_error" if error else "ok")
-    count_model(_record_attempt(cmd, t0, outcome, reply, error))
+    count_model(_record_attempt(cmd, t0, outcome, reply, error, extra))
     return subprocess.CompletedProcess(r.args, r.returncode, stdout=text, stderr=r.stderr)
 
 

@@ -32,6 +32,7 @@
   "max_cost": 100,
   "max_quota": 1
  },
+ "model_settings_enabled": false,
  "notion": {
   "calendar": "",
   "statuses": [

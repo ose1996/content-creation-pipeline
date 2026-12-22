@@ -75,12 +75,13 @@ Return ONLY a JSON object keyed by network name. No prose.
 """
 
 
-def run_claude(prompt: str, tools: str = "", timeout: int = 300) -> str:
+def run_claude(prompt: str, tools: str = "", timeout: int = 300, pin=None) -> str:
     cmd = [CLAUDE, "-p", "--output-format", "text"]
     if tools:
         cmd += ["--allowedTools", tools]
     from common import claude_cli
-    r = claude_cli(cmd, prompt, timeout)  # records the call's usage for the status page
+    # records the call's usage for the status page; pin: a model_policy.Pin, only from a caller that handles its hold
+    r = claude_cli(cmd, prompt, timeout) if pin is None else claude_cli(cmd, prompt, timeout, pin=pin)
     if r.returncode:
         raise RuntimeError("claude failed: " + (r.stderr or r.stdout)[-300:])
     return r.stdout

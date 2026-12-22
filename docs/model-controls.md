@@ -1,0 +1,101 @@
+# Manual model controls
+
+The owner can choose the model for a few engine tasks. It is manual only: nothing compares, ranks, alternates or
+schedules models, probes a model, or makes an extra call. A comparison comes only from the history of ordinary runs in
+the usage log. A choice applies to the task's next natural run; saving it starts nothing and moves no due time.
+
+**This stage is the shared part only.** No engine caller resolves a choice yet, so turning the flag on changes no call.
+
+## Switch
+
+`"model_settings_enabled"` in the pipeline's `pipeline.json`:
+
+| Value | Eligible tasks |
+| --- | --- |
+| absent or `false` (default) | as before; the store isn't read |
+| anything but `true` or `false` | held |
+| `true`, store missing, invalid, not private or locked | held |
+| `true`, nothing chosen | Claude Code's default (no `--model`); the planner read keeps `routine_planner.model` |
+| `true`, a model chosen | that exact model, for that task only |
+
+A hold stops only the task that has it. Turning settings on is not the owner's sign-in: whoever may change them is a
+separate check, made by the page that saves. The store is protected by the operating system's user account and file
+permissions, the same boundary as the rest of the pipeline's data; any program running as that user can change it.
+
+## Tasks
+
+Eligible: `verified-planner-read` (usage label `planner-read`), `footage-look`, `cut-plan`, `broll-tag-refine`,
+`live-scan`, `live-sets`, `live-find`. Every other engine model call is listed in `model_policy.TASKS` as fixed, with
+the reason; fixed and unknown keys can't be saved. `verified-planner-read` isn't the fixed `legacy-planner-read` that a
+release makes. Transcription, Drive/rclone, the Notion API, the renderer and the status page use no model. The list was
+written from the call sites by hand; no test yet proves that every call is in it.
+
+## Models
+
+Exact IDs only: `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-haiku-4-5-20251001`. All three accept text and images
+and use tools, per Anthropic's model pages under `platform.claude.com/docs/en/models/` (`sonnet-5-6`, `opus-5-6`,
+`haiku-4-5`, each `/overview`). That isn't proof this account may use one. What has been seen:
+
+- Sonnet 5.6: observed on the verified planner read (2026-12-22); not yet on another task.
+- Opus 5.6: seen in engineering sessions only.
+- Haiku 4.5: listed by the installed Claude Code, never observed.
+- Haiku 5.5: not in the installed catalog, so not offered.
+
+The CLI's version comes from its versioned install path, else `claude --version` once per process (no model request).
+Only versions in `model_policy.CLI_CATALOG` (2.1.353) take an explicit model; after an update, explicit choices are held
+until the new version is added. A default (no model) isn't affected.
+
+## For callers
+
+```python
+import model_policy
+pin = model_policy.resolve(cfg, "cut-plan", CLAUDE)            # once per logical operation
+out = publish.run_claude(prompt, pin=pin)                      # the same pin for every retry
+# the planner: model_policy.resolve(cfg, model_policy.PLANNER, CLAUDE, baseline=section.get("model"))
+```
+
+- `resolve` and every launch can raise `model_policy.ModelPolicyHold(task, reason, model, revision, recorded)`. It is
+  not a `RuntimeError`. A caller catches it to stop that task, and doesn't retry or fall back.
+- `ValueError` means the task's model can't be chosen, or a baseline was given for a task other than the planner.
+- A `Pin` is frozen (`task`, `label`, `pipeline`, `model`, `selection_revision`, `store`, `source`, `active`). Only the
+  object `resolve` returned is accepted. Nothing inherits it: a nested call needs its own.
+- A launch made some other way (the strict planner read) uses `check(pin, executable)` before it, verifies the model
+  itself and calls `record_hold(pin, reason)` with a reason in `model_policy.HOLDS`. It must not launch a verified read
+  when `pin.model` is `None`.
+- `claude_cli(cmd, prompt, timeout)` and `run_claude(...)` without a pin are unchanged.
+
+With a model, the call adds `--model` and runs as `--output-format stream-json --verbose`; tools, timeout and the other
+flags are as before. A command that already has `--model` or `--fallback-model` is held. There is no fallback model.
+
+## Holds
+
+The answer is used only when the stream ends in its one result and every main assistant message names exactly the chosen
+model. Helper models in `modelUsage` are recorded and prove nothing. These are saved as holds for the task, model and
+selection revision, and the answer is discarded: `model_unavailable`, `access_denied`, `receipt_mismatch`,
+`receipt_unverified`. If the hold can't be saved, the answer is still discarded. Other failures (timeout, sign-in, usage
+limit, nonzero exit) behave as before.
+
+A held task makes no further launch until the owner changes its selection, or retries it
+(`save(..., retry=True)`), which gives the same selection a new revision. With the policy off there is no store: a
+mismatch is raised but not remembered.
+
+## Store
+
+`workspace/<name>/data/model-settings/policy.sqlite3`: folder `0700`, file and journal `0600`, rollback journal.
+
+- `initialize(cfg)` creates it during an authorized setup. An existing store is validated, never overwritten or reset.
+  Nothing else creates it.
+- `save(cfg, task, model, expected_revision, retry=False)` returns the task's new revision. `expected_revision` is the
+  task's revision as the owner saw it (`0` if never set); otherwise `StaleRevision(current)` and nothing changes.
+  Revisions are numbered across the store, so no two changes share one.
+- `snapshot(cfg, executable=None)` returns every task with its selection, baseline, revision, hold and access labels.
+- Changes are kept in an `audit` table that triggers make append-only; holds are append-only too.
+- A crash in the middle of a write can leave a journal that a read-only open can't recover: eligible tasks are then
+  held until a `save` opens the store for writing.
+
+## What the log says
+
+A launch with a pin adds `pipeline`, `policy_task`, `selection_revision`, `main_model` and `policy_hold` to its row in
+`claude-usage.jsonl`, and names `task`. No prompt or reply is kept. Older rows lack these fields and are read as before.
+`requested_model` is what was asked for; `main_model` and `actual_models` are what was reported; `main_model` is unknown
+for a default call. `cost_usd` is Claude Code's **estimate**, never a charge. `learning_metrics` takes `--pipeline`.

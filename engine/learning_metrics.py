@@ -3,7 +3,7 @@
 intervention/triage events (row formats: docs/learning-metrics.md).
 
   python3 engine/learning_metrics.py FILE [FILE ...] [--job ID] [--task T] [--purpose P] [--cohort C] [--step S]
-                                     [--model M] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
+                                     [--pipeline N] [--model M] [--since YYYY-MM-DD] [--until YYYY-MM-DD]
 
 It reads only those files and writes only to stdout: no default paths, no service or model calls, nothing on import.
 An unknown is null, never 0. Problems are reported by file name and line number, never by content."""
@@ -23,7 +23,7 @@ RECEIPT_EVIDENCE = ("destination_readback", "operator_confirmation", "artifact_c
 BILLING_EVIDENCE = {"actual": ("invoice", "provider_console"), "subscription": ("subscription_record",)}
 EVENT_KINDS, EVENT_SOURCES = ("intervention", "triage"), ("manual", "synthetic")
 OUTCOMES = ("ok", "reported_error", "nonzero_exit", "invalid_reply", "timeout", "os_error", "exception", "interrupted")
-FILTERS = ("job", "task", "purpose", "cohort", "step", "model", "since", "until")
+FILTERS = ("job", "task", "purpose", "cohort", "step", "pipeline", "model", "since", "until")
 _CATEGORY = r"[a-z0-9][a-z0-9_-]{0,39}"
 
 
@@ -40,7 +40,11 @@ def _attempt(r: dict, legacy: bool) -> dict:
             "outcome": r.get("outcome") if r.get("outcome") in OUTCOMES else None,
             "error": r.get("error") if isinstance(r.get("error"), bool) else None,
             "billing": r.get("billing") if r.get("billing") in ("api", "subscription") else "unknown",
-            "requested_model": model_name(r.get("requested_model")), "models": models}
+            "requested_model": model_name(r.get("requested_model")), "models": models,
+            # only on rows of a launch with a model policy Pin (docs/model-controls.md)
+            "pipeline": ident(r.get("pipeline")), "policy_task": ident(r.get("policy_task")),
+            "selection_revision": amount(r.get("selection_revision"), whole=True),
+            "main_model": model_name(r.get("main_model")), "policy_hold": ident(r.get("policy_hold"))}
 
 
 def _paired(r: dict) -> bool:
@@ -218,7 +222,8 @@ def _per_model(rows: list) -> dict:
 def _matches(a: dict, f: dict) -> bool:
     day = (a["at"] or "")[:10]
     return (all(a[field] == f[name] for name, field in
-                (("job", "job_id"), ("task", "task"), ("purpose", "purpose"), ("cohort", "cohort"), ("step", "step"))
+                (("job", "job_id"), ("task", "task"), ("purpose", "purpose"), ("cohort", "cohort"), ("step", "step"),
+                 ("pipeline", "pipeline"))
                 if f.get(name))
             and (not f.get("model") or f["model"] in (a["models"] or {}))
             and (not f.get("since") or (day != "" and day >= f["since"]))
@@ -309,14 +314,18 @@ def report(paths: list, **filters) -> dict:
 
 # The task codes the engine sets, as the status page names them; any other or none is shown as unclassified.
 TASK_NAMES = {"planner-read": "Planner read (sync)", "notion-read-fallback": "Notion read fallback",
-              "log-answer": "Production log reply", "log-write-fallback": "Log write fallback"}
+              "log-answer": "Production log reply", "log-write-fallback": "Log write fallback",
+              "footage-look": "Footage look", "cut-plan": "Cut plan", "broll-tag-refine": "B-roll tag refinement",
+              "live-scan": "Livestream scan", "live-sets": "Livestream sets", "live-find": "Livestream find"}
 
 
-def usage_groups(path, today: str, since: str) -> dict:
+def usage_groups(path, today: str, since: str, pipeline: str | None = None) -> dict:
     """The status page's view of one usage log: attempts by task and actual model, for the day `today` and from the day
-    `since` on. Holds no identifiers. An unknown is None, never 0. Raises ValueError when the file can't be read."""
+    `since` on. Holds no identifiers. An unknown is None, never 0. Raises ValueError when the file can't be read.
+    pipeline: only the rows that name it; rows that name none are left out."""
     data = load([path])
-    rows = list(data["attempt"].values()) + data["legacy"]
+    rows = [a for a in list(data["attempt"].values()) + data["legacy"]
+            if pipeline is None or a["pipeline"] == pipeline]
 
     def groups(keep) -> list:
         by: dict = {}
