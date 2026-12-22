@@ -632,7 +632,7 @@ class ManualChoice(PlannerStubs):
         cases = {  # name: (the CLI, its events, whether the marker stays)
             "budget": (self.cli, ends(subtype="error_max_budget_usd", is_error=True), False),
             "answer": (self.cli, ends(total_cost_usd=9.0), False),
-            "never started": (raises(OSError()), None, False),
+            "os error": (raises(OSError()), None, True),
             "timeout": (raises(subprocess.TimeoutExpired("claude", 1)), None, True),
             "nonzero exit": (exits(1), None, True),
             "signal": (exits(-9), None, True),
@@ -663,6 +663,29 @@ class ManualChoice(PlannerStubs):
                 own = [m for m in self.markers() if m[2] == revision]  # a retry leaves older revisions' markers
                 self.assertEqual((len(own), self.holds()), (int(stays), []))
                 revision = self.choose(SONNET, revision, retry=True)
+
+    def test_an_os_error_of_the_launch_keeps_the_marker(self):
+        def broke(cmd, input, **kw):  # perhaps after the CLI started: strict_call can't tell
+            self.commands.append(cmd)
+            raise BrokenPipeError
+
+        model_policy.initialize(self.cfg)
+        revision = self.choose(OPUS)
+        common.RUN.update(counts={}, model=[], clips=[], rates={})
+        self.addCleanup(common.RUN.clear)
+        with mock.patch.object(subprocess, "run", broke):
+            self.assertIsNone(self.read("j-1"))
+        row = self.receipts()["j-1"]
+        self.assertEqual((row["status"], row["reason"], row["actual_model"], row["estimated_cost_usd"]),
+                         ("unknown", "cli_unavailable", None, None))
+        self.assertEqual(self.markers(), [(model_policy.PLANNER, OPUS, revision, supervised.TIMEOUT_S)])
+        self.assertEqual([(r["outcome"], r["cost_usd"]) for r in self.rows()], [("os_error", None)])
+        with mock.patch("builtins.print") as said:
+            self.assertIsNone(self.read("j-2"))
+        self.assertIn(model_policy.REASONS["in_progress"], said.call_args.args[0])
+        self.assertEqual((len(self.commands), "j-2" in self.receipts(), self.holds()), (1, False, []))
+        self.assertEqual(common.RUN["counts"], {"planner reads (model)": 1, "planner reads failed": 2})
+        self.ordinary.assert_not_called()
 
     def test_a_model_problem_saves_its_hold_and_removes_the_marker_before_the_receipt(self):
         model_policy.initialize(self.cfg)

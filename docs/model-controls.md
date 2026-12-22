@@ -188,9 +188,8 @@ mismatch is raised but not remembered.
 - Order of one launch: preflight (a hold here claims no receipt and no marker), the action's receipt as `started`
   (an action with no ID or with a receipt touches no marker), the marker with the read's 300 s timeout, then the launch.
   If the marker is refused (a choice changed, a hold or another call's marker since preflight), that receipt is closed
-  `unknown` with the refusal's reason and no `latency_ms`: no CLI, no ordinary read, no usage row, and it isn't counted
-  as a planner read by the model (it is counted as a failed one). The same action is never read again, also after the
-  owner changes the selection.
+  `unknown` with the refusal's reason and no `latency_ms`: no CLI, no ordinary read and no usage row; it is counted as a
+  failed read, not as an attempt. The same action is never read again, also after the owner changes the selection.
 - After the launch: a model problem saves its hold and removes the marker in one transaction, then closes the receipt.
   Anything else closes the receipt, then removes the marker if the launch is known to be over (below).
 - Receipts and markers are two SQLite files, so no step spans both. A stop between the receipt and the marker leaves a
@@ -198,10 +197,14 @@ mismatch is raised but not remembered.
   though nothing ran. A receipt or hold that can't be saved leaves the marker. A marker that can't be removed after a
   saved, verified receipt leaves the answer in use and blocks the next run.
 - The marker is removed only when the CLI exited with status 0 and a whole stream whose one result, its last event, is a
-  success (`is_error: false`) or an error (`is_error: true`, an `error_` subtype), or when the CLI couldn't be started.
+  success (`is_error: false`) or an error (`is_error: true`, an `error_` subtype).
   The strict read keeps no exit status, so **any nonzero exit leaves the marker**, an error result such as a budget stop
-  included, and so do a timeout, an interruption and a missing, torn or contradictory result. The next due runs then
-  launch nothing (`in_progress`, after 300 s `uncertain`) until the owner retries or changes the choice.
+  included, and so do a timeout, an interruption and a missing, torn or contradictory result. So does
+  `cli_unavailable`, unlike a launch through `common.claude_cli`: the strict read reports any `OSError` of the launch that
+  way, one after the CLI started included, so it doesn't prove that no model ran. The next due runs then launch nothing
+  (`in_progress`, after 300 s `uncertain`) until the owner retries or changes the choice.
+- "planner reads (model)" counts attempts: each call of the strict read, however it ends. It doesn't show that a model
+  ran or that anything was spent. A held preflight or a refused receipt or marker isn't counted.
 - Holds saved after a launch: `model_unavailable` or `access_denied` when the CLI's events show it (HTTP status 404 or
   403, `model_not_found`, or its own wording in a failed result); `receipt_mismatch` when another model is named, a
   helper in `modelUsage` included (this read accepts one model only); `receipt_unverified` when the model check fails

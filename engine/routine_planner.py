@@ -103,16 +103,13 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
             _finish(receipts, action, e.reason, None, None, None)  # unsaved, it stays started: no call either way
             return None
     t0 = time.monotonic()
-    why = None
+    common.tally("planner reads (model)")  # an attempt, however it ends: not evidence that anything was spent
     with common.attempt_context(task=TASK, job_id=action):
         try:
             why, text, events = supervised.strict_call(want, model, budget)
         except Exception:  # noqa: BLE001
             why, text, events = "cli_failed", None, []
-        finally:  # counted however the launch ended, unless the CLI never started
-            if why != "cli_unavailable":
-                common.tally("planner reads (model)")
-    ended = why == "cli_unavailable" or _ended(why, events)  # before the checks below replace why
+    ended = _ended(why, events)  # before the checks below replace why
     latency_ms = int((time.monotonic() - t0) * 1000)
     actual = _actual_model(events)
     cost = common.amount((_result(events) or {}).get("total_cost_usd"))  # Claude Code's estimate, not a charge
@@ -146,8 +143,9 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
 def _ended(why: str | None, events: list) -> bool:
     """Whether strict_call's launch is known to be over: the CLI exited with status 0, its stream is whole, and its one
     result, the last event, is a success or an error. why: strict_call's own reason. It keeps no exit status, so after
-    a failed exit (perhaps a signal) nothing is known."""
-    if why in ("cli_failed", "timeout", "unreadable_stream"):
+    a failed exit (perhaps a signal) nothing is known. Its cli_unavailable is any OSError of the launch, also one after
+    the CLI started, so it doesn't show that nothing ran."""
+    if why in ("cli_failed", "cli_unavailable", "timeout", "unreadable_stream"):
         return False
     end = _result(events)
     if not end:
