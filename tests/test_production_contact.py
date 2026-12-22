@@ -126,6 +126,79 @@ class Routing(Case):
         self.assertEqual(logbook.routes(self.cfg), {})
 
 
+ONE, TWO = "abcdef12-" + "3456-7890-abcd-ef1234567890", "1" * 32  # synthetic
+
+
+class SharedAccount(Case):
+    def setUp(self):
+        super().setUp()
+        self.cfg["production_contact"] = {"enabled": True, "shared_account_roles": True}
+        self.cfg["production_review"] = {"enabled": True, "supervised_mcp": True, "package_writes": False,
+                                         "delegated_final_signoff": True, "delegated_final_signoff_profile": "t",
+                                         "identities": {"creator": ONE, "reviewer": ONE.replace("-", "").upper()}}
+
+    def direct(self, what):
+        (self.dir / ".contact-warning").unlink(missing_ok=True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            row = self.notice()
+        self.assertEqual((row["for"], row.get("contact")), (self.cfg["people"]["creator"], None), what)
+        self.assertTrue(logbook.contact(self.cfg)["problem"], what)
+
+    def test_one_identity_routes_only_with_the_switch_and_a_valid_delegation(self):
+        self.assertIsNone(logbook.contact(self.cfg)["problem"])
+        self.assertEqual(self.notice()["for"], "Dot")
+        for flag in (False, 1, "true", None):
+            self.cfg["production_contact"]["shared_account_roles"] = flag
+            self.direct(flag)
+        del self.cfg["production_contact"]["shared_account_roles"]
+        self.direct("absent")
+
+    def test_an_invalid_delegation_or_label_stays_direct(self):
+        good = copy.deepcopy(self.cfg)
+        for key, value in (("delegated_final_signoff_profile", "T"), ("delegated_final_signoff", False),
+                           ("delegated_final_signoff", "true"), ("package_writes", True), ("enabled", False),
+                           ("supervised_mcp", False)):
+            self.cfg["production_review"] = dict(good["production_review"], **{key: value})
+            self.direct((key, value))
+        self.cfg["production_review"] = good["production_review"]
+        for label in (" s A-m ", ""):
+            self.cfg["people"] = {"creator": "Sam", "reviewer": label}
+            self.direct(label)
+
+    def test_missing_or_malformed_review_and_identities_stay_direct(self):
+        good = self.cfg["production_review"]
+        for review in (None, "x", [], {}, dict(good, identities=None), dict(good, identities="x"),
+                       dict(good, identities={}), dict(good, identities={"creator": ONE}),
+                       dict(good, identities={"creator": ONE, "reviewer": "nope"})):
+            self.cfg["production_review"] = review
+            self.direct(review)
+        del self.cfg["production_review"]
+        self.direct("absent")
+
+    def test_two_identities_route_the_same_whatever_the_switch(self):
+        self.cfg["production_review"] = {"identities": {"creator": ONE, "reviewer": TWO}}
+        for flag in (None, False, True):
+            self.cfg["production_contact"]["shared_account_roles"] = flag
+            self.assertEqual(self.notice()["for"], "Dot", flag)
+
+    def test_reserved_notices_stay_with_the_creator(self):
+        for kw in ({"cls": "protected"}, {"cls": None}, {"details": "Sign-in failed."}):
+            self.assertEqual(self.notice(**kw)["for"], "Sam", kw)
+
+    def test_only_the_recorded_label_proves_a_row(self):
+        op = self.notice("technical")["op"]
+        logbook.bind_route(self.cfg, op, [{"id": ROW}])
+        row = person(Who="Production", For="Dot", Ref="vo_1a", Details=f"x\n[log {op}]")
+        watcher_health.decisions(self.cfg, [row])
+        self.assertIn(ROW, watcher_health.snapshot(self.cfg)["contacts"])
+        watcher_health.decisions(self.cfg, [{**row, "For": "Sam"}])
+        self.assertNotIn("contacts", watcher_health.snapshot(self.cfg))
+        path = self.dir / logbook.ROUTES / f"{op}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "to": "Sam"}))  # and the reverse
+        watcher_health.decisions(self.cfg, [row])
+        self.assertNotIn("contacts", watcher_health.snapshot(self.cfg))
+
+
 class Sending(Case):
     def setUp(self):
         super().setUp()
@@ -330,6 +403,20 @@ class OwnerRelay(Inbox):
                 contextlib.redirect_stdout(io.StringIO()):
             row = self.notice("owner-relay")
         self.assertEqual((row["for"], row.get("contact"), row.get("op")), ("Sam", None, None))
+
+
+class SharedOwnerRelay(Inbox):
+    def test_a_generic_reply_leaves_the_relay_open(self):
+        self.cfg["production_contact"] = {"enabled": True, "shared_account_roles": True}
+        self.cfg["production_review"] = {"enabled": True, "supervised_mcp": True, "package_writes": False,
+                                         "delegated_final_signoff": True, "delegated_final_signoff_profile": "t",
+                                         "identities": {"creator": ONE, "reviewer": ONE}}
+        row = self.notice("owner-relay")
+        self.assertEqual(row["for"], "Dot")
+        (self.dir / "outbox.jsonl").unlink()
+        reply = person(Who="Production", For="Dot", Ref="vo_1a", Reply="Done, approved.",
+                       Details=f"{row['details']}\n[log {row['op']}]")
+        self.assertEqual(self.inbox(reply), [])
 
 
 class Unanswered(Inbox):

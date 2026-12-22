@@ -9,8 +9,17 @@ added.
 
 `people.creator` and `people.reviewer` must both be written in the profile and differ (compared without case, spaces or
 dashes; `Everyone` and `Production` are not names). When `production_review.identities` holds both, they must be two
-different Notion IDs. `For` uses names, so a name never proves who anyone is. An unusable setup leaves every notice with
-the creator, prints one warning per distinct problem and shows one item on the status page. No log row is written for it.
+different Notion IDs, except on a shared account as below. `For` uses names, so a name never proves who anyone is. An
+unusable setup leaves every notice with the creator, prints one warning per distinct problem and shows one item on the status page. No log row is written for it.
+
+## Shared account
+
+When the creator and the reviewer use one Notion account, both identities are the same ID. That is accepted only with
+`"shared_account_roles": true` (off by default; no other value counts) in `production_contact`, and a valid delegated
+final sign-off (`production_review.delegated_final_signoff` with everything it requires, including the profile-name
+pin). The two names must still differ: the `For` name is all that tells the roles apart. With the switch on, a missing
+or invalid identity also makes the setup unusable. Two different IDs route the same with or without it. It only changes
+who is asked and grants no authority.
 
 ## Classes
 

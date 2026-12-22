@@ -37,8 +37,9 @@ def _same(name: str) -> str:
 def contact(cfg: dict) -> dict:
     """{"on": opted in, "reviewer": the follow-up contact's For name or None, "creator": name or None,
     "problem": why an opted-in profile can't route, or None}. Both names must be written in people (no default is ever
-    guessed) and differ; Notion identities, when both are set, must be two different Notion IDs. They are For options,
-    never proof of who anyone is."""
+    guessed) and differ; Notion identities, when both are set, must be two different Notion IDs. One shared ID is allowed
+    only with shared_account_roles exactly true and a valid delegated sign-off (common.delegated), and that switch also
+    needs both identities. The names are For options, never proof of who anyone is."""
     sec = cfg.get("production_contact")
     out = {"on": isinstance(sec, dict) and sec.get("enabled") is True, "reviewer": None, "creator": None, "problem": None}
     if not out["on"]:
@@ -60,6 +61,7 @@ def contact(cfg: dict) -> dict:
         return bad("people.reviewer is the creator")
     review = cfg.get("production_review")
     ids = review.get("identities") if isinstance(review, dict) else None
+    shared, got = sec.get("shared_account_roles") is True, {}
     if ids is not None:
         import common
         if not isinstance(ids, dict):
@@ -67,8 +69,11 @@ def contact(cfg: dict) -> dict:
         got = {r: ids.get(r) for r in ("creator", "reviewer") if ids.get(r)}
         if any(common.notion_uuid(v) is None for v in got.values()):
             return bad("a Notion identity isn't a Notion ID")
-        if len(got) == 2 and common.notion_uuid(got["creator"]) == common.notion_uuid(got["reviewer"]):
+        if len(got) == 2 and common.notion_uuid(got["creator"]) == common.notion_uuid(got["reviewer"]) \
+                and not (shared and common.delegated(cfg)):  # delegated() holds these same two IDs to one account
             return bad("the reviewer's Notion identity is the creator's")
+    if shared and len(got) != 2:
+        return bad("shared_account_roles needs both production_review.identities")
     return dict(out, **names)
 
 
@@ -192,13 +197,15 @@ def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card:
             if st.pop(ref, None) is not None:
                 _save(cfg, "blocked.json", st)
     import common
+    # a production_review that isn't a mapping is off, so it never loses a notice
+    one_pass = isinstance(cfg.get("production_review") or {}, dict) and common.one_pass(cfg)
     routed = None
     if status == "Open":
         direct = row["for"]
         to = contact_for(cfg, direct, contact_class, entry, details)  # the whole notice, before it is shortened
         if to != direct:
             row["for"], row["contact"], routed = to, contact_class, to
-    if routed or common.one_pass(cfg):  # the row's own id, written with it: an interrupted send is recognised, never repeated
+    if routed or one_pass:  # the row's own id, written with it: an interrupted send is recognised, never repeated
         import uuid
         row["op"] = uuid.uuid4().hex[:12]
     if routed:  # recorded before the row can be created; a failure leaves it unclassified and never stops the notice
@@ -210,7 +217,7 @@ def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card:
             if contact_class == "owner-relay":  # without its record a reply could close it: it stays with the creator
                 row["for"] = direct
                 row.pop("contact")
-                if not common.one_pass(cfg):
+                if not one_pass:
                     row.pop("op")
     if row.get("contact") == "owner-relay":  # kept with the row itself, whatever becomes of the local record
         row["details"] = f"{details[:1899 - len(OWNER_MARK)]}\n{OWNER_MARK}"
