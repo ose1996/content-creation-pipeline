@@ -121,6 +121,19 @@ def due(cfg: dict, name: str, minutes: int, force: bool) -> bool:
     return True
 
 
+def job(cfg: dict, *operation) -> str | None:
+    """The attempt log's job ID of one operation of this pipeline, or None when part of its identity is missing."""
+    return None if None in operation else common.job_ref(cfg.get("name") or "", *operation)
+
+
+def cycle(cfg: dict, name: str) -> int | None:
+    """What identifies this due run of a timed step: its stamp's time (due() writes it before the step runs)."""
+    try:
+        return (cfg["data"] / f".sync-{name}").stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def page_id(url: str | None) -> str:
     """The 32 hex digits that end a Notion link's path ("" if none). A title slug ending in a hex letter
     ("…-Simple-4339…") must not shift it: same rule as notion_api.page_id."""
@@ -289,10 +302,12 @@ def flush(cfg: dict) -> None:
         if r.get("prod_status") and r.get("card") and not r.get("prod_queued"):
             updates.append({"page": r["card"], "props": status_props(cfg, r)})
     log = cfg["notion"]["log"]
-    out = run_claude(FLUSH_PROMPT.format(log=log, log_id=log.split("//")[-1], rows=json.dumps(
-        [{k: ("\n".join(x for x in (r.get(k), f"[log {r['op']}]") if x) if k == "details" and r.get("contact")
-              else r.get(k)) for k in ("entry", "for", "type", "status", "details", "ref", "card")} for r in rows],
-        ensure_ascii=False), updates=json.dumps(updates, ensure_ascii=False)), tools=NOTION_W, timeout=900)
+    ops = sorted(str(i["op"]) for i in items if i.get("op")) or None
+    with common.attempt_context(task="log-write-fallback", job_id=job(cfg, "log-write", ops and ",".join(ops))):
+        out = run_claude(FLUSH_PROMPT.format(log=log, log_id=log.split("//")[-1], rows=json.dumps(
+            [{k: ("\n".join(x for x in (r.get(k), f"[log {r['op']}]") if x) if k == "details" and r.get("contact")
+                  else r.get(k)) for k in ("entry", "for", "type", "status", "details", "ref", "card")} for r in rows],
+            ensure_ascii=False), updates=json.dumps(updates, ensure_ascii=False)), tools=NOTION_W, timeout=900)
     res = json_in(out)
     if res.get("created", 0) < len(rows):
         print(f"log flush incomplete ({res}); will retry")
@@ -1089,9 +1104,11 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
         res = read_views(cfg)
     except Exception as e:  # noqa: BLE001  (the API can't read them now: read the views through Claude as before)
         print(f"log: Notion API read failed ({str(e)[:150]}); reading the views through Claude")
-        res = json_in(run_claude(READ_PROMPT.format(log_view=cfg["notion"]["log_open_view"],
-                                                    cal_view=cfg["notion"]["decisions_view"]),
-                                 tools=NOTION_Q, timeout=600))
+        with common.attempt_context(task="notion-read-fallback",
+                                    job_id=job(cfg, "notion-read", cycle(cfg, "inbox"))):
+            res = json_in(run_claude(READ_PROMPT.format(log_view=cfg["notion"]["log_open_view"],
+                                                        cal_view=cfg["notion"]["decisions_view"]),
+                                     tools=NOTION_Q, timeout=600))
     if res.get("error"):
         print(f"log: could not read Notion ({str(res['error'])[:200]}); will retry")
         trouble(cfg, "production-log", "reading the Production log and decisions", str(res["error"]),
@@ -1227,10 +1244,10 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
             cre, rev = creator(cfg), reviewer(cfg)
             tail = (cfg["data"] / "watch.log").read_text()[-3000:] if (cfg["data"] / "watch.log").exists() else ""
             try:
-                ans = json_in(run_claude(ANSWER_PROMPT.format(creator=cre, reviewer=rev,
-                                                              who=r.get("Who"), kind=r.get("Type"), entry=r.get("Entry"),
-                                                              details=r.get("Details") or "", records=records(con, cfg),
-                                                              log_tail=tail), timeout=300))
+                with common.attempt_context(task="log-answer", job_id=job(cfg, "log-answer", r.get("url"))):
+                    ans = json_in(run_claude(ANSWER_PROMPT.format(
+                        creator=cre, reviewer=rev, who=r.get("Who"), kind=r.get("Type"), entry=r.get("Entry"),
+                        details=r.get("Details") or "", records=records(con, cfg), log_tail=tail), timeout=300))
             except Exception as e:  # noqa: BLE001
                 print(f"log: couldn't answer '{r.get('Entry')}' ({str(e)[-150:]}); will retry")
                 continue
@@ -1282,7 +1299,8 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
 def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     mc = cfg["metricool"]
     tz = common.tz_name(cfg)
-    posts = read_planner(cfg, 60)
+    with common.attempt_context(task="planner-read", job_id=job(cfg, "planner-read", cycle(cfg, "metricool"))):
+        posts = read_planner(cfg, 60)
     if posts is None:
         print("metricool: could not read the planner; will retry")
         trouble(cfg, "metricool", "reading the Metricool planner", "the planner couldn't be read",

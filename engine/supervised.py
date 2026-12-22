@@ -25,6 +25,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -77,8 +78,19 @@ REASONS = {
 
 
 def spawn(cmd: list, prompt: str, timeout: int) -> tuple[int, str]:
-    """Run the CLI once: (exit status, standard output). Replaced in tests; nothing here retries."""
-    r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+    """Run the CLI once: (exit status, standard output). Replaced in tests; nothing here retries. The launch is
+    recorded as one attempt (common.record_stream), whatever happens to it."""
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
+    except BaseException as e:
+        common.record_stream(cmd, t0, exc=e)
+        raise
+    try:
+        events, ok = stream(r.stdout)
+    except Exception:  # noqa: BLE001  (the caller reads the output itself: recording never changes what it gets)
+        events, ok = [], False
+    common.record_stream(cmd, t0, r.returncode, events, ok)
     return r.returncode, r.stdout
 
 

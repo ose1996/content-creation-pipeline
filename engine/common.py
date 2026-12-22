@@ -185,6 +185,40 @@ def _record_attempt(cmd: list, t0: float, outcome: str, reply: dict | None, erro
     return rec
 
 
+def _raised(e: BaseException) -> str:
+    """The outcome category of a launch that raised."""
+    import subprocess
+    return ("timeout" if isinstance(e, subprocess.TimeoutExpired) else "os_error" if isinstance(e, OSError) else
+            "exception" if isinstance(e, Exception) else "interrupted")
+
+
+def record_stream(cmd: list, t0: float, code: int | None = None, events: list | tuple = (), readable: bool = False,
+                  exc: BaseException | None = None) -> None:
+    """One attempt row for a `--output-format stream-json` launch. Only what the final result event reports is kept
+    (message events are never added up); with no result event, usage and models are unknown. The ledger isn't counted
+    here: the caller does that. Never raises and keeps nothing of the stream's content."""
+    try:
+        done = [e for e in events if e.get("type") == "result"]
+        reply = done[-1] if done else None
+        if exc is not None:
+            outcome = _raised(exc)
+        elif code:
+            outcome = "nonzero_exit"
+        elif not (readable and reply):
+            outcome = "invalid_reply"
+        else:
+            failed = reply.get("is_error") or str(reply.get("subtype") or "").startswith("error")
+            outcome = "reported_error" if failed else "ok"
+        _record_attempt(cmd, t0, outcome, reply, outcome != "ok")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def job_ref(*parts) -> str:
+    """A stable opaque ID for one operation: a hash of what identifies it, holding none of it."""
+    return "j-" + digest(list(parts), 24)
+
+
 def claude_cli(cmd: list, prompt: str, timeout: int):
     """Run headless Claude (`claude -p ...`) with only what the call uses (trim_flags) and record each attempt, failed
     ones included (tokens and Claude Code's estimated cost, null when not reported), in USAGE_LOG, for the status page
@@ -198,10 +232,7 @@ def claude_cli(cmd: list, prompt: str, timeout: int):
     try:
         r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
     except BaseException as e:
-        outcome = ("timeout" if isinstance(e, subprocess.TimeoutExpired) else
-                   "os_error" if isinstance(e, OSError) else
-                   "exception" if isinstance(e, Exception) else "interrupted")
-        count_model(_record_attempt(cmd, t0, outcome, None, True))  # it ran, and what it used isn't known
+        count_model(_record_attempt(cmd, t0, _raised(e), None, True))  # it ran, and what it used isn't known
         raise
     text, reply = r.stdout, None
     try:
@@ -237,20 +268,23 @@ def usage_summary(now: float | None = None) -> dict:
             v["cost_unknown"] += 1
         v["tokens"] += sum(x for x in toks if isinstance(x, (int, float)))
         v["tokens_unknown"] += not all(isinstance(x, (int, float)) for x in toks)
-    if USAGE_LOG.exists():
-        for ln in USAGE_LOG.read_text().splitlines():
-            try:
-                r = json.loads(ln)
-            except ValueError:
-                continue
-            if not isinstance(r, dict):
-                continue
-            day = (r.get("at") or "")[:10]
-            for key, ok in (("week", day >= week), ("today", day == today)):
-                if ok:
-                    add(out[key], r)
-            if day == today:
-                add(out["steps"].setdefault(r.get("step") or "?", blank()), r)
+    try:
+        lines = USAGE_LOG.read_text(errors="replace").splitlines()
+    except OSError:  # no log yet, or one that can't be read
+        lines = []
+    for ln in lines:
+        try:
+            r = json.loads(ln)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(r, dict):
+            continue
+        day = str(r.get("at") or "")[:10]
+        for key, ok in (("week", day >= week), ("today", day == today)):
+            if ok:
+                add(out[key], r)
+        if day == today:
+            add(out["steps"].setdefault(str(r.get("step") or "?"), blank()), r)
     for v in [out["today"], out["week"], *out["steps"].values()]:
         v["cost_usd"] = round(v["cost_usd"], 2)
         v["complete"] = not (v["cost_unknown"] or v["tokens_unknown"])

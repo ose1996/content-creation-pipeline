@@ -1,14 +1,17 @@
 # Learning metrics
 
-Offline measurement of model attempts and verified jobs. Nothing here calls a model or a service, allocates a
-comparison, changes which model runs, or appears on the status page.
+Local measurement of model attempts and verified jobs. Recording and reporting call no model or service, allocate no
+comparison and change no model.
 
 ## What is recorded
 
 `common.claude_cli` appends one row per launch to `workspace/claude-usage.jsonl`, including launches that time out,
 can't start, exit nonzero or reply with something that isn't JSON. A metering failure is ignored: the call's result or
-exception is unchanged, and that attempt is then missing from the log. Calls that don't go through `claude_cli` (direct
-API calls in `engine/supervised.py` and `engine/metricool_auto.py`) are not in this log.
+exception is unchanged, and that attempt is then missing from the log.
+
+The strict planner read in `engine/supervised.py` (stream-json) records one row per launch too, from the final result
+event only; a launch with no result event has unknown usage and model. The automatic release's create call in
+`engine/metricool_auto.py` is not in this log.
 
 A row holds numbers, fixed categories and short identifiers only: no prompt, command, reply, error text or path.
 
@@ -28,11 +31,22 @@ with common.attempt_context(job_id="job-1", task="captions", skill_version="v2")
     common.claude_cli(cmd, prompt, 600)
 ```
 
-No engine step passes a context yet, so for real work job IDs, skill versions, effort and cohorts are **unknown**, and
-cost per verified job is unavailable.
+`engine/sync.py` names four tasks, each with a job ID that is a hash of the pipeline and the operation:
 
-`usage_summary` (the status page) is unchanged, but failed launches that used to leave no row are now counted as calls
-with unknown cost and tokens, so its totals are marked incomplete more often.
+| Task | Call | Job ID from |
+| --- | --- | --- |
+| `planner-read` | the periodic planner read (not the reads a release makes) | the due run |
+| `notion-read-fallback` | the views read through Claude when the API can't | the due run |
+| `log-answer` | answering a Production log row | the row |
+| `log-write-fallback` | queued rows written through Claude | the rows' operation markers, when they have them |
+
+A job ID says which operation a call was for. It is not proof that the operation succeeded, and two attempts that share
+one are not necessarily retries. Every other call has no task or job ID; skill versions, effort and cohorts stay
+**unknown**, and with no receipts cost per verified job is unavailable.
+
+The status page shows, besides its totals, attempts by task and actual model for today and the last 7 days, with
+reported tokens, Claude Code's estimate and the median time. It reads only this Mac's log, which every pipeline shares.
+Failed launches are counted as calls with unknown cost and tokens.
 
 ## Not recorded
 

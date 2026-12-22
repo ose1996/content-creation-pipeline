@@ -16,7 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -445,6 +445,18 @@ def dashboard_on(cfg: dict) -> bool:
     return (cfg.get("dashboard") or {}).get("enabled") is True
 
 
+def usage_by_task() -> dict | None:
+    """The local usage log by task and actual model (today and the last 7 days); None when it can't be worked out."""
+    try:
+        import learning_metrics
+        if not common.USAGE_LOG.exists():
+            return {"today": [], "week": [], "skipped": 0}
+        now = datetime.now()
+        return learning_metrics.usage_groups(common.USAGE_LOG, f"{now:%Y-%m-%d}", f"{now - timedelta(days=6):%Y-%m-%d}")
+    except Exception:  # noqa: BLE001  (a log that can't be read never breaks the page)
+        return None
+
+
 def data(cfg: dict) -> dict:
     WHO["reviewer"] = common.reviewer(cfg)
     d, root = cfg["data"], Path(__file__).resolve().parents[1]
@@ -486,7 +498,7 @@ def data(cfg: dict) -> dict:
             row.update(status="Waiting in Render Queue" + (f" (v{row['v']})" if row.get("v") else ""), tone="wait")
         row.pop("_waiting", None), row.pop("_approved", None)
     from common import usage_summary
-    out["usage"] = usage_summary()
+    out["usage"] = dict(usage_summary(), by_task=usage_by_task())
     od = d.parent / "out"
     if od.is_dir():
         out["ready"] = [{"file": p.name, "min": int((now - p.stat().st_mtime) // 60)}
@@ -579,7 +591,7 @@ dl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;margin:0}d
 .key{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}.s1{background:var(--s1)}.s2{background:var(--s2)}.s3{background:var(--s3)}
 summary{cursor:pointer}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:9px 10px 9px 0;border-bottom:1px solid var(--rule);vertical-align:top}
-th{font-size:12px;color:var(--mute);font-weight:600;border-bottom-color:var(--line)}.n{white-space:nowrap}#steps td,#steps th{padding:4px 6px 4px 0;font-size:13px}
+th{font-size:12px;color:var(--mute);font-weight:600;border-bottom-color:var(--line)}.n{white-space:nowrap}#steps td,#steps th{padding:4px 6px 4px 0;font-size:13px}#bytask td,#bytask th{padding:4px 6px 4px 0;font-size:13px}
 .ok{color:var(--ok)}.bad{color:var(--bad)}.wait{color:var(--wait)}.off{color:var(--mute)}.st{font-weight:600}
 .file{font:12px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;color:var(--mute)}
 .bar{height:8px;background:var(--card);border:1px solid var(--line);border-radius:4px;margin:4px 0;overflow:hidden}.bar i{display:block;height:100%;background:var(--cob);border-radius:0 4px 4px 0;transition:width .25s ease-out}
@@ -592,6 +604,7 @@ thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid v
 td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summary{min-height:44px}
 .cand td{padding-left:12px}.cand td:first-child{padding-left:12px}
 #steps thead{display:table-header-group}#steps tr{display:table-row}#steps td{display:table-cell;border-bottom:1px solid var(--rule)}
+#bytask thead{display:table-header-group}#bytask tr{display:table-row}#bytask td{display:table-cell;border-bottom:1px solid var(--rule)}
 .q{grid-template-columns:minmax(0,1fr)}.sum{grid-template-columns:minmax(0,1fr)}.who{grid-column:1;grid-row:auto;text-align:left}.who b{display:inline;margin-right:6px}
 .open{padding:0 0 4px 16px;text-align:left}.open a{display:inline-flex;align-items:center;min-height:44px;min-width:88px}}
 @media(prefers-reduced-motion:reduce){.dot{animation:none}.bar i{transition:none}}
@@ -609,6 +622,8 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <section id=s-backlog hidden><h2 tabindex=-1>Recorded review backlog</h2><div id=backlog></div></section>
 <section id=s-sources hidden><h2 tabindex=-1>Watcher checks</h2><ul id=sources></ul></section>
 <section><h2 tabindex=-1>Claude usage</h2><div id=use></div><details><summary><small>Today by step</small></summary><table id=steps></table></details>
+<details><summary><small>By task and model</small></summary><table id=bytask></table>
+<p><small id=bytasknote></small></p></details>
 <p><small>Cost is Claude Code's API-price estimate for the watcher's headless calls, not your bill.</small></p></section>
 <section id=s-bank hidden><h2 tabindex=-1>Bank breakdown</h2><div id=bank></div></section>
 <section id=s-play hidden><h2 tabindex=-1>Playback</h2><ul id=playback></ul></section>
@@ -814,6 +829,19 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     put("steps", steps.length ? "<thead><tr><th>Step</th><th>Calls</th><th>Tokens</th><th>Est. cost</th></tr></thead><tbody>" +
       steps.map(([k, v]) => `<tr${key(k)}><td>${esc(k)}</td><td>${esc(v.calls)}</td><td>${toks(v)}</td><td>${usd(v)}</td></tr>`).join("") + "</tbody>"
       : "<tbody><tr><td><small>No calls recorded today.</small></td></tr></tbody>");
+    const g = u && u.by_task, seen = keys();
+    const group = (title, list) => `<tr${seen("h:" + title)}><th colspan=5>${title}</th></tr>` + (list.length ? list.map(x =>
+      `<tr${seen(title + "|" + x.task + "|" + x.model)}><td>${esc(x.task)}<br><small>${esc(x.model === "unknown" ? "model unknown"
+        : x.model === "multiple" ? "multiple models" : x.model)}${x.alternate ? " · " + esc(x.alternate) + " assigned alternate" : ""}</small></td>` +
+      `<td>${esc(x.attempts)}</td><td>${isNum(x.tokens) ? (x.tokens_incomplete ? "at least " : "") + tok(x.tokens) : "unknown"}</td>` +
+      `<td>${isNum(x.cost_usd) ? (x.cost_unknown ? "at least " : "") + "$" + x.cost_usd.toFixed(2) : "unknown"}</td>` +
+      `<td>${isNum(x.seconds) ? esc(x.seconds) + " s <small>(n=" + esc(x.seconds_n) + ")</small>" : "unknown"}</td></tr>`).join("")
+      : `<tr${seen("none:" + title)}><td colspan=5><small>No calls recorded.</small></td></tr>`);
+    put("bytask", g ? "<thead><tr><th>Task and model</th><th>Attempts</th><th>Tokens</th><th>Est. cost</th><th>Median time</th></tr></thead><tbody>" +
+      group("Today", g.today || []) + group("Last 7 days", g.week || []) + "</tbody>"
+      : "<tbody><tr><td><small>Not available: the local usage log couldn't be read.</small></td></tr></tbody>");
+    text("bytasknote", "This Mac's local log, shared by every pipeline. Cost is Claude Code's estimate, not a bill. " +
+      "Older or unlabelled calls are Unclassified." + (g && g.skipped ? ` ${g.skipped} log line(s) couldn't be used and are left out.` : ""));
   };
 
   const render = d => {

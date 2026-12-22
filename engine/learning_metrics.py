@@ -307,6 +307,40 @@ def report(paths: list, **filters) -> dict:
     }
 
 
+# The task codes the engine sets, as the status page names them; any other or none is shown as unclassified.
+TASK_NAMES = {"planner-read": "Planner read (sync)", "notion-read-fallback": "Notion read fallback",
+              "log-answer": "Production log reply", "log-write-fallback": "Log write fallback"}
+
+
+def usage_groups(path, today: str, since: str) -> dict:
+    """The status page's view of one usage log: attempts by task and actual model, for the day `today` and from the day
+    `since` on. Holds no identifiers. An unknown is None, never 0. Raises ValueError when the file can't be read."""
+    data = load([path])
+    rows = list(data["attempt"].values()) + data["legacy"]
+
+    def groups(keep) -> list:
+        by: dict = {}
+        for a in rows:
+            if keep((a["at"] or "")[:10]):
+                key = (TASK_NAMES.get(a["task"], "Unclassified"), _actual_model(a) or "unknown")
+                by.setdefault(key, []).append(a)
+        out = []
+        for (task, model), v in sorted(by.items()):
+            s = _summary(v)
+            tokens = [s["tokens"][k] for k in TOKEN_KEYS]
+            known = [t["known_total"] for t in tokens if t["known_total"] is not None]
+            out.append({"task": task, "model": model, "attempts": len(v),
+                        "tokens": sum(known) if known else None, "tokens_incomplete": any(t["unknown"] for t in tokens),
+                        "cost_usd": s["cost_usd_estimate"]["known_total"],
+                        "cost_unknown": s["cost_usd_estimate"]["unknown"],
+                        "seconds": s["seconds"]["median"], "seconds_n": s["seconds"]["n"],
+                        "alternate": sum(1 for a in v if a["assignment"] == "alternate")})
+        return out
+
+    return {"today": groups(lambda day: day == today), "week": groups(lambda day: day >= since),
+            "skipped": sum(len(data[k]) for k in ("malformed", "torn_final_lines", "rejected", "conflicts"))}
+
+
 def main(argv: list | None = None) -> int:
     p = argparse.ArgumentParser(description="Report on explicit local metrics files (JSONL); prints JSON.")
     p.add_argument("files", nargs="+", metavar="FILE")
