@@ -33,7 +33,10 @@ PROBED_DENY = ("mcp__metricool__createScheduledPost,mcp__metricool__updateSchedu
                "mcp__metricool__createBrandTags,mcp__metricool__createScheduledPostForReview,"
                "mcp__metricool__getAnalyticsAvailableMetrics,mcp__metricool__getAnalyticsDataByMetrics,"
                "mcp__metricool__getBestTimeToPostByNetwork,mcp__metricool__getBrandSettings,mcp__metricool__getBrandTags,"
-               "mcp__metricool__getConnectionsUrl,mcp__metricool__sendScheduledPostForReview")
+               "mcp__metricool__getConnectionsUrl,mcp__metricool__sendScheduledPostForReview,"
+               "mcp__metricool__updateLibraryPost,mcp__metricool__deleteLibraryPost,"
+               "mcp__metricool__getLibraryPostAssignableUsers,mcp__metricool__getLibraryPost,"
+               "mcp__metricool__getLibraryPosts,mcp__metricool__createLibraryPost,mcp__metricool__getLibraryPostStates")
 STEPS = ("ADVISORY ONLY", "no permission, standing or otherwise", "confirms now on the card", "still Schedule",
          "no later log row withdraws or replaces", "If anything differs, stop", "1. Look at every entry",
          "drafts included", "never retry blindly", "2. Upload the private file", "never a public link",
@@ -1213,6 +1216,9 @@ class PlannerCheck(unittest.TestCase):
         "another read tool on offer": (lambda c: c.tools.append("mcp__metricool__getBrandSettings"), "not_scoped"),
         "a built-in tool on offer": (lambda c: c.tools.append("Bash"), "not_scoped"),
         "the read tool twice": (lambda c: c.tools.append(supervised.READ_TOOL), "not_scoped"),
+        "a library tool on offer": (lambda c: c.tools.append("mcp__metricool__getLibraryPosts"), "not_scoped"),
+        "an unknown tool on offer": (lambda c: c.tools.append("mcp__metricool__somethingNew"), "not_scoped"),
+        "tool search on offer": (lambda c: c.tools.append("ToolSearch"), "not_scoped"),
         "default permissions": (lambda c: setattr(c, "mode", "default"), "not_scoped"),
         "permissions bypassed": (lambda c: setattr(c, "mode", "bypassPermissions"), "not_scoped"),
         "server not connected": (lambda c: c.servers[0].update(status="failed"), "server_unavailable"),
@@ -1256,6 +1262,19 @@ class PlannerCheck(unittest.TestCase):
                 self.assertEqual(self.check(), {"status": "unavailable", "reason": why})
                 self.assertEqual(len(self.cli.calls), 1)
                 self.assertIn(why, supervised.REASONS)
+
+    def test_a_scope_failure_is_diagnosed_without_content(self):
+        self.cli.tools = [supervised.READ_TOOL, "ToolSearch", "mcp__metricool__getLibraryPosts", SECRET, {"x": SECRET}]
+        self.cli.mode = SECRET
+        self.cli.extra_uses = [{"type": "tool_use", "id": f"x{n}", "name": supervised.READ_TOOL, "input": {}}
+                               for n in range(12)]
+        with mock.patch("builtins.print") as said:
+            self.assertEqual(self.check(), {"status": "unavailable", "reason": "not_scoped"})
+        said.assert_called_once_with("metricool: not scoped: mode=other read_calls=9+ tools=mcp__metricool__"
+                                     "getScheduledPosts,mcp__metricool__getLibraryPosts,ToolSearch unknown=2")
+        init = {"type": "system", "subtype": "init", "tools": SECRET, "permissionMode": [SECRET]}
+        self.assertEqual(supervised.scope_diagnosis([init]), "mode=other read_calls=0 tools=unreadable")
+        self.assertEqual(supervised.scope_diagnosis([]), "unreadable")
 
     def test_inputs_as_the_schema_allows(self):
         for name, change in (("brand as text", lambda a: {**a, "brandId": "1"}),

@@ -1,9 +1,9 @@
 # Task model choice (offline component)
 
 `engine/task_model_choice.py` alternates two configured arms across tasks that were going to run anyway, so their
-results can be compared without extra work. It calls no model or service itself and schedules nothing. Its one runtime
-use is the periodic planner read, **off by default** (below). There is no Codex adapter: Codex can't be configured here,
-and any other use needs a later scoped review.
+results can be compared without extra work. It calls no model or service itself and schedules nothing. **Nothing at
+runtime uses it**: it is an offline component, and any use needs a later scoped review. The periodic planner read runs
+the one model set by hand (below). There is no Codex adapter.
 
 A decision is never permission to act. The caller's existing authorization, budget and retry rules apply unchanged.
 The component reserves no quota and adds no authorization step: it compares the facts it is given.
@@ -93,55 +93,57 @@ The database path must be on a local disk, in an existing folder.
 ## The periodic planner read
 
 `engine/routine_planner.py`, set by `routine_planner` in the pipeline's `pipeline.json`. Only the read `engine/sync.py`
-makes on its timer comes through it. A release's reads, every planner write and every creative task are unchanged.
+makes on its timer comes through it. A release's reads, every planner write and every creative task don't use these
+settings. Comparing models is done by hand: set `model`, look at the results, set another. Nothing alternates, compares
+or schedules a second call. An old `model_choice` section is ignored, and an old `model-choice.sqlite3` is left as it is.
 
 | Setting | Effect |
 | --- | --- |
-| `verified_read` off or absent | the read is made as before, whatever `model_choice` says |
+| section or `verified_read` absent or `false` | the read is made as before |
 | `verified_read` not `true` or `false` | as before, and the reason is printed |
-| `verified_read: true` | the pinned, strictly verified call of `engine/supervised.py`; the server's own answer is checked as a whole |
-| and `max_cost` or `max_quota` missing or invalid | no call: the reason is printed and the snapshot is kept |
-| and `model_choice` off, incomplete or not allowed | the verified read with the CLI's default model, same limits |
-| and `model_choice` complete | the verified read with the assigned arm's `--model` |
+| `verified_read: true` | the pinned, strictly verified call of `engine/supervised.py` with `--model`; the server's own answer is checked as a whole |
+| and `model`, `max_cost` or `max_quota` missing or invalid | no call of either kind: the reason is printed and the snapshot is kept |
+
+**Model.** `model` is exactly one of `claude-sonnet-5-6`, `claude-opus-5-6` or `claude-haiku-4-5-20251001`. Aliases,
+other dates and suffixed forms are refused. That an ID is listed doesn't show the account may use it: Haiku's access
+hasn't been tried. There is no fallback model. The read is used only when every assistant message and the result's
+`modelUsage` name exactly this model, so a reply that also reports a helper model is unreadable. A change applies from
+the next due run.
 
 **Limits.** A verified read needs both, in `routine_planner` itself:
 
-- `max_cost`: a whole number of US cents above 0, passed to this read's CLI call as `--max-budget-usd` (`100` is
+- `max_cost`: a whole number of US cents from 1 to 1000, passed to this read's CLI call as `--max-budget-usd` (`100` is
   `1.00`). Claude Code 2.1.353's `--help` describes the flag as the maximum dollar amount to spend on API calls, with
   `--print` only. Treat it as a stop threshold on the CLI's own cost estimate, not a hard limit on a bill. How it behaves
-  on a Max or Pro sign-in, where use counts against the plan's limits, hasn't been tried.
+  on a Max or Pro sign-in, where use counts against the plan's limits, hasn't been tried. A read whose reported estimate
+  is above `max_cost` is unreadable too.
 - `max_quota`: exactly `1`, one launch per due run.
 
 A read stopped at its budget is unreadable even if its answer had already arrived. Like a timeout, a refused model or any
-other failure, it uses up its due run: nothing is retried before the next one. No other model call gets the flag.
+other failure, it uses up its due run: nothing is retried before the next one. The next due run does launch again, so
+turning `verified_read` off after a failure is a manual step. No other model call gets the flag.
 
-**The check (`planner-raw-v1`).** The CLI's events show exactly one call with exactly the brand, timezone and dates; the
-result is one complete JSON page; every entry has a unique uuid, a publication time with no offset, `draft`, `text` and
-at least one provider with a network and a status that is `PENDING`, `PUBLISHED` or `AWAITING_CONFIRMATION`; no field
-sync reads has the wrong type; no key or uuid is repeated. Other fields are ignored. The CLI's stream must end in its one
-result event, a successful one, and the one tool result must be text only. Anything else is unreadable: sync keeps its
-snapshot, reports the trouble as before and makes **no fallback call**. These stream and status rules are this periodic
-read's alone: the reads a release makes are checked as before.
+**The check.** The CLI's events show a session offering only the planner read, and exactly one call with exactly the
+brand, timezone and dates; the result is one complete JSON page; every entry has a unique uuid, a publication time with
+no offset, `draft`, `text` and at least one provider with a network and a status that is `PENDING`, `PUBLISHED` or
+`AWAITING_CONFIRMATION`; no field sync reads has the wrong type; no key or uuid is repeated. Other fields are ignored.
+The CLI's stream must end in its one result event, a successful one, and the one tool result must be text only. Anything
+else is unreadable: sync keeps its snapshot, reports the trouble as before and makes **no fallback call**. These stream,
+model and status rules are this periodic read's alone.
+
+A session offered anything more than the planner read is `not_scoped`, here and in a release's reads. The log then says
+the permission mode, which known tool names were offered, how many unknown ones, and how often the read was called.
 
 Only those three statuses are known to the engine and its fixtures. A live planner holding any other state (a failed or
 publishing entry, say) is held until that state is reviewed and added.
 
-**Before turning `verified_read` on.** None of this has run against the live service. The read covers 30 days back to 60
-ahead: if the CLI truncates that answer or saves it to a file, or the live entries differ from the shape above, every
-read is held and the snapshot goes stale. The pinned Metricool server must be configured on the Mac.
+**Before turning `verified_read` on.** No read through this path has succeeded against the live service. The read covers
+30 days back to 60 ahead: if the CLI truncates that answer or saves it to a file, or the live entries differ from the
+shape above, every read is held and the snapshot goes stale. The pinned Metricool server must be configured on the Mac.
 
-**Choice.** The action ID is a hash of the pipeline and the due run's stamp. It is stored as started, in
-`workspace/<name>/model-choice.sqlite3`, before the launch; a run already started is not read again until the next due
-run (`--force` counts as a new one). If the store can't be read or written, or holds the run under other settings, whether
-the run already started can't be known: no call is made and the snapshot is kept. With `model_choice` off or incomplete
-the store isn't used and the verified read is made with the default model. The outcome keeps the reported model (unknown when the reply names none or several), skill `none`, the check
-and the elapsed time. The verdict is `failed` only when the model didn't make its one call as told; provider, sign-in,
-network, timeout and data problems are `unknown`. No cost is stored: the attempt log has Claude Code's estimate under the
-same job ID. This says nothing about charges, or about quality beyond the check.
-
-`entitled` and the worst cases are what you state in the profile; nothing verifies them or reserves quota. An arm's
-`worst_cost` is in the cents of `max_cost`; the choice compares it with that cap.
-Each arm's `model` must be a full Claude model ID: `claude-<family>-<version>-<date>`, or without the date from version
-4.6 on. Aliases, GPT and Codex names and suffixed forms are refused (the run reads with the default model and isn't
-compared). The check is of the form only, not that the model exists. A reply that reports another name than the one asked
-for counts as `non_success`.
+**Receipts.** The action ID is a hash of the pipeline and the due run's stamp. Before the launch it is stored as
+`started` in `workspace/<name>/planner-read-receipts.sqlite3`; an action that already has a receipt is not read again
+(`--force` counts as a new one). With no ID, or a store that can't be read or written, no call is made. The receipt then
+becomes `verified` or `unknown` and keeps the requested model, the actual one when the reply names exactly one, a fixed
+reason name, the elapsed time and Claude Code's cost estimate (not a charge). No content is stored. A receipt that stays
+`started` means what happened isn't known. If the result can't be saved, the read isn't used.

@@ -234,7 +234,7 @@ class BatchIdentity(unittest.TestCase):
         self.assertTrue(seen[4].startswith("j-"))
 
 
-# ---------- the optional verified planner read and model choice ----------
+# ---------- the optional verified planner read with a hand-set model ----------
 def entry(uuid="u-1", **more):
     return dict({"uuid": uuid, "id": 7, "publicationDate": {"dateTime": "2026-12-23T12:00:00", "timezone": "UTC"},
                  "draft": True, "text": "copy", "providers": [{"network": "tiktok", "status": "PENDING"}]}, **more)
@@ -259,19 +259,23 @@ class RawCheck(unittest.TestCase):
             self.assertIsNone(routine_planner.entries(text), text[:80])
 
 
-SONNET, HAIKU = "claude-sonnet-5-6", "claude-haiku-5-5"
+SONNET, OPUS, HAIKU = "claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-4-5-20251001"
+OLD_CHOICE = {"enabled": True, "policy_version": "v1", "check": "planner-raw-v1",
+              "default": {"model": OPUS, "entitled": True, "worst_cost": 100, "worst_quota": 1},
+              "alternate": {"model": HAIKU, "entitled": True, "worst_cost": 100, "worst_quota": 1}}
+
+
+class Stop(BaseException):
+    """The process stops during the call."""
 
 
 class PlannerStubs(Temp):
     def setUp(self):
         super().setUp()
-        arm = lambda m: {"model": m, "entitled": True, "worst_cost": 100, "worst_quota": 1}  # noqa: E731
-        self.conf = {"enabled": True, "policy_version": "v1", "check": "planner-raw-v1",
-                     "default": arm(SONNET), "alternate": arm(HAIKU)}
         self.cfg = {"name": "p", "data": self.dir, "metricool": {"brand_id": "9", "timezone": "UTC"},
-                    "routine_planner": {"verified_read": True, "max_cost": 100, "max_quota": 1,
-                                        "model_choice": self.conf}}
-        self.commands, self.answer, self.used = [], json.dumps({"data": [entry()]}), None
+                    "routine_planner": {"verified_read": True, "model": SONNET, "max_cost": 100, "max_quota": 1,
+                                        "model_choice": OLD_CHOICE}}  # left over in a profile: ignored
+        self.commands, self.answer = [], json.dumps({"data": [entry()]})
         self.patch(common, "user_mcp_servers", lambda: {"metricool": dict(supervised.PINNED)})
         self.patch(supervised, "common_claude", lambda: "claude")
         self.patch(subprocess, "run", self.cli)
@@ -281,118 +285,197 @@ class PlannerStubs(Temp):
     def cli(self, cmd, input, **kw):
         self.commands.append(cmd)
         want = json.loads(next(x for x in input.splitlines() if x.startswith("{")))
-        model = cmd[cmd.index("--model") + 1] if "--model" in cmd else "model-default"
+        model = cmd[cmd.index("--model") + 1]
         events = [
             {"type": "system", "subtype": "init", "tools": [supervised.READ_TOOL], "permissionMode": supervised.MODE,
              "mcp_servers": [{"name": "metricool", "status": "connected"}]},
-            {"type": "assistant", "message": {"content": [
+            {"type": "assistant", "message": {"model": model, "content": [
                 {"type": "tool_use", "id": "t", "name": supervised.READ_TOOL, "input": want}]}},
             {"type": "user", "message": {"content": [
                 {"type": "tool_result", "tool_use_id": "t", "content": self.answer}]}},
-            result(modelUsage={self.used or model: {}})]
+            {"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": SECRET}]}},
+            result(modelUsage={model: {}})]
         return subprocess.CompletedProcess(cmd, 0, stdout=lines(*self.shape(events)), stderr="")
 
     def read(self, action):
         return routine_planner.read(self.cfg, action, self.ordinary)
 
-    def record(self, action):
-        return routine_planner.choice.Selector(self.dir.resolve() / routine_planner.STORE, enabled=True).record(action)
+    def models(self):
+        return [c[c.index("--model") + 1] for c in self.commands]
+
+    def receipts(self, data=None):
+        con = sqlite3.connect((data or self.dir) / routine_planner.RECEIPTS)
+        con.row_factory = sqlite3.Row
+        try:
+            return {r["action"]: dict(r) for r in con.execute("select * from planner_read")}
+        finally:
+            con.close()
+
+    def stored(self):
+        return (self.dir / routine_planner.RECEIPTS).exists()
+
 
 class VerifiedRead(PlannerStubs):
     def test_off_or_invalid_keeps_the_ordinary_read(self):
-        for section in (None, {}, {"verified_read": False, "model_choice": self.conf}, {"verified_read": "yes"}, []):
+        for section in (None, {}, {"verified_read": False, "model": SONNET}, {"verified_read": "yes"}, []):
             self.cfg["routine_planner"] = section
             self.assertEqual(self.read("j-1"), {"old": {}})
-        self.assertEqual((self.ordinary.call_count, self.commands, (self.dir / routine_planner.STORE).exists()),
-                         (5, [], False))
+        self.assertEqual((self.ordinary.call_count, self.commands, self.stored()), (5, [], False))
 
-    def test_incomplete_or_off_choice_reads_with_the_default_model(self):
-        over = dict(self.conf, default=dict(self.conf["default"], worst_cost=101))  # not admitted under the cap
-        for conf in (None, {"enabled": False}, {"enabled": True}, over, dict(self.conf, check="other")):
-            self.cfg["routine_planner"]["model_choice"] = conf
-            self.assertEqual(list(self.read(f"j-{len(self.commands)}")), ["u-1"])
-        self.assertEqual(len(self.commands), 5)
-        self.assertFalse(any("--model" in c for c in self.commands))
-        self.assertEqual([c[c.index("--max-budget-usd") + 1] for c in self.commands], ["1.00"] * 5)
+    def test_the_pinned_model_is_asked_for_and_receipted(self):
+        self.assertEqual(list(self.read("j-1")), ["u-1"])
+        [cmd] = self.commands
+        self.assertEqual(cmd[-4:], ["--model", SONNET, "--max-budget-usd", "1.00"])
+        self.assertNotIn("--fallback-model", cmd)
+        row = self.receipts()["j-1"]
+        self.assertGreaterEqual(row.pop("latency_ms"), 0)
+        self.assertEqual(row, {"action": "j-1", "requested_model": SONNET, "actual_model": SONNET,
+                               "status": "verified", "reason": None, "estimated_cost_usd": 0.5})
+        self.assertEqual([(r["job_id"], r["requested_model"], r["assignment"]) for r in self.rows()],
+                         [("j-1", SONNET, None)])
+        self.assertNotIn(SECRET.encode(), (self.dir / routine_planner.RECEIPTS).read_bytes())
         self.ordinary.assert_not_called()
 
-    def test_arms_alternate_once_per_action_and_are_recorded(self):
+    def test_a_changed_pin_applies_to_the_next_action_only(self):
         self.read("j-1")
+        self.cfg["routine_planner"]["model"] = OPUS
+        self.assertIsNone(self.read("j-1"))  # already read: no second launch
         self.read("j-2")
-        self.assertIsNone(self.read("j-2"))  # already started: no second launch
-        self.assertEqual([c[c.index("--model") + 1] for c in self.commands], [SONNET, HAIKU])
-        got = self.record("j-2")
-        self.assertEqual((got["result"], got["actual_model"], got["actual_skill"]), ("success", HAIKU, "none"))
-        self.assertEqual([(r["job_id"], r["assignment"]) for r in self.rows()],
-                         [("j-1", "default"), ("j-2", "alternate")])
+        self.read("j-3")
+        self.assertEqual(self.models(), [SONNET, OPUS, OPUS])  # nothing alternates
+        self.assertEqual(self.receipts()["j-1"]["requested_model"], SONNET)
 
     def test_missing_or_invalid_limits_make_no_call(self):
         section = self.cfg["routine_planner"]
-        bad = [("max_cost", v) for v in (None, 0, -1, 1.5, 100.0, True, "100")]
+        bad = [("max_cost", v) for v in (None, 0, -1, 1.5, 100.0, True, "100", 1001)]
         bad += [("max_quota", v) for v in (None, 0, 2, 1.0, True, "1")]
         for key, value in bad:
             self.cfg["routine_planner"] = dict(section, **{key: value})
             with mock.patch("builtins.print") as said:
                 self.assertIsNone(self.read("j-1"), (key, value))
             self.assertIn("no call", said.call_args.args[0])
-        self.cfg["routine_planner"] = {"verified_read": True, "model_choice": self.conf}
-        self.assertIsNone(self.read("j-1"))
-        self.assertEqual((self.commands, (self.dir / routine_planner.STORE).exists()), ([], False))
+        self.assertEqual((self.commands, self.stored()), ([], False))
         self.ordinary.assert_not_called()
 
-    def test_the_budget_is_in_cents_and_only_given_when_asked(self):
-        self.cfg["routine_planner"].update(max_cost=205, model_choice=None)
-        self.read("j-1")
-        self.assertEqual(self.commands[0][-2:], ["--max-budget-usd", "2.05"])
+    def test_the_budget_is_in_cents_up_to_ten_dollars(self):
+        for n, cents in enumerate((205, 1000)):
+            self.cfg["routine_planner"]["max_cost"] = cents
+            self.read(f"j-{n}")
+        self.assertEqual([c[-1] for c in self.commands], ["2.05", "10.00"])
         self.assertNotIn("--max-budget-usd", supervised.command("conf.json"))
-        self.assertEqual(supervised.command("conf.json", SONNET)[-2:], ["--model", SONNET])
 
-    def test_a_mixed_model_reply_stays_unknown(self):
-        self.shape = lambda e: e[:-1] + [dict(e[-1], modelUsage={SONNET: {}, HAIKU: {}})]
-        self.assertEqual(list(self.read("j-1")), ["u-1"])
-        got = self.record("j-1")
-        self.assertEqual((got["actual_model"], got["result"], len(self.commands)), (None, "unknown", 1))
+    def test_a_missing_or_unlisted_pin_makes_no_call(self):
+        for pin in (None, "", "sonnet", "claude-haiku-5-5", "claude-haiku-4-5", SONNET + "[1m]",
+                    SONNET + "-20260101", 5, [SONNET]):
+            self.cfg["routine_planner"]["model"] = pin
+            with mock.patch("builtins.print") as said:
+                self.assertIsNone(self.read("j-1"), pin)
+            self.assertIn("no call", said.call_args.args[0])
+        del self.cfg["routine_planner"]["model"]
+        self.assertIsNone(self.read("j-1"))
+        self.assertEqual((self.commands, self.stored()), ([], False))
+        self.ordinary.assert_not_called()
+        for n, pin in enumerate((SONNET, OPUS, HAIKU)):
+            self.cfg["routine_planner"]["model"] = pin
+            self.assertEqual(list(self.read(f"j-{n}")), ["u-1"], pin)
+
+    def test_only_the_exact_pin_everywhere_is_read(self):
+        def said(*models):  # the model of each assistant message
+            def shape(events):
+                for e, m in zip((events[1], events[3]), models):
+                    e["message"]["model"] = m
+                return events
+            return shape
+
+        def used(usage):
+            return lambda e: e[:-1] + [dict(e[-1], modelUsage=usage)]
+
+        both = lambda m: lambda e: used({m: {}})(said(m, m)(e))  # noqa: E731
+        cases = [(both(OPUS), OPUS), (both(SONNET + "-20260101"), SONNET + "-20260101"), (said(SONNET, HAIKU), None),
+                 (said(SONNET, None), None), (used({OPUS: {}}), None), (used({SONNET: {}, HAIKU: {}}), None),
+                 (used({}), None), (used(None), None), (used({SONNET: 1}), SONNET),
+                 (lambda e: e[:1] + e[2:3] + e[4:], None)]
+        for n, (shape, actual) in enumerate(cases):
+            self.shape = shape
+            self.assertIsNone(self.read(f"j-{n}"), n)
+            row = self.receipts()[f"j-{n}"]
+            self.assertEqual((row["status"], row["actual_model"]), ("unknown", actual), n)
+        self.assertEqual(self.models(), [SONNET] * len(cases))  # one call each, no fallback
+        self.ordinary.assert_not_called()
+
+    def test_a_session_outside_its_scope_is_held(self):
+        def offered(*tools, mode=supervised.MODE):
+            return lambda e: [dict(e[0], tools=[supervised.READ_TOOL, *tools], permissionMode=mode)] + e[1:]
+
+        def twice(events):
+            events[1]["message"]["content"] *= 2
+            return events
+
+        def none(events):
+            events[1]["message"]["content"] = []
+            return events
+
+        cases = [(offered("mcp__metricool__somethingNew"), "not_scoped"), (offered("ToolSearch"), "not_scoped"),
+                 (offered("mcp__metricool__getLibraryPosts"), "not_scoped"), (offered(mode="default"), "not_scoped"),
+                 (none, "no_read"), (twice, "unexpected_tool_use")]
+        for n, (shape, why) in enumerate(cases):
+            self.shape = shape
+            self.assertIsNone(self.read(f"j-{n}"), why)
+            self.assertEqual(self.receipts()[f"j-{n}"]["reason"], why)
+        self.assertEqual(len(self.commands), len(cases))
+        self.ordinary.assert_not_called()
+
+    def test_a_reported_cost_above_the_cap_is_held(self):
+        for n, (cost, good) in enumerate(((1.01, False), (1.0, True), (None, True))):
+            self.shape = lambda e: e[:-1] + [dict(e[-1], total_cost_usd=cost)]
+            self.assertEqual(self.read(f"j-{n}") is not None, good, cost)
+            row = self.receipts()[f"j-{n}"]
+            self.assertEqual((row["estimated_cost_usd"], row["reason"]), (cost, None if good else "over_budget"))
 
     def test_a_bad_answer_holds_without_a_fallback(self):
         self.answer = '{"data": [], "hasMore": true}'
         self.assertIsNone(self.read("j-1"))
-        self.assertEqual((len(self.commands), self.record("j-1")["result"]), (1, "unknown"))
+        row = self.receipts()["j-1"]
+        self.assertEqual((len(self.commands), row["status"], row["reason"]), (1, "unknown", "answer_check"))
         self.ordinary.assert_not_called()
 
     def test_an_unconfigured_server_makes_no_call(self):
         self.patch(common, "user_mcp_servers", lambda: {})
         self.assertIsNone(self.read("j-1"))
-        self.assertEqual(self.commands, [])
+        self.assertEqual((self.commands, self.stored()), ([], False))
         self.ordinary.assert_not_called()
 
 
 class Refusals(PlannerStubs):
     """The verified read's own refusals."""
 
-    def test_only_full_claude_ids_are_compared(self):
-        for good in (SONNET, HAIKU, "claude-opus-4-6", "claude-3-5-sonnet-20241022", "claude-sonnet-4-20250514"):
-            self.assertTrue(routine_planner.claude_model(good), good)
-        bad = ("sonnet", "claude-sonnet-4-5", "claude-3-5-sonnet-latest", "gpt-5", "codex-mini",
-               "claude-opus-5-5[1m]", "claude-opus", 5)
-        for name in bad:
-            self.assertFalse(routine_planner.claude_model(name), name)
-        self.conf["alternate"]["model"] = "gpt-5"
-        self.assertEqual(list(self.read("j-1")), ["u-1"])
-        self.assertEqual(len(self.commands), 1)
-        self.assertNotIn("--model", self.commands[0])
+    def test_no_action_or_an_unreadable_store_makes_no_call(self):
+        self.assertIsNone(self.read(None))
+        (self.dir / routine_planner.RECEIPTS).write_bytes(b"not a database" * 100)
+        self.assertIsNone(self.read("j-1"))
+        self.assertEqual(self.commands, [])
         self.ordinary.assert_not_called()
 
-    def test_an_unknown_start_makes_no_call(self):
-        store = self.dir / routine_planner.STORE
-        store.write_bytes(b"not a database" * 100)
+    def test_an_unknown_start_is_never_read_again(self):
+        def stop(events):
+            raise Stop
+
+        self.shape = stop
+        with self.assertRaises(Stop):
+            self.read("j-1")
+        self.shape = lambda e: e
         self.assertIsNone(self.read("j-1"))
-        store.unlink()
-        failed = routine_planner.choice.Start(False, None, False, "store_unavailable")
-        with mock.patch.object(routine_planner.choice.Selector, "mark_started", lambda *a: failed):
-            self.assertIsNone(self.read("j-2"))
-        self.conf["check"] = "other"
-        self.assertIsNone(self.read("j-2"))  # stored but unstarted, now under other settings
-        self.assertEqual(self.commands, [])
+        self.assertEqual((len(self.commands), self.receipts()["j-1"]["status"]), (1, "started"))
+        self.ordinary.assert_not_called()
+
+    def test_a_receipt_that_cant_be_saved_holds_the_read(self):
+        def spoil(events):
+            (self.dir / routine_planner.RECEIPTS).write_bytes(b"not a database" * 100)
+            return events
+
+        self.shape = spoil
+        self.assertIsNone(self.read("j-1"))
+        self.assertEqual(len(self.commands), 1)
         self.ordinary.assert_not_called()
 
     def test_unfinished_or_nontext_streams_are_held(self):
@@ -438,8 +521,12 @@ class OneLaunchPerDueRun(PlannerStubs):
             self.commands.append(cmd)
             raise subprocess.TimeoutExpired(cmd, 1)
 
+        def stopped(cmd, input, **kw):
+            self.commands.append(cmd)
+            raise Stop
+
         cases = {"budget": (self.cli, budget), "refused": (exits, None), "timeout": (slow, None),
-                 "rejected": (self.cli, lambda e: e[:2])}
+                 "rejected": (self.cli, lambda e: e[:2]), "crash": (stopped, None)}
         for name in ("trouble", "trouble_cleared", "inbox", "flush"):
             self.patch(sync, name, lambda *a, **k: None)
         self.patch(sync, "planner_needed", lambda *a: True)
@@ -454,14 +541,17 @@ class OneLaunchPerDueRun(PlannerStubs):
                 snapshot.write_text('{"old": {"draft": true}}')
                 self.commands, self.shape = [], shape or (lambda e: e)
                 with mock.patch.object(subprocess, "run", run):
-                    sync.run(self.cfg, False)
+                    if name == "crash":
+                        with self.assertRaises(Stop):
+                            sync.run(self.cfg, False)
+                    else:
+                        sync.run(self.cfg, False)
                     sync.run(self.cfg, False)
                 self.assertEqual(len(self.commands), 1)
                 self.assertEqual(json.loads(snapshot.read_text()), {"old": {"draft": True}})
-                store = routine_planner.choice.Selector(
-                    self.cfg["data"].resolve() / routine_planner.STORE, enabled=True)
                 job = sync.job(self.cfg, "planner-read", sync.cycle(self.cfg, "metricool"))
-                self.assertEqual(store.record(job)["result"], "unknown")
+                self.assertEqual({k: r["status"] for k, r in self.receipts(self.cfg["data"]).items()},
+                                 {job: "started" if name == "crash" else "unknown"})
         self.ordinary.assert_not_called()
 
 

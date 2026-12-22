@@ -38,8 +38,14 @@ READ_TOOL = f"mcp__{SERVER}__getScheduledPosts"
 DENIED = tuple(f"mcp__{SERVER}__{t}" for t in (  # every other tool the server offers (verified by a no-action CLI probe)
     "createScheduledPost", "updateScheduledPost", "deleteScheduledPost", "createBrandTags",
     "createScheduledPostForReview", "getAnalyticsAvailableMetrics", "getAnalyticsDataByMetrics",
-    "getBestTimeToPostByNetwork", "getBrandSettings", "getBrandTags", "getConnectionsUrl", "sendScheduledPostForReview"))
+    "getBestTimeToPostByNetwork", "getBrandSettings", "getBrandTags", "getConnectionsUrl", "sendScheduledPostForReview",
+    "updateLibraryPost", "deleteLibraryPost", "getLibraryPostAssignableUsers", "getLibraryPost", "getLibraryPosts",
+    "createLibraryPost", "getLibraryPostStates"))
 MODE = "dontAsk"
+# The only names a scope diagnosis may print: anything else the CLI reports is the server's text, so it is only counted.
+NAMEABLE = (READ_TOOL, *DENIED, "ToolSearch", "Task", "Agent", "Bash", "Read", "Write", "Edit", "Glob", "Grep",
+            "NotebookEdit", "WebFetch", "WebSearch")
+MODES = ("default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions")
 MAX_TURNS = "2"
 INPUTS = ("brandId", "timezone", "fromDate", "toDate")  # exactly these; "extendedRange" only left out or false
 NEAR_MIN_HOURS = 2.0  # an entry this close on the same platform is a possible overlap (or spacing_hours, if more)
@@ -150,6 +156,26 @@ def exact_inputs(given, want: dict) -> bool:
     if isinstance(b, bool) or not isinstance(b, (int, str)) or str(b) != str(want["brandId"]):
         return False
     return all(isinstance(given[k], str) and given[k] == want[k] for k in INPUTS if k != "brandId")
+
+
+def scope_diagnosis(events: list) -> str:
+    """Why a session counted as not_scoped, for the log: the permission mode if it is a known one, the offered tools'
+    names from NAMEABLE only, how many others there were, and how often the planner read was called (both counts
+    capped). Nothing the CLI or the server wrote is repeated. It changes no verdict and never raises."""
+    try:
+        init = next(e for e in events if e.get("type") == "system" and e.get("subtype") == "init")
+        mode, tools = init.get("permissionMode"), init.get("tools")
+        mode = mode if isinstance(mode, str) and mode in MODES else "other"
+        calls = sum(1 for e in events if e.get("type") == "assistant" for c in _content(e)
+                    if c.get("type") == "tool_use" and c.get("name") == READ_TOOL)
+        said = f"mode={mode} read_calls={min(calls, 9)}{'+' if calls > 9 else ''}"
+        if not isinstance(tools, list):
+            return said + " tools=unreadable"
+        known = [n for n in NAMEABLE if n in tools]
+        other = sum(1 for t in tools if not (isinstance(t, str) and t in NAMEABLE))
+        return f"{said} tools={','.join(known) or 'none'} unknown={min(other, 99)}{'+' if other > 99 else ''}"
+    except Exception:  # noqa: BLE001
+        return "unreadable"
 
 
 def verified_result(events: list, want: dict) -> tuple[str | None, str | None]:
@@ -320,7 +346,10 @@ def strict_call(want: dict, model: str | None = None,
         return "cli_failed", None, events
     if not ok:
         return "unreadable_stream", None, events
-    return (*verified_result(events, want), events)
+    why, text = verified_result(events, want)
+    if why == "not_scoped":
+        print(f"metricool: not scoped: {scope_diagnosis(events)}")
+    return why, text, events
 
 
 def count_usage(events: list, code) -> None:
