@@ -329,7 +329,8 @@ class Store(Fixture):
         pid = self.queue()["id"]
         good = self.approve(pid)
         stored = self.rows("receipts")[0][1]
-        changes = [{"choice": "declined"}, {"choice": "maybe"}, {"profile": "other"}, {"name": "other"},
+        self.assertEqual(good["auth_method"], "password")
+        changes = [{"auth_method": "biometric"}, {"auth_method": None}, {"choice": "declined"}, {"choice": "maybe"}, {"profile": "other"}, {"name": "other"},
                    {"digest": "0" * 64}, {"revision": True}, {"evidence_digest": "0" * 64}, {"scope": "everything"},
                    {"at": "soon"}, {"handoff": "handoff-9999"}, {"binding": {**good["binding"], "seq": 99}},
                    {"extra": 1}]
@@ -572,6 +573,7 @@ class EarlierStore(Fixture):
         before = (schema(), oa.store_path("p").read_bytes())
         self.assertEqual({i["id"]: (i["state"], i["receipt"]) for i in self.items()},
                          {decided: ("approved", receipt), pending: ("pending", None)})
+        self.assertEqual((("auth_method" in receipt), oa.auth_method(receipt)), (False, "password"))
         self.assertEqual(oa.show("p", SKILL, lead, lambda: self.now, lambda: True)["state"], "approved")
         self.assertEqual(oa.summary(self.cfg, self.now), {"pending": 1, "problem": None})
         self.assertEqual((schema(), oa.store_path("p").read_bytes()), before)
@@ -583,6 +585,9 @@ class Page(Fixture):
 
     def setUp(self):
         super().setUp()
+        self.serve_page()
+
+    def serve_page(self):
         mc.init("p")
         self.init()
         self.clock = tm.Clock()
@@ -769,6 +774,19 @@ class Page(Fixture):
             self.assertEqual(self.post(fields)[0], 409)
         self.assertEqual(self.rows("receipts"), [])
 
+    def test_a_password_receipt_is_never_relabelled_by_a_later_mode(self):
+        pid = self.queue()["id"]
+        self.sign_in()
+        self.assertEqual(self.post(self.form(pid))[0], 303)
+        self.restart(mc.LINK_MODE)
+        self.pair()
+        page = self.call("GET", "/approvals")[2]
+        self.assertIn("signed in by password", page)
+        self.assertNotIn("signed in by private local link", page)
+        self.assertEqual(self.show()["authenticated"], "password")
+
+    restart, pair, pair_fields, pair_token = (tm.Web.restart, tm.Web.pair, tm.Web.pair_fields, tm.Web.pair_token)
+
     def test_off_has_no_route_link_or_store_access(self):
         pid = self.queue()["id"]
         csrf, _ = self.sign_in()
@@ -780,6 +798,68 @@ class Page(Fixture):
                 self.assertEqual(self.post(fields)[0], 404)
                 self.assertNotIn("/approvals", self.call("GET", "/")[2])
                 self.assertIsNone(oa.summary(self.cfg, self.now))
+        self.assertEqual(self.rows("receipts"), [])
+
+
+class LinkPage(Fixture):
+    """Skill decisions with owner_auth_mode "local-link": no password, the same session, CSRF and signed form."""
+    call, hidden, restart = tm.Web.call, tm.Web.hidden, tm.Web.restart
+    pair, pair_fields, pair_token = tm.Web.pair, tm.Web.pair_fields, tm.Web.pair_token
+    serve_page, post = Page.serve_page, Page.post
+
+    def setUp(self):
+        super().setUp()
+        self.serve_page()
+
+    def init(self):
+        super().init()
+        self.cfg["dashboard"]["owner_auth_mode"] = mc.LINK_MODE
+
+    def form(self, pid, choice="approved"):
+        page = self.call("GET", "/approvals")[2]
+        form = page.split(f'name="id" value="{pid}"')[1]
+        return {"csrf": self.hidden(page, "csrf"), "id": pid, "challenge": self.hidden(form, "challenge"),
+                "choice": choice}
+
+    def test_both_choices_need_the_form_but_no_password(self):
+        yes = self.queue()["id"]
+        self.put("SKILL.md", BODY, skill="other-skill")
+        no = self.queue("other-skill")["id"]
+        self.pair()
+        page = self.call("GET", "/approvals")[2]
+        self.assertNotIn('type="password"', page)
+        self.assertIn("not that you personally clicked", page)
+        self.assertIn("<button disabled hidden></button>", page)
+        first, second = self.form(yes), self.form(no, "declined")
+        missing = {k: v for k, v in first.items() if k != "choice"}
+        for fields, status in ((missing, 400), ({**first, "password": tm.PASSWORD}, 400),
+                               ({**first, "choice": "maybe"}, 400), ({**first, "csrf": "x"}, 403),
+                               ({**first, "challenge": second["challenge"]}, 409)):
+            self.assertEqual(self.post(fields)[0], status, fields)
+        self.assertEqual(self.rows("receipts"), [])
+        self.assertEqual((self.post(first)[0], self.post(second)[0]), (303, 303))
+        self.assertEqual([json.loads(r[1])["auth_method"] for r in self.rows("receipts")], ["local-link"] * 2)
+        rows = self.rows("events")
+        self.assertEqual((self.post(first)[0], self.rows("events")), (303, rows))
+        self.assertIn("signed in by private local link", self.call("GET", "/approvals")[2])
+        self.assertEqual(self.show()["authenticated"], "local-link")
+
+    def test_a_form_from_before_a_restart_or_a_mode_change_records_nothing(self):
+        pid = self.queue()["id"]
+        self.pair()
+        stale = self.form(pid)
+        self.restart(mc.LINK_MODE)
+        self.assertEqual(self.post(stale)[0], 401)
+        self.pair()
+        self.assertEqual(self.post({**stale, "csrf": self.form(pid)["csrf"]})[0], 409)
+        fields, real = self.form(pid), oa.snapshot
+
+        def flips(skill):
+            self.cfg["dashboard"]["owner_auth_mode"] = mc.PASSWORD_MODE
+            return real(skill)
+
+        with mock.patch.object(oa, "snapshot", flips):
+            self.assertEqual(self.post(fields)[0], 503)
         self.assertEqual(self.rows("receipts"), [])
 
 

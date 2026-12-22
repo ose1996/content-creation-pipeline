@@ -425,6 +425,9 @@ class Page(Fixture):
 
     def setUp(self):
         super().setUp()
+        self.serve_page()
+
+    def serve_page(self):
         mc.init("p")
         self.init()
         self.clock = tm.Clock()
@@ -524,6 +527,54 @@ class Page(Fixture):
                     self.assertNotIn("/engineering", self.call("GET", path)[2])
                 self.assertIsNone(ea.summary(self.cfg, self.now))
         self.assertEqual(self.post(skills, "/decide"), 303)
+        self.assertEqual(self.table("receipts"), [])
+
+
+class LinkPage(Fixture):
+    """Engineering decisions with owner_auth_mode "local-link"."""
+    call, hidden, restart = tm.Web.call, tm.Web.hidden, tm.Web.restart
+    pair, pair_fields, pair_token = tm.Web.pair, tm.Web.pair_fields, tm.Web.pair_token
+    serve_page, post = Page.serve_page, Page.post
+
+    def setUp(self):
+        super().setUp()
+        self.serve_page()
+
+    def init(self):
+        super().init()
+        self.cfg["dashboard"]["owner_auth_mode"] = mc.LINK_MODE
+
+    def form(self, pid, choice="approved"):
+        page = self.call("GET", "/engineering")[2]
+        form = page.split(f'name="id" value="{pid}"')[1]
+        return {"csrf": self.hidden(page, "csrf"), "id": pid, "challenge": self.hidden(form, "challenge"),
+                "action": self.hidden(form, "action"), "choice": choice}
+
+    def test_both_actions_are_decided_without_a_password_and_say_so(self):
+        scope, deploy = self.scope()["id"], self.deploy()["id"]
+        self.pair()
+        page = self.call("GET", "/engineering")[2]
+        self.assertNotIn('type="password"', page)
+        self.assertIn("not that you personally clicked", page)
+        yes, no = self.form(scope), self.form(deploy, "declined")
+        self.assertEqual(self.post({**yes, "password": tm.PASSWORD}), 400)
+        self.assertEqual((self.post(yes), self.post(no)), (303, 303))
+        self.assertEqual({json.loads(r[1])["auth_method"] for r in self.table("receipts")}, {"local-link"})
+        self.assertIn("signed in by private local link", self.call("GET", "/engineering")[2])
+        self.assertEqual(self.show_id(scope)["authenticated"], "local-link")
+
+    def test_a_mode_changed_during_the_git_and_plan_checks_records_nothing(self):
+        scope, deploy = self.scope()["id"], self.deploy()["id"]
+        for pid in (scope, deploy):
+            self.pair() if pid == scope else (self.restart(mc.LINK_MODE), self.pair())
+            fields, real = self.form(pid), ea.problem
+
+            def flips(item, real=real):
+                self.cfg["dashboard"]["owner_auth_mode"] = mc.PASSWORD_MODE
+                return real(item)
+
+            with mock.patch.object(ea, "problem", flips):
+                self.assertEqual(self.post(fields), 503)
         self.assertEqual(self.table("receipts"), [])
 
 

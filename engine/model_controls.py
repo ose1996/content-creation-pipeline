@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The owner's local page for the manual model choices (docs/model-controls.md, "The owner's page"). One profile per
-service, on 127.0.0.1:8765 only, behind a password the owner chooses in the browser. It reads and writes the model
+service, on 127.0.0.1:8765 only, behind a password the owner chooses in the browser, or, with "owner_auth_mode":
+"local-link", a one-time pairing link in a private local file and no password. It reads and writes the model
 settings store through model_policy and launches nothing: a choice applies to the task's next natural run.
 
   python3 engine/model_controls.py init <pipeline>     create the sign-in and settings stores (never overwrites one)
@@ -15,6 +16,7 @@ With "owner_approvals_enabled" on, the same page and sign-in also record the own
 No password, token, request or raw error is ever printed or logged."""
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -25,6 +27,7 @@ import os
 import plistlib
 import re
 import secrets
+import signal
 import socket
 import socketserver
 import sqlite3
@@ -60,6 +63,10 @@ ATTEMPTS, ATTEMPT_WINDOW = 10, 300
 BODY_MAX, SOCKET_TIMEOUT, CONNECTIONS = 4096, 10, 16
 TICK_S = 5
 NAMES = dict(zip(mp.MODELS, ("Sonnet 5.6", "Opus 5.6", "Haiku 4.5")))
+PASSWORD_MODE, LINK_MODE = "password", "local-link"  # dashboard.owner_auth_mode
+SIGNED_IN_BY = {PASSWORD_MODE: "password", LINK_MODE: "private local link"}  # a receipt's auth_method, in words
+LINK_NOTE = ("You're signed in by the private local link, with no password. A recorded decision shows that such a "
+             "session made it, not that you personally clicked: any program running as your macOS user could get one.")
 
 
 class Unavailable(Exception):
@@ -91,6 +98,15 @@ def load_profile(name: str) -> dict:
         return common.pipeline(profile_name(name), create=False)
     except (SystemExit, Exception):  # noqa: BLE001  (never echo the profile or what loading it said)
         raise Unavailable("the profile can't be loaded") from None
+
+
+def auth_mode(cfg: dict) -> str:
+    """How the owner signs in. Nothing set means the password; anything else unexpected is refused."""
+    section = cfg.get("dashboard") if isinstance(cfg, dict) else None
+    mode = section.get("owner_auth_mode", PASSWORD_MODE) if isinstance(section, dict) else PASSWORD_MODE
+    if (section is not None and not isinstance(section, dict)) or mode not in (PASSWORD_MODE, LINK_MODE):
+        raise Unavailable("dashboard.owner_auth_mode or the dashboard section is malformed")
+    return mode
 
 
 def executable() -> str:
@@ -363,6 +379,19 @@ def _local_page(title: str, url: str, refresh: bool) -> str:
             f'<p><a href="{url}">{html.escape(title)}</a></p></body></html>\n')
 
 
+def _script_hash(script: str) -> str:
+    return "'sha256-" + base64.b64encode(hashlib.sha256(script.encode()).digest()).decode() + "'"
+
+
+def _redirect_page(title: str, url: str) -> str:
+    """The local-link mode's private local file: it replaces itself with url, and only that script may run."""
+    script = f"location.replace({json.dumps(url)});"
+    return ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+            f'<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src {_script_hash(script)}">'
+            '<meta name="referrer" content="no-referrer"><title>Model settings</title></head><body>'
+            f'<p><a href="{html.escape(url)}">{html.escape(title)}</a></p><script>{script}</script></body></html>\n')
+
+
 # ---------- history: the usage log and this profile's planner receipts ----------
 
 def _receipt(r: dict) -> dict | None:
@@ -580,6 +609,16 @@ def _password(field: str, text: str, auto: str, uid: str = "") -> str:
             f'maxlength="{PASSWORD_MAX}" autocomplete="{auto}">')
 
 
+PAIR_SCRIPT = """
+const token = location.hash.slice(1);
+history.replaceState(null, "", location.pathname);
+if (/^[A-Za-z0-9_-]{43}$/.test(token)) {
+  const form = document.getElementById("pair");
+  form.elements.token.value = token;
+  form.submit();
+}
+"""
+
 SETUP_SCRIPT = """
 const token = location.hash.slice(1);
 if (token) document.getElementById("token").value = token;
@@ -761,10 +800,20 @@ def _evidence_list(item: dict) -> str:
             + "".join(f"<li><b>{esc(k)}:</b> {esc(_visible(v)[0])}</li>" for k, v in rows) + "</ul>")
 
 
-def approvals_body(items: list, forms: dict, message: str) -> str:
+def _again(item: dict, password: bool) -> str:
+    """The password field of a decision form, in the mode that asks for it again."""
+    return _password("password", "Your password again", "current-password", "password-" + item["id"]) if password else ""
+
+
+def _recorded(receipt: dict) -> str:
+    return f'{esc(receipt["at"])}, signed in by {SIGNED_IN_BY[approvals().auth_method(receipt)]}'
+
+
+def approvals_body(items: list, forms: dict, message: str, password: bool = True) -> str:
     oa = approvals()
     parts = [f'<p class="note" role="status">{esc(message)}</p>' if message else "",
-             f'<p class="note">Approving covers {esc(oa.ALLOWS)}. {esc(oa.NEVER)}</p>']
+             f'<p class="note">Approving covers {esc(oa.ALLOWS)}. {esc(oa.NEVER)}</p>',
+             "" if password else f'<p class="note">{esc(LINK_NOTE)}</p>']
     older = []
     for item in items:
         files = item["files"] or []
@@ -773,14 +822,14 @@ def approvals_body(items: list, forms: dict, message: str) -> str:
                 f'{esc(item["digest"] or "none (source link only)")}</code></p>')
         listing_ = "".join(_file(f, oa.is_script(f), oa.PREVIEW) for f in files)
         decided = item["receipt"]
-        record = (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {esc(decided["at"])} for digest '
+        record = (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {_recorded(decided)}, for digest '
                   f'<code>{esc(decided["digest"])}</code></p>' if decided else "")
         form = ""
         if item["id"] in forms:
             label_ = f"Approve means {oa.ALLOWS}. {oa.NEVER}"
             # a disabled first button: Enter in the password field submits nothing, so a choice is always clicked
             form = (f'<form method="post" action="/decide">{_hidden(**forms[item["id"]])}<button disabled hidden></button>'
-                    f'{_password("password", "Your password again", "current-password", "password-" + item["id"])}'
+                    f'{_again(item, password)}'
                     f'<p><button class="primary" name="choice" value="approved">Approve evaluation</button> '
                     f'<button name="choice" value="declined">Decline</button></p><p><b>{esc(label_)}</b></p></form>')
         section = f'<section class="panel">{head}{_evidence_list(item)}{listing_}{record}{form}</section>'
@@ -794,7 +843,7 @@ def approvals_body(items: list, forms: dict, message: str) -> str:
 
 # ---------- engineering approvals ----------
 
-def _engineering_item(item: dict, form: dict | None) -> str:
+def _engineering_item(item: dict, form: dict | None, password: bool) -> str:
     ea, r, bound = engineering(), item["evidence"]["bound"]["review"], item["evidence"]["bound"]
     said, deploy = item["evidence"]["said"], item["action"] == "deploy"
     expires = datetime.fromtimestamp(item["binding"]["expires"]).strftime("%b %-d %Y, %-I:%M %p")
@@ -834,26 +883,27 @@ def _engineering_item(item: dict, form: dict | None) -> str:
             + f". Queued {esc(item['created'])}. Expires {esc(expires)} unless the lead renews it.</p>"
             + '<p class="mute">Reported by the lead, not checked here:</p>'
             + rows([("Synopsis", said["synopsis"]), ("Limits", said["limits"]), *review]) + shown
-            + (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {esc(decided["at"])}. This says nothing about whether '
+            + (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {_recorded(decided)}. This says nothing about whether '
                "it was done.</p>" if decided else ""))
     if form:
         what = "Approve deployment" if deploy else "Approve start"
         # a disabled first button: Enter in the password field submits nothing, so a choice is always clicked
         body += (f'<form method="post" action="/decide-engineering">{_hidden(**form)}<button disabled hidden></button>'
-                 f'{_password("password", "Your password again", "current-password", "password-" + item["id"])}'
+                 f'{_again(item, password)}'
                  f'<p><button class="primary" name="choice" value="approved">{what}</button> '
                  '<button name="choice" value="declined">Decline</button></p></form>')
     return f'<section class="panel">{body}</section>'
 
 
-def engineering_body(items: list, forms: dict, message: str) -> str:
+def engineering_body(items: list, forms: dict, message: str, password: bool = True) -> str:
     parts = [f'<p class="note" role="status">{esc(message)}</p>' if message else "",
              '<p class="note">These are decisions only: nothing here starts, merges or restarts anything, and a later '
              "direct instruction from you overrides a recorded one. What was checked on this Mac now is the state line "
-             "of each request.</p>"]
+             "of each request.</p>",
+             "" if password else f'<p class="note">{esc(LINK_NOTE)}</p>']
     for heading, states in (("Waiting for your decision", ("pending",)), ("Approved", ("approved",)),
                             ("Held or expired", ("held", "expired")), ("History", ("declined", "superseded"))):
-        found = [_engineering_item(i, forms.get(i["id"])) for i in items if i["state"] in states]
+        found = [_engineering_item(i, forms.get(i["id"]), password) for i in items if i["state"] in states]
         if not found:
             continue
         parts.append(f"<details><summary>{heading} ({len(found)})</summary>{''.join(found)}</details>"
@@ -884,7 +934,9 @@ class Service(ThreadingHTTPServer):
     def __init__(self, name: str, port: int = PORT, clock=time.time):
         self.name, self.clock = profile_name(name), clock
         check_scrypt()
-        self.epoch = auth_state(self.name)[1]  # a missing or damaged store never serves
+        self.mode = auth_mode(load_profile(self.name))  # fixed for this run: a change needs a restart
+        self.moved = False
+        self.epoch = self.mark(*auth_state(self.name)[:2])  # a missing or damaged store never serves
         self.secret = secrets.token_bytes(32)
         self.lock = threading.RLock()
         self.tokens: dict = {}
@@ -919,7 +971,51 @@ class Service(ThreadingHTTPServer):
 
     # -- the local files --
 
-    def sync(self, epoch: int) -> None:
+    # -- the sign-in mode --
+
+    def mark(self, state: str, epoch: int):
+        """What sessions, tokens and nonces are tied to. Without a password, an uninitialized store is normal, so
+        its being initialized ends them too."""
+        return (state, epoch) if self.mode == LINK_MODE else epoch
+
+    def check_mode(self) -> None:
+        """The profile still asks for the mode this service started in. Once it hasn't, nothing works until a
+        restart. An unreadable profile refuses."""
+        cfg = load_profile(self.name)
+        try:
+            same = auth_mode(cfg) == self.mode
+        except Unavailable:
+            same = False
+        with self.lock:
+            if same and not self.moved:
+                return
+            self.moved = True
+            self.forget()
+        raise Unavailable("the sign-in mode changed; the service needs a restart")
+
+    def forget(self) -> None:
+        """Every token and session ends, and the bootstrap file this run wrote goes where it can."""
+        self.tokens.clear()
+        self.sessions.clear()
+        if self.issued:
+            self.drop_boot()
+
+    def drop_boot(self) -> None:
+        with contextlib.suppress(Unavailable, OSError):
+            _folder(self.name)
+            (auth_dir(self.name) / "bootstrap.html").unlink()
+
+    def token_key(self, purpose: str, mark, token: str) -> str:
+        """A token is good for one purpose, mode, profile, credential state and run of this service."""
+        return hmac.new(self.secret, f"{purpose}.{self.mode}.{self.name}.{mark}.{token}".encode(), "sha256").hexdigest()
+
+    def server_close(self) -> None:
+        if self.mode == LINK_MODE:
+            with self.lock:
+                self.forget()
+        super().server_close()
+
+    def sync(self, epoch) -> None:
         """A reset moves the store to a new epoch: every setup token, session and the stale bootstrap page go."""
         with self.lock:
             if epoch != self.epoch:
@@ -933,9 +1029,12 @@ class Service(ThreadingHTTPServer):
         with self.lock:
             folder = auth_dir(self.name)
             boot, opener = folder / "bootstrap.html", folder / "open.html"
+            link = self.mode == LINK_MODE
             try:
+                self.check_mode()
                 state, epoch, _ = auth_state(self.name)
-                self.sync(epoch)
+                mark = self.mark(state, epoch)
+                self.sync(mark)
             except Unavailable:
                 self.tokens.clear()
                 self.sessions.clear()
@@ -949,21 +1048,32 @@ class Service(ThreadingHTTPServer):
                 self.broken = True
                 return
             self.broken = False
-            if state == "initialized":
+            if state == "initialized" and not link:
                 self.tokens.clear()
                 boot.unlink(missing_ok=True)
                 page = _local_page("Open model settings", f"{self.origin}/login", True)
             else:
                 now = self.clock()
-                self.tokens = {h: t for h, t in self.tokens.items() if t[0] == epoch and t[1] > now}
-                if not self.tokens or now - self.issued >= TOKEN_ROTATE or not boot.exists():
+                self.tokens = {h: t for h, t in self.tokens.items() if t[0] == mark and t[1] > now}
+                if not self.tokens or now - self.issued >= TOKEN_ROTATE or not boot.exists() or boot.is_symlink():
                     token = secrets.token_urlsafe(32)
-                    self.tokens[_digest(token)] = (epoch, now + TOKEN_TTL)
+                    url = f"{self.origin}/{'pair' if link else 'setup'}#{token}"
+                    try:
+                        if boot.is_symlink():
+                            raise OSError("the bootstrap file is a link")
+                        _write(boot, _redirect_page("Open model settings", url) if link else
+                               _local_page("Set up model settings", url, False))
+                    except OSError:  # no usable file: no token works
+                        self.tokens.clear()
+                        with contextlib.suppress(OSError):
+                            boot.unlink()
+                        raise
+                    self.tokens[self.token_key("pair" if link else "setup", mark, token)] = (mark, now + TOKEN_TTL)
                     while len(self.tokens) > TOKEN_KEPT:
                         del self.tokens[next(iter(self.tokens))]
                     self.issued = now
-                    _write(boot, _local_page("Set up model settings", f"{self.origin}/setup#{token}", False))
-                page = _local_page("Set up model settings", "bootstrap.html", True)
+                page = (_redirect_page("Open model settings", "bootstrap.html") if link else
+                        _local_page("Set up model settings", "bootstrap.html", True))
             try:
                 same = opener.read_text(encoding="utf-8") == page and not opener.is_symlink()
             except (OSError, ValueError):
@@ -980,20 +1090,26 @@ class Service(ThreadingHTTPServer):
 
     # -- nonces, sessions, throttle --
 
-    def nonce(self, purpose: str, epoch: int) -> str:
+    def nonce(self, purpose: str, epoch) -> str:
         head = f"{int(self.clock() + NONCE_TTL)}.{secrets.token_hex(12)}"
-        return head + "." + hmac.new(self.secret, f"{purpose}.{epoch}.{head}".encode(), "sha256").hexdigest()
+        signed = f"{self.mode}.{self.name}.{purpose}.{epoch}.{head}"
+        return head + "." + hmac.new(self.secret, signed.encode(), "sha256").hexdigest()
 
-    def use_nonce(self, purpose: str, epoch: int, value: str) -> bool:
+    def use_nonce(self, purpose: str, epoch, value: str, once: bool = True) -> bool:
+        """once False: only the signature and age, for a form whose token is itself single use."""
         m = re.fullmatch(r"([0-9]{1,12})\.([0-9a-f]{24})\.([0-9a-f]{64})", value)
         if not m:
             return False
-        want = hmac.new(self.secret, f"{purpose}.{epoch}.{m[1]}.{m[2]}".encode(), "sha256").hexdigest()
+        want = hmac.new(self.secret, f"{self.mode}.{self.name}.{purpose}.{epoch}.{m[1]}.{m[2]}".encode(),
+                        "sha256").hexdigest()
         with self.lock:
             now = self.clock()
             self.nonces = {k: v for k, v in self.nonces.items() if v > now}
-            if not hmac.compare_digest(want, m[3]) or int(m[1]) <= now or m[2] in self.nonces \
-                    or len(self.nonces) >= NONCE_KEPT:
+            if not hmac.compare_digest(want, m[3]) or int(m[1]) <= now:
+                return False
+            if not once:
+                return True
+            if m[2] in self.nonces or len(self.nonces) >= NONCE_KEPT:
                 return False
             self.nonces[m[2]] = int(m[1])
         return True
@@ -1025,7 +1141,8 @@ class Service(ThreadingHTTPServer):
         s = self.sessions.get(key)
         if not s:
             return None
-        if state != "initialized" or s["epoch"] != epoch or now - s["seen"] >= IDLE_S \
+        if (self.mode == PASSWORD_MODE and state != "initialized") or s["epoch"] != self.mark(state, epoch) \
+                or now - s["seen"] >= IDLE_S \
                 or now - s["created"] >= ABSOLUTE_S:
             del self.sessions[key]
             return None
@@ -1047,7 +1164,7 @@ class Service(ThreadingHTTPServer):
         # each store signs its own kind of form, so one is never accepted as the other
         what = (["engineering-decision", item["store"], item["action"], item["id"], item["revision"]]
                 if "store" in item else ["skill-decision", item["id"], item["revision"], item["digest"]])
-        bound = json.dumps([*what, _digest(sid), epoch, item["evidence_digest"], binding["session"],
+        bound = json.dumps([*what, self.mode, self.name, _digest(sid), epoch, item["evidence_digest"], binding["session"],
                             binding["handoff"], binding["expires"], binding["seq"], expires])
         return f"{expires}." + hmac.new(self.secret, bound.encode(), "sha256").hexdigest()
 
@@ -1087,14 +1204,15 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(code, "Request refused.\n", "text/plain; charset=utf-8")
 
     def reply(self, status: int, body: str = "", kind: str = "text/html; charset=utf-8", nonce: str = "",
-              extra: tuple = ()) -> None:
+              extra: tuple = (), script: str = "") -> None:
         data = body.encode()
         src = f"'nonce-{nonce}'" if nonce else "'none'"
+        scripts = _script_hash(script) if script else src
         self.send_response(status)
         for k, v in (("Content-Type", kind), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
                      ("Referrer-Policy", "same-origin"), ("X-Content-Type-Options", "nosniff"),
                      ("X-Frame-Options", "DENY"),
-                     ("Content-Security-Policy", f"default-src 'none'; style-src {src}; script-src {src}; "
+                     ("Content-Security-Policy", f"default-src 'none'; style-src {src}; script-src {scripts}; "
                                                  "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
                      *extra):
             self.send_header(k, v)
@@ -1157,6 +1275,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not self.host_ok():
                 raise Refused(421)
+            self.server.check_mode()
             run()
         except Refused as e:
             self.page(e.status, "Model settings", f'<p class="alert">{esc(e.message)}</p><p><a href="/">Back</a></p>',
@@ -1172,12 +1291,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def get(self) -> None:
         s = self.server
+        link = s.mode == LINK_MODE
         if self.path == "/health":
             auth_state(s.name)
             self.reply(200, json.dumps({"service": SERVICE, "profile": s.name, "ready": True}), "application/json")
-        elif self.path == "/login":
+        elif self.path == "/pair" and link:
+            self.pair_page()
+        elif self.path == "/login" and not link:
             self.login_page()
-        elif self.path == "/setup":
+        elif self.path == "/setup" and not link:
             if auth_state(s.name)[0] == "initialized":
                 self.go("/login")
             else:
@@ -1185,7 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/":
             session = s.session(self.sid())
             if not session:
-                self.go("/login")
+                self.unsigned()
                 return
             with s.lock:
                 message, session["flash"] = session["flash"], ""
@@ -1194,11 +1316,56 @@ class Handler(BaseHTTPRequestHandler):
                 or (self.path == "/engineering" and self.engineering_on()):
             session = s.session(self.sid())
             if not session:
-                self.go("/login")
+                self.unsigned()
                 return
             (self.approvals_page if self.path == "/approvals" else self.engineering_page)(session)
         else:
             self.reply(404, "Not found.\n", "text/plain; charset=utf-8")
+
+    def unsigned(self) -> None:
+        """Where a request without a session goes."""
+        if self.server.mode == PASSWORD_MODE:
+            self.go("/login")
+        else:
+            self.page(200, "Model settings", '<section class="panel"><p>This browser isn\'t signed in. Open Model '
+                      "settings from the Watcher status page on this Mac; no password is needed.</p></section>",
+                      narrow=True)
+
+    def pair_page(self) -> None:
+        s = self.server
+        mark = s.mark(*auth_state(s.name)[:2])
+        body = ('<section class="panel"><p>Signing in. If nothing happens, open Model settings from the Watcher status '
+                'page again.</p></section><form id="pair" method="post" action="/pair">'
+                f'{_hidden(nonce=s.nonce("pair", mark))}<input type="hidden" name="token" value=""></form>')
+        nonce = secrets.token_urlsafe(16)
+        self.reply(200, document("Model settings", body, nonce, narrow=True, script=PAIR_SCRIPT), nonce=nonce,
+                   script=PAIR_SCRIPT)
+
+    def pair(self, f: dict) -> None:
+        """Trade the one-time token for a session. The token is checked before the throttle, so wrong ones can't lock
+        a good one out."""
+        s = self.server
+        self.only(f, "nonce", "token")
+        with s.lock:  # one submission consumes the token
+            with _auth(s.name) as (_, state, epoch, _cred):
+                mark = s.mark(state, epoch)
+                s.sync(mark)
+                if not s.use_nonce("pair", mark, f["nonce"], once=False):
+                    raise Refused(403, "That link expired. Open Model settings from the status page again.")
+                got, now = s.token_key("pair", mark, f["token"]), s.clock()
+                if not any([hmac.compare_digest(got, h) and until > now for h, (_, until) in s.tokens.items()]):
+                    if not s.allow_attempt():
+                        raise Refused(429, "Too many attempts. Wait a few minutes.")
+                    raise Refused(403, "That link was already used or expired. Open Model settings from the status "
+                                       "page again.")
+                s.check_mode()
+                s.tokens.clear()
+                sid = s.start_session(mark)
+            try:
+                s.maintain()  # the next opening gets its own token
+            except (OSError, Unavailable):
+                print("model settings service: the local page couldn't be updated", file=sys.stderr)
+        self.go("/", self.cookie(sid, ABSOLUTE_S))
 
     def login_page(self, status: int = 200, message: str = "") -> None:
         note = f'<p class="alert" role="alert">{esc(message)}</p>' if message else ""
@@ -1224,12 +1391,13 @@ class Handler(BaseHTTPRequestHandler):
         self.page(status, "Model settings", body, narrow=True, script=SETUP_SCRIPT)
 
     def post(self) -> None:
-        if self.path not in ("/login", "/setup", "/save", "/retry", "/logout") \
+        entry = ("/pair",) if self.server.mode == LINK_MODE else ("/login", "/setup")
+        if self.path not in (*entry, "/save", "/retry", "/logout") \
                 and not (self.path == "/decide" and self.approvals_on()) \
                 and not (self.path == "/decide-engineering" and self.engineering_on()):
             raise Refused(404, "Not found.")
         fields = self.form()
-        {"/login": self.login, "/setup": self.setup_password, "/save": self.save, "/retry": self.save,
+        {"/pair": self.pair, "/login": self.login, "/setup": self.setup_password, "/save": self.save, "/retry": self.save,
          "/logout": self.logout, "/decide": self.decide, "/decide-engineering": self.decide_engineering
          }[self.path](fields)
 
@@ -1268,7 +1436,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Refused(403, "That form expired. Open Model settings from the status page again.")
             if not s.allow_attempt():
                 raise Refused(429, "Too many attempts. Wait a few minutes.")
-            got, now = _digest(f["token"]), s.clock()
+            got, now = s.token_key("setup", epoch, f["token"]), s.clock()
             if not any([hmac.compare_digest(got, h) and of == epoch and until > now
                         for h, (of, until) in s.tokens.items()]):
                 raise Refused(403, "That setup link expired. Open Model settings from the status page again.")
@@ -1296,7 +1464,7 @@ class Handler(BaseHTTPRequestHandler):
         sid = self.sid()
         with self.server.authorized(sid, f["csrf"]):
             self.server.sessions.pop(_digest(sid), None)
-        self.go("/login", self.cookie("", 0))
+        self.go("/login" if self.server.mode == PASSWORD_MODE else "/", self.cookie("", 0))
 
     def save(self, f: dict) -> None:
         retry = self.path == "/retry"
@@ -1332,6 +1500,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if retry and row["revision"] == revision and not (row["hold"] or row["marker"]):
                 raise Refused(409, "Nothing is held or running for that task, so there is nothing to retry.")
+            self.server.check_mode()  # after the slow checks, as near the write as this module gets
             new = mp.save(cfg, task, model, revision, retry=retry)
         except mp.StaleRevision:
             return "That task changed since this page was loaded. Nothing was saved; check it and save again."
@@ -1366,10 +1535,11 @@ class Handler(BaseHTTPRequestHandler):
         s, sid = self.server, self.sid()
         epoch = auth_state(s.name)[1]
         items = engineering().listing(s.name, s.clock())
+        password = s.mode == PASSWORD_MODE
         forms = {i["id"]: {"csrf": session["csrf"], "id": i["id"], "action": i["action"],
                            "challenge": s.challenge(sid, epoch, i)} for i in items if i["state"] == "pending"}
         header, message = self.shown(session, "/engineering")
-        self.page(200, "Engineering approvals", engineering_body(items, forms, message), header=header)
+        self.page(200, "Engineering approvals", engineering_body(items, forms, message, password), header=header)
 
     def approvals_page(self, session: dict) -> None:
         s, sid = self.server, self.sid()
@@ -1378,14 +1548,18 @@ class Handler(BaseHTTPRequestHandler):
         forms = {i["id"]: {"csrf": session["csrf"], "id": i["id"], "challenge": s.challenge(sid, epoch, i)}
                  for i in items if i["state"] == "pending"}
         header, message = self.shown(session, "/approvals")
-        self.page(200, "Skill approvals", approvals_body(items, forms, message), header=header)
+        self.page(200, "Skill approvals", approvals_body(items, forms, message, s.mode == PASSWORD_MODE),
+                  header=header)
 
     def confirmed(self, f: dict, on) -> tuple:
-        """The signed-in session's decision with the password given again → the (epoch, credential) it matched."""
+        """The signed-in session's decision, with the password given again in that mode → the (epoch, credential) it
+        was checked against."""
         s = self.server
         self.signed_in(f)
         if f["choice"] not in ("approved", "declined"):
             raise Refused(400)
+        if s.mode == LINK_MODE:
+            return auth_state(s.name)[1:]
         if not s.allow_attempt():
             raise Refused(429, "Too many attempts. Wait a few minutes.")
         state, epoch, cred = auth_state(s.name)
@@ -1401,17 +1575,27 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(404, "Not found.")
         return epoch, cred
 
+    def decision_fields(self, f: dict, *names: str) -> None:
+        self.only(f, "csrf", "id", "challenge", "choice", *names,
+                  *(["password"] if self.server.mode == PASSWORD_MODE else []))
+
+    def signed_form(self, f: dict, sid: str, epoch: int, item: dict) -> bool:
+        """The last thing asked before a receipt is written: the mode, then the form."""
+        self.server.check_mode()
+        return self.server.check_challenge(f["challenge"], sid, epoch, item)
+
     def decide(self, f: dict) -> None:
-        """The password again, then the sign-in store (held) and only then the decision's own transaction."""
+        """The password again where the mode asks, then the sign-in store (held) and only then the decision's own
+        transaction."""
         s = self.server
-        self.only(f, "csrf", "id", "challenge", "choice", "password")
+        self.decision_fields(f)
         epoch, cred = self.confirmed(f, self.approvals_on)
         oa, sid = approvals(), self.sid()
         with s.authorized(sid, f["csrf"], (epoch, cred)) as session:
             try:
                 receipt = oa.decide(s.name, f["id"], f["choice"],
-                                    lambda item: s.check_challenge(f["challenge"], sid, epoch, item), s.clock,
-                                    self.approvals_on)
+                                    lambda item: self.signed_form(f, sid, epoch, item), s.clock,
+                                    self.approvals_on, None, s.mode)
             except oa.Conflict as e:
                 raise Refused(409, str(e)) from None
             session["flash"] = f"{receipt['name']}: {receipt['choice']}, recorded for the exact digest shown."
@@ -1419,15 +1603,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def decide_engineering(self, f: dict) -> None:
         s = self.server
-        self.only(f, "csrf", "id", "action", "challenge", "choice", "password")
+        self.decision_fields(f, "action")
         epoch, cred = self.confirmed(f, self.engineering_on)
         oa, ea, sid = approvals(), engineering(), self.sid()
         with s.authorized(sid, f["csrf"], (epoch, cred)) as session:
             try:
                 receipt = oa.decide(s.name, f["id"], f["choice"],
                                     lambda item: (f["action"] == item["action"]
-                                                  and s.check_challenge(f["challenge"], sid, epoch, item)),
-                                    s.clock, self.engineering_on, ea.BOOK)
+                                                  and self.signed_form(f, sid, epoch, item)),
+                                    s.clock, self.engineering_on, ea.BOOK, s.mode)
             except oa.Conflict as e:
                 raise Refused(409, str(e)) from None
             session["flash"] = f"{receipt['action']}: {receipt['choice']}, recorded for the exact revision shown."
@@ -1489,6 +1673,7 @@ def serve(name: str) -> int:
         print(f"model settings service: port {PORT} is in use", file=sys.stderr)
         return 1
     stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # launchd stopping it: close, and clear the pairing file
     with service:
         service.maintain()
         threading.Thread(target=service.keep, args=(stop,), daemon=True).start()

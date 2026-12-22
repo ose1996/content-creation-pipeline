@@ -109,8 +109,9 @@ only by queueing the original evidence again. Held or expired items can't be dec
 ### Deciding
 
 On the owner's page (docs/model-controls.md), "Skill approvals": the files with scripts flagged, invisible characters
-written out and any truncation said. A decision needs the signed-in session, its CSRF token, the password again (same
-throttle as sign-in) and a signed, 10-minute challenge bound to the session, sign-in epoch, proposal, revision,
+written out and any truncation said. A decision needs the signed-in session, its CSRF token, in the password mode the
+password again (same throttle as sign-in; the local-link mode has none, docs/model-controls.md, "Signing in without a
+password") and a signed, 10-minute challenge bound to the session, sign-in epoch, proposal, revision,
 digest, evidence and the binding shown (session, handoff, expiry and its event). The bytes, lead and binding are
 checked again. The sign-in store is held first and the approvals store second, both with bounded waits; lead records
 are written under that second lock, so none changes between a decision's read and its commit. The receipt and its
@@ -132,9 +133,18 @@ aren't counted. With no verified lead record, or a store that can't be read (an 
 - Approval binds bytes; nothing here runs or isolates the evaluation. Whoever evaluates runs `show` first and uses
   exactly that digest.
 
+### How a decision was signed in
+
+A new receipt says `"auth_method": "password"` or `"local-link"` inside its stored JSON, and the event holds that
+JSON's hash. A receipt without the field is from before it existed, when only a password could decide, and reads as
+`password`. The page and `show` report what the receipt says; changing the mode relabels nothing. A `local-link`
+receipt means a session opened by the private link decided, not that the owner personally clicked. No table changed.
+
 ### Turning it off
 
-Set the switch to `false` and go back to the previous commit. Keep the database: it is the record.
+Set the switch to `false` and go back to the previous commit. Keep the database: it is the record. **Code from before
+`auth_method` refuses a whole store that holds a receipt with it** (either mode, either store), so after such a decision
+keep the newer code with the switch off, or accept that the older page shows that store as unavailable.
 
 Tests: `python -m unittest tests.test_owner_approvals` (temporary stores and synthetic candidates only).
 
@@ -222,7 +232,7 @@ base is evidence, not identity.
 - A request expires after 7 days or with the lead's handoff. `revalidate` renews it, undecided or approved, only while
   everything it rests on still holds. It never creates or changes a decision.
 
-Deciding works as for skills: session, CSRF token, password again, and a signed 10-minute form bound to this store,
+Deciding works as for skills: session, CSRF token, the password again in the password mode, and a signed 10-minute form bound to this store,
 action, request, evidence and binding, so a form for one store is refused by the other. The same choice sent again with
 the original form returns the recorded receipt and adds nothing. The receipt names the store and action.
 

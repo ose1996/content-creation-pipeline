@@ -63,7 +63,9 @@ class Temp(unittest.TestCase):
         return str(exe)
 
 
-class Web(Temp):
+class Client(Temp):
+    """A running service on temporary stores and what a browser would send it."""
+
     def setUp(self):
         super().setUp()
         mc.init("p")
@@ -126,6 +128,34 @@ class Web(Temp):
         page = self.call("GET", "/")[2]
         return self.hidden(page, "csrf"), page
 
+    def pair_token(self):
+        return re.search(r"/pair#([A-Za-z0-9_-]{43})", (self.dir / "bootstrap.html").read_text())[1]
+
+    def pair_fields(self, **over):
+        nonce = self.hidden(self.call("GET", "/pair")[2], "nonce")
+        return {"nonce": nonce, "token": self.pair_token(), **over}
+
+    def pair(self):
+        """Sign in by the private link → the session's CSRF token."""
+        status, headers, _ = self.call("POST", "/pair", self.pair_fields())
+        self.assertEqual(status, 303)
+        self.cookie = headers["Set-Cookie"].split(";")[0]
+        return self.hidden(self.call("GET", "/")[2], "csrf")
+
+    def restart(self, mode):
+        """A new service run on the same stores, with the profile asking for mode (None: unset)."""
+        self.s.shutdown()
+        self.s.server_close()
+        self.cfg["dashboard"].pop("owner_auth_mode", None)
+        if mode is not None:
+            self.cfg["dashboard"]["owner_auth_mode"] = mode
+        self.s = mc.Service("p", 0, clock=self.clock)
+        threading.Thread(target=self.s.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(self.s.server_close)
+        self.addCleanup(self.s.shutdown)
+        self.s.maintain()
+        self.cookie = ""
+
     def save(self, csrf, task, model, revision, path="/save"):
         fields = {"csrf": csrf, "task": task, "revision": str(revision)}
         if path == "/save":
@@ -138,6 +168,7 @@ class Web(Temp):
     def row(self, task):
         return next(t for t in mp.snapshot(self.cfg)["tasks"] if t["key"] == task)
 
+class Web(Client):
     def test_setup_files_are_private_and_the_token_is_never_said(self):
         token = self.token()
         for p in [self.dir, self.dir.parent]:
@@ -745,6 +776,168 @@ class Command(Temp):
             r = subprocess.run(["bash", script, *args], capture_output=True, text=True, env=env)
             self.assertEqual(r.returncode, 2, args)
         self.assertFalse((self.root / "Library").exists())
+
+
+class LocalLink(Client):
+    """owner_auth_mode "local-link": a one-time link in a private file instead of a password."""
+
+    def setUp(self):
+        super().setUp()
+        self.auth = mc.auth_path("p").read_bytes()
+        self.restart(mc.LINK_MODE)
+
+    def test_the_link_signs_in_once_and_the_sign_in_store_is_untouched(self):
+        opener = (self.dir / "open.html").read_text()
+        self.assertIn('location.replace("bootstrap.html")', opener)
+        boot = self.dir / "bootstrap.html"
+        token = self.pair_token()
+        self.assertEqual(boot.stat().st_mode & 0o777, 0o600)
+        self.assertIn(f'location.replace("{self.s.origin}/pair#{token}")', boot.read_text())
+        self.assertNotIn(token, opener)
+        status, _, page = self.call("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("no password is needed", page)
+        for method, path in (("GET", "/login"), ("GET", "/setup"), ("POST", "/login"), ("POST", "/setup")):
+            self.assertEqual(self.call(method, path, {} if method == "POST" else None)[0], 404, path)
+        status, headers, page = self.call("GET", "/pair")
+        policy = headers["Content-Security-Policy"]
+        self.assertIn(f"script-src {mc._script_hash(mc.PAIR_SCRIPT)};", policy)
+        self.assertNotIn("unsafe", policy)
+        self.assertIn("frame-ancestors 'none'", policy)
+        self.assertEqual(headers["Referrer-Policy"], "same-origin")  # not no-referrer, which would send Origin: null
+        self.assertLess(mc.PAIR_SCRIPT.index("replaceState"), mc.PAIR_SCRIPT.index("submit"))
+        fields = self.pair_fields()
+        csrf = self.pair()
+        self.assertNotEqual(self.pair_token(), token)  # the next opening has its own
+        self.assertEqual(self.call("POST", "/pair", fields)[0], 403)
+        self.assertEqual(self.save(csrf, "broll-tag-refine", OPUS, 0)[0], 303)
+        self.assertEqual(self.row("broll-tag-refine")["selected"], OPUS)
+        self.assertNotIn('type="password"', self.call("GET", "/")[2])
+        self.assertEqual(self.call("POST", "/logout", {"csrf": csrf})[1]["Location"], "/")
+        self.assertEqual(mc.auth_path("p").read_bytes(), self.auth)
+        self.assertNotIn(token, self.said.getvalue())
+
+    def test_only_a_current_token_from_this_origin_pairs(self):
+        good = self.pair_fields()
+        for fields, status in (({**good, "token": "x" * 43}, 403), ({"nonce": good["nonce"]}, 400),
+                               ({**good, "nonce": "1." + "0" * 24 + "." + "0" * 64}, 403),
+                               ({**good, "extra": "1"}, 400)):
+            got = self.call("POST", "/pair", fields)
+            self.assertEqual(got[0], status, fields)
+            self.assertNotIn(good["token"], got[2])
+            self.assertNotIn("Set-Cookie", got[1])
+        for origin in ("http://evil.example", "null"):
+            self.assertEqual(self.call("POST", "/pair", good, headers={"Origin": [origin]})[0], 403)
+        self.assertEqual(self.call("POST", "/pair", good, headers={"Host": ["localhost:1"]})[0], 421)
+        for _ in range(mc.ATTEMPTS):
+            self.call("POST", "/pair", {**good, "token": "y" * 43})
+        self.assertEqual(self.call("POST", "/pair", {**good, "token": "y" * 43})[0], 429)
+        self.assertEqual(self.call("POST", "/pair", good)[0], 303)  # wrong ones never lock out a good one
+        self.assertEqual(self.call("POST", "/save", {"csrf": "x", "task": "t", "revision": "0", "model": ""})[0], 401)
+
+    def test_two_submissions_of_one_token_make_one_session(self):
+        fields, got = self.pair_fields(), []
+        gate = threading.Barrier(2)
+
+        def submit():
+            gate.wait()
+            got.append(self.call("POST", "/pair", fields)[0])
+
+        threads = [threading.Thread(target=submit) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual((sorted(got), len(self.s.sessions)), ([303, 403], 1))
+
+    def test_tokens_expire_rotate_and_end_with_the_run(self):
+        first, fields = self.pair_token(), self.pair_fields()
+        self.clock.now += mc.TOKEN_TTL + 1  # the Mac slept: the next tick replaces the file
+        self.assertEqual(self.call("POST", "/pair", fields)[0], 403)
+        self.s.maintain()
+        self.assertNotEqual(self.pair_token(), first)
+        leftover, fields = (self.dir / "bootstrap.html").read_text(), self.pair_fields()
+        self.restart(mc.LINK_MODE)
+        (self.dir / "bootstrap.html").write_text(leftover)  # as if the old file had survived
+        nonce = self.hidden(self.call("GET", "/pair")[2], "nonce")
+        self.assertEqual(self.call("POST", "/pair", {"nonce": nonce, "token": fields["token"]})[0], 403)
+        self.s.shutdown()
+        self.s.server_close()
+        self.assertFalse((self.dir / "bootstrap.html").exists())
+        self.assertEqual(self.s.tokens, {})
+
+    def test_a_bootstrap_file_that_cannot_be_replaced_fails_closed(self):
+        fields = self.pair_fields()
+        self.clock.now += mc.TOKEN_ROTATE
+        with mock.patch.object(mc, "_write", side_effect=OSError("full")), self.assertRaises(OSError):
+            self.s.maintain()
+        self.assertEqual((self.s.tokens, (self.dir / "bootstrap.html").exists()), ({}, False))
+        self.assertEqual(self.call("POST", "/pair", fields)[0], 403)
+        elsewhere = self.root / "elsewhere"
+        elsewhere.write_text("mine")
+        (self.dir / "bootstrap.html").symlink_to(elsewhere)
+        with self.assertRaises(OSError):
+            self.s.maintain()
+        self.assertEqual((elsewhere.read_text(), self.s.tokens), ("mine", {}))
+        self.s.maintain()
+        self.assertEqual(self.call("POST", "/pair", self.pair_fields())[0], 303)
+
+    def test_a_token_is_for_one_purpose_and_mode(self):
+        link = self.pair_token()
+        self.restart(None)  # unset is the password mode
+        self.assertEqual(self.s.mode, mc.PASSWORD_MODE)
+        self.assertEqual(self.call("GET", "/pair")[0], 404)
+        self.assertEqual(self.call("POST", "/pair", {"nonce": "n", "token": link})[0], 404)
+        self.assertEqual(self.call("POST", "/setup", self.setup_fields(token=link))[0], 403)
+        setup = self.token()
+        self.restart(mc.LINK_MODE)
+        self.assertEqual(self.call("POST", "/pair", self.pair_fields(token=setup))[0], 403)
+        self.assertNotEqual(self.s.token_key("pair", ("uninitialized", 1), "t"),
+                            self.s.token_key("setup", ("uninitialized", 1), "t"))
+
+    def test_a_changed_mode_ends_everything_until_a_restart(self):
+        csrf = self.pair()
+        self.cfg["dashboard"]["owner_auth_mode"] = mc.PASSWORD_MODE
+        for path in ("/", "/pair", "/login", "/health"):
+            self.assertEqual(self.call("GET", path)[0], 503, path)
+        self.assertEqual((self.s.sessions, self.s.tokens), ({}, {}))
+        self.assertFalse((self.dir / "bootstrap.html").exists())
+        self.cfg["dashboard"]["owner_auth_mode"] = mc.LINK_MODE  # changing it back isn't enough
+        self.s.maintain()
+        self.assertEqual(self.call("GET", "/")[0], 503)
+        self.assertEqual(self.save(csrf, "broll-tag-refine", OPUS, 0)[0], 503)
+        for bad in ("biometric", 1, None):
+            self.cfg["dashboard"]["owner_auth_mode"] = bad
+            with self.assertRaises(mc.Unavailable, msg=bad):
+                mc.Service("p", 0, clock=self.clock)
+
+    def test_a_mode_changed_during_a_slow_check_saves_nothing(self):
+        csrf = self.pair()
+        real = mp.snapshot
+
+        def flips(*args, **kwargs):
+            self.cfg["dashboard"]["owner_auth_mode"] = mc.PASSWORD_MODE
+            return real(*args, **kwargs)
+
+        with mock.patch.object(mp, "snapshot", flips):
+            self.assertEqual(self.save(csrf, "broll-tag-refine", OPUS, 0)[0], 503)
+        self.assertIsNone(self.row("broll-tag-refine")["selected"])
+
+    def test_a_password_being_set_or_reset_ends_link_sessions(self):
+        for change in (lambda: self.assertTrue(mc.set_password("p", PASSWORD, 1)), lambda: mc.reset("p")):
+            self.s.maintain()
+            csrf = self.pair()
+            change()
+            self.assertEqual(self.save(csrf, "broll-tag-refine", OPUS, 0)[0], 401)
+
+    def test_an_existing_password_survives_the_link_mode(self):
+        self.assertTrue(mc.set_password("p", PASSWORD, 1))
+        before = mc.auth_path("p").read_bytes()
+        self.s.maintain()
+        self.pair()
+        self.assertEqual(mc.auth_path("p").read_bytes(), before)
+        self.restart(None)
+        self.sign_in()
 
 
 if __name__ == "__main__":

@@ -529,7 +529,8 @@ def show(name: str, pid: str, lead: dict, clock, on) -> dict:
         if state != "approved" or item["receipt"]["choice"] != "approved":
             raise mc.Unavailable(f"not approved now ({state}): {why}")
     out = {"state": state, "id": pid, "action": item["action"], "revision": item["revision"],
-           "allows": ALLOWS[item["action"]], "decided_at": item["receipt"]["at"]}
+           "allows": ALLOWS[item["action"]], "decided_at": item["receipt"]["at"],
+           "authenticated": oa.auth_method(item["receipt"])}
     if item["action"] == "scope":
         out["plan"] = item["target"]
     else:

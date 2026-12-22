@@ -79,6 +79,7 @@ BINDING_KINDS = ("submitted", "revalidated")
 KINDS = (*BINDING_KINDS, "held", "superseded", *CHOICES)
 LEAD_FIELDS = {"schema", "profile", "role", "session", "handoff", "written", "expires"}
 DECISION_FIELDS = {"choice", "handoff", "binding", "at"}  # a receipt is these and its proposal's fixed fields
+METHODS = ("password", "local-link")  # how the deciding session signed in: "auth_method" in a receipt
 SESSION_VARIABLE = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID"}
 
 
@@ -526,7 +527,9 @@ def _receipt(con, pid: str, events: list, fixed: dict) -> dict | None:
         _require(not decisions)
         return None
     got = json.loads(row[0])
-    _require(type(got) is dict and set(got) == set(fixed) | DECISION_FIELDS and len(decisions) == 1)
+    # receipts written before "auth_method" existed have no such field: only a password could decide then
+    _require(type(got) is dict and set(got) - {"auth_method"} == set(fixed) | DECISION_FIELDS and len(decisions) == 1
+             and got.get("auth_method", "password") in METHODS)
     event = decisions[0]
     before = [e for e in events if e["kind"] in BINDING_KINDS and e["seq"] < event["seq"]]
     at = datetime.strptime(got["at"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
@@ -537,6 +540,11 @@ def _receipt(con, pid: str, events: list, fixed: dict) -> dict | None:
              and (event["kind"], event["at"], event.get("handoff"), event.get("binding"), event.get("receipt"))
              == (got["choice"], got["at"], got["handoff"], got["binding"]["seq"], _sha(row[0].encode())))
     return got
+
+
+def auth_method(receipt: dict) -> str:
+    """How a recorded decision was signed in, whatever the profile says now."""
+    return receipt.get("auth_method", "password")
 
 
 def _fields(profile: str, item: dict) -> dict:
@@ -805,13 +813,14 @@ def _read(con, item: dict) -> str | None:
 SKILLS = Book("Skill approvals", STORE, MODE, STATEMENTS, enabled, _item, _read, effective, _fields)
 
 
-def decide(name: str, pid: str, choice: str, matches, clock, on, book: Book | None = None) -> dict:
-    """Record the signed-in owner's decision, once. The caller holds the sign-in store (always taken first). matches:
+def decide(name: str, pid: str, choice: str, matches, clock, on, book: Book | None = None,
+           method: str = "password") -> dict:
+    """Record the signed-in owner's decision, once. method: how that session signed in, kept in the receipt. The caller holds the sign-in store (always taken first). matches:
     whether the request's signed form was made for that proposal and binding, for this session, and hasn't expired.
     on: whether the profile's switch is still on."""
     book = book or SKILLS
     off = f"{book.label} are off. Nothing was recorded."
-    if choice not in CHOICES:
+    if choice not in CHOICES or method not in METHODS:
         raise Conflict("That isn't a choice.")
     if not on():
         raise Conflict(off)
@@ -843,7 +852,7 @@ def decide(name: str, pid: str, choice: str, matches, clock, on, book: Book | No
         if not matches(item):  # the signed form may have expired meanwhile
             raise Conflict(stale)
         receipt = {**book.fields(name, item), "choice": choice, "handoff": item["handoff"], "binding": item["binding"],
-                   "at": _at(now)}
+                   "at": _at(now), "auth_method": method}
         text = _json(receipt)
         con.execute("insert into receipts values (?, ?)", (pid, text))
         _event(con, pid, choice, now, {"handoff": item["handoff"], "binding": item["binding"]["seq"],
@@ -875,7 +884,7 @@ def show(name: str, skill: str, lead: dict, clock, on) -> dict:
         if state != "approved" or item["receipt"]["choice"] != "approved":
             raise mc.Unavailable(f"not approved now ({state}): {why}")
     return {"state": state, "id": item["id"], "name": skill, "digest": digest, "allows": ALLOWS, "never": NEVER,
-            "decided_at": item["receipt"]["at"]}
+            "decided_at": item["receipt"]["at"], "authenticated": auth_method(item["receipt"])}
 
 
 # ---------- the command line ----------

@@ -214,6 +214,41 @@ every session and setup link and opens setup again from the status link. It wait
 middle of saving (the two files are ordered, not one transaction). It does not reset a missing or damaged store; remove a
 damaged `auth.sqlite3` yourself and run the installer.
 
+### Signing in without a password
+
+`"dashboard": {"owner_auth_mode": "local-link"}`. Unset or `"password"` is the password mode above; any other value, or
+a `dashboard` section that isn't an object, is refused. The service takes the mode when it starts. If the profile then
+says otherwise, every session and link ends and every route refuses until a restart, even if the setting is put back.
+
+**The tradeoff.** There is no password, so **any program running as your macOS user can read the link, sign in and
+decide**: Codex, Claude workers, headless engine calls and the Watcher included. They could approve their own requests.
+A recorded decision shows that a session opened by the link made it, not that you did. Agents must never read
+`bootstrap.html`, pair, or submit a decision or a setting to the live service; synthetic test fixtures are the only
+exception. That is a rule for them, not something the code can enforce.
+
+**Opening it.** The same status link opens `open.html`, which goes to `bootstrap.html` (0600, in the 0700 folder), which
+goes to `/pair#<token>`. The page takes the token out of the address at once and posts it; you land signed in. The token
+is only ever in that one file and in the service's memory as a keyed hash: not in the status page, a query string, a
+log or an error page. It is bound to this purpose, mode, profile, service run and sign-in store state, lasts 10
+minutes, is replaced every 5, after each use and after sleep, and works once. If the file can't be replaced, or is a
+link, no token works. Stopping the service removes the file; one left behind is useless to the next run. A used or
+expired link says so: open it from the status page again. Just after the Mac wakes, allow a few seconds.
+
+Pairing needs this origin, this host and a signed form. Wrong tokens are counted against the attempt limit only after
+those pass, and the limit never refuses a right one. Sessions, idle and absolute expiry, CSRF and the signed decision
+forms are as in the password mode; a decision still needs its own Approve or Decline button. `/login` and `/setup`
+answer 404 (and `/pair` does in the password mode).
+
+**The sign-in store is left alone.** No password is created, changed or removed. It can be uninitialized or hold a
+password, which works again on return to the password mode. A password being set, or a `reset`, ends link sessions.
+
+**Remaining gap.** The mode is read again after the slow checks of a decision, just before its receipt is written, and
+just before a model setting is saved. A profile edit between that read and the database commit isn't seen. For model
+settings the read is before the settings store's own transaction, not inside it.
+
+Changing the mode takes the profile setting and a restart of this service
+(`engine/install-model-controls.sh <pipeline>`), not of the watcher.
+
 ### What it protects, and what it doesn't
 
 It stops other web pages and other sites in the browser: exact `Host` and `Origin`, no CORS, signed one-use form
