@@ -231,13 +231,17 @@ class Launching(Temp):
 
     def test_ordinary_failures_stay_ordinary(self):
         pin = self.chosen()
-        with self.stub(ended(is_error=True, api_error_status=401, result="sign in"), code=1):
+        with self.stub(ended(subtype="error_during_execution", is_error=True, api_error_status=401,
+                             result="sign in"), code=1):
             with self.assertRaisesRegex(RuntimeError, "claude failed: sign in"):
                 self.call(pin)
         with self.stub(out='{"torn', code=1):
             with self.assertRaises(RuntimeError) as got:
                 self.call(pin)
         self.assertNotIn("torn", str(got.exception))
+        self.held("in_progress", lambda: self.call(pin))  # a torn stream proves no outcome
+        mp.save(self.cfg, "cut-plan", SONNET, pin.selection_revision, retry=True)
+        pin = mp.resolve(self.cfg, "cut-plan", self.exe)
         with self.stub(raises=subprocess.TimeoutExpired("claude", 1)):
             with self.assertRaises(subprocess.TimeoutExpired):
                 self.call(pin)
@@ -280,6 +284,7 @@ class Launching(Temp):
         pin = self.chosen()
         for n, end in enumerate((ended(is_error=True, result=SECRET), ended(subtype="error_max_turns", result=SECRET),
                                  ended(subtype="error_during_execution", is_error=True)), 1):
+            pin = mp.resolve(self.cfg, "cut-plan", self.exe)
             with self.stub(said(SONNET), end):
                 r = common.claude_cli([self.exe, "-p"], "x", 1, pin=pin)
             self.assertEqual((r.returncode, r.stdout), (1, ""))
@@ -287,7 +292,10 @@ class Launching(Temp):
             self.assertEqual((len(self.launched), len(self.rows())), (n, n))
             self.assertEqual((self.rows()[-1]["outcome"], self.rows()[-1]["cost_usd"], self.rows()[-1]["policy_hold"]),
                              ("reported_error", 0.5, None))
-        self.assertEqual(mp.resolve(self.cfg, "cut-plan", self.exe).model, SONNET)
+            if n < 3:  # is_error and subtype disagree: the marker stays until the owner retries
+                self.held("in_progress", lambda: mp.check(pin, self.exe))
+                mp.save(self.cfg, "cut-plan", SONNET, pin.selection_revision, retry=True)
+        mp.check(pin, self.exe)  # a consistent error result cleared it
 
     def test_exit_0_without_one_whole_successful_result_holds(self):
         def without(key):
@@ -408,6 +416,65 @@ class Marker(Temp):
         self.assertEqual(self.marks(), [("cut-plan", pin.selection_revision, later)])
         self.assertIs(mp.settle(pin, later), True)
         mp.check(pin, self.exe)  # neither a hold nor a marker is left
+
+    def test_a_failed_exit_clears_only_with_one_whole_final_error_result(self):
+        def lines(*events, tail=""):
+            return "\n".join(map(json.dumps, events)) + tail
+        error = ended(subtype="error_during_execution", is_error=True)
+        for n, out in enumerate(("", "crashed", lines(said(SONNET)), lines(said(SONNET), error, tail='\n{"torn'),
+                                 lines(error, error), lines(error, {"type": "system"}), lines(ended()),
+                                 lines(ended(is_error=True)), lines(ended(subtype=None, is_error=True)))):
+            with self.subTest(n):
+                self.cfg["data"] = self.dir / f"c{n}"
+                pin = self.chosen()
+                with self.stub(out=out, code=1):
+                    self.assertEqual(common.claude_cli([self.exe, "-p"], "x", 1, pin=pin).returncode, 1)
+                self.assertEqual(len(self.marks()), 1)
+        self.cfg["data"] = self.dir / "whole"
+        pin = self.chosen()
+        with self.stub(said(SONNET), error, code=1):
+            common.claude_cli([self.exe, "-p"], "x", 1, pin=pin)
+        self.assertEqual(self.marks(), [])
+
+    def test_a_malformed_timeout_event_keeps_the_timeout_and_a_known_problem_still_holds(self):
+        def timed_out(*events):
+            return {"raises": subprocess.TimeoutExpired("claude", 1, output="\n".join(map(json.dumps, events)))}
+        pin = self.chosen()
+        with self.stub(**timed_out(said(["x"]), said({"id": "y"}), said(SONNET))):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.call(pin)
+        self.assertEqual((len(self.launched), [r["outcome"] for r in self.rows()], len(self.marks())),
+                         (1, ["timeout"], 1))
+        pin = self.chosen("live-scan")
+        with self.stub(**timed_out(said(["x"]), said(HAIKU))):
+            self.held("receipt_mismatch", lambda: self.call(pin))
+
+    def test_a_claim_takes_only_a_finite_bounded_timeout(self):
+        pin = self.chosen()
+        for bad in (0, -1, True, float("inf"), float("nan"), "300", None, mp.MAX_TIMEOUT_S + 1):
+            with self.assertRaises(ValueError):
+                mp.claim(pin, bad)
+        self.assertEqual(self.marks(), [])
+        self.assertIsNotNone(mp.claim(pin, mp.MAX_TIMEOUT_S))
+
+    def test_a_malformed_marker_fails_closed_and_is_not_removed(self):
+        for n, (column, value) in enumerate((
+                ("task", "nope"), ("model", "x"), ("revision", 1.5), ("revision", 99), ("token", "short"),
+                ("token", b"0" * 32), ("started", "abc"), ("started", float("inf")), ("started", -1.0),
+                ("timeout", "abc"), ("timeout", float("inf")), ("timeout", 0))):
+            with self.subTest(column=column, value=value):
+                self.cfg["data"] = self.dir / f"m{n}"
+                pin = self.chosen()
+                mp.claim(pin, 300)
+                with sqlite3.connect(mp.store_path(self.cfg)) as con:
+                    con.execute(f"update inflight set {column} = ?", (value,))
+                con.close()
+                self.held("store_invalid", lambda: mp.check(pin, self.exe))
+                self.held("store_invalid", lambda: mp.claim(pin, 300))
+                got = mp.snapshot(self.cfg)
+                self.assertEqual(got["problem"], "store_invalid")
+                self.assertEqual({t.get("marker") for t in got["tasks"]}, {None})
+                self.assertEqual(len(self.marks()), 1)
 
     def test_an_unknown_outcome_keeps_the_marker_and_age_only_relabels_it(self):
         for task, run in (("cut-plan", {"raises": KeyboardInterrupt()}),

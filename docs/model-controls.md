@@ -139,15 +139,18 @@ operation stops the second. A default (no model) or a policy that is off has no 
 
 | Outcome, after its usage row | Marker |
 | --- | --- |
-| Verified answer, or an ordinary error from a CLI that exited | removed |
+| Verified answer, or a terminal error (`is_error: true`, an `error_` subtype), from a CLI that exited | removed |
 | The executable couldn't be started | removed |
 | A hold reason, also from a failed exit or a timeout's partial output | removed in the transaction that saves the hold |
+| Missing, torn or contradictory terminal result (also `success` with `is_error: true`, as an API error may be) | stays |
 | Timeout, CLI ended by a signal, interruption, crash, any other launch error, failed hold write | stays |
 | Removing it fails after a verified answer | stays; the answer is kept and stderr says so |
 
 Nothing removes a marker by age: after its call's timeout it is only labelled `uncertain` instead of `in_progress`.
 The owner's retry or new choice gives a new revision, which the old marker doesn't block; a late outcome of the old
-call removes only its own token and holds only its own revision. A timeout keeps the marker because the CLI's child
+call removes only its own token and holds only its own revision. A claim takes a timeout above 0 and at most
+`MAX_TIMEOUT_S` (3600 s). A stored marker that isn't well formed makes the whole store invalid: everything holds, and
+nothing removes it. A timeout keeps the marker because the CLI's child
 processes aren't proven gone, so a timed-out task waits for a retry.
 
 A held task makes no further launch until the owner changes its selection, or retries it

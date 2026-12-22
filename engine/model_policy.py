@@ -42,6 +42,8 @@ MODELS = ("claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-4-5-20251001")  
 CLI_CATALOG = {"2.1.353": MODELS}
 PLANNER = "verified-planner-read"
 BUSY_S = 0.5
+MAX_TIMEOUT_S = 3600  # a marked call's longest timeout; model calls here use 300 to 1200 s
+EARLIEST, SKEW_S = 1_700_000_000, 86400  # a marker's start: not before 2023, nor over a day ahead of the clock
 
 
 @dataclass(frozen=True)
@@ -288,7 +290,21 @@ def _validate(con: sqlite3.Connection, pipeline: str) -> int:
         if not (task in TASKS and TASKS[task].eligible and (model is None or model in MODELS)
                 and type(revision) is int and 0 < revision <= meta[0][2]):
             raise StoreError("store_invalid")
+    if version == SCHEMA:
+        latest = time.time() + SKEW_S
+        for task, model, revision, token, started, timeout in con.execute(
+                "select task, model, revision, token, started, timeout from inflight"):
+            if not (task in TASKS and TASKS[task].eligible and model in MODELS
+                    and type(revision) is int and 0 <= revision <= meta[0][2]
+                    and type(token) is str and re.fullmatch(r"[0-9a-f]{32}", token)
+                    and type(started) is float and EARLIEST <= started <= latest and _timeout_ok(timeout)):
+                raise StoreError("store_invalid")
     return version
+
+
+def _timeout_ok(timeout) -> bool:
+    """A finite number of seconds above 0 and within MAX_TIMEOUT_S; never a bool."""
+    return type(timeout) in (int, float) and 0 < timeout <= MAX_TIMEOUT_S
 
 
 @contextlib.contextmanager
@@ -513,6 +529,8 @@ def claim(pin: Pin, timeout: float) -> str | None:
     Pin was made from, with no hold and no marker. Raises ModelPolicyHold: don't launch."""
     if not issued(pin):
         raise _invalid(pin)
+    if not _timeout_ok(timeout):
+        raise ValueError("a timeout in seconds, above 0 and at most MAX_TIMEOUT_S")
     if not pin.active or pin.model is None:
         return None
     token = uuid.uuid4().hex
@@ -605,8 +623,10 @@ def run(cmd: list, prompt: str, timeout: int, pin: Pin):
     (helper models in modelUsage prove nothing). A reported error with exit 0 comes back as a failure, without its
     text.
 
-    A marker is claimed before the launch and removed only when the outcome is known. A timeout, a CLI ended by a
-    signal, an interruption or a failed write leaves it: there is no finally."""
+    A marker is claimed before the launch and removed only when the outcome is known: a CLI that exited by itself and
+    whose stream is whole and ends in its one result, a verified success or an error (is_error true with an error_
+    subtype). A missing, torn or contradictory result, a timeout, a signal, an interruption or a failed write leaves
+    it: there is no finally."""
     if not issued(pin):
         raise _invalid(pin)
     if any(isinstance(c, str) and (c in _FLAGS or c.startswith(tuple(f + "=" for f in _FLAGS))) for c in cmd):
@@ -660,7 +680,9 @@ def run(cmd: list, prompt: str, timeout: int, pin: Pin):
     common.count_model(common._record_attempt(cmd, t0, outcome, reply, outcome != "ok", meta))
     if problem:
         raise _hold(pin, token, problem)
-    if r.returncode >= 0:  # below 0: ended by a signal, so what it left running isn't known
+    ended = whole and (success and not failed or reply.get("is_error") is True
+                       and str(reply.get("subtype")).startswith("error_"))
+    if ended and r.returncode >= 0:  # below 0: ended by a signal, so what it left running isn't known
         _clear(pin, token)
     if reported and not r.returncode:  # an ordinary failure, whatever the exit status says
         return subprocess.CompletedProcess(r.args, 1, stdout="", stderr="the model call reported an error")
@@ -695,9 +717,10 @@ def _partial(pin: Pin, e: subprocess.TimeoutExpired) -> str | None:
     out, err = (x.decode(errors="replace") if isinstance(x, bytes) else x for x in (e.stdout, e.stderr))
     events, _ = _events(out)
     main = [x for x in events if x.get("type") == "assistant" and not x.get("parent_tool_use_id")]
-    said = {x["message"].get("model") for x in main if isinstance(x.get("message"), dict)}
+    said = [x["message"].get("model") for x in main if isinstance(x.get("message"), dict)]
+    real = {m for m in said if common.model_name(m)}  # filtered first: a malformed event may name a list or object
     refused = _refused(main, next((x for x in events if x.get("type") == "result"), None), err)
-    return refused or ("receipt_mismatch" if {m for m in said if common.model_name(m)} - {pin.model} else None)
+    return refused or ("receipt_mismatch" if real - {pin.model} else None)
 
 
 def _events(out: str | None) -> tuple[list, bool]:
