@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Watcher decision queue (offline prototype)</title>
+<style>
+:root{color-scheme:light dark;--page:light-dark(#f3f5fb,#090c16);--card:light-dark(#fff,#11162a);--ink:light-dark(#0d1020,#e9ecf5);
+--mute:light-dark(#4a4f5c,#a9b0c6);--line:light-dark(#d5dcf3,#2a3360);--cob:light-dark(#1240e0,#8aa2ff);--bad:light-dark(#b8130b,#ff7a70);--wait:light-dark(#8a5200,#ffb84d)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+header,main{max-width:1100px;margin:0 auto;padding:16px 20px}
+h1,h2,h3,p{margin:0}
+h1{font-size:22px}h2{font-size:17px}h3{font-size:15px}
+.flag{display:inline-block;margin:8px 0;padding:4px 10px;border:2px dashed var(--wait);border-radius:8px;color:var(--wait);font-weight:700}
+label{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+select{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;min-height:44px;padding:4px 8px;max-width:100%}
+main{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+section{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;min-width:0}
+section[hidden]{display:none}
+#needs{grid-column:1/-1;border-top:4px solid var(--cob)}
+.head{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:baseline}
+#count{font-size:22px;font-weight:700;color:var(--cob)}
+#blocked,.warn{color:var(--bad);font-weight:600}
+ul{list-style:none;margin:12px 0 0;padding:0;display:grid;gap:10px}
+li{border:1px solid var(--line);border-radius:10px;padding:12px;min-width:0}
+dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 12px;margin:8px 0 0}
+dt{color:var(--mute)}dd{margin:0}
+.mute{color:var(--mute)}
+@media(max-width:700px){header,main{padding:12px}main{grid-template-columns:minmax(0,1fr)}section{padding:12px}dl{grid-template-columns:minmax(0,1fr);gap:0}dd{margin-bottom:6px}}
+</style>
+</head>
+<body>
+<header>
+<h1>Watcher · Decision queue</h1>
+<p class="flag">Offline prototype • fictional records</p>
+<p class="mute">Read only. Nothing here approves, sends or changes anything.</p>
+<label for="scenario">Fixture scenario <select id="scenario"></select></label>
+<p id="status" role="status"></p>
+</header>
+<main>
+<section id="needs" aria-labelledby="needsh">
+<div class="head"><h2 id="needsh">Needs you</h2><span id="count"></span><span id="blocked"></span></div>
+<p id="needsnote" class="mute"></p>
+<ul id="needslist"></ul>
+</section>
+<section id="activity" aria-labelledby="acth" hidden><h2 id="acth">Activity</h2><ul id="actlist"></ul></section>
+<section id="history" aria-labelledby="histh" hidden><h2 id="histh">History</h2><ul id="histlist"></ul></section>
+</main>
+
+<script id="projection">
+"use strict";
+// Pure projection: (snapshot, now in ms) -> what the page may show. No DOM, clock or I/O.
+var DecisionQueue = (function () {
+  var SCHEMA = "osefit.decision-queue";
+  var VERSION = 1;
+  var MAX_AGE_MS = 15 * 60 * 1000;
+  var SHA = /^[0-9a-f]{40}$/;
+  var PINNED = /^\d+\.\d+\.\d+$/;
+  var TOKEN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+  var ACTION = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+  var TARGET = /^[a-z0-9]+([._\/:-][a-z0-9]+)*$/;
+  var STATUSES = ["pending", "approved", "declined", "covered", "superseded"];
+  var ROUTINE = ["routine", "editorial", "technical", "approved-repair", "local-merge"];
+
+  function rule(label, review, revision) { return { label: label, review: review, revision: revision }; }
+  var RESERVED = {
+    "scope": rule("New scope or material expansion", "plan-review", TOKEN),
+    "spend": rule("Additional spend or quota", null, TOKEN),
+    "push-main": rule("Push to main", "commit-review", SHA),
+    "deploy": rule("Deployment", "commit-review", SHA),
+    "restart": rule("Watcher restart that activates code", "commit-review", SHA),
+    "restart-no-code": rule("Watcher restart with no code change", null, TOKEN),
+    "skill-activation": rule("Skill activation", "version-review", PINNED),
+    "publication": rule("Publication or distribution", null, TOKEN),
+    "routing-change": rule("Selector, lead, role or approval-rule change", null, TOKEN),
+    "data-cleanup": rule("Live data cleanup or deletion", null, TOKEN),
+    "live-access": rule("Live service or test access", null, TOKEN)
+  };
+
+  function has(object, key) { return Object.prototype.hasOwnProperty.call(object, key); }
+  function isObject(v) { return v !== null && typeof v === "object" && !Array.isArray(v); }
+  function text(v) { return typeof v === "string" && v.trim() !== ""; }
+  function matches(pattern, v) { return typeof v === "string" && pattern.test(v); }
+  function order(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+  function byId(a, b) { return order(a.id, b.id); }
+
+  // ISO 8601 with an explicit zone; anything else (including impossible dates) is null.
+  function parseTime(v) {
+    if (typeof v !== "string") return null;
+    var m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d)(?:\.\d{1,3})?)?(?:Z|[+-](\d\d):(\d\d))$/.exec(v);
+    if (!m) return null;
+    var day = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]));
+    if (day.getUTCMonth() !== +m[2] - 1 || day.getUTCDate() !== +m[3]) return null;
+    if (+m[4] > 23 || +m[5] > 59 || +(m[6] || 0) > 59 || +(m[7] || 0) > 23 || +(m[8] || 0) > 59) return null;
+    var ms = Date.parse(v);
+    return isNaN(ms) ? null : ms;
+  }
+
+  function canonical(v) {
+    if (Array.isArray(v)) return "[" + v.map(canonical).join(",") + "]";
+    if (isObject(v)) {
+      return "{" + Object.keys(v).sort().map(function (k) { return JSON.stringify(k) + ":" + canonical(v[k]); }).join(",") + "}";
+    }
+    return String(JSON.stringify(v));
+  }
+
+  function unavailable(reason) {
+    return { available: false, reason: reason, needs: [], activity: [], history: [], blocked: 0 };
+  }
+
+  function snapshotProblem(s, now) {
+    if (s === undefined || s === null) return "No snapshot was found.";
+    if (!isObject(s)) return "The snapshot is not a valid object.";
+    if (s.schema !== SCHEMA || s.version !== VERSION) return "The snapshot schema or version is not supported.";
+    if (s.fictional !== true) return "The snapshot is not marked fictional. This prototype shows fictional records only.";
+    var made = parseTime(s.generatedAt);
+    if (made === null) return "The snapshot time is missing or invalid.";
+    if (made > now) return "The snapshot time is in the future.";
+    if (now - made >= MAX_AGE_MS) return "The snapshot is stale (15 minutes or older).";
+    if (!text(s.handoff) || !text(s.environment)) return "The snapshot has no active handoff or environment.";
+    if (!Array.isArray(s.records) || !Array.isArray(s.currentRevisions)) return "The snapshot records or current revisions are missing.";
+    var bad = s.currentRevisions.some(function (c) {
+      return !isObject(c) || !matches(ACTION, c.action) || !matches(TARGET, c.target) || !matches(TOKEN, c.revision);
+    });
+    return bad ? "The snapshot has an invalid current revision entry." : null;
+  }
+
+  // Fields every record needs before it can be matched to any other record.
+  function identityProblem(r) {
+    if (!isObject(r)) return "not a record object";
+    if (!matches(TOKEN, r.id)) return "missing or invalid ID";
+    if (!matches(ACTION, r.action)) return "action is not normalized";
+    if (!matches(TARGET, r.target)) return "target is not normalized";
+    if (!matches(TOKEN, r.revision)) return "missing or invalid revision";
+    if (!text(r.environment)) return "missing environment";
+    if (STATUSES.indexOf(r.status) < 0) return "unknown status";
+    return null;
+  }
+
+  function keyOf(r) { return JSON.stringify([r.action, r.target, r.revision, r.environment]); }
+
+  // Why a pending reserved record cannot be put in front of the owner, or null if it can.
+  function blocker(r, s, now) {
+    var need = RESERVED[r.action];
+    if (!text(r.reason)) return "Malformed: no reason given.";
+    if (!isObject(r.evidence) || !text(r.evidence.summary) || !text(r.evidence.reference)) return "Malformed: evidence summary or reference is missing.";
+    var expires = parseTime(r.expiresAt);
+    if (expires === null) return "Malformed: expiry is missing or invalid.";
+    if (!need.revision.test(r.revision)) return "Malformed: revision is not in the form this category requires.";
+    if (now >= expires) return "Expired at " + r.expiresAt + ".";
+    if (r.environment !== s.environment) return "Not for the active environment.";
+    if (r.handoff !== s.handoff) return "Not from the active handoff.";
+    var current = s.currentRevisions.filter(function (c) { return c.action === r.action && c.target === r.target; })
+      .map(function (c) { return c.revision; });
+    if (!current.length || current.some(function (v) { return v !== current[0]; })) return "Current revision is unknown.";
+    if (current[0] !== r.revision) return "Revision is stale or superseded.";
+    if (r.coverage === "covered") return "Already covered by an existing approval.";
+    if (r.coverage !== "none") return "Existing approval coverage is unknown.";
+    if (!need.review) return null;  // the fixed request is what the owner decides on
+    var v = r.review;
+    if (!isObject(v)) return "Required independent review is missing.";
+    if (v.kind !== need.review) return "Review is the wrong kind; " + need.review + " is required.";
+    if (!text(v.reviewer) || !text(v.author)) return "Reviewer or author identity is missing.";
+    if (v.reviewer.trim().toLowerCase() === v.author.trim().toLowerCase()) return "Reviewer is the same as the author.";
+    if (v.revision !== r.revision) return "Review covers a different revision.";
+    if (v.verdict !== "passed") return "Review has not passed.";
+    return null;
+  }
+
+  function summary(r, reason, blocked) {
+    var item = { id: "(no ID)", title: "Unreadable record", detail: "", reason: reason, blocked: blocked };
+    if (isObject(r)) {
+      if (matches(TOKEN, r.id)) item.id = r.id;
+      item.title = text(r.title) ? r.title : item.id;
+      item.detail = [r.action, r.target, r.revision, r.environment].filter(text).join(" · ");
+    }
+    return item;
+  }
+
+  function card(r, merged) {
+    return {
+      id: r.id, title: text(r.title) ? r.title : r.id, category: RESERVED[r.action].label,
+      action: r.action, target: r.target, revision: r.revision, environment: r.environment, handoff: r.handoff,
+      reason: r.reason, evidence: r.evidence.summary, reference: r.evidence.reference, expiresAt: r.expiresAt,
+      review: !RESERVED[r.action].review ? "Not required for this category."
+        : r.review.kind + " by " + r.review.reviewer + " (author " + r.review.author + "), revision " + r.review.revision +
+          ". Recorded names, not authenticated.",
+      merged: merged
+    };
+  }
+
+  function project(snapshot, now) {
+    var problem = snapshotProblem(snapshot, now);
+    if (problem) return unavailable(problem);
+
+    var out = { available: true, reason: "", needs: [], activity: [], history: [], blocked: 0 };
+    var ids = new Map();
+    snapshot.records.forEach(function (r) {
+      if (!isObject(r) || !matches(TOKEN, r.id)) {
+        out.activity.push(summary(r, "Malformed: " + identityProblem(r) + ".", true));
+        return;
+      }
+      if (!ids.has(r.id)) ids.set(r.id, new Map());
+      ids.get(r.id).set(canonical(r), r);
+    });
+
+    var conflicted = new Set();
+    var terminal = new Map();
+    var pending = new Map();
+    ids.forEach(function (versions, id) {
+      var list = Array.from(versions.values());
+      if (list.length > 1) {
+        list.forEach(function (r) { if (!identityProblem(r)) conflicted.add(keyOf(r)); });
+        out.activity.push({ id: id, title: id, detail: "", blocked: true, reason: "Conflicting records share this ID, so none of them is used." });
+        return;
+      }
+      var r = list[0];
+      var bad = identityProblem(r);
+      if (bad) { out.activity.push(summary(r, "Malformed: " + bad + ".", true)); return; }
+      var group = r.status === "pending" ? pending : terminal;
+      var key = keyOf(r);
+      if (!group.has(key)) group.set(key, []);
+      group.get(key).push(r);
+    });
+
+    terminal.forEach(function (list) {
+      list.sort(byId);
+      var statuses = Array.from(new Set(list.map(function (r) { return r.status; }))).sort();
+      out.history.push(summary(list[0], "Recorded as " + statuses.join(" and ") + ".", false));
+    });
+
+    pending.forEach(function (list, key) {
+      if (terminal.has(key)) return;
+      list.sort(byId);
+      var first = list[0];
+      function park(r, reason, blocked) { out.activity.push(summary(r, reason, blocked)); }
+      if (conflicted.has(key)) return park(first, "Same action as a conflicting record.", true);
+      if (ROUTINE.indexOf(first.action) >= 0) return park(first, "Routine or already approved work. No owner decision.", false);
+      if (!has(RESERVED, first.action)) return park(first, "Unknown category.", true);
+      var covered = list.find(function (r) { return r.coverage === "covered"; });
+      if (covered) return park(covered, "Already covered by an existing approval.", true);
+      var ready = list.find(function (r) { return !blocker(r, snapshot, now); });
+      if (ready) out.needs.push(card(ready, list.length - 1));
+      else park(first, blocker(first, snapshot, now), true);
+    });
+
+    out.needs.sort(function (a, b) { return parseTime(a.expiresAt) - parseTime(b.expiresAt) || byId(a, b); });
+    out.activity.sort(function (a, b) { return byId(a, b) || order(a.detail + a.reason, b.detail + b.reason); });
+    out.history.sort(byId);
+    out.blocked = out.activity.filter(function (a) { return a.blocked; }).length;
+    return out;
+  }
+
+  return { project: project, parseTime: parseTime, SCHEMA: SCHEMA, VERSION: VERSION, MAX_AGE_MS: MAX_AGE_MS, RESERVED: RESERVED };
+})();
+</script>
+
+<script id="fixtures">
+"use strict";
+// Invented sample data only. Times are relative to the moment a scenario is opened.
+function fixtures(now) {
+  var SHA = "1111111111111111111111111111111111111111";
+  var OLD = "2222222222222222222222222222222222222222";
+  function at(seconds) { return new Date(now + seconds * 1000).toISOString(); }
+  function record(id, extra) {
+    var r = {
+      id: id, title: "Deploy the sample board change", action: "deploy", target: "sample-board", revision: SHA,
+      environment: "sandbox", handoff: "FICT-HANDOFF-7", status: "pending", coverage: "none",
+      reason: "A reviewed fictional change is waiting to go live.",
+      evidence: { summary: "Two made-up checks passed on this revision.", reference: "fictional-note-001" },
+      expiresAt: at(3600),
+      review: { kind: "commit-review", reviewer: "Sample Reviewer", author: "Sample Builder", revision: SHA, verdict: "passed" }
+    };
+    Object.keys(extra || {}).forEach(function (k) { r[k] = extra[k]; });
+    return r;
+  }
+  function spend(id, extra) {
+    var r = record(id, {
+      title: "Raise the sample render allowance", action: "spend", target: "sample-allowance", revision: "request-2",
+      reason: "The fictional allowance runs out this week."
+    });
+    delete r.review;  // a spend request needs no independent review
+    Object.keys(extra || {}).forEach(function (k) { r[k] = extra[k]; });
+    return r;
+  }
+  function snapshot(records, age) {
+    return {
+      schema: "osefit.decision-queue", version: 1, fictional: true, generatedAt: at(-(age || 0)),
+      handoff: "FICT-HANDOFF-7", environment: "sandbox",
+      currentRevisions: [
+        { action: "deploy", target: "sample-board", revision: SHA },
+        { action: "spend", target: "sample-allowance", revision: "request-2" }
+      ],
+      records: records
+    };
+  }
+  return {
+    owner: { label: "Complete owner request plus duplicate", snapshot: snapshot([record("FX-001"), record("FX-002")]) },
+    routine: { label: "Routine work only (zero)", snapshot: snapshot([
+      record("FX-010", { title: "Tidy a sample caption", action: "editorial", target: "sample-post" }),
+      record("FX-011", { title: "Merge an approved sample fix", action: "local-merge", target: "sample-branch" })
+    ]) },
+    stale: { label: "Stale snapshot", snapshot: snapshot([record("FX-020")], 3600) },
+    expired: { label: "Expired request", snapshot: snapshot([record("FX-030", { expiresAt: at(-60) })]) },
+    expiring: { label: "One request expires in 30 seconds", snapshot: snapshot([record("FX-040", { expiresAt: at(30) }), spend("FX-041")]) },
+    declined: { label: "Declined request", snapshot: snapshot([record("FX-050", { status: "declined" }), record("FX-051")]) },
+    covered: { label: "Already covered", snapshot: snapshot([record("FX-060", { coverage: "covered" }), spend("FX-061", { status: "covered" })]) },
+    mismatch: { label: "Review covers another revision", snapshot: snapshot([
+      record("FX-070", { review: { kind: "commit-review", reviewer: "Sample Reviewer", author: "Sample Builder", revision: OLD, verdict: "passed" } })
+    ]) },
+    conflict: { label: "Conflicting record ID", snapshot: snapshot([record("FX-080"), record("FX-080", { reason: "A different fictional story." })]) },
+    missing: { label: "Missing snapshot", snapshot: null },
+    invalid: { label: "Unsupported snapshot", snapshot: { schema: "osefit.decision-queue", version: 99, fictional: true } },
+    empty: { label: "Fresh and empty (zero)", snapshot: snapshot([]) }
+  };
+}
+</script>
+
+<script id="view">
+"use strict";
+(function () {
+  function $(id) { return document.getElementById(id); }
+  // All record text goes in through textContent, never as markup or a link.
+  function node(tag, value, cls) {
+    var e = document.createElement(tag);
+    if (value !== undefined) e.textContent = value;
+    if (cls) e.className = cls;
+    return e;
+  }
+  function entry(title, rows, note, cls) {
+    var li = node("li");
+    li.append(node("h3", title));
+    if (note) li.append(node("p", note, cls));
+    var dl = node("dl");
+    rows.forEach(function (row) { dl.append(node("dt", row[0]), node("dd", row[1])); });
+    if (rows.length) li.append(dl);
+    return li;
+  }
+  function need(c) {
+    var rows = [["Category", c.category], ["Action", c.action], ["Target", c.target], ["Why", c.reason],
+      ["Evidence", c.evidence], ["Reference", c.reference], ["Revision", c.revision], ["Review", c.review],
+      ["Environment", c.environment], ["Handoff", c.handoff], ["Expires", c.expiresAt], ["Record", c.id]];
+    var note = c.merged ? c.merged + " other record(s) for the same request merged." : "";
+    return entry(c.title, rows, note, "mute");
+  }
+  function line(item) {
+    var rows = [["Record", item.id]];
+    if (item.detail) rows.push(["Details", item.detail]);
+    return entry(item.title, rows, item.reason, item.blocked ? "warn" : "mute");
+  }
+  function list(id, items, make, none) {
+    var parts = items.map(make);
+    if (!parts.length && none) parts = [node("li", none, "mute")];
+    $(id).replaceChildren.apply($(id), parts);
+  }
+
+  var current = null;
+  var shown = "";
+  function render() {
+    var q = DecisionQueue.project(current, Date.now());
+    var next = JSON.stringify([q, q.available && current.generatedAt]);
+    if (next === shown) return;  // leave the page alone on quiet ticks
+    shown = next;
+    $("status").textContent = q.available
+      ? "Snapshot " + current.generatedAt + " · environment " + current.environment + " · handoff " + current.handoff
+      : "Queue unavailable. " + q.reason;
+    $("status").className = q.available ? "mute" : "warn";
+    $("count").textContent = q.available ? String(q.needs.length) : "Unavailable";
+    $("blocked").textContent = q.blocked ? q.blocked + " blocked (see Activity)" : "";
+    $("needsnote").textContent = !q.available ? q.reason : q.needs.length ? "" : "Nothing needs you.";
+    $("activity").hidden = !q.available;
+    $("history").hidden = !q.available;
+    list("needslist", q.needs, need, "");
+    list("actlist", q.activity, line, q.available ? "No activity." : "");
+    list("histlist", q.history, line, q.available ? "No history." : "");
+  }
+
+  var select = $("scenario");
+  var names = fixtures(Date.now());
+  Object.keys(names).forEach(function (name) {
+    var option = node("option", names[name].label);
+    option.value = name;
+    select.append(option);
+  });
+  function open(name) {
+    current = fixtures(Date.now())[name].snapshot;
+    shown = "";
+    render();
+  }
+  select.addEventListener("change", function () { open(select.value); });
+  document.addEventListener("visibilitychange", render);
+  setInterval(render, 1000);
+  select.value = "owner";
+  open("owner");
+})();
+</script>
+</body>
+</html>
