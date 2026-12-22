@@ -75,6 +75,8 @@ def contact_for(cfg: dict, for_: str, cls: str | None, *text: str) -> str:
     valid profile; otherwise for_ unchanged (unknown, unnamed and protected classes included). text: the notice itself,
     which can only keep it direct."""
     c = contact(cfg)
+    if c["problem"]:
+        _warn_contact(cfg, c["problem"])
     if not c["reviewer"] or for_ != c["creator"] or cls not in CONTACT_CLASSES or cls == "protected":
         return for_
     return for_ if PROTECTED.search("\n".join(str(t or "") for t in text)) else c["reviewer"]
@@ -97,8 +99,15 @@ def _route(p: Path) -> dict | None:
         r = json.loads(p.read_text())
     except (OSError, ValueError):
         return None
-    ok = isinstance(r, dict) and r.get("op") == p.stem and r.get("class") in CONTACT_CLASSES \
-        and isinstance(r.get("to"), str) and (r.get("row") is None or isinstance(r.get("row"), str))
+    from dot_requests import seconds
+
+    def text(k) -> bool:
+        return isinstance(r.get(k), str) and bool(r[k].strip())
+
+    ok = isinstance(r, dict) and re.fullmatch(r"[0-9a-f]{12}", p.stem) and r.get("op") == p.stem \
+        and r.get("class") in CONTACT_CLASSES and text("to") and text("ref") and text("at") \
+        and seconds(r["at"]) is not None \
+        and (r.get("row") is None or (isinstance(r["row"], str) and re.fullmatch(r"[0-9a-f]{32}", r["row"])))
     return r if ok else None
 
 
@@ -122,6 +131,28 @@ def routes(cfg: dict) -> dict:
         if r and r.get("row"):
             out[r["row"]] = r
     return out
+
+
+def plain_notion(text) -> str:
+    """A row's text with Notion's markdown escapes taken out (the Claude read returns them)."""
+    return re.sub(r"\\([\\_*#\[\]`~])", r"\1", str(text or ""))
+
+
+def owner_relay_waiting(cfg: dict, row: dict) -> bool:
+    """A production row whose owner relay a log reply may not close: it waits until a person closes it, or puts it back
+    with the creator. Told from the route records, by the row's ID or its op marker; a marker whose record can't be read
+    counts too. This only ever leaves a row open."""
+    import common
+    if row.get("Who") != "Production" or row.get("For") == common.creator(cfg):
+        return False
+    pid = re.search(r"([0-9a-f]{32})(?![0-9a-f])", str(row.get("url") or "").split("?")[0].replace("-", ""))
+    if pid and (routes(cfg).get(pid[1]) or {}).get("class") == "owner-relay":
+        return True
+    for op in re.findall(r"\[log ([0-9a-f]{12})\]", plain_notion(row.get("Details"))):
+        p = cfg["data"] / ROUTES / f"{op}.json"
+        if p.exists() and (_route(p) or {"class": "owner-relay"})["class"] == "owner-relay":
+            return True
+    return False
 
 
 def _warn_contact(cfg: dict, problem: str) -> None:
@@ -160,11 +191,9 @@ def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card:
     import common
     routed = None
     if status == "Open":
-        problem = contact(cfg)["problem"]
-        if problem:
-            _warn_contact(cfg, problem)
-        to = contact_for(cfg, row["for"], contact_class, row["entry"], row["details"])
-        if to != row["for"]:
+        direct = row["for"]
+        to = contact_for(cfg, direct, contact_class, entry, details)  # the whole notice, before it is shortened
+        if to != direct:
             row["for"], row["contact"], routed = to, contact_class, to
     if routed or common.one_pass(cfg):  # the row's own id, written with it: an interrupted send is recognised, never repeated
         import uuid
@@ -175,6 +204,11 @@ def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card:
                                           "at": row["at"], "row": None})
         except OSError:
             print("log: a contact route couldn't be recorded; the row will be unclassified")
+            if contact_class == "owner-relay":  # without its record a reply could close it: it stays with the creator
+                row["for"] = direct
+                row.pop("contact")
+                if not common.one_pass(cfg):
+                    row.pop("op")
     with open(cfg["data"] / "outbox.jsonl", "a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -419,6 +453,8 @@ def trouble(cfg: dict, ref: str, what: str, error: str, *, card: str | None = No
     trouble_cleared() when the step works again. Returns whether it reported."""
     st = _state(cfg, "trouble.json")
     k = f"{ref}|{what}"
+    if PROTECTED.search(str(error)):
+        contact_class = "protected"
     rec = st.get(k) or {"first": now_iso(), "tries": 0}
     rec["tries"] += 1
     rec["last_error"] = str(error)[-500:]

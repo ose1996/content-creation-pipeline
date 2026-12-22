@@ -213,13 +213,32 @@ class Sending(Case):
         sync.flush(self.cfg)
         self.assertEqual((self.creates, logbook.routes(self.cfg)), (2, {}))
 
+    def test_an_unproven_model_write_is_never_repeated(self):
+        for outcome in ({"return_value": '{"created": 0}'}, {"side_effect": RuntimeError("timed out")}):
+            (self.dir / "outbox.jsonl").unlink(missing_ok=True)
+            self.model.reset_mock(return_value=True, side_effect=True)
+            self.model.configure_mock(**outcome)
+            self.schema = {k: v for k, v in SCHEMA.items() if k != "Ref"}  # the API refuses first: the model write
+            op = self.notice()["op"]
+            with contextlib.suppress(RuntimeError):
+                sync.flush(self.cfg)
+            with mock.patch.object(notion_api, "get", side_effect=OSError("no schema")):
+                sync.flush(self.cfg)
+            sync.flush(self.cfg)  # refused again
+            self.schema = dict(SCHEMA)
+            sync.flush(self.cfg)  # readable, and not found
+            self.assertEqual((self.model.call_count, self.creates, len(self.box())), (1, 0, 1))
+            self.stored.append(("f" * 32, f"[log {op}]"))
+            sync.flush(self.cfg)
+            self.assertEqual((self.model.call_count, self.creates, self.box()), (1, 0, []))
+
 
 def person(**kw):
     return {"url": f"https://app.notion.com/p/{ROW}", "Who": "Sam", "For": "Production", "Type": "Question",
             "Status": "Open", "Entry": "Make a new version", "Details": "", "Ref": "", "Reply": None, **kw}
 
 
-class Answers(Case):
+class Inbox(Case):
     def setUp(self):
         super().setUp()
         self.con = sqlite3.connect(":memory:")
@@ -238,6 +257,8 @@ class Answers(Case):
             sync.inbox(self.cfg, self.con, {})
         return [x for x in self.box() if x.get("update") == row["url"]]
 
+
+class Answers(Inbox):
     def test_unresolved_creator_questions_go_to_the_reviewer_without_looping(self):
         for kind in ("request", "blocked"):
             (self.dir / "outbox.jsonl").unlink(missing_ok=True)
@@ -268,9 +289,78 @@ class Answers(Case):
         self.assertEqual(self.con.total_changes, before)
 
 
+class OwnerRelay(Inbox):
+    def relay(self, **kw):
+        op = self.notice("owner-relay")["op"]
+        (self.dir / "outbox.jsonl").unlink()
+        return person(**{"Who": "Production", "For": "Dot", "Ref": "vo_1a", "Reply": "I'll ask",
+                         "Details": f"Say what to do.\n[log {op}]", **kw}), op
+
+    def test_a_reply_neither_closes_nor_is_used(self):
+        row, op = self.relay()
+        self.assertEqual(self.inbox(row), [])  # unbound: told by its marker
+        logbook.bind_route(self.cfg, op, [{"id": ROW}])
+        self.assertEqual(self.inbox({**row, "Details": ""}), [])  # bound: told by its row
+        (self.dir / logbook.ROUTES / f"{op}.json").write_text("{")
+        self.assertEqual(self.inbox(row), [])
+        self.cfg["production_contact"] = {"enabled": False}
+        self.assertEqual(self.inbox(row), [])
+
+    def test_put_back_with_the_creator_it_is_answered_as_before(self):
+        row, _ = self.relay(For="Sam")
+        self.assertEqual(self.inbox(row)[0]["props"]["Status"], "Done")
+
+    def test_unrecorded_it_goes_to_the_creator(self):
+        with mock.patch.object(logbook, "_write_route", side_effect=OSError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            row = self.notice("owner-relay")
+        self.assertEqual((row["for"], row.get("contact"), row.get("op")), ("Sam", None, None))
+
+
+class Unanswered(Inbox):
+    def answered(self, row, kind="unknown"):
+        (self.dir / "outbox.jsonl").unlink(missing_ok=True)
+        return self.inbox(row, kind)[0]["props"]["For"]
+
+    def test_off_keeps_the_old_contact_and_on_keeps_protected_text_direct(self):
+        long = person(Details="a" * 3000 + " I can't sign in on my device")
+        self.assertEqual(self.answered(person()), "Dot")
+        for kind in ("unknown", "request", "blocked"):
+            self.assertEqual(self.answered(long, kind), "Sam", kind)
+            self.assertNotIn("contact", json.dumps(self.box()))
+        self.cfg["production_contact"] = {"enabled": False}
+        self.assertEqual(self.answered(long), "Dot")
+
+    def test_unusable_setup_goes_to_the_creator_visibly_and_never_to_production(self):
+        self.cfg["people"] = {"creator": "Sam", "reviewer": "Production"}
+        for kind in ("unknown", "request", "blocked"):
+            (self.dir / ".contact-warning").unlink(missing_ok=True)
+            self.assertEqual(self.answered(person(), kind), "Sam", kind)
+            self.assertTrue((self.dir / ".contact-warning").exists(), kind)
+
+    def test_a_long_notice_is_checked_whole(self):
+        self.assertEqual(self.notice(details="a" * 3000 + " password")["for"], "Sam")
+
+
 class Board(Case):
     def rows(self, *pairs):
-        return [{"url": f"https://app.notion.com/p/{pid}", "For": who, "Status": "Open", "Entry": who} for pid, who in pairs]
+        recs = {p.stem + "0" * 20: json.loads(p.read_text()) for p in (self.dir / logbook.ROUTES).glob("*.json")}
+        return [{"url": f"https://app.notion.com/p/{pid}", "For": who, "Status": "Open", "Entry": who,
+                 "Who": "Production", "Ref": "vo_1a", "Details": f"x\n[log {(recs.get(pid) or {}).get('op')}]"}
+                for pid, who in pairs]
+
+    def test_changed_or_malformed_proof_is_unclassified(self):
+        pid = self.bound("technical")
+        good = self.rows((pid, "Dot"))[0]
+        for change in ({"Who": "Sam"}, {"Who": None}, {"For": "Kit"}, {"Ref": "vo_2b"}, {"Details": "x"},
+                       {"Status": None}):
+            watcher_health.decisions(self.cfg, [{**good, **change}])
+            self.assertNotIn("contacts", watcher_health.snapshot(self.cfg), change)
+        path = self.dir / logbook.ROUTES / f"{pid[:12]}.json"
+        rec = json.loads(path.read_text())
+        for change in ({"to": " "}, {"ref": ""}, {"ref": None}, {"at": "yesterday"}, {"row": "b"}, {"op": "0" * 12}):
+            path.write_text(json.dumps({**rec, **change}))
+            self.assertEqual(logbook.routes(self.cfg), {}, change)
 
     def bound(self, cls):
         op = self.notice(cls)["op"]

@@ -73,8 +73,10 @@ def decisions(cfg: dict, open_rows: list[dict]) -> None:
         pid = dot_requests.page_id(r.get("url"))
         if pid and pid not in requests and r.get("For") == name and r.get("Status") in (None, "Open"):
             out[pid] = {"entry": str(r.get("Entry") or "")[:180]}
-        rec = routed.get(pid)
-        if rec and pid not in requests and r.get("For") == rec["to"] and r.get("Status") in (None, "Open"):
+        rec = routed.get(pid)  # classified only while the row itself still shows it is that notice
+        if rec and pid not in requests and r.get("Who") == "Production" and r.get("For") == rec["to"] \
+                and r.get("Status") == "Open" and logbook.plain_notion(r.get("Ref")) == rec["ref"] \
+                and f"[log {rec['op']}]" in logbook.plain_notion(r.get("Details")):
             contacts[pid] = {"entry": str(r.get("Entry") or "")[:180], "class": rec["class"], "to": rec["to"],
                              "since": dot_requests.seconds(rec.get("at"))}
     with state(cfg) as st:

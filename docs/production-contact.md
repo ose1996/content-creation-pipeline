@@ -42,7 +42,7 @@ mentions "safety bars" also stays with the creator.
 | `live.py` live step, decision or moment failing | technical | a production step failed |
 | `publish.py` package step failing | technical | a production step failed |
 | `sync.py` log send or read, Metricool read, format write failing | technical | a production step failed |
-| `sync.py` a creator's question production can't finish (blocked, request) | operational | unresolved follow-up |
+| `sync.py` a question production can't finish (blocked, request, records don't answer) | operational | unresolved follow-up; the creator when the whole text is protected or the setup is unusable |
 | `sync.py` the whole sync failing | protected | may be a sign-in |
 | `sync.py` supervised hand-off and its withdrawal | unclassed, direct | a person acts in Metricool |
 | `sync.py` release stopped or blocked after sign-off; size conflict | unclassed, direct | release and the creator's facts |
@@ -58,7 +58,8 @@ mentions "safety bars" also stays with the creator.
 | --- | --- |
 | `watcher_health.decisions` | no creator alert; the status page lists it under its recorded class |
 | `sync.inbox` | unchanged: production's own rows are read only once they have a `Reply`, whatever `For` says |
-| `sync.inbox` reply handling | unchanged, and never verified who replied: a reply is never a sign-off or approval |
+| `sync.inbox` reply handling | a reply is never a sign-off or approval, and who replied isn't verified |
+| `sync.inbox` on an `owner-relay` row | a reply neither closes it nor is used: it stays open and listed until a person closes it, or sets `For` back to the creator |
 | `live.open_requests` | unchanged: skips production's own rows |
 | `dot_requests` intake | unchanged: production's notices carry no request marker |
 | release and sign-off checks | unchanged: they read the card and verified comments, never `For` |
@@ -67,8 +68,13 @@ mentions "safety bars" also stays with the creator.
 
 Before a routed row is created, `data/contact-routes/<op>.json` records its class and contact. After the API creates it,
 the row is read back by `[log <op>]` and its ID is added. A missing, corrupt or unbound record leaves the row
-unclassified, as are all older rows. A record failure never blocks, delays or repeats a notice. A routed row whose create
-may have arrived is retried only through the API, which reads it back first. A row the model write sends has no bound ID.
+unclassified, as are all older rows. A record failure never blocks, delays or repeats a notice; an `owner-relay` notice
+that can't be recorded goes to the creator. The status page classifies a row only while it is still Open, written by
+Production, assigned to the recorded contact, with the recorded `Ref` and its `[log <op>]` marker.
+
+A routed row whose API create may have arrived is retried only through the API, which reads it back first. A routed row
+given to the model write whose success isn't confirmed is never created again, by the model or the API: it is removed only
+once the readback finds it, and is reported as stuck meanwhile. If it never arrived, a person has to send it.
 
 Turning the switch off or changing the reviewer changes no existing row. The status page reads only local records.
 
