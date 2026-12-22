@@ -9,10 +9,13 @@ launches an extra call: it only reads what the owner saved and checks what the n
   inactive(cfg, task) -> str | None                       why this pipeline doesn't run the task (from cfg alone)
   check(pin, executable)                                  before a launch made some other way
   record_hold(pin, reason) -> bool                        after a launch made some other way failed its model check
+  claim(pin, timeout) -> token | None                     the in-flight marker, committed before a launch
+  settle(pin, token, hold=None)                           remove that marker once the outcome is known
   initialize(cfg) / save(cfg, task, model, expected_revision, retry=False) / snapshot(cfg, executable=None)
 
 The store is one SQLite file per pipeline, <data>/model-settings/policy.sqlite3 (folder 0700, file 0600, this user's,
-rollback journal). Only initialize() creates it. Calls read it read-only; the one write a call makes is a hold."""
+rollback journal). Only initialize() creates it. Preflight reads it read-only; a launch with an explicit model writes
+its marker and, when that launch fails its model check, a hold."""
 from __future__ import annotations
 
 import contextlib
@@ -23,8 +26,10 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import time
+import uuid
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,6 +102,9 @@ REASONS = {
     "access_denied": "access to the chosen model was denied",
     "receipt_mismatch": "another model answered, so the answer was discarded",
     "receipt_unverified": "which model answered couldn't be verified, so the answer was discarded",
+    "in_progress": "a call for this choice is already in progress",
+    "uncertain": "an earlier call's outcome was never recorded, so nothing launches until the owner retries",
+    "selection_changed": "the choice changed after it was read, so nothing was launched",
 }
 HOLDS = ("model_unavailable", "access_denied", "receipt_mismatch", "receipt_unverified")  # stored until the owner acts
 
@@ -215,7 +223,7 @@ def supported(model: str, executable: str) -> bool:
 
 # ---------- the store ----------
 
-SCHEMA = 1
+SCHEMA = 2  # 1 is the same store without the in-flight markers; a writer adds them (_opened)
 _LIST = ", ".join(f"'{m}'" for m in MODELS)
 STATEMENTS = (
     "create table meta (id integer primary key check (id = 1), schema integer not null, pipeline text not null, "
@@ -238,6 +246,10 @@ STATEMENTS = (
     "create trigger hold_no_update before update on hold begin select raise(abort, 'append-only'); end",
     "create trigger hold_no_delete before delete on hold begin select raise(abort, 'append-only'); end",
 )
+_INFLIGHT = ("create table inflight (task text not null, model text not null, revision integer not null, "
+             "token text not null, started real not null, timeout real not null, primary key (task, model, revision))")
+_SCHEMA_1 = STATEMENTS
+STATEMENTS += (_INFLIGHT,)
 
 
 def store_path(cfg: dict) -> Path:
@@ -261,18 +273,22 @@ def _normal(sql: str) -> list:
     return sql.lower().split()
 
 
-def _validate(con: sqlite3.Connection, pipeline: str) -> None:
+def _validate(con: sqlite3.Connection, pipeline: str) -> int:
+    """The store's schema version: exactly this one or the one before it. Anything else is invalid."""
     got = {tuple(_normal(sql)) for (sql,) in con.execute("select sql from sqlite_master where sql is not null")
            if not sql.lower().startswith("create table sqlite_")}
-    if got != {tuple(_normal(s)) for s in STATEMENTS}:
+    version = next((v for v, statements in ((SCHEMA, STATEMENTS), (1, _SCHEMA_1))
+                    if got == {tuple(_normal(s)) for s in statements}), None)
+    if not version:
         raise StoreError("store_invalid")
     meta = con.execute("select schema, pipeline, revision from meta").fetchall()
-    if len(meta) != 1 or meta[0][:2] != (SCHEMA, pipeline) or type(meta[0][2]) is not int or meta[0][2] < 0:
+    if len(meta) != 1 or meta[0][:2] != (version, pipeline) or type(meta[0][2]) is not int or meta[0][2] < 0:
         raise StoreError("store_invalid")
     for task, model, revision in con.execute("select task, model, revision from selection"):
         if not (task in TASKS and TASKS[task].eligible and (model is None or model in MODELS)
                 and type(revision) is int and 0 < revision <= meta[0][2]):
             raise StoreError("store_invalid")
+    return version
 
 
 @contextlib.contextmanager
@@ -296,8 +312,12 @@ def _opened(path: Path, pipeline: str, write: bool):
                               isolation_level=None)
         if con.execute("pragma journal_mode").fetchone()[0] != "delete":
             raise StoreError("store_invalid")
+        if write:
+            con.execute("pragma synchronous = full")  # a committed marker survives a power cut
         con.execute("begin immediate" if write else "begin")
-        _validate(con, pipeline)
+        if _validate(con, pipeline) != SCHEMA and write:  # additive, and only if this transaction commits
+            con.execute(_INFLIGHT)
+            con.execute("update meta set schema = ?", (SCHEMA,))
         yield con
         con.execute("commit")
     except sqlite3.OperationalError as e:
@@ -358,6 +378,29 @@ def _held(con, task: str, model: str, revision: int) -> str | None:
     got = con.execute("select reason from hold where task = ? and model = ? and revision = ?",
                       (task, model, revision)).fetchone()
     return None if not got else got[0] if got[0] in HOLDS else "store_invalid"
+
+
+def _markers(con) -> dict:
+    """(task, model, revision) → (started, timeout) of every marker. An older store that no writer has opened has none."""
+    if not con.execute("select 1 from sqlite_master where type = 'table' and name = 'inflight'").fetchone():
+        return {}
+    return {(t, m, r): (at, timeout)
+            for t, m, r, at, timeout in con.execute("select task, model, revision, started, timeout from inflight")}
+
+
+def _running(started: float, timeout: float) -> str:
+    """A marker's age changes only its label: it never removes it."""
+    return "uncertain" if time.time() - started > timeout else "in_progress"
+
+
+def _blocked(con, task: str, model: str, revision: int) -> str | None:
+    """Why this task, model and selection revision may not launch: a saved hold, else a marker. The one rule for
+    preflight and claim."""
+    held = _held(con, task, model, revision)
+    if held:
+        return held
+    marker = _markers(con).get((task, model, revision))
+    return _running(*marker) if marker else None
 
 
 def save(cfg: dict, task: str, model: str | None, expected_revision: int, retry: bool = False) -> int:
@@ -432,8 +475,8 @@ def _issue(pin: Pin) -> Pin:
 
 
 def check(pin: Pin, executable: str) -> None:
-    """Raise ModelPolicyHold unless this Pin may launch now: the CLI lists its model and no hold is saved for this
-    task, model and selection revision. The choice itself isn't read again: a Pin stays as resolved."""
+    """Raise ModelPolicyHold unless this Pin may launch now: the CLI lists its model and no hold or marker is saved for
+    this task, model and selection revision. The choice itself isn't read again: a Pin stays as resolved."""
     if not issued(pin):
         raise _invalid(pin)
     if pin.model is None:
@@ -442,7 +485,7 @@ def check(pin: Pin, executable: str) -> None:
     if pin.active:
         try:
             with _opened(pin.store, pin.pipeline, write=False) as con:
-                held = _held(con, pin.task, pin.model, pin.selection_revision)
+                held = _blocked(con, pin.task, pin.model, pin.selection_revision)
         except StoreError as e:
             raise ModelPolicyHold(pin.task, e.reason, pin.model, pin.selection_revision) from None
     if held:
@@ -464,6 +507,47 @@ def record_hold(pin: Pin, reason: str) -> bool:
     return True
 
 
+def claim(pin: Pin, timeout: float) -> str | None:
+    """Mark this Pin's launch as in flight, committed before anything is launched → the marker's token, or None when
+    there is nothing to mark (policy off or no model). In one write transaction the selection must still be the one the
+    Pin was made from, with no hold and no marker. Raises ModelPolicyHold: don't launch."""
+    if not issued(pin):
+        raise _invalid(pin)
+    if not pin.active or pin.model is None:
+        return None
+    token = uuid.uuid4().hex
+    try:
+        with _opened(pin.store, pin.pipeline, write=True) as con:
+            chosen, revision = _row(con, pin.task)
+            same = revision == pin.selection_revision and chosen == (pin.model if pin.source == "override" else None)
+            why = _blocked(con, pin.task, pin.model, revision) if same else "selection_changed"
+            if why:
+                raise ModelPolicyHold(pin.task, why, pin.model, pin.selection_revision)
+            con.execute("insert into inflight values (?, ?, ?, ?, ?, ?)",
+                        (pin.task, pin.model, revision, token, time.time(), timeout))
+    except StoreError as e:
+        raise ModelPolicyHold(pin.task, e.reason, pin.model, pin.selection_revision) from None
+    return token
+
+
+def settle(pin: Pin, token: str | None, hold: str | None = None) -> None:
+    """Remove the marker this token claimed, once the launch's outcome is known and its usage is recorded; with hold (a
+    HOLDS reason) save that hold in the same transaction. Another call's marker is never touched. Never call it for an
+    outcome that isn't known. Raises StoreError: the marker stays."""
+    if not issued(pin) or (hold is not None and hold not in HOLDS):
+        raise ValueError("not an outcome of this Pin")
+    if token is None:
+        if hold:
+            record_hold(pin, hold)
+        return
+    with _opened(pin.store, pin.pipeline, write=True) as con:
+        if hold:
+            con.execute("insert or ignore into hold values (?, ?, ?, ?, ?)",
+                        (pin.task, pin.model, pin.selection_revision, hold, time.strftime("%Y-%m-%dT%H:%M:%S%z")))
+        con.execute("delete from inflight where task = ? and model = ? and revision = ? and token = ?",
+                    (pin.task, pin.model, pin.selection_revision, token))
+
+
 def access(task: str, model: str) -> str:
     """What is known about using this model for this task: a label for the owner, not a permission or a ranking."""
     if task == PLANNER and model == "claude-sonnet-5-6":
@@ -480,13 +564,14 @@ def snapshot(cfg: dict, executable: str | None = None) -> dict:
     out = {"pipeline": common.ident(cfg.get("name")), "enabled": on,
            "problem": "policy_flag_malformed" if on is None else None, "store_revision": None,
            "cli_version": cli_version(executable) if executable else None, "no_model": list(NO_MODEL), "tasks": []}
-    rows, holds = {}, {}
+    rows, holds, markers = {}, {}, {}
     if on:
         try:
             with _opened(store_path(cfg), cfg.get("name"), write=False) as con:
                 out["store_revision"] = con.execute("select revision from meta").fetchone()[0]
                 rows = {t: (m, r) for t, m, r in con.execute("select task, model, revision from selection")}
                 holds = {(t, m, r): (why, at) for t, m, r, why, at in con.execute("select * from hold")}
+                markers = _markers(con)
         except StoreError as e:
             out["problem"] = e.reason
     baseline = (cfg.get("routine_planner") or {}).get("model") if isinstance(cfg.get("routine_planner"), dict) else None
@@ -498,7 +583,11 @@ def snapshot(cfg: dict, executable: str | None = None) -> dict:
             chosen, revision = rows.get(t.key, (None, 0))
             own = baseline if t.key == PLANNER and baseline in MODELS else None
             held = None if off else holds.get((t.key, chosen or own, revision))
+            mark = None if off else markers.get((t.key, chosen or own, revision))
+            why = _running(*mark) if mark else None
             row.update(selected=chosen, baseline=own, revision=revision,
+                       marker={"model": chosen or own, "reason": why, "message": REASONS[why],
+                               "age_s": max(0, int(time.time() - mark[0]))} if mark else None,
                        hold={"model": chosen or own, "reason": held[0], "at": held[1]} if held else None,
                        models=[{"id": m, "access": access(t.key, m)} for m in MODELS])
         out["tasks"].append(row)
@@ -514,7 +603,10 @@ def run(cmd: list, prompt: str, timeout: int, pin: Pin):
     """One launch of common.claude_cli with a Pin. With a model: stream-json, and an exit-0 answer is returned only
     from a whole stream ending in one successful result, when every main assistant message names exactly that model
     (helper models in modelUsage prove nothing). A reported error with exit 0 comes back as a failure, without its
-    text."""
+    text.
+
+    A marker is claimed before the launch and removed only when the outcome is known. A timeout, a CLI ended by a
+    signal, an interruption or a failed write leaves it: there is no finally."""
     if not issued(pin):
         raise _invalid(pin)
     if any(isinstance(c, str) and (c in _FLAGS or c.startswith(tuple(f + "=" for f in _FLAGS))) for c in cmd):
@@ -531,11 +623,18 @@ def run(cmd: list, prompt: str, timeout: int, pin: Pin):
         cmd[2:2] = ["--output-format", "stream-json"]
     cmd += ([] if "--verbose" in cmd else ["--verbose"]) + ["--model", pin.model]
     cmd += common.trim_flags(cmd)
+    token = claim(pin, timeout)
     t0 = time.time()
     try:
         r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
     except BaseException as e:
+        problem = _partial(pin, e) if isinstance(e, subprocess.TimeoutExpired) else None
+        meta.update(policy_hold=problem)
         common.count_model(common._record_attempt(cmd, t0, common._raised(e), None, True, meta))
+        if problem:  # the wrong model or a refusal outranks the timeout
+            raise _hold(pin, token, problem) from None
+        if isinstance(e, OSError) and e.filename == cmd[0]:  # the executable itself couldn't be started
+            _clear(pin, token)
         raise
     events, readable = _events(r.stdout)
     done = [e for e in events if e.get("type") == "result"]
@@ -553,16 +652,16 @@ def run(cmd: list, prompt: str, timeout: int, pin: Pin):
         problem = "receipt_mismatch"
     if not problem and not failed and not (success and said and all(m == pin.model for m in said)):
         problem = "receipt_unverified"
+    if not problem and failed and any(m not in (pin.model, "<synthetic>") for m in said):
+        problem = "receipt_unverified"
     meta.update(main_model=next(iter(real)) if len(real) == 1 else None, policy_hold=problem)
     outcome = ("nonzero_exit" if r.returncode else "reported_error" if reported else
                "invalid_reply" if problem else "ok")
     common.count_model(common._record_attempt(cmd, t0, outcome, reply, outcome != "ok", meta))
     if problem:
-        try:
-            recorded = record_hold(pin, problem)
-        except StoreError:
-            recorded = False
-        raise ModelPolicyHold(pin.task, problem, pin.model, pin.selection_revision, recorded)
+        raise _hold(pin, token, problem)
+    if r.returncode >= 0:  # below 0: ended by a signal, so what it left running isn't known
+        _clear(pin, token)
     if reported and not r.returncode:  # an ordinary failure, whatever the exit status says
         return subprocess.CompletedProcess(r.args, 1, stdout="", stderr="the model call reported an error")
     if reply is not None:
@@ -570,6 +669,36 @@ def run(cmd: list, prompt: str, timeout: int, pin: Pin):
     else:  # a crash before the stream began says why in plain text; part of a stream is never passed on
         text = "" if r.stdout.lstrip().startswith("{") else r.stdout
     return subprocess.CompletedProcess(r.args, r.returncode, stdout=text, stderr=r.stderr)
+
+
+def _hold(pin: Pin, token: str | None, reason: str) -> ModelPolicyHold:
+    """Save the hold and remove the marker together → the exception to raise. A failed write keeps the marker."""
+    try:
+        settle(pin, token, hold=reason)
+        recorded = token is not None
+    except StoreError:
+        recorded = False
+    return ModelPolicyHold(pin.task, reason, pin.model, pin.selection_revision, recorded)
+
+
+def _clear(pin: Pin, token: str | None) -> None:
+    """Remove the marker of a launch whose outcome needs no hold. A failed write keeps it and says so: the outcome
+    stands."""
+    try:
+        settle(pin, token)
+    except StoreError:
+        print(f"model choice for {pin.task}: the call's marker couldn't be removed, so the task stays blocked until "
+              "the owner retries", file=sys.stderr)
+
+
+def _partial(pin: Pin, e: subprocess.TimeoutExpired) -> str | None:
+    """A HOLDS reason when what a timed-out launch had already printed shows another model or a refusal."""
+    out, err = (x.decode(errors="replace") if isinstance(x, bytes) else x for x in (e.stdout, e.stderr))
+    events, _ = _events(out)
+    main = [x for x in events if x.get("type") == "assistant" and not x.get("parent_tool_use_id")]
+    said = {x["message"].get("model") for x in main if isinstance(x.get("message"), dict)}
+    refused = _refused(main, next((x for x in events if x.get("type") == "result"), None), err)
+    return refused or ("receipt_mismatch" if {m for m in said if common.model_name(m)} - {pin.model} else None)
 
 
 def _events(out: str | None) -> tuple[list, bool]:

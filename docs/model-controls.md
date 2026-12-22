@@ -62,13 +62,16 @@ saved for it earlier is kept but neither applies nor holds anything. `snapshot` 
 | --- | --- | --- | --- |
 | `pending-edit-direction` | `script.new_scripts`, once per take with 8 words or more, before the brief | `new_scripts` → `clean_take` → `autoedit.plan_draft` → `autoedit.direct`, each taking an optional `pin` | the take stays unscripted (no draft, no outbox entry, no rules title); other takes go on |
 | `cut-plan`, `footage-look` | `cuts.plan_cuts`, both before any call or file; no look choice when `look.json` exists | `talking_head_look` and the plan call | as above; `cuts.py` run by hand exits 75 |
-| `broll-tag-refine` | `broll.tag`, before the download | the tagging look and `refine` | no try, backoff or give-up; the clip isn't counted as pending, so scripts don't wait for it |
+| `broll-tag-refine` | `broll.tag`, before the download | the tagging look and `refine` | no try, backoff or give-up; the clip stays counted as pending |
 | `live-scan`, `live-sets`, `live-find` | `live.stage_pin`, once per stage run, only when an answer isn't cached | the stage's question and the repair of its unreadable answer | no try or failure; the live waits at that step; review decisions go on |
 
 No other caller of `clean_take`, `plan_draft` or `direct` passes a pin: manual drafts, `script.py show`, new versions
 of a script and the cut planner's own draft stay on the default, as do the brief match, payoff check, locker-room check
 and every live step after discovery. All pinned work ends before a recorded approval: its result is a Pending script, a
 B-roll tag to check or a proposed live moment, and an approved version renders from the stored plan.
+
+A held B-roll choice doesn't change `broll.pending`: scripts wait for the clip in every lane, as for any clip not yet
+tagged, and each tagging run prints why it is held.
 
 A held talking-head take still counts as waiting for `watch.sh`, which runs the script step again each pass (no model
 call) and, with desktop notifications, repeats "nothing to edit" until the choice changes.
@@ -106,6 +109,10 @@ out = publish.run_claude(prompt, pin=pin)                      # the same pin fo
 - A launch made some other way (the strict planner read) uses `check(pin, executable)` before it, verifies the model
   itself and calls `record_hold(pin, reason)` with a reason in `model_policy.HOLDS`. It must not launch a verified read
   when `pin.model` is `None`.
+- A launch made some other way that needs the marker calls `token = claim(pin, timeout)` right before it (`None`:
+  nothing to mark) and `settle(pin, token)` once the outcome is known and recorded, or `settle(pin, token, hold=reason)`.
+  `claim` raises `ModelPolicyHold`; `settle` raises `StoreError` and then the marker stays. Never settle an unknown
+  outcome or in a `finally`. The verified planner read doesn't claim yet.
 - `claude_cli(cmd, prompt, timeout)` and `run_claude(...)` without a pin are unchanged.
 
 With a model, the call adds `--model` and runs as `--output-format stream-json --verbose`; tools, timeout and the other
@@ -121,6 +128,27 @@ selection revision, and the answer is discarded: `model_unavailable`, `access_de
 `receipt_unverified`. If the hold can't be saved, the answer is still discarded. Other failures (timeout, sign-in, usage
 limit, nonzero exit) behave as before.
 
+### The in-flight marker
+
+A launch with an explicit model (policy on) first commits a marker for its task, model and selection revision, with its
+own token, start time and timeout. In the same write transaction the selection must still be the one the `Pin` was
+made from and have no hold and no marker; otherwise nothing launches (`selection_changed`, the hold's reason,
+`in_progress` or `uncertain`). So one call per task runs at a time, and a choice saved between two calls of one
+operation stops the second. A default (no model) or a policy that is off has no marker.
+
+| Outcome, after its usage row | Marker |
+| --- | --- |
+| Verified answer, or an ordinary error from a CLI that exited | removed |
+| The executable couldn't be started | removed |
+| A hold reason, also from a failed exit or a timeout's partial output | removed in the transaction that saves the hold |
+| Timeout, CLI ended by a signal, interruption, crash, any other launch error, failed hold write | stays |
+| Removing it fails after a verified answer | stays; the answer is kept and stderr says so |
+
+Nothing removes a marker by age: after its call's timeout it is only labelled `uncertain` instead of `in_progress`.
+The owner's retry or new choice gives a new revision, which the old marker doesn't block; a late outcome of the old
+call removes only its own token and holds only its own revision. A timeout keeps the marker because the CLI's child
+processes aren't proven gone, so a timed-out task waits for a retry.
+
 A held task makes no further launch until the owner changes its selection, or retries it
 (`save(..., retry=True)`), which gives the same selection a new revision. With the policy off there is no store: a
 mismatch is raised but not remembered.
@@ -134,7 +162,10 @@ mismatch is raised but not remembered.
 - `save(cfg, task, model, expected_revision, retry=False)` returns the task's new revision. `expected_revision` is the
   task's revision as the owner saw it (`0` if never set); otherwise `StaleRevision(current)` and nothing changes.
   Revisions are numbered across the store, so no two changes share one.
-- `snapshot(cfg, executable=None)` returns every task with its selection, baseline, revision, hold and access labels.
+- `snapshot(cfg, executable=None)` returns every task with its selection, baseline, revision, hold, marker (model,
+  reason, message, `age_s`) and access labels.
+- Schema 2 adds the `inflight` table. A schema 1 store is read as it is, with no markers; the first committed write
+  (`save`, a hold or a claim) adds the table. Any other or newer schema holds.
 - Changes are kept in an `audit` table that triggers make append-only; holds are append-only too.
 - A crash in the middle of a write can leave a journal that a read-only open can't recover: eligible tasks are then
   held until a `save` opens the store for writing.

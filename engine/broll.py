@@ -538,11 +538,6 @@ def pending(cfg: dict) -> int:
     time counts, so the next index run records it)."""
     if not folder(cfg):
         return 0
-    try:  # held clips aren't due: watch.sh makes scripts wait for due ones, and a hold stops only its own task
-        from publish import CLAUDE
-        model_policy.choose(cfg, "broll-tag-refine", CLAUDE)
-    except model_policy.ModelPolicyHold:
-        return 0
     st = load_json(state_path(cfg), {"files": {}}).get("files", {})
     have, n = known(cfg), 0
     for f in candidates(cfg):

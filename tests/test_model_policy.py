@@ -242,13 +242,17 @@ class Launching(Temp):
             with self.assertRaises(subprocess.TimeoutExpired):
                 self.call(pin)
         self.assertEqual([r["outcome"] for r in self.rows()], ["nonzero_exit", "nonzero_exit", "timeout"])
-        self.assertEqual(mp.resolve(self.cfg, "cut-plan", self.exe).model, SONNET)
+        self.held("in_progress", lambda: mp.resolve(self.cfg, "cut-plan", self.exe))  # nothing proves the child ended
 
     def test_a_hold_that_cannot_be_saved_still_discards_the_answer(self):
         pin = self.chosen()
-        with self.stub(said(OPUS), ended()), mock.patch.object(mp, "record_hold",
+        with self.stub(said(OPUS), ended()), mock.patch.object(mp, "settle",
                                                               side_effect=mp.StoreError("store_unavailable")):
             self.assertIs(self.held("receipt_mismatch", lambda: self.call(pin)).recorded, False)
+        with self.stub(said(SONNET), ended()):  # the marker stayed, so nothing repeats the call
+            self.held("in_progress", lambda: mp.resolve(self.cfg, "cut-plan", self.exe))
+            self.held("in_progress", lambda: self.call(pin))
+        self.assertEqual(len(self.launched), 1)
 
     def test_default_pins_keep_the_json_call_and_bad_pins_and_flags_never_launch(self):
         mp.initialize(self.cfg)
@@ -331,6 +335,168 @@ class Launching(Temp):
         self.assertEqual(learning_metrics.usage_groups(self.log, day, day, pipeline="q")["today"], [])
 
 
+class Marker(Temp):
+    """The in-flight marker: one launch at a time per task, model and selection revision, kept until its outcome is
+    known."""
+
+    def marks(self):
+        with sqlite3.connect(mp.store_path(self.cfg)) as con:
+            got = con.execute("select task, revision, token from inflight").fetchall()
+        con.close()
+        return got
+
+    def call(self, pin, **kw):
+        return publish.run_claude(SECRET, pin=pin, **kw)
+
+    def test_a_second_claim_while_the_first_runs_launches_nothing(self):
+        pin = self.chosen()
+        other = mp.resolve(self.cfg, "cut-plan", self.exe)  # passed preflight before the first claim
+
+        def run(cmd, **kw):
+            self.launched.append(cmd)
+            [mark] = self.marks()  # committed before the launch
+            self.held("in_progress", lambda: self.call(other))
+            self.assertEqual(self.marks(), [mark])
+            return subprocess.CompletedProcess(cmd, 0, stdout="\n".join(map(json.dumps, [said(SONNET), ended()])),
+                                               stderr="")
+        with mock.patch.object(subprocess, "run", run):
+            self.assertEqual(self.call(pin), "answer")
+        self.assertEqual((len(self.launched), len(self.rows()), self.marks()), (1, 1, []))
+        with self.stub(said(SONNET), ended()):  # a later look of the same operation, e.g. refine or a repair
+            self.assertEqual(self.call(pin), "answer")
+        self.assertEqual(self.marks(), [])
+
+    def test_a_choice_changed_before_the_claim_is_refused(self):
+        pin = self.chosen()
+        mp.save(self.cfg, "cut-plan", OPUS, pin.selection_revision)
+        with self.stub():
+            self.held("selection_changed", lambda: self.call(pin))
+        self.assertEqual((self.launched, self.rows(), self.marks()), ([], [], []))
+
+    def test_an_old_call_settling_late_leaves_the_retried_one_alone(self):
+        pin = self.chosen()
+        old = mp.claim(pin, 300)
+        mp.save(self.cfg, "cut-plan", SONNET, pin.selection_revision, retry=True)
+        new_pin = mp.resolve(self.cfg, "cut-plan", self.exe)
+        new = mp.claim(new_pin, 300)
+        mp.settle(new_pin, old)  # not its token
+        self.assertEqual(len(self.marks()), 2)
+        mp.settle(pin, old, hold="receipt_mismatch")
+        self.assertEqual(self.marks(), [("cut-plan", new_pin.selection_revision, new)])
+        self.held("receipt_mismatch", lambda: mp.check(pin, self.exe))
+        self.held("in_progress", lambda: mp.check(new_pin, self.exe))
+        self.assertIsNone(mp.claim(mp.resolve({**self.cfg, "dashboard": {}}, "cut-plan", self.exe), 300))
+        self.assertIsNone(mp.claim(mp.resolve(self.cfg, "live-scan", self.exe), 300))  # no model: nothing to mark
+
+    def test_an_unknown_outcome_keeps_the_marker_and_age_only_relabels_it(self):
+        for task, run in (("cut-plan", {"raises": KeyboardInterrupt()}),
+                          ("footage-look", {"raises": subprocess.TimeoutExpired("claude", 300)}),
+                          ("live-scan", {"code": -15, "out": ""}),
+                          ("live-sets", {"raises": OSError("pipe")})):
+            pin = self.chosen(task)
+            with self.stub(**run):
+                with self.assertRaises((KeyboardInterrupt, subprocess.TimeoutExpired, OSError, RuntimeError)):
+                    self.call(pin)
+            self.held("in_progress", lambda: mp.resolve(self.cfg, task, self.exe))
+            with mock.patch.object(mp.time, "time", return_value=mp.time.time() + 3600):
+                self.held("uncertain", lambda: mp.resolve(self.cfg, task, self.exe))
+                row = {t["key"]: t for t in mp.snapshot(self.cfg)["tasks"]}[task]
+        self.assertEqual((row["marker"]["reason"], row["marker"]["message"], row["hold"]),
+                         ("uncertain", mp.REASONS["uncertain"], None))
+        self.assertGreaterEqual(row["marker"]["age_s"], 3599)
+        self.assertNotIn(SECRET, json.dumps(row))
+        mp.save(self.cfg, "live-sets", SONNET, row["revision"], retry=True)
+        self.assertEqual(mp.resolve(self.cfg, "live-sets", self.exe).model, SONNET)
+
+    def test_a_cli_that_never_started_clears_its_marker(self):
+        pin = self.chosen()
+        with self.stub(raises=FileNotFoundError(2, "missing", self.exe)):
+            with self.assertRaises(FileNotFoundError):
+                self.call(pin)
+        self.assertEqual(self.marks(), [])
+
+    def test_a_model_problem_outranks_a_timeout_or_a_failed_exit(self):
+        def lines(*events):
+            return "\n".join(map(json.dumps, events)) + '\n{"torn'
+        for task, reason, run in (
+                ("cut-plan", "receipt_mismatch",
+                 {"raises": subprocess.TimeoutExpired("claude", 1, output=lines(said(HAIKU)).encode())}),
+                ("live-scan", "model_unavailable", {"raises": subprocess.TimeoutExpired(
+                    "claude", 1, output=lines(said("<synthetic>", error="model_not_found")))}),
+                ("live-sets", "receipt_unverified", {"code": 1, "out": lines({"type": "assistant", "message": {}})})):
+            pin = self.chosen(task)
+            with self.stub(**run):
+                self.assertTrue(self.held(reason, lambda: self.call(pin)).recorded)
+            self.held(reason, lambda: mp.resolve(self.cfg, task, self.exe))
+        self.assertEqual(self.marks(), [])
+
+    def test_a_marker_that_cannot_be_removed_keeps_the_answer(self):
+        pin = self.chosen()
+        with self.stub(said(SONNET), ended()), mock.patch.object(mp, "settle", side_effect=mp.StoreError(
+                "store_unavailable")), mock.patch("sys.stderr") as err:
+            self.assertEqual(self.call(pin), "answer")
+        self.assertIn("marker couldn't be removed", "".join(c.args[0] for c in err.write.call_args_list))
+        self.held("in_progress", lambda: mp.resolve(self.cfg, "cut-plan", self.exe))
+
+    def old_store(self):
+        """The store as the schema before the markers made it, with a choice, its audit and a hold."""
+        path = mp.store_path(self.cfg)
+        path.parent.mkdir(parents=True, mode=0o700)
+        os.chmod(path.parent, 0o700)
+        with sqlite3.connect(path) as con:
+            for statement in mp.STATEMENTS[:-1]:
+                con.execute(statement)
+            con.execute("insert into meta values (1, 1, 'p', 1)")
+            con.execute("insert into selection values ('cut-plan', ?, 1, 'set')", (OPUS,))
+            con.execute("insert into hold values ('cut-plan', ?, 1, 'access_denied', 'then')", (OPUS,))
+        con.close()
+        os.chmod(path, 0o600)
+        return path
+
+    def dump(self, path):
+        with sqlite3.connect(path) as con:
+            got = (con.execute("select schema from meta").fetchone()[0],
+                   bool(con.execute("select 1 from sqlite_master where name = 'inflight'").fetchone()),
+                   con.execute("select * from audit").fetchall(), con.execute("select * from hold").fetchall())
+        con.close()
+        return got
+
+    def test_the_previous_schema_is_read_as_is_and_migrated_only_by_a_committed_write(self):
+        path = self.old_store()
+        before = self.dump(path)
+        self.held("access_denied", lambda: mp.resolve(self.cfg, "cut-plan", self.exe))
+        self.assertEqual(mp.snapshot(self.cfg)["problem"], None)
+        mp.initialize(self.cfg)
+        with self.assertRaises(mp.StaleRevision):
+            mp.save(self.cfg, "cut-plan", SONNET, 0)
+        self.assertEqual(self.dump(path), before)
+        mp.save(self.cfg, "cut-plan", SONNET, 1)
+        schema, table, audit, hold = self.dump(path)
+        self.assertEqual((schema, table, audit[:len(before[2])], hold), (2, True, before[2], before[3]))
+        self.assertEqual(self.marks(), [])
+
+    def test_a_claim_migrates_an_old_store(self):
+        path = self.old_store()
+        pin = mp.resolve(self.cfg, "live-scan", self.exe)
+        self.assertIsNone(mp.claim(pin, 1))  # nothing chosen
+        self.assertEqual(self.dump(path)[0], 1)
+        pin = mp.resolve(self.cfg, mp.PLANNER, self.exe, baseline=SONNET)
+        self.assertIsNotNone(mp.claim(pin, 1))
+        self.assertEqual(self.dump(path)[:2], (2, True))
+
+    def test_a_newer_or_altered_schema_launches_nothing(self):
+        for change in ("update meta set schema = 3", "create table extra (x)", "drop table inflight"):
+            self.cfg["data"] = self.dir / change.split()[0]
+            pin = self.chosen()
+            with sqlite3.connect(mp.store_path(self.cfg)) as con:
+                con.execute(change)
+            con.close()
+            with self.stub():
+                self.held("store_invalid", lambda: self.call(pin))
+                self.held("store_invalid", lambda: mp.claim(pin, 1))
+        self.assertEqual(self.launched, [])
+
+
 class Activity(Temp):
     def rows(self):
         return {t["key"]: t for t in mp.snapshot(self.cfg)["tasks"]}
@@ -375,7 +541,6 @@ class Inventory(unittest.TestCase):
         ("autoedit", "direct"): {"CLAUDE": 1, "claude_cli": 2, "tasks": "edit-direction pending-edit-direction"},
         ("brief", "lookup"): {"CLAUDE": 1, "claude_cli": 1, "tasks": "brief-match"},
         ("broll", "apply_corrections"): {"run_claude": 1, "tasks": "broll-corrections"},
-        ("broll", "pending"): {"CLAUDE": 1, "tasks": "broll-tag-refine"},
         ("broll", "refine"): {"run_claude": 1, "tasks": "broll-tag-refine"},
         ("broll", "tag"): {"CLAUDE": 1, "run_claude": 1, "tasks": "broll-tag-refine"},
         ("common", "claude_cli"): {"run_json": 1, "tasks": ""},
@@ -683,17 +848,15 @@ class Broll(Temp):
         self.assertEqual([c["file"] for c in cuts.library(self.cfg)], ["b.mov"])
         emit.assert_not_called()
 
-    def test_a_held_tagger_downloads_nothing_and_counts_as_not_due(self):
+    def test_a_held_tagger_downloads_nothing_and_its_clips_stay_counted(self):
         mp.save(self.cfg, "broll-tag-refine", OPUS, 0)
         with mock.patch.object(publish, "CLAUDE", self.cli("2.2.0")), mock.patch.object(broll, "download") as get, \
                 mock.patch.object(broll, "folder", return_value=self.dir), \
                 mock.patch.object(broll, "candidates", return_value=[{"name": "a.mov", "size": 1}]):
             self.held("cli_unsupported", lambda: broll.tag(self.cfg, {"name": "a.mov", "size": 1}))
-            self.assertEqual(broll.pending(self.cfg), 0)
+            for lane in ("talking_head", "cuts", None):  # watch.sh's dependency wait sees the real count in every lane
+                self.assertEqual(broll.pending({**self.cfg, "inbox_lane": lane}), 1)
         get.assert_not_called()
-        with mock.patch.object(broll, "folder", return_value=self.dir), \
-                mock.patch.object(broll, "candidates", return_value=[{"name": "a.mov", "size": 1}]):
-            self.assertEqual(broll.pending(self.cfg), 1)
 
 
 class Live(Temp):
