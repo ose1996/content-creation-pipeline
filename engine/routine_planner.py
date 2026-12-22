@@ -8,6 +8,9 @@
                   check is unreadable (None): sync keeps its snapshot, and no second or ordinary read is made. Each
                   launch has one receipt, written before it (RECEIPTS in the pipeline's data folder, no content)
 
+With dashboard.model_settings_enabled true, the owner's saved choice for model_policy.PLANNER replaces model for the
+next due run, and a model that fails its check is held (docs/model-controls.md).
+
 Only the periodic read comes through here: a release's reads, every write and every creative task are as before."""
 from __future__ import annotations
 
@@ -19,19 +22,20 @@ from contextlib import closing
 from datetime import datetime
 
 import common
+import model_policy
 import release
 import supervised
 from publish import PLANNER_LOOKBACK_DAYS, planner_day
 
 TASK = "planner-read"
 DAYS_AHEAD = 60
-MODELS = ("claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-4-5-20251001")  # exact IDs only: no alias or variant
+MODELS = model_policy.MODELS  # exact IDs only: no alias or variant
 MAX_CENTS = 1000
 RECEIPTS = "planner-read-receipts.sqlite3"
 TABLE = """create table if not exists planner_read (
     action text primary key, requested_model text not null, actual_model text,
     status text not null check (status in ('started', 'verified', 'unknown')), reason text, latency_ms integer,
-    estimated_cost_usd real)"""
+    estimated_cost_usd real, selection_revision integer)"""
 STATES = ("PENDING", "PUBLISHED", "AWAITING_CONFIRMATION")  # the provider statuses the engine and its fixtures know
 
 
@@ -75,8 +79,16 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
     if why:
         print(f"metricool: {supervised.REASONS[why]}")
         return None
+    pin = None
+    if model_policy.enabled(cfg) is not False:  # off: model stays the profile's, with no store or version check
+        try:  # before the claim: a held choice uses up no receipt
+            pin = model_policy.resolve(cfg, model_policy.PLANNER, supervised.common_claude(), baseline=model)
+        except model_policy.ModelPolicyHold as e:
+            print(f"metricool: {e}; no call")
+            return None
+        model = pin.model  # fixed for this run, whatever is saved meanwhile
     receipts = cfg["data"].resolve() / RECEIPTS
-    if not _claim(receipts, action, model):
+    if not _claim(receipts, action, model, pin.selection_revision if pin else None):
         print("metricool: this run's planner read was already started, has no ID or its receipt can't be stored; "
               "no call")
         return None
@@ -100,6 +112,13 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
     posts = None if why else entries(text)
     if not why and posts is None:
         why = "answer_check"
+    problem = _model_problem(model, why, events) if pin else None
+    if problem:  # every problem comes with a why, so posts is None even when the hold can't be saved
+        try:
+            model_policy.record_hold(pin, problem)
+            print(f"metricool: model held ({model_policy.REASONS[problem]})")
+        except model_policy.StoreError:
+            print(f"metricool: the model hold couldn't be saved ({model_policy.REASONS[problem]})")
     if not _finish(receipts, action, why, actual, latency_ms, cost):
         print("metricool: the planner read's receipt couldn't be saved, so the read isn't used")
         return None
@@ -120,16 +139,40 @@ def _actual_model(events: list) -> str | None:
     return names[0] if all(common.model_name(n) and n == names[0] for n in names) else None
 
 
-def _claim(path, action: str | None, model: str) -> bool:
+def _model_problem(model: str, why: str | None, events: list) -> str | None:
+    """A model_policy.HOLDS reason when the run shows that the chosen model can't be used or wasn't verifiably the one
+    that answered, else None: a timeout, API, network, shape or scope failure holds no model. Only the CLI's events are
+    looked at (strict_call keeps no stderr)."""
+    main = [e for e in events if e.get("type") == "assistant" and not e.get("parent_tool_use_id")]
+    done = [e for e in events if e.get("type") == "result"]
+    end = done[-1] if done else None
+    if why == "cli_failed" or (end and (end.get("is_error") is True or str(end.get("subtype")).startswith("error"))):
+        refused = model_policy._refused(main, end, None)
+        if refused:
+            return refused
+    said = {e["message"].get("model") for e in main if isinstance(e.get("message"), dict)
+            and common.model_name(e["message"].get("model"))}
+    if said - {model}:
+        return "receipt_mismatch"
+    if why != "model_mismatch":
+        return None
+    used = end.get("modelUsage")
+    return "receipt_mismatch" if isinstance(used, dict) and set(used) - {model} else "receipt_unverified"
+
+
+def _claim(path, action: str | None, model: str, revision: int | None) -> bool:
     """True once per action: its receipt is on disk as started. False (no launch) for no ID, an action that already
     has one, or a store that can't be read or written."""
     if not common.ident(action):
         return False
     try:
         with closing(sqlite3.connect(path, timeout=0.5)) as con, con:
+            con.execute("begin immediate")
             con.execute(TABLE)
-            con.execute("insert into planner_read (action, requested_model, status) values (?, ?, 'started')",
-                        (action, model))
+            if "selection_revision" not in [c[1] for c in con.execute("pragma table_info(planner_read)")]:
+                con.execute("alter table planner_read add column selection_revision integer")  # keeps every old row
+            con.execute("insert into planner_read (action, requested_model, status, selection_revision) "
+                        "values (?, ?, 'started', ?)", (action, model, revision))
     except (sqlite3.Error, OSError):
         return False
     return True

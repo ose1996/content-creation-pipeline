@@ -14,6 +14,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "engine"))
 import common  # noqa: E402
 import learning_metrics  # noqa: E402
+import model_policy  # noqa: E402
 import routine_planner  # noqa: E402
 import status  # noqa: E402
 import supervised  # noqa: E402
@@ -330,7 +331,8 @@ class VerifiedRead(PlannerStubs):
         row = self.receipts()["j-1"]
         self.assertGreaterEqual(row.pop("latency_ms"), 0)
         self.assertEqual(row, {"action": "j-1", "requested_model": SONNET, "actual_model": SONNET,
-                               "status": "verified", "reason": None, "estimated_cost_usd": 0.5})
+                               "status": "verified", "reason": None, "estimated_cost_usd": 0.5,
+                               "selection_revision": None})
         self.assertEqual([(r["job_id"], r["requested_model"], r["assignment"]) for r in self.rows()],
                          [("j-1", SONNET, None)])
         self.assertNotIn(SECRET.encode(), (self.dir / routine_planner.RECEIPTS).read_bytes())
@@ -504,6 +506,153 @@ class Refusals(PlannerStubs):
         for status_ in routine_planner.STATES:
             got = {"data": [entry(providers=[{"network": "tiktok", "status": status_}])]}
             self.assertIsNotNone(routine_planner.entries(json.dumps(got)), status_)
+
+
+class ManualChoice(PlannerStubs):
+    """dashboard.model_settings_enabled: the owner's saved choice, its holds and its receipts."""
+
+    def setUp(self):
+        super().setUp()
+        exe = self.dir / "claude" / "versions" / "2.1.353"  # the version is read from the path: nothing is asked
+        exe.parent.mkdir(parents=True)
+        exe.write_text("")
+        self.patch(supervised, "common_claude", lambda: str(exe))
+        self.cfg["dashboard"] = {"model_settings_enabled": True}
+
+    def choose(self, model, revision=0, retry=False):
+        return model_policy.save(self.cfg, model_policy.PLANNER, model, revision, retry=retry)
+
+    def test_the_choice_applies_to_the_next_action_with_its_revision(self):
+        model_policy.initialize(self.cfg)
+        self.read("j-base")
+        first = self.choose(OPUS)
+
+        def changed_during_the_run(events):
+            self.choose(HAIKU, first)
+            return events
+
+        self.shape = changed_during_the_run
+        self.assertEqual(list(self.read("j-1")), ["u-1"])
+        self.shape = lambda e: e
+        self.assertIsNone(self.read("j-1"))  # claimed: a new choice reads it no second time
+        self.read("j-2")
+        self.assertEqual(self.models(), [SONNET, OPUS, HAIKU])
+        got = self.receipts()
+        self.assertEqual([(got[a]["requested_model"], got[a]["selection_revision"]) for a in ("j-base", "j-1", "j-2")],
+                         [(SONNET, 0), (OPUS, first), (HAIKU, first + 1)])
+        [cmd] = self.commands[1:2]
+        self.assertEqual(cmd[-4:], ["--model", OPUS, "--max-budget-usd", "1.00"])
+        self.assertNotIn("--fallback-model", cmd)
+
+    def test_off_reads_as_before_with_no_store_or_version_check(self):
+        self.patch(model_policy, "cli_version", mock.Mock(side_effect=AssertionError))
+        for n, dashboard in enumerate(({}, {"model_settings_enabled": False})):
+            self.cfg["dashboard"] = dashboard
+            self.assertEqual(list(self.read(f"j-{n}")), ["u-1"])
+        self.assertEqual(self.models(), [SONNET, SONNET])
+        self.assertFalse(model_policy.store_path(self.cfg).parent.exists())
+
+    def test_a_held_configuration_claims_nothing(self):
+        def held():
+            with mock.patch("builtins.print") as said:
+                self.assertIsNone(self.read("j-1"))
+            self.assertIn("no call", said.call_args.args[0])
+
+        held()  # no store
+        path = model_policy.store_path(self.cfg)
+        path.parent.mkdir(mode=0o700)
+        path.write_bytes(b"not a database" * 100)
+        path.chmod(0o600)
+        held()
+        path.unlink()
+        model_policy.initialize(self.cfg)
+        self.choose(OPUS)
+        for bad in (None, "sonnet", [SONNET]):  # the profile's own model stays required
+            self.cfg["routine_planner"]["model"] = bad
+            held()
+        self.cfg["routine_planner"]["model"] = SONNET
+        for dashboard in ([], {"model_settings_enabled": "yes"}):
+            self.cfg["dashboard"] = dashboard
+            held()
+        self.assertEqual((self.commands, self.stored()), ([], False))
+        self.ordinary.assert_not_called()
+        self.cfg["dashboard"] = {"model_settings_enabled": True}
+        self.assertEqual(list(self.read("j-1")), ["u-1"])
+
+    def test_a_model_problem_holds_until_the_owner_retries_or_changes_it(self):
+        def failed(**more):
+            return lambda e: e[:1] + [dict(e[-1], is_error=True, **more)]
+
+        def helper(events):
+            return events[:-1] + [dict(events[-1], modelUsage={SONNET: {}, HAIKU: {}})]
+
+        def mixed(events):
+            events[3]["message"]["model"] = HAIKU
+            return events
+
+        def unnamed(events):
+            del events[3]["message"]["model"]
+            return events
+
+        model_policy.initialize(self.cfg)
+        revision = self.choose(SONNET)
+        cases = [(failed(api_error_status=404), "model_unavailable"), (failed(api_error_status=403), "access_denied"),
+                 (helper, "receipt_mismatch"), (mixed, "receipt_mismatch"), (unnamed, "receipt_unverified")]
+        for n, (shape, reason) in enumerate(cases):
+            self.shape = shape
+            self.assertIsNone(self.read(f"j-{n}"), reason)
+            self.shape = lambda e: e
+            launches = len(self.commands)
+            with mock.patch("builtins.print") as said:
+                self.assertIsNone(self.read(f"next-{n}"), reason)
+            self.assertIn(model_policy.REASONS[reason], said.call_args.args[0])
+            self.assertEqual(len(self.commands), launches)
+            self.assertNotIn(f"next-{n}", self.receipts())
+            revision = self.choose(SONNET, revision, retry=True)
+            self.assertIsNone(self.read(f"j-{n}"))  # its receipt stands
+            self.assertEqual(list(self.read(f"next-{n}")), ["u-1"], reason)
+        self.shape = helper
+        self.read("j-last")
+        self.shape = lambda e: e
+        self.choose(OPUS, revision)
+        self.assertEqual(list(self.read("j-opus")), ["u-1"])
+        self.ordinary.assert_not_called()
+
+    def test_other_failures_hold_no_model(self):
+        model_policy.initialize(self.cfg)
+        self.shape = lambda e: e[:-1] + [dict(e[-1], subtype="error_max_budget_usd", is_error=True)]
+        self.assertIsNone(self.read("j-1"))
+        self.shape = lambda e: e
+        self.answer = '{"data": [], "hasMore": true}'
+        self.assertIsNone(self.read("j-2"))
+        with mock.patch.object(subprocess, "run", mock.Mock(side_effect=subprocess.TimeoutExpired("claude", 1))):
+            self.assertIsNone(self.read("j-3"))
+        self.answer = json.dumps({"data": [entry()]})
+        self.assertEqual(list(self.read("j-4")), ["u-1"])
+        self.assertEqual({r["status"] for a, r in self.receipts().items() if a != "j-4"}, {"unknown"})
+
+    def test_a_hold_that_cant_be_saved_still_discards_the_answer(self):
+        model_policy.initialize(self.cfg)
+        self.patch(model_policy, "record_hold", mock.Mock(side_effect=model_policy.StoreError("store_unavailable")))
+        self.shape = lambda e: e[:-1] + [dict(e[-1], modelUsage={SONNET: {}, HAIKU: {}})]
+        self.assertIsNone(self.read("j-1"))
+        self.assertEqual(self.receipts()["j-1"]["status"], "unknown")
+
+    def test_an_older_receipt_store_keeps_its_rows(self):
+        old = ("j-old", SONNET, SONNET, "verified", None, 5, 0.1)
+        con = sqlite3.connect(self.dir / routine_planner.RECEIPTS)
+        with con:
+            con.execute(routine_planner.TABLE.replace(", selection_revision integer", ""))
+            con.execute("insert into planner_read values (?, ?, ?, ?, ?, ?, ?)", old)
+        con.close()
+        model_policy.initialize(self.cfg)
+        revision = self.choose(OPUS)
+        self.assertIsNone(self.read("j-old"))
+        self.assertEqual(list(self.read("j-new")), ["u-1"])
+        got = self.receipts()
+        self.assertEqual(tuple(got["j-old"].values()), (*old, None))
+        self.assertEqual(got["j-new"]["selection_revision"], revision)
+        self.assertEqual(self.models(), [OPUS])
 
 
 class OneLaunchPerDueRun(PlannerStubs):

@@ -4,7 +4,8 @@ The owner can choose the model for a few engine tasks. It is manual only: nothin
 schedules models, probes a model, or makes an extra call. A comparison comes only from the history of ordinary runs in
 the usage log. A choice applies to the task's next natural run; saving it starts nothing and moves no due time.
 
-**This stage is the shared part only.** No engine caller resolves a choice yet, so turning the flag on changes no call.
+**Only the verified planner read resolves a choice so far** (below). For every other task, turning the flag on changes
+no call.
 
 ## Switch
 
@@ -101,9 +102,34 @@ mismatch is raised but not remembered.
 - A crash in the middle of a write can leave a journal that a read-only open can't recover: eligible tasks are then
   held until a `save` opens the store for writing.
 
+## The verified planner read
+
+`engine/routine_planner.py` applies the choice only when `routine_planner.verified_read` is `true`
+(`docs/task-model-choice.md`). The ordinary planner read and a release's reads never do.
+
+- With the flag off the profile's `model` is read as before: no store, no version check.
+- With it on, `model` is still required and must be an allowed ID. A saved choice replaces it from the next due run.
+- A hold of the settings (flag, store, model, CLI version, saved hold) is printed, launches nothing and claims no
+  receipt. Sync keeps its snapshot, reports the planner as unread and makes no ordinary read. The due stamp works as
+  before, so the hold doesn't start or repeat a run.
+- The model is fixed when resolved: a choice saved during a read applies to the next one.
+- Holds saved after a launch: `model_unavailable` or `access_denied` when the CLI's events show it (HTTP status 404 or
+  403, `model_not_found`, or its own wording in a failed result); `receipt_mismatch` when another model is named, a
+  helper in `modelUsage` included (this read accepts one model only); `receipt_unverified` when the model check fails
+  with no other model named. The answer is discarded even if the hold can't be saved.
+- Timeouts, network or API errors, budget stops and scope or answer failures save no hold: the receipt is `unknown` and
+  the next due run launches again. This read keeps no stderr, so a refusal reported only there is one of these.
+
+**Evidence to show.** A receipt in `planner-read-receipts.sqlite3` has `action`, `requested_model`, `actual_model`,
+`status`, `reason`, `latency_ms`, `estimated_cost_usd` and `selection_revision` (`null` with the policy off and on
+receipts from before it). An older file gets the column at its next claim; its rows stay. `action` is the usage log
+row's `job_id` under task `planner-read`, so history is read per pipeline by joining the two. This read's usage rows
+don't carry the pin fields below. A `verified` receipt says what the last read used, not that the snapshot is current:
+show the snapshot's own age beside it.
+
 ## What the log says
 
-A launch with a pin adds `pipeline`, `policy_task`, `selection_revision`, `main_model` and `policy_hold` to its row in
+A launch through `common.claude_cli` with a pin adds `pipeline`, `policy_task`, `selection_revision`, `main_model` and `policy_hold` to its row in
 `claude-usage.jsonl`, and names `task`. No prompt or reply is kept. Older rows lack these fields and are read as before.
 `requested_model` is what was asked for; `main_model` and `actual_models` are what was reported; `main_model` is unknown
 for a default call. A history view shows `main_model` apart from the helper models in `actual_models`. `cost_usd` is Claude Code's **estimate**, never a charge. `learning_metrics` takes `--pipeline`.
