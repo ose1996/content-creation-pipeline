@@ -358,10 +358,10 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
                       "timeline": [{"when": local(e["at"]), "what": e["step"], "note": e["note"],
                                     "revision": e["revision"]} for e in r["timeline"][-30:]]})
 
-    def plain_item(key, bucket_, title, owner, next_, since=None, link="", result=""):
+    def plain_item(key, bucket_, title, owner, next_, since=None, link="", result="", alert=False):
         items.append({"id": key, "bucket": bucket_, "title": title, "owner": owner, "next": next_, "result": result,
                       "age": _age(since, now), "attempt": "", "revision": None, "link": link, "timeline": [],
-                      "proof": ""})
+                      "proof": "", "alert": alert})
 
     for pid, v in (health.get("decisions") or {}).items():
         plain_item("decision-" + pid, "needs", v.get("entry") or "Decision in the Production log", ose,
@@ -370,15 +370,16 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
         if i["key"].startswith(("request:", "decision:", "trouble:")):
             continue
         plain_item(i["key"], "needs" if i["needs"] else "trouble", i["message"], ose if i["needs"] else
-                   "Technical queue", "see the message")
+                   "Technical queue", "see the message", alert=True)
     for k, a in (health.get("alerts") or {}).items():
         if not a.get("delivered"):
             plain_item("alert-" + k, "trouble", "A notification couldn't be shown: " + a.get("message", ""),
-                       "Technical queue", "it is tried again", a.get("at"))
+                       "Technical queue", "it is tried again", a.get("at"), alert=True)
     for t in watcher_health.trouble_items(cfg):
         who, why, step = dot_requests.BLOCKERS[t["category"]]
         plain_item("trouble-" + t["key"], "needs" if who == "ose" else "trouble", f"{t['what']}: {why}",
-                   ose if who == "ose" else "Technical queue", step, t["since"])
+                   ose if who == "ose" else "Technical queue", step, t["since"],
+                   alert=True)
 
     stale_min = watcher_health.rules(cfg)["heartbeat_stale_min"]
     logbook.beat(cfg, "dashboard")
@@ -488,187 +489,376 @@ def data(cfg: dict) -> dict:
     return out
 
 
-PAGE = """<!DOCTYPE html>
+PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Watcher status</title>
 <style>
-:root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b0b0f,#e9ecf5);--mute:light-dark(#4a4f5c,#a3aac0);
---zone:light-dark(#eef2ff,#141a33);--line:light-dark(#c9d2f2,#2a3360);--cob:light-dark(#1240e0,#7a95ff);--ok:light-dark(#0a7a3d,#4fd18b);
---bad:light-dark(#c4150c,#ff6b61);--wait:light-dark(#9a5b00,#ffb84d)}
-*{box-sizing:border-box;min-width:0}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,Inter,system-ui,sans-serif}
-header{background:#1240e0;color:#fff;padding:20px max(4vw,16px)}h1{margin:0;font-size:28px;letter-spacing:-.02em}
-header p{margin:4px 0 0;color:#dfe6ff}main{max-width:1180px;margin:0 auto;padding:20px max(4vw,16px);display:grid;gap:22px}
-h2{font-size:18px;margin:0 0 8px}.now{font-size:20px;font-weight:600;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.now small{font-weight:400;color:var(--mute);font-size:14px}.idle{color:var(--mute);font-weight:500;font-size:17px}
-.dot{width:12px;height:12px;border-radius:50%;background:var(--cob);animation:p 1.4s infinite}
-@keyframes p{50%{opacity:.3}}@media(prefers-reduced-motion:reduce){.dot{animation:none}}
-.beat{display:flex;flex-wrap:wrap;gap:4px 20px;list-style:none;padding:0;margin:8px 0 0;color:var(--mute);font-size:14px}
-.beat b{color:var(--ink);font-weight:500}.panel{background:var(--zone);padding:16px}
-table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}
-th{font-size:13px;color:var(--mute);font-weight:600}.n{white-space:nowrap}
-.ok{color:var(--ok)}.bad{color:var(--bad)}.wait{color:var(--wait)}.off{color:var(--mute)}.st{font-weight:600}
-.file{font:13px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;color:var(--mute)}a{color:var(--cob)}
-ul.l{margin:0;padding-left:18px}ul.l li{margin-bottom:4px}small{color:var(--mute)}.stale{color:var(--bad)}
-.use{display:flex;flex-wrap:wrap;gap:8px 36px;margin-bottom:8px}.use b{font-size:24px;display:block;letter-spacing:-.01em}
-.use span{color:var(--mute);font-size:14px}#steps td,#steps th{padding:4px 8px}
-.prog td{padding:0 8px 10px;border-bottom:1px solid var(--line)}.bar{height:10px;background:var(--zone);border:1px solid var(--line);margin:2px 0 4px}
-.bar i{display:block;height:100%;background:var(--cob);transition:width 1s}.prog small b{color:var(--ink)}
-.cand td{font-size:14px;padding-top:4px;padding-bottom:4px}.cand td:first-child{padding-left:22px}
-.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:22px}
-.counts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:8px 0}.counts b{font-size:28px;display:block}
-.item{border-bottom:1px solid var(--line);padding:6px 0}.item summary{cursor:pointer;overflow-wrap:anywhere}
-#alarm{background:var(--bad);color:var(--bg);padding:12px max(4vw,16px);font-weight:600}
-@media(max-width:760px){.counts{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:minmax(0,1fr)}thead{display:none}tr{display:grid;padding:8px 0;border-bottom:1px solid var(--line)}
-td{border:0;padding:2px 0}}
+:root{color-scheme:light dark;--page:light-dark(#f4f6fc,#090c16);--card:light-dark(#fff,#11162a);--ink:light-dark(#0d1020,#e9ecf5);
+--mute:light-dark(#4a4f5c,#a9b0c6);--zone:light-dark(#eef2ff,#1a2142);--line:light-dark(#d5dcf3,#2a3360);--cob:light-dark(#1240e0,#8aa2ff);
+--oncob:light-dark(#fff,#090c16);--ok:light-dark(#08703a,#4fd18b);--bad:light-dark(#b8130b,#ff7a70);--wait:light-dark(#8a5200,#ffb84d);
+--s1:light-dark(#1240e0,#5b7cf0);--s2:light-dark(#00957f,#12998c);--s3:light-dark(#c2620a,#c2701c)}
+*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
+body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 -apple-system,system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+::selection{background:var(--cob);color:var(--oncob)}
+a{color:var(--cob);text-underline-offset:3px}a:hover{text-decoration-thickness:2px}
+:focus-visible{outline:2px solid var(--cob);outline-offset:2px}
+header{background:#1240e0;color:#fff;padding:14px 20px}header>div{max-width:1280px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 24px}
+h1{margin:0;font-size:22px;letter-spacing:-.015em}header p{margin:0;color:#dfe6ff}
+h2{font-size:16px;margin:0 0 8px;letter-spacing:-.005em}h3{font-size:13px;margin:0}
+main{max-width:1320px;margin:0 auto;padding:16px 20px 32px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+#alarm{background:var(--bad);color:var(--page);padding:10px 20px;font-weight:600}
+ul{list-style:none;margin:0;padding:0}small,.mute{color:var(--mute);font-size:13px}p{margin:6px 0 0}
+.nowp{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 32px;align-items:start}
+.now{font-size:17px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.now small{font-weight:400}
+.idle{color:var(--mute);font-weight:500}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--cob);animation:p 1.4s infinite}@keyframes p{50%{opacity:.3}}
+.beat{display:flex;flex-wrap:wrap;gap:2px 18px;color:var(--mute);font-size:13px}.beat b{color:var(--ink);font-weight:500}
+.work{display:grid;grid-template-columns:minmax(0,1fr) 344px;gap:16px;align-items:start}
+.work.noboard{grid-template-columns:minmax(0,1fr)}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center}#filters{display:flex;flex-wrap:wrap;gap:6px}
+button,input{font:inherit;color:inherit;border:1px solid var(--line);background:var(--card);border-radius:999px;min-height:32px;padding:4px 12px}
+button{cursor:pointer}button:hover{border-color:var(--cob)}button:active{background:var(--zone)}
+button[aria-pressed=true]{background:var(--cob);border-color:var(--cob);color:var(--oncob);font-weight:600}
+button b{margin-left:4px}input{flex:1 1 180px;caret-color:var(--cob)}input::placeholder{color:var(--mute)}
+.group{display:flex;align-items:center;gap:8px;padding:14px 0 4px;border-bottom:1px solid var(--line)}.group button{font-weight:600}
+.q{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;align-items:start;border-bottom:1px solid var(--line)}
+.q summary{cursor:pointer;padding:7px 0;list-style-position:outside;margin-left:16px}.q summary:hover .t{color:var(--cob)}
+.t{display:block;font-weight:600}.q details:not([open]) .t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.meta{display:block;color:var(--mute);font-size:13px}.meta b{color:var(--ink);font-weight:500}
+.q.alert .t::before{content:"Alert · ";color:var(--bad)}
+.open{padding:8px 0;white-space:nowrap;font-size:13px}.body{padding:0 0 10px 16px}.body li{margin-top:3px}
+.empty{padding:14px 0;color:var(--mute)}
+#rail{padding-top:4px;padding-bottom:4px}#rail>section{padding:10px 0;border-bottom:1px solid var(--line)}#rail>section:last-child{border:0}
+.work.noboard #rail{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:0 32px}
+dl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;margin:0}dt{color:var(--mute)}dd{margin:0;text-align:right;font-weight:600}
+.big{font-size:20px;letter-spacing:-.01em}
+.stack{display:flex;gap:2px;height:12px;margin:4px 0 8px}.stack i{border-radius:3px;min-width:2px}
+.key{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}.s1{background:var(--s1)}.s2{background:var(--s2)}.s3{background:var(--s3)}
+summary{cursor:pointer}
+table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px 7px 0;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:12px;color:var(--mute);font-weight:600}.n{white-space:nowrap}#steps td,#steps th{padding:3px 6px 3px 0;font-size:13px}
+.ok{color:var(--ok)}.bad,.stale{color:var(--bad)}.wait{color:var(--wait)}.off{color:var(--mute)}.st{font-weight:600}
+.file{font:12px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;color:var(--mute)}
+.bar{height:8px;background:var(--zone);border-radius:4px;margin:4px 0;overflow:hidden}.bar i{display:block;height:100%;background:var(--cob);border-radius:0 4px 4px 0;transition:width .25s ease-out}
+.nowbar{flex-basis:100%;max-width:520px;font-size:13px;font-weight:400}
+.cand td:first-child{padding-left:20px}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;align-items:start}.three li{margin-bottom:5px}
+@media(max-width:900px){.work{grid-template-columns:minmax(0,1fr)}.three,.nowp{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:700px){main{padding:12px}header{padding:12px}button,input{min-height:44px}
+thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid var(--line)}td{border:0;padding:1px 0}td:empty{display:none}
+.cand td:first-child{padding-left:12px}.cand td{padding-left:12px}#steps tr{display:table-row}#steps td{display:table-cell}
+.q{grid-template-columns:minmax(0,1fr)}.open{padding:0 0 10px 16px}}
+@media(prefers-reduced-motion:reduce){.dot{animation:none}.bar i{transition:none}}
 </style></head><body>
-<header><h1 id=title>Watcher status</h1><p id=upd>Loading…</p></header>
+<header><div><h1 id=title>Watcher status</h1><p id=upd>Loading…</p></div></header>
 <div id=alarm role=alert hidden></div>
 <main>
-<section id=board hidden><div class=counts id=counts></div><div id=items></div><ul class=beat id=sources></ul>
-<small id=totals></small><br><small id=cleanup></small><br><small id=remote></small></section>
-<section class=panel><h2>Right now</h2><div id=now></div><ul class=beat id=beat></ul></section>
-<section class=panel><h2>Claude usage</h2><div class=use id=use></div><table id=steps></table>
-<small>Every headless Claude call the watcher makes, as Claude Code reports it. Cost is Claude Code's API-price estimate,
-not your bill; on a subscription it shows how much of your usage the watcher is taking.</small></section>
-<section><h2>Posts</h2><table><thead><tr><th>Post</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=posts></tbody></table>
+<section class="panel nowp" aria-labelledby=nowh><div><h2 id=nowh tabindex=-1>Right now</h2><ul id=now></ul></div><ul class=beat id=beat aria-label="Age of each check"></ul></section>
+<div class=work id=work>
+<section class=panel id=board hidden aria-labelledby=qh><h2 id=qh tabindex=-1>Queue</h2>
+<div class=tools><div id=filters role=group aria-label="Filter the queue"></div><input id=q type=search aria-label="Search the queue" placeholder="Search title, owner or next step"></div>
+<p class=mute id=shown role=status></p><ul id=items></ul></section>
+<aside class=panel id=rail>
+<section id=s-backlog hidden><h2 tabindex=-1>Review backlog</h2><div id=backlog></div></section>
+<section id=s-sources hidden><h2 tabindex=-1>Watcher checks</h2><ul id=sources></ul></section>
+<section><h2 tabindex=-1>Claude usage</h2><div id=use></div><details><summary><small>Today by step</small></summary><table id=steps></table></details>
+<p><small>Cost is Claude Code's API-price estimate for the watcher's headless calls, not your bill.</small></p></section>
+<section id=s-bank hidden><h2 tabindex=-1>Bank breakdown</h2><div id=bank></div></section>
+<section id=s-play hidden><h2 tabindex=-1>Playback</h2><ul id=playback></ul></section>
+<section id=s-store hidden><h2 tabindex=-1>Storage and cleanup</h2><p id=remote></p><p id=cleanup></p></section>
+<section id=s-alerts hidden><h2 tabindex=-1>Response and alerts</h2><div id=totals></div></section>
+</aside></div>
+<section class=panel><h2 tabindex=-1>Posts</h2><table><thead><tr><th>Post</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=posts></tbody></table>
 <small>From production's records. The reviewer's latest card change shows here after the next card check (every 10 min).</small></section>
-<section><h2>Voiceovers</h2><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=vo></tbody></table>
+<section class=panel><h2 tabindex=-1>Voiceovers</h2><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=vo></tbody></table>
 <small>Recordings from the voiceover folder, matched to their cards.</small></section>
-<section><h2>Lives</h2><table><thead><tr><th>Livestream</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id=lives></tbody></table>
+<section class=panel><h2 tabindex=-1>Lives</h2><table><thead><tr><th>Livestream</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=lives></tbody></table>
 <small>Livestreams from the lives folder: moments found, then the reviewer's keep, rework or bank in Live candidates.</small></section>
-<div class=two><section><h2>Recent activity</h2><ul class=l id=act></ul></section>
-<div><section><h2>Ready folder</h2><ul class=l id=ready></ul></section>
-<section style="margin-top:22px"><h2>B-roll library, newest</h2><ul class=l id=broll></ul></section></div></div>
+<div class=three><section class=panel><h2 tabindex=-1>Recent activity</h2><ul id=act></ul></section>
+<section class=panel><h2 tabindex=-1>Ready folder</h2><ul id=ready></ul></section>
+<section class=panel><h2 tabindex=-1>B-roll library, newest</h2><ul id=broll></ul></section></div>
 </main>
 <script>
 {
-  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\\"":"&quot;","'":"&#39;"}[c]));
-  const ago = m => m < 1 ? "just now" : m < 60 ? m + " min ago" : Math.floor(m / 60) + " h " + (m % 60) + " min ago";
-  let at = 0, loadedAt = Date.now();
-  const opened = new Set();
+  const $ = i => document.getElementById(i);
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+  const dur = m => m < 1 ? "under 1 min" : m < 60 ? m + " min" : m < 1440 ? Math.floor(m / 60) + " h " + (m % 60) + " min"
+    : Math.floor(m / 1440) + " d " + Math.floor(m % 1440 / 60) + " h";
+  const ago = m => m < 1 ? "just now" : dur(m) + " ago";
+  const isNum = n => typeof n === "number" && Number.isFinite(n);
+  const size = n => n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : n >= 1e6 ? (n / 1e6).toFixed(1) + " MB" : n >= 1e3 ? (n / 1e3).toFixed(1) + " kB" : n + " B";
+  const https = u => typeof u === "string" && /^https:\/\/\S+$/i.test(u);
+  const link = (u, text, ok = https) => !u ? "" : ok(u)
+    ? `<a href="${esc(u)}" rel="noopener noreferrer">${esc(text)}</a>` : `<span class=mute>${esc(u)}</span>`;
+  const notion = u => https(u) && u.startsWith("https://app.notion.com/p/");
+  const keys = () => { const seen = new Map(); return k => {
+    const n = (seen.get(String(k)) || 0) + 1; seen.set(String(k), n);
+    return ` data-k="${esc(n > 1 ? k + "#" + n : k)}"`; }; };
+
+  // patch the page in place, so focus, selection, open details and scroll survive a refresh
+  const keyOf = n => n.nodeType === 1 ? n.getAttribute("data-k") : null;
+  const morph = (a, b) => {
+    const want = [...b.childNodes], wanted = new Set(want.map(keyOf).filter(Boolean));
+    [...a.childNodes].forEach(n => { const k = keyOf(n); if (k && !wanted.has(k)) a.removeChild(n); });
+    const have = new Map(); a.childNodes.forEach(n => { const k = keyOf(n); if (k) have.set(k, n); });
+    want.forEach((w, i) => {
+      const k = keyOf(w);
+      let h = k ? have.get(k) : a.childNodes[i];
+      if (h && ((!k && keyOf(h)) || h.nodeType !== w.nodeType || h.nodeName !== w.nodeName)) h = null;
+      if (!h) { a.insertBefore(w, a.childNodes[i] || null); return; }
+      if (h !== a.childNodes[i]) a.insertBefore(h, a.childNodes[i] || null);
+      if (h.nodeType !== 1) { if (h.data !== w.data) h.data = w.data; return; }
+      [...w.attributes].forEach(x => { if (h.getAttribute(x.name) !== x.value) h.setAttribute(x.name, x.value); });
+      [...h.attributes].forEach(x => {  // "open" is the reader's choice, never the data's
+        if (!w.hasAttribute(x.name) && !(x.name === "open" && h.nodeName === "DETAILS")) h.removeAttribute(x.name); });
+      morph(h, w);
+    });
+    while (a.childNodes.length > want.length) a.removeChild(a.childNodes[want.length]);
+  };
+  window.morph = morph;
+  const put = (id, html) => {
+    const el = $(id);
+    if (!el.childNodes) { el.innerHTML = html; return; }
+    const t = document.createElement("template");
+    t.innerHTML = html;
+    morph(el, t.content);
+  };
+  const text = (id, s) => { const el = $(id); if (el.textContent !== s) el.textContent = s; };
+
+  let last = null, failed = false, broken = false, filter = "all", search = "", showDone = false, shows = 0;
+  const loadedAt = Date.now();
+  const snapAge = () => {  // seconds, or null when the snapshot's own timestamp can't be trusted
+    if (!last || !isNum(last.at) || last.at <= 0) return null;
+    const s = Date.now() / 1000 - last.at;
+    return s < -60 ? null : Math.max(0, s);
+  };
+  const elapsedMin = () => Math.floor((snapAge() ?? 0) / 60);
   const stale = () => {  // judged from when the data was written, so an old snapshot reloaded stays stale
-    const a = document.getElementById("alarm");
-    const old = at ? Date.now() / 1000 - at > 180 : Date.now() - loadedAt > 60000;
-    a.hidden = !old;
-    a.textContent = !old ? "" : at
-      ? "STALE: this data is " + Math.floor((Date.now() / 1000 - at) / 60) + " minutes old. Is the watcher running?"
-      : "UNAVAILABLE: no status data could be loaded.";
+    const s = snapAge();
+    const msg = broken ? "UNREADABLE: this page can't show the newest data. Reload the page."
+      : !last ? (failed || Date.now() - loadedAt > 60000 ? "UNAVAILABLE: no status data could be loaded." : "")
+      : !isNum(last.at) || last.at <= 0 ? "UNKNOWN AGE: this data has no valid timestamp, so it may be old."
+      : s === null ? "UNKNOWN AGE: the data's timestamp is in the future. Check the Mac's clock."
+      : s > 180 ? "STALE: the data has stopped updating. Is the watcher running?" + (failed ? " The last reload failed." : "")
+      : failed ? "RELOAD FAILED: showing the last data that loaded." : "";
+    const a = $("alarm");
+    a.hidden = !msg;
+    text("alarm", msg);  // only on a change, so it isn't announced again every refresh
+    if (last) text("upd", (s === null ? "Snapshot age unknown" : "Snapshot " + (s < 60 ? "under 1 min" : dur(Math.floor(s / 60))) + " old") +
+      " · written " + (last.updated || "at an unknown time") + " · reloads every 30 s");
+    else if (msg) text("upd", "No snapshot loaded");
+    text("nowh", !msg ? "Right now" : "At the last snapshot");
   };
-  const showBoard = b => {
-    document.getElementById("board").hidden = !b;
-    if (!b) return;
-    document.querySelectorAll("#items details").forEach(x => x.open ? opened.add(x.dataset.id) : opened.delete(x.dataset.id));
-    document.getElementById("counts").innerHTML = ["needs", "working", "waiting", "trouble"].map(k =>
-      `<div class=panel><b>${b.items.filter(x => x.bucket === k).length}</b>${esc(b.names[k])}</div>`).join("");
-    const safe = u => String(u).startsWith("https://app.notion.com/p/") ? u : "";
-    document.getElementById("items").innerHTML = ["needs", "working", "waiting", "trouble", "done"].map(k => {
+
+  const bar = (pct, label, what) => `<div class=bar role=progressbar aria-label="${esc(what)}" aria-valuenow="${esc(pct)}" aria-valuemin=0 aria-valuemax=100>` +
+    `<i style="width:${Number(pct) || 0}%"></i></div><small><b>${esc(pct)}%</b> · ${esc(label)}</small>`;
+
+  const queue = b => {
+    const order = ["needs", "trouble", "working", "waiting", "done"], q = search.trim().toLowerCase();
+    const isAlert = x => x.alert || x.bucket === "trouble";
+    const match = x => isAlert(x) || ((filter === "all" || filter === x.bucket) && (x.bucket !== "done" || showDone || filter === "done" || q)
+      && (!q || [x.title, x.owner, x.next].join(" ").toLowerCase().includes(q)));
+    const count = k => b.items.filter(x => x.bucket === k).length;
+    put("filters", ["all", ...order].map(k => `<button type=button data-k="${k}" data-f="${k}" aria-pressed="${filter === k}">` +
+      `${esc(k === "all" ? "All" : b.names[k])} <b>${k === "all" ? b.items.length : count(k)}</b></button>`).join(""));
+    const key = keys();
+    let visible = 0;
+    const rows = order.map(k => {
       const list = b.items.filter(x => x.bucket === k);
-      return `<h2>${esc(b.names[k])}</h2>` + (list.map(x =>
-        `<details class=item data-id="${esc(x.id)}"${opened.has(x.id) ? " open" : ""}><summary><b>${esc(x.title)}</b> ` +
-        `<small>${esc(x.owner)}${x.age === null ? "" : " · " + ago(x.age).replace(" ago", "")}` +
-        `${x.attempt ? " · next try " + esc(x.attempt) : ""}</small></summary>` +
-        (x.proof ? `<div><b>${esc(x.proof)}</b></div>` : "") +
-        `<div>Next: ${esc(x.next)}${x.result ? " · Latest: " + esc(x.result) : ""}` +
-        `${safe(x.link) ? ` · <a href="${esc(safe(x.link))}">Notion row</a>` : ""}</div>` +
-        `<ul class=l>${x.timeline.map(t => `<li><small>${esc(t.when)} · revision ${esc(t.revision)}</small> ${esc(t.what)}` +
-        `${t.note ? ": " + esc(t.note) : ""}</li>`).join("")}</ul></details>`).join("") || "<p><small>Nothing.</small></p>");
+      if (!list.length) return "";
+      const forced = filter === "done" || !!q;  // then there is nothing to toggle
+      const head = k === "done"
+        ? `<li class=group${key("h:done")}${filter === "all" || filter === "done" || q ? "" : " hidden"}><h3>` +
+          (forced ? esc(b.names[k]) : `<button type=button data-done aria-expanded="${showDone}">${esc(b.names[k])} <b>${list.length}</b></button>`) +
+          `</h3><small>newest 15 at most</small></li>`
+        : `<li class=group${key("h:" + k)}${list.some(match) ? "" : " hidden"}><h3>${esc(b.names[k])}</h3><small>${list.length}</small></li>`;
+      return head + list.map(x => {
+        const show = match(x);
+        visible += show;
+        const min = isNum(x.age) ? x.age + (k === "done" ? 0 : elapsedMin()) : null;
+        const age = min === null ? "age unknown" : (k === "done" ? "took " : k === "needs" || k === "waiting" ? "waiting " : "open ") + dur(min);
+        return `<li class="q${isAlert(x) ? " alert" : ""}"${key("i:" + x.id)}${show ? "" : " hidden"}><details><summary>` +
+          `<span class=t>${esc(x.title)}</span><span class=meta><b>Next: ${esc(x.next || "unknown")}</b> · ${esc(x.owner || "owner unknown")} · ${age}` +
+          `${x.attempt ? " · next try " + esc(x.attempt) : ""}</span></summary><div class=body>` +
+          (x.proof ? `<div><b>${esc(x.proof)}</b></div>` : "") + (x.result ? `<div>Latest: ${esc(x.result)}</div>` : "") +
+          (x.revision === null || x.revision === undefined ? "" : `<small>Revision ${esc(x.revision)}</small>`) +
+          `<ul>${(x.timeline || []).map(t => `<li><small>${esc(t.when)} · revision ${esc(t.revision)}</small> ${esc(t.what)}` +
+          `${t.note ? ": " + esc(t.note) : ""}</li>`).join("")}</ul></div></details>` +
+          (x.link ? `<span class=open>${link(x.link, "Open row", notion)}</span>` : "") + "</li>";
+      }).join("");
     }).join("");
-    document.getElementById("sources").innerHTML = b.sources.map(s => {  // ages are worked out now, not when written
-      const min = s.at === null ? null : Math.max(0, Math.floor((Date.now() / 1000 - s.at) / 60));
-      const state = min !== null && s.limit !== null && min > s.limit ? "stale" : s.state;
-      return `<li class="${state === "ok" ? "" : "stale"}"><b>${esc(s.what)}</b> ${min === null ? "" : ago(min)} ${esc(state)}</li>`;
-    }).join("");
-    const m = b.metrics, n = v => v === null ? "not measured" : v + " min";
-    document.getElementById("totals").textContent = `Waiting for review: ${b.reviews.posts} post(s), ` +
-      `${b.reviews.candidates} candidate(s). Unresolved requests: ${m.unresolved}. Average acknowledgement ${n(m.ack_min)}, ` +
-      `delivery ${n(m.delivery_min)}. Notifications sent: ${m.alerts_sent}. Founder interventions recorded: ` +
-      `${m.interventions}. Alerts marked false: ${m.false_alerts}.` + (b.baseline && b.baseline.rows
-        ? ` Baseline: ${b.baseline.banked} banked of ${b.baseline.rows} (${b.baseline.duplicate_ranges} duplicate ranges); ` +
-          `${b.baseline.undecided_proposals} undecided proposals; ${b.baseline.new_discoveries} new discoveries.` : "");
-    const c = b.cleanup;
-    document.getElementById("cleanup").textContent = !c ? "Cleanup: no run recorded." : c.unavailable
-      ? "Cleanup: record unavailable." : `Cleanup (${c.mode}) ${c.at}: removed ${c.removed} file(s), ${c.bytes} bytes; ` +
-        `${c.eligible} eligible, ${c.errors} error(s). Kept: ` +
-        (Object.entries(c.skipped).map(([k, v]) => `${v} ${k}`).join(", ") || "none") + ".";
-    const r = b.remote || [], inv = b.inventory, t = b.test_alert;
-    document.getElementById("remote").textContent = `Drive copies recorded: ` +
-      (r.map(x => `${x.name} (${x.bytes} bytes, ${x.state}${x.verified_at ? " " + x.verified_at : ""})`).join("; ") || "none") +
-      `. Cleanup never removes them.` +
-      (inv ? ` Dry run: ${inv.eligible} local file(s), ${inv.eligible_bytes} bytes eligible; ${inv.listed} listed. Nothing removed.` : "") +
-      (t ? ` Test notification ${t.accepted ? "accepted by macOS" : "failed"}.` : "");
+    const filtered = filter !== "all" || !!q;
+    put("items", rows + (!b.items.length ? `<li class=empty${key("empty")}>Nothing in the queue.</li>`
+      : !visible && filtered ? `<li class=empty${key("empty")}>No items match this filter. <button type=button data-clear>Clear filter</button></li>` : ""));
+    text("shown", `Showing ${visible} of ${b.items.length} items` + (filtered ? ". Alerts always stay visible." : ""));
   };
-  window.showStatus = d => {
-    at = d.at || 0;
-    showBoard(d.board);
-    stale();
-    document.getElementById("title").textContent = d.name + " watcher";
-    document.title = d.name + " watcher";
-    document.getElementById("upd").textContent = "Data from " + d.updated + "; checks for new data every 30 seconds.";
-    document.getElementById("now").innerHTML = d.now.length
-      ? d.now.map(x => `<div class=now><span class=dot></span>${esc(x.what)} <small>since ${esc(x.since)}</small></div>`).join("")
-      : d.busy ? "<div class=now><span class=dot></span>Busy</div>"
-      : "<div class='now idle'>Idle: waiting for new videos, card changes or replies</div>";
-    document.getElementById("beat").innerHTML = d.beat.map(b => `<li><b>${esc(b.what)}</b> ${ago(b.min)}</li>`).join("");
-    const pr = d.progress;  // the render in progress: a bar under its row
-    const bar = p => pr && pr.post && (p.id === pr.post || String(p.id).startsWith(pr.post + "#"))
-      ? `<tr class=prog><td colspan=4><div class=bar role=progressbar aria-valuenow=${pr.pct} aria-valuemin=0 aria-valuemax=100><i style="width:${pr.pct}%"></i></div>` +
-        `<small><b>${pr.pct}%</b> · ${esc(pr.label)}</small></td></tr>` : "";
-    document.getElementById("posts").innerHTML = d.posts.map(p =>
-      `<tr><td>${esc(p.title)}</td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span>` +
-      (p.file ? `<div class=file>${esc(p.file)}</div>` : "") + `</td><td class=n>${esc(p.updated)}</td>` +
-      `<td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>` + bar(p)).join("") || "<tr><td colspan=4>No posts yet.</td></tr>";
-    const u = d.usage || {today: {calls: 0, cost_usd: 0, tokens: 0}, week: {calls: 0, cost_usd: 0, tokens: 0}, steps: {}};
+
+  const showBoard = b => {
+    $("board").hidden = !b;
+    ["s-backlog", "s-sources", "s-bank", "s-play", "s-store", "s-alerts"].forEach(i => $(i).hidden = !b);
+    $("work").className = b ? "work" : "work noboard";
+    if (!b) return;
+    queue(b);
+    const rv = b.reviews || {}, v = n => isNum(n) ? n : "unknown";
+    put("backlog", `<dl><dt>Posts waiting for review</dt><dd class=big>${v(rv.posts)}</dd>` +
+      `<dt>Open candidates in listed lives</dt><dd class=big>${v(rv.candidates)}</dd></dl>`);
+    put("sources", (b.sources || []).map((s, i) => {  // ages are worked out now, not when written
+      const d = isNum(s.at) ? Date.now() / 1000 - s.at : null;
+      const min = d === null || d < -60 ? null : Math.max(0, Math.floor(d / 60));
+      const state = min !== null && s.limit !== null && min > s.limit ? "stale" : s.state;
+      return `<li data-k="s${i}" class="${state === "ok" ? "" : "stale"}"><b>${esc(s.what)}</b> · ${min === null ? "time unknown" : ago(min)} · ${esc(state)}</li>`;
+    }).join(""));
+    const base = b.baseline;
+    let bank = "<small>Unknown: no baseline recorded.</small>";
+    if (base && isNum(base.rows)) {
+      const parts = [["s1", "Banked", base.banked], ["s2", "Carded", base.carded], ["s3", "Undecided", base.undecided_proposals]];
+      const whole = parts.every(p => isNum(p[2])) && parts.reduce((n, p) => n + p[2], 0) === base.rows;
+      const said = parts.map(p => `${v(p[2])} ${p[1].toLowerCase()}`).join(", ");
+      bank = !base.rows ? "<small>No historical rows.</small>" : `<p><b class=big>${base.rows}</b> historical rows</p>` +
+        (whole ? `<div class=stack role=img aria-label="${esc(said)}">` + parts.filter(p => p[2]).map(p =>
+          `<i class=${p[0]} style="flex:${p[2]} 1 0" title="${esc(p[1] + ": " + p[2])}"></i>`).join("") + "</div>" : "") +
+        "<dl>" + parts.map(p => `<dt><span class="key ${p[0]}"></span>${p[1]}</dt><dd>${v(p[2])}</dd>`).join("") +
+        `<dt>Banked explicitly</dt><dd>${v(base.banked_explicitly)}</dd><dt>Banked by production</dt><dd>${v(base.banked_by_production)}</dd>` +
+        `<dt>Duplicate banked ranges</dt><dd>${v(base.duplicate_ranges)}</dd></dl>`;
+      bank += `<p><small>New discoveries, counted apart: ${v(base.new_discoveries)}</small></p>`;
+    }
+    put("bank", bank);
+    const played = (b.items || []).filter(x => x.proof);
+    put("playback", played.map(x => `<li data-k="${esc(x.id)}"><b>${esc(x.proof)}</b><br><small>${esc(x.title)}</small></li>`).join("")
+      || "<li><small>No delivery recorded in the listed requests.</small></li>");
+    const r = b.remote || [], inv = b.inventory, c = b.cleanup, t = b.test_alert;
+    put("remote", "<b>Drive copies recorded:</b> " + (r.map(x => `${esc(x.name)} (${x.bytes > 0 ? size(x.bytes) : "size unknown"}, ${esc(x.state || "state unknown")}` +
+      `${x.verified_at ? ", verified " + esc(x.verified_at) : ""})`).join("; ") || "none") + ". Cleanup never removes them.");
+    put("cleanup", (!c ? "Cleanup: no run recorded." : c.unavailable ? "Cleanup: record unavailable."
+      : `<b>Cleanup (${esc(c.mode)})</b> ${esc(c.at)}: removed ${v(c.removed)} file(s), ${isNum(c.bytes) ? size(c.bytes) : "size unknown"}; ` +
+        `${v(c.eligible)} eligible, ${v(c.errors)} error(s). Kept: ` +
+        (Object.entries(c.skipped || {}).map(([k, n]) => `${esc(n)} ${esc(k)}`).join(", ") || "none") + ".") +
+      (inv ? ` Dry run: ${v(inv.eligible)} local file(s), ${isNum(inv.eligible_bytes) ? size(inv.eligible_bytes) : "size unknown"} eligible; ` +
+        `${v(inv.listed)} listed. Nothing removed.` : ""));
+    const m = b.metrics || {}, mins = n => isNum(n) ? n + " min" : "not measured";
+    put("totals", `<dl><dt>Unresolved requests</dt><dd>${v(m.unresolved)}</dd><dt>Average acknowledgement</dt><dd>${mins(m.ack_min)}</dd>` +
+      `<dt>Average delivery</dt><dd>${mins(m.delivery_min)}</dd><dt>Notifications sent</dt><dd>${v(m.alerts_sent)}</dd>` +
+      `<dt>Founder interventions recorded</dt><dd>${v(m.interventions)}</dd><dt>Alerts marked false</dt><dd>${v(m.false_alerts)}</dd></dl>` +
+      (t ? `<p>Test notification ${t.accepted ? "accepted by macOS" : "failed"}.</p>` : ""));
+  };
+
+  const usage = u => {
     const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n);
-    const usd = n => "$" + Number(n).toFixed(2);
-    document.getElementById("use").innerHTML =
-      `<div><b>${usd(u.today.cost_usd)}</b><span>today · ${u.today.calls} calls · ${tok(u.today.tokens)} tokens</span></div>` +
-      `<div><b>${usd(u.week.cost_usd)}</b><span>last 7 days · ${u.week.calls} calls · ${tok(u.week.tokens)} tokens</span></div>`;
-    const steps = Object.entries(u.steps).sort((a, b) => b[1].cost_usd - a[1].cost_usd);
-    document.getElementById("steps").innerHTML = steps.length
-      ? "<thead><tr><th>Today by step</th><th>Calls</th><th>Tokens</th><th>Est. cost</th></tr></thead><tbody>" +
-        steps.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${v.calls}</td><td>${tok(v.tokens)}</td><td>${usd(v.cost_usd)}</td></tr>`).join("") + "</tbody>"
-      : "";
-    document.getElementById("vo").innerHTML = (d.voiceovers || []).map(p =>
-      `<tr><td>${esc(p.title)}<div class=file>${esc(p.file)}</div></td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span></td>` +
-      `<td class=n>${esc(p.updated)}</td><td>${p.card ? `<a href="${esc(p.card)}">card</a>` : ""}</td></tr>` + bar(p)).join("")
-      || "<tr><td colspan=4>No voiceovers yet.</td></tr>";
-    document.getElementById("lives").innerHTML = (d.lives || []).map(p =>
-      `<tr><td>${esc(p.title)}</td><td><span class="st ${esc(p.tone)}">${esc(p.status)}</span></td><td class=n>${esc(p.updated)}</td>` +
-      `<td>${p.review ? `<a href="${esc(p.review)}">review</a>` : ""}</td></tr>` +
-      (p.progress ? `<tr class=prog><td colspan=4><div class=bar role=progressbar aria-valuenow=${p.progress.pct} aria-valuemin=0 aria-valuemax=100>` +
-        `<i style="width:${p.progress.pct}%"></i></div><small><b>${p.progress.pct}%</b> · ${esc(p.progress.label)}</small></td></tr>` : "") +
-      (p.candidates || []).map(c =>
-        `<tr class=cand><td><b>${esc(c.id)}</b> ${esc(c.title)}<div class=file>${esc(c.meta)}</div></td>` +
+    // a call that didn't report a figure is never counted as zero
+    const part = (v, n, missing, f) => !v || !isNum(n) || (v.calls && missing >= v.calls && !n) ? "unknown" : (missing ? "at least " : "") + f(n);
+    const usd = v => part(v, v && v.cost_usd, v && v.cost_unknown, n => "$" + n.toFixed(2));
+    const toks = v => part(v, v && v.tokens, v && v.tokens_unknown, tok);
+    const row = (name, v) => `<dt>${name}</dt><dd class=big>${usd(v)}</dd><dt><small>${v ? esc(v.calls) : "unknown"} calls · ${toks(v)} tokens` +
+      `${v && v.cost_unknown ? " · " + esc(v.cost_unknown) + " without a cost" : ""}</small></dt><dd></dd>`;
+    put("use", "<dl>" + row("Today", u && u.today) + row("Last 7 days", u && u.week) + "</dl>");
+    const steps = Object.entries((u && u.steps) || {}).sort((a, b) => b[1].cost_usd - a[1].cost_usd), key = keys();
+    put("steps", steps.length ? "<thead><tr><th>Step</th><th>Calls</th><th>Tokens</th><th>Est. cost</th></tr></thead><tbody>" +
+      steps.map(([k, v]) => `<tr${key(k)}><td>${esc(k)}</td><td>${esc(v.calls)}</td><td>${toks(v)}</td><td>${usd(v)}</td></tr>`).join("") + "</tbody>"
+      : "<tbody><tr><td><small>No calls recorded today.</small></td></tr></tbody>");
+  };
+
+  const render = d => {
+    showBoard(d.board);
+    usage(d.usage);
+    text("title", (d.name || "Unnamed") + " watcher");
+    document.title = (d.name || "Unnamed") + " watcher";
+    const pr = d.progress;
+    const nowbar = pr ? `<div class=nowbar>${bar(pr.pct, (pr.post ? pr.post + " · " : "") + pr.label, "Render progress")}</div>` : "";
+    put("now", !d.now ? "<li class='now idle'>Current work unknown</li>"
+      : d.now.length ? d.now.map((x, i) => `<li class=now data-k="n${i}"><span class=dot></span>${esc(x.what)} <small>since ${esc(x.since)}</small></li>`).join("") +
+        (nowbar ? `<li class=now data-k=pr>${nowbar}</li>` : "")
+      : d.busy || pr ? `<li class=now><span class=dot></span>Busy${nowbar}</li>`
+      : "<li class='now idle'>Idle: waiting for new videos, card changes or replies</li>");
+    const el = elapsedMin();
+    put("beat", (d.beat || []).map((b, i) => `<li data-k="b${i}"><b>${esc(b.what)}</b> ${isNum(b.min) ? ago(b.min + el) : "time unknown"}</li>`).join(""));
+    const prog = p => pr && pr.post && (p.id === pr.post || String(p.id).startsWith(pr.post + "#"));
+    const under = (p, key) => prog(p) ? `<tr${key("p:" + p.id)}><td colspan=4>${bar(pr.pct, pr.label, "Render progress")}</td></tr>` : "";
+    const none = what => `<tr><td colspan=4>${what}</td></tr>`;
+    const status = p => `<span class="st ${esc(p.tone)}">${esc(p.status)}</span>`;
+    let key = keys();
+    put("posts", (d.posts || []).map(p => `<tr${key(p.id + "/" + p.v)}><td>${esc(p.title)}</td><td>${status(p)}` +
+      (p.file ? `<div class=file>${esc(p.file)}</div>` : "") + `</td><td class=n>${esc(p.updated)}</td><td>${link(p.card, "card")}</td></tr>` +
+      under(p, key)).join("") || none("No posts yet."));
+    key = keys();
+    put("vo", (d.voiceovers || []).map(p => `<tr${key(p.id)}><td>${esc(p.title)}<div class=file>${esc(p.file)}</div></td><td>${status(p)}</td>` +
+      `<td class=n>${esc(p.updated)}</td><td>${link(p.card, "card")}</td></tr>` + under(p, key)).join("") || none("No voiceovers yet."));
+    key = keys();
+    put("lives", (d.lives || []).map(p => `<tr${key(p.id)}><td>${esc(p.title)}</td><td>${status(p)}</td><td class=n>${esc(p.updated)}</td>` +
+      `<td>${link(p.review, "review")}</td></tr>` +
+      (p.progress ? `<tr${key("p:" + p.id)}><td colspan=4>${bar(p.progress.pct, p.progress.label, "Livestream progress")}</td></tr>` : "") +
+      (p.candidates || []).map(c => `<tr class=cand${key("c:" + p.id + ":" + c.id)}><td><b>${esc(c.id)}</b> ${esc(c.title)}<div class=file>${esc(c.meta)}</div></td>` +
         `<td><span class="st ${c.open ? "wait" : "ok"}">${esc(c.decision)}</span></td><td></td>` +
-        `<td>${c.card ? `<a href="${esc(c.card)}">card</a>` : c.row ? `<a href="${esc(c.row)}">row</a>` : ""}</td></tr>`).join("") +
-      (p.banked ? `<tr class=cand><td colspan=4><small>${p.banked} more moment(s) banked by production, with reasons in Live candidates</small></td></tr>` : "")
-    ).join("") || "<tr><td colspan=4>No livestreams yet.</td></tr>";
-    document.getElementById("act").innerHTML = d.activity.map(a => `<li><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>Nothing yet.</li>";
-    document.getElementById("ready").innerHTML = d.ready.map(r => `<li><span class=file>${esc(r.file)}</span> <small>${ago(r.min)}</small></li>`).join("") || "<li>Empty.</li>";
-    document.getElementById("broll").innerHTML = d.broll.map(c => `<li>${esc(c.file)}: ${esc(c.what)} <small>${c.usable} usable</small></li>`).join("") || "<li>Empty.</li>";
+        `<td>${c.card ? link(c.card, "card") : link(c.row, "row")}</td></tr>`).join("") +
+      (p.banked ? `<tr class=cand${key("b:" + p.id)}><td colspan=4><small>${esc(p.banked)} more moment(s) banked by production, with reasons in Live candidates</small></td></tr>` : "")
+    ).join("") || none("No livestreams yet."));
+    key = keys();
+    put("act", (d.activity || []).map(a => `<li${key(a.when + " " + a.text)}><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>Nothing yet.</li>");
+    key = keys();
+    put("ready", (d.ready || []).map(r => `<li${key(r.file)}><span class=file>${esc(r.file)}</span> <small>${isNum(r.min) ? ago(r.min + el) : "time unknown"}</small></li>`).join("") || "<li>Empty.</li>");
+    key = keys();
+    put("broll", (d.broll || []).map(c => `<li${key(c.file)}>${esc(c.file)}: ${esc(c.what)} <small>${esc(c.usable)} usable</small></li>`).join("") || "<li>Empty.</li>");
+  };
+
+  const paint = () => {
+    if (last) {
+      const had = document.activeElement, home = had && had.closest && had.closest("section");
+      try { render(last); broken = false; } catch (e) { broken = true; console.error(e); }
+      if (had && home) {  // a refresh never drops the keyboard: same control, else its section's heading
+        if (!had.isConnected || had.closest("[hidden]")) home.querySelector("h2").focus({preventScroll: true});
+        else if (document.activeElement !== had) had.focus({preventScroll: true});
+      }
+    }
+    stale();
+  };
+
+  $("filters").addEventListener?.("click", e => {
+    const b = e.target.closest("[data-f]");
+    if (b) { filter = b.dataset.f; paint(); }
+  });
+  $("items").addEventListener?.("click", e => {
+    if (e.target.closest("[data-done]")) { showDone = !showDone; paint(); }
+    else if (e.target.closest("[data-clear]")) { filter = "all"; search = ""; $("q").value = ""; paint(); }
+  });
+  $("q").addEventListener?.("input", e => { search = e.target.value; paint(); });
+
+  window.showStatus = d => {
+    if (!d || typeof d !== "object") return;
+    shows++; last = d; failed = false;
+    paint();
   };
   const load = () => {  // reload only the data file; the page itself stays
-    const s = document.createElement("script");
+    const s = document.createElement("script"), before = shows;
     s.src = "status-data.js?t=" + Date.now();
-    s.onload = s.onerror = () => s.remove();
+    const end = () => { s.remove(); if (shows === before) { failed = true; stale(); } };
+    s.onload = s.onerror = end;
     document.body.appendChild(s);
     stale();
   };
   load();
   setInterval(load, 30000);
+  setInterval(paint, 10000);
 }
 </script>
 </body></html>
 """
 
 
+def encode(d: dict) -> str:
+    """The data file's one statement. Characters that could end a script or a line are written as JSON escapes."""
+    text = json.dumps(d, ensure_ascii=False)
+    for c in "<>&\u2028\u2029":
+        text = text.replace(c, f"\\u{ord(c):04x}")
+    return f"showStatus({text});\n"
+
+
 def write(p: Path, text: str) -> None:
     fd, tmp = tempfile.mkstemp(dir=p.parent, prefix="." + p.name, suffix=".tmp")
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
         os.replace(tmp, p)
-    except OSError:  # a full disk: the last good file stays (and ages visibly); only this call's temp file goes
+    except BaseException:  # a full disk: the last good file stays (and ages visibly); only this call's temp file goes
         Path(tmp).unlink(missing_ok=True)
         raise
 
@@ -677,9 +867,9 @@ def main() -> None:
     cfg = pipeline(sys.argv[1])
     base = cfg["data"].parent
     page = base / "status.html"
-    if not page.exists() or page.read_text() != PAGE:  # the page is written once (and again only if the code changes it)
+    if not page.exists() or page.read_text(encoding="utf-8") != PAGE:  # the page is written once (and again only if the code changes it)
         write(page, PAGE)
-    write(base / "status-data.js", "showStatus(" + json.dumps(data(cfg), ensure_ascii=False) + ");\n")
+    write(base / "status-data.js", encode(data(cfg)))
     print(page)
 
 
