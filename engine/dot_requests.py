@@ -511,6 +511,14 @@ def confirmed_by_reviewer(cfg: dict, rec: dict, row: dict) -> bool:
 def observe(cfg: dict, con: sqlite3.Connection, rec: dict, row: dict) -> None:
     """A row as it reads now. Changed content is a new revision: earlier history stays, unsent words are dropped."""
     rec["polled"] = stamp()
+    pr = rec.get("pending_reply")
+    if standing_rec(rec) and pr and pr.get("verify") and pr["op"] in row["reply"] and standing(cfg) is not None \
+            and row["parent"] == channel(cfg) and row["who"] == standing(cfg)["reviewer"]:
+        now = parse(cfg, row, rec["row"])  # a delivery link that did arrive (its read-back failed) is recorded first,
+        if not now["problems"] and now["source"] == rec["params"].get("source") \
+                and now["interval"] == rec["params"].get("interval") == pr["verify"].get("interval"):
+            sent(cfg, rec)  # so a confirmation that follows it is read against it, once, before digest or Done logic
+            save(con, rec, "replied", "the delivery link was found on the row")
     if (row["gone"] or row["status"] == "Done") and rec["state"] != "done":
         if rec["evidence"].get("delivery") and (confirmed_by_reviewer(cfg, rec, row) if standing_rec(rec)
                                                 else parse(cfg, row, rec["row"])["confirm"]):

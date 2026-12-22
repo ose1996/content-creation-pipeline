@@ -254,6 +254,20 @@ class Review(D.Standing):
         self.assertEqual([x["row"] for x in dr.records(self.cfg)], [pid(50)])  # the facts row was never taken as playback
         self.assertEqual(self.drive.uploads, 0)
 
+    def test_a_link_that_arrived_before_its_readback_is_counted_once_with_a_following_confirmation(self):
+        self.notion.fail = ["refused"]
+        self.request()
+        dr.run(self.cfg)
+        pr = self.rec()["pending_reply"]
+        self.assertTrue(pr and pr["verify"] and self.rec()["delivery_op"] if "delivery_op" in self.rec() else pr)
+        self.notion.rows[ROW]["Reply"] = f"— production: {pr['text']} {pr['op']}\nPlayback confirmed"  # it did arrive
+        self.later()
+        r = self.rec()
+        self.assertEqual((r["state"], bool(r["confirmed_at"]), r["pending_reply"], r["delivery_op"]),
+                         ("done", True, None, pr["op"]))
+        self.assertEqual(self.notion.rows[ROW]["Reply"].count(pr["op"]), 1)
+        self.assertEqual((self.drive.uploads, self.notion.rows[ROW]["Status"]), (1, "Done"))
+
 
 if __name__ == "__main__":
     unittest.main()
