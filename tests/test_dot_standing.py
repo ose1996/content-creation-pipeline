@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dot_playback  # noqa: E402
 import dot_requests as dr  # noqa: E402
 import test_dot_drive as D  # noqa: E402
 from test_dot_requests import ROW  # noqa: E402
@@ -186,6 +187,72 @@ class Review(D.Standing):
         self.assertEqual((self.rec()["state"], self.drive.uploads), ("waiting_dot", 0))
         self.assertIn("no audio track", self.said())
         self.assertNotIn("isn't inside", self.said())
+
+    def fresh(self, saved):
+        self.cfg["dot_requests"], self.cfg["broll"] = copy.deepcopy(saved)
+        for name in ("dot-requests.db", "dot-drive.json"):
+            (self.cfg["data"] / name).unlink(missing_ok=True)
+        shutil.rmtree(self.cfg["data"] / "dot-playback", ignore_errors=True)
+        self.notion.rows.clear()
+        self.notion.writes.clear()
+        self.drive = D.FakeDrive()
+        self.drive.patch(self)
+
+    def test_a_queued_link_is_judged_on_the_current_profile(self):
+        saved = copy.deepcopy((self.cfg["dot_requests"], self.cfg["broll"]))
+        changes = {
+            "seconds": lambda c: c["dot_requests"]["standing"].update(max_seconds=30),
+            "bytes": lambda c: c["dot_requests"]["standing"].update(max_bytes=1),
+            "locker": lambda c: c["broll"].update(locker_room_exclusion=False),
+            "operations": lambda c: c["dot_requests"].update(operations=["facts"]),
+        }
+        for name, change in changes.items():
+            with self.subTest(name):
+                self.fresh(saved)
+                self.notion.fail = ["refused"]  # the link is made and queued, but the row can't be written yet
+                self.request(span="00:00:10-00:01:50")
+                dr.run(self.cfg)
+                self.assertEqual((self.rec()["pending_reply"] is not None, self.drive.uploads, self.notion.writes),
+                                 (True, 1, []), name)
+                change(self.cfg)
+                self.later()
+                self.assertNotIn("drive.google.com", self.said(), name)  # a plain blocker note may be written, no link
+
+    def test_the_profile_and_row_are_read_again_after_the_slow_drive_checks(self):
+        real = dot_playback.confirm
+
+        def slow(cfg, delivery, row):
+            real(cfg, delivery, row)
+            self.cfg["dot_requests"]["standing"].update(max_seconds=30)  # changed while Drive was being checked
+
+        self.request(span="00:00:10-00:01:50")
+        with mock.patch.object(dot_playback, "confirm", slow):
+            dr.run(self.cfg)
+        self.assertEqual(self.drive.uploads, 1)
+        self.assertNotIn("drive.google.com", self.said())
+
+    def test_a_closed_row_whose_request_changed_is_not_confirmed(self):
+        self.request()
+        dr.run(self.cfg)
+        self.assertEqual(self.rec()["state"], "delivered")
+        self.notion.rows[ROW].update(Status="Done", Details="Source: a.mp4\nInterval: 00:00:30-00:00:40",
+                                     Reply=self.said() + "\nPlayback confirmed")
+        self.later()
+        r = self.rec()
+        self.assertEqual((r["state"], r["confirmed_at"]), ("done", None))
+
+    def test_a_second_request_line_never_changes_the_routing(self):
+        ok = "Source: a.mp4\nInterval: 00:00:10-00:00:20"
+        dr.intake(self.cfg, [self.notion.add(pid=pid(50), entry="Dot request: playback",
+                                             details=ok + "\nDot request: facts")])
+        dr.intake(self.cfg, [self.notion.add(pid=pid(51), entry="Dot request: facts",
+                                             details="Dot request: playback\n" + ok)])
+        dr.run(self.cfg)
+        r = self.rec(pid(50))
+        self.assertEqual((r["kind"], r["state"]), ("playback", "waiting_dot"))
+        self.assertIn("I need one detail", self.said(pid(50)))
+        self.assertEqual([x["row"] for x in dr.records(self.cfg)], [pid(50)])  # the facts row was never taken as playback
+        self.assertEqual(self.drive.uploads, 0)
 
 
 if __name__ == "__main__":

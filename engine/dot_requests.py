@@ -158,9 +158,14 @@ def fixed_row(cfg: dict, pid: str) -> bool:
 
 
 def request_kind(cfg: dict, row: dict) -> str:
-    kinds = [m[1].lower() for k in ("entry", "details") for line in str(row.get(k) or "").replace("\\", "").splitlines()
-             if (m := marker(cfg).match(line))]
-    return kinds[-1] if kinds else ""
+    """The Entry's own request line decides; a later line in the Details can't re-route it (a standing request with
+    one is asked about, see strict). Only without one in the Entry does the Details' decide."""
+    for k in ("entry", "details"):
+        kinds = [m[1].lower() for line in str(row.get(k) or "").replace("\\", "").splitlines()
+                 if (m := marker(cfg).match(line))]
+        if kinds:
+            return kinds[0]
+    return ""
 
 
 def standing_row(cfg: dict, pid: str, row: dict) -> bool:
@@ -427,6 +432,8 @@ def parse(cfg: dict, row: dict, pid: str | None = None) -> dict:
         out["interval"] = interval(out["interval"])
         if out["interval"] is None:
             out["problems"].append("Interval must be HH:MM:SS-HH:MM:SS with the end after the start")
+    if standing(cfg) is not None and request_kind(cfg, row) not in ("", CONFIRM):
+        out["kind"] = request_kind(cfg, row)  # the Entry's line, whatever a later line says
     if pid and standing_row(cfg, pid, row):
         strict(cfg, row, out)
         out["standing"] = True
@@ -492,6 +499,10 @@ def confirmed_by_reviewer(cfg: dict, rec: dict, row: dict) -> bool:
     s, got, op = standing(cfg), rec["evidence"].get("delivery"), rec.get("delivery_op")
     if not (s and got and op and rec.get("delivered_revision") == rec["revision"] and rec["pending_reply"] is None
             and row["who"] == s["reviewer"] and op in row["reply"]):
+        return False
+    now = parse(cfg, row, rec["row"])  # the request as it reads now must be the one that was delivered
+    if now["problems"] or now["kind"] != "playback" or now["source"] != rec["params"].get("source") \
+            or now["interval"] != rec["params"].get("interval") or now["interval"] != (rec.get("pin") or {}).get("interval"):
         return False
     tail = row["reply"].split(op, 1)[1]
     return any(CONFIRMED.match(x) for x in tail.split("\n") if not x.lstrip().startswith(OURS))
@@ -972,7 +983,8 @@ def send(cfg: dict, rec: dict) -> bool:
             import dot_playback
             try:
                 dot_playback.confirm(cfg, pr["verify"], rec["row"])
-                row = read_row(cfg, rec["row"])  # the Drive checks are slow: what is written is judged on this read
+                cfg = live(cfg)  # the Drive checks are slow: the profile and the row are read again, now
+                row = read_row(cfg, rec["row"])
                 if pr["op"] in row["reply"]:
                     sent(cfg, rec)
                     return True

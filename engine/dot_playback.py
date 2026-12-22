@@ -210,7 +210,7 @@ def pin_standing(cfg: dict, row: str, revision: int, name: str, start: float, en
     if not 0 <= start < end <= duration + 0.05:
         raise OutOfBounds(f"The interval isn't inside the recording ({duration:.0f} s). Give another interval.")
     return {"row": row, "revision": revision, "source": found["id"], "name": str(name), "path": str(found["path"]),
-            "policy": dot_requests.policy(cfg),
+            "policy": dot_requests.policy(cfg), "max_seconds": conf["max_seconds"], "max_bytes": conf["max_bytes"],
             "sha256": autoedit.file_sha256(found["path"]), "identity": _identity(found["stat"]),
             "interval": [start, end], "at": stamp()}
 
@@ -232,22 +232,28 @@ def check_pin(cfg: dict, pin: dict, row: str, revision: int, params: dict) -> No
         raise Blocked("source-changed")
 
 
-def hold(cfg: dict, route: dot_drive.Route, pin: dict, start: float, end: float, cap: int) -> None:
-    """Right before bytes move: the profile now still allows exactly this. Anything lowered, switched off or re-pointed
-    since the work began stops the transfer; the request then waits (it never moves to another path)."""
-    now = dot_requests.live(cfg)
+def enforce(now: dict, pin: dict, start: float, end: float, cap: int, where: tuple, size: int = 0) -> None:
+    """The profile as it is now (a fresh read) still allows exactly this delivery. Used right before bytes move and
+    again before a queued link is written, so a lowered or withdrawn setting stops both. The cap accepted when the
+    request was pinned is the floor: lowering it afterwards stops the work."""
     conf = standing_config(now)
     rules, dest = _rules(now), _rules(now).get("destination") or {}
     if rules.get("enabled") is not True or dest.get("adapter") != "drive" or dot_requests.fixed_row(now, pin["row"]) \
             or "playback" not in (dot_requests.settings(now).get("operations") or []):
         raise Blocked("route")
-    if (dest.get("folder_id"), dest.get("folder_name"), str(dest.get("owner") or "").strip().casefold()) != \
-            (route.folder_id, route.folder_name, route.owner) or pin.get("policy") != dot_requests.policy(now):
+    if (dest.get("folder_id"), dest.get("folder_name"), str(dest.get("owner") or "").strip().casefold()) != where \
+            or pin.get("policy") != dot_requests.policy(now):
         raise Blocked("destination")
-    if end - start > conf["max_seconds"] or conf["max_bytes"] < cap:
+    accepted = int(pin.get("max_bytes") or cap)
+    if end - start > conf["max_seconds"] or conf["max_bytes"] < max(cap, accepted) or size > conf["max_bytes"]:
         raise Blocked("storage")
     if conf["locker"] and not locker_room.enabled(now):
         raise Blocked("unverified")
+
+
+def hold(cfg: dict, route: dot_drive.Route, pin: dict, start: float, end: float, cap: int) -> None:
+    """Right before bytes move."""
+    enforce(dot_requests.live(cfg), pin, start, end, cap, (route.folder_id, route.folder_name, route.owner))
 
 
 def authorized(cfg: dict, delivery: dict, row: str) -> dot_drive.Route | None:
@@ -267,6 +273,8 @@ def authorized(cfg: dict, delivery: dict, row: str) -> dot_drive.Route | None:
         check_pin(cfg, pin, row, pin.get("revision"), {"interval": delivery["interval"]})
         if delivery.get("folder_id") != route.folder_id:
             raise Blocked("destination")
+        enforce(cfg, pin, *delivery["interval"], 0, (route.folder_id, route.folder_name, route.owner),
+                int(delivery.get("bytes") or 0))
         return route
     route = dot_drive.Route(cfg, dest)
     sid, sha = delivery.get("source"), delivery.get("source_sha256")
