@@ -14,8 +14,9 @@ owner's signed-in model settings page (model_controls.py); these commands only q
   python3 engine/owner_approvals.py revalidate <pipeline> <skill>       after a handoff change
   python3 engine/owner_approvals.py show <pipeline> <skill>             exit 0 only when approved now
 
-Every command needs "dashboard": {"owner_approvals_enabled": true} (and "enabled" not false) and the interactive lead
-session named by the one trusted checkpoint, CHECKPOINT_PATH; --checkpoint may only repeat that path. Anyone who can
+Every command needs "dashboard": {"owner_approvals_enabled": true} (and "enabled" not false), the trusted checkpoint's
+absolute path in "owner_approvals_checkpoint" (no default; the store is bound to it when created) and the interactive
+lead session that checkpoint names; --checkpoint may only repeat that path. Anyone who can
 write this user's files can change the store: it is a record, not tamper protection."""
 from __future__ import annotations
 
@@ -24,7 +25,6 @@ import contextlib
 import hashlib
 import json
 import os
-import pwd
 import re
 import sqlite3
 import stat
@@ -45,8 +45,6 @@ ACTION = "skill-discovery"
 MODE = "real-skill-discovery"
 EVIDENCE_DIFFERS = "the reported evidence differs"
 STORE = "owner-approvals.sqlite3"
-# the canonical vault's checkpoint, under this account's real home (HOME is not consulted). No command takes another.
-CHECKPOINT_PATH = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Documents" / "OseFit Notes" / "Start Here.md"
 TREE_TAG = b"content-studio-skill-tree-v1\n"
 LEAD_TTL, BINDING_TTL = 24 * 3600, 7 * 24 * 3600
 ALLOWS = "private offline evaluation of these exact bytes only, within existing authorized limits"
@@ -90,6 +88,16 @@ def enabled(cfg: dict) -> bool:
     section = cfg.get("dashboard") if isinstance(cfg, dict) else None
     return (isinstance(section, dict) and section.get("owner_approvals_enabled") is True
             and section.get("enabled") is not False)
+
+
+def pinned(cfg: dict) -> str:
+    """The profile's trusted checkpoint path, as written: absolute and already normal. The string only: nothing is
+    opened, so the service can compare it without reading the vault."""
+    section = cfg.get("dashboard") if isinstance(cfg, dict) else None
+    path = section.get("owner_approvals_checkpoint") if isinstance(section, dict) else None
+    if not (isinstance(path, str) and path.isprintable() and os.path.isabs(path) and os.path.normpath(path) == path):
+        raise mc.Unavailable("dashboard.owner_approvals_checkpoint must be the checkpoint's absolute path")
+    return path
 
 
 def _json(value) -> str:
@@ -146,9 +154,8 @@ def read_selector() -> str:
     return found[0].strip()
 
 
-def read_checkpoint() -> tuple[str, str, str]:
+def read_checkpoint(path: Path) -> tuple[str, str, str]:
     """(role, session, handoff) from the trusted checkpoint's one "## Checkpoint" heading."""
-    path = Path(CHECKPOINT_PATH)
     mc._ancestry(path.parent)
     try:
         st = os.lstat(path)
@@ -165,9 +172,10 @@ def read_checkpoint() -> tuple[str, str, str]:
     return found[1].lower(), found[2], found[3]
 
 
-def verify_lead() -> dict:
-    """The selector, the trusted checkpoint and this interactive session agree, or nothing happens."""
-    role, session, handoff = read_checkpoint()
+def verify_lead(name: str) -> dict:
+    """The selector, the profile's trusted checkpoint and this interactive session agree, or nothing happens. The
+    profile is read again each time."""
+    role, session, handoff = read_checkpoint(Path(pinned(mc.load_profile(name))))
     if role != read_selector():
         raise mc.Unavailable("the selector and the checkpoint name different leads")
     # a Claude worker inherits a Codex lead's thread variable, and stays a worker
@@ -198,11 +206,17 @@ def _current_lead(con, name: str, now: float) -> dict | None:
     return {k: got[k] for k in ("role", "session", "handoff")} if ok else None
 
 
+def _bound(con, name: str) -> None:
+    """The profile still names the checkpoint the store was created with. A changed setting doesn't move authority."""
+    if con.execute("select checkpoint from meta").fetchone() != (pinned(mc.load_profile(name)),):
+        raise mc.Unavailable("the profile's checkpoint isn't the one this store was created with")
+
+
 def _authority(name: str, lead: dict) -> None:
     """The switch is still on and this session is still that lead: asked again around every write."""
     if not enabled(mc.load_profile(name)):
         raise mc.Unavailable("skill approvals are off in this profile")
-    if verify_lead() != lead:
+    if verify_lead(name) != lead:
         raise mc.Unavailable("the lead changed; nothing was written")
 
 
@@ -216,6 +230,7 @@ def _lead_write(name: str, lead: dict, now: float):
         _record_lead(con, name, lead, now)
         yield con
         _authority(name, lead)  # before the commit: anything that changed rolls it all back
+        _bound(con, name)
 
 
 def record_lead(name: str, lead: dict, now: float) -> None:
@@ -353,7 +368,7 @@ def is_script(f: dict) -> bool:
 TABLES = ("meta", "snapshots", "proposals", "events", "receipts", "leads")
 STATEMENTS = (
     "create table meta (id integer primary key check (id = 1), mode text not null, schema integer not null, "
-    "profile text not null)",
+    "profile text not null, checkpoint text not null)",
     "create table snapshots (digest text primary key, tree text not null)",
     f"create table proposals (id text primary key, action text not null check (action = '{ACTION}'), "
     "name text not null, digest text, revision integer not null, evidence text not null, "
@@ -379,6 +394,7 @@ def init(name: str, lead: dict, now: float) -> None:
     """The one explicit creation of the real store, with its first lead record. One that exists is only validated, and
     the lead renewed."""
     _authority(name, lead)
+    pin = pinned(mc.load_profile(name))
     folder = mc._folder(name)
     path = store_path(name)
     if os.path.lexists(path):
@@ -393,10 +409,12 @@ def init(name: str, lead: dict, now: float) -> None:
             con.execute("begin")
             for s in STATEMENTS:
                 con.execute(s)
-            con.execute("insert into meta values (1, ?, 1, ?)", (MODE, name))
+            con.execute("insert into meta values (1, ?, 1, ?, ?)", (MODE, name, pin))
             _record_lead(con, name, lead, now)
             con.execute("commit")
         _authority(name, lead)
+        if pinned(mc.load_profile(name)) != pin:
+            raise mc.Unavailable("the profile's checkpoint changed; nothing was created")
         with contextlib.suppress(FileExistsError):
             os.link(tmp, path)
     finally:
@@ -430,6 +448,7 @@ def _store(name: str, write: bool = False, timeout: float = 1):
         if (got != {tuple(s.lower().split()) for s in STATEMENTS}
                 or con.execute("select id, mode, schema, profile from meta").fetchall() != [(1, MODE, 1, name)]):
             raise mc.Unavailable("the approvals store isn't valid")
+        _bound(con, name)
         yield con
         con.execute("commit")
     except sqlite3.Error:
@@ -765,13 +784,21 @@ def decide(name: str, pid: str, choice: str, matches, clock, on) -> dict:
         if not matches(item):
             raise Conflict(stale)
         lead = _current_lead(con, name, clock())
-        state, why = effective(item, lead, clock(), live_digest(item["name"]))
+        live = live_digest(item["name"])
+        if item["digest"] is not None:  # a source link has no bytes; its state refuses it below
+            _stored(con, item["digest"])
+        # those took time: everything that can run out or change is asked again, now
+        if not on():
+            raise Conflict("Skill approvals are off. Nothing was recorded.")
+        _bound(con, name)
+        now = clock()
+        state, why = effective(item, _current_lead(con, name, now), now, live)
         if state != "pending":
             raise Conflict(why + " Nothing was recorded.")
-        _stored(con, item["digest"])
-        now = clock()
-        if not on() or _current_lead(con, name, now) != lead or now >= item["binding"]["expires"]:
-            raise Conflict("The switch, the lead or the proposal changed. Nothing was recorded.")
+        if _current_lead(con, name, now) != lead:
+            raise Conflict("The lead changed. Nothing was recorded.")
+        if not matches(item):  # the signed form may have expired meanwhile
+            raise Conflict(stale)
         receipt = {"proposal": pid, "name": item["name"], "profile": name, "digest": item["digest"],
                    "revision": item["revision"], "evidence_digest": item["evidence_digest"], "choice": choice,
                    "handoff": item["handoff"], "binding": item["binding"], "at": _at(now), "scope": ALLOWS}
@@ -791,16 +818,20 @@ def show(name: str, skill: str, lead: dict, clock, on) -> dict:
         if not item:
             raise mc.Unavailable("these exact bytes were never queued")
         _stored(con, digest)
-        state, why = effective(item, lead, clock(), digest)
-        if state != "approved" or item["receipt"]["choice"] != "approved":
-            raise mc.Unavailable(f"not approved now ({state}): {why}")
-        # asked again last, while this read keeps any writer from committing
-        if not on():
-            raise mc.Unavailable("skill approvals are off in this profile")
-        if verify_lead() != lead or _current_lead(con, name, clock()) != lead:
-            raise mc.Unavailable("the recorded lead is missing, expired or not this lead; run the lead command")
         if snapshot(skill)[0] != digest:
             raise mc.Unavailable("the candidate's bytes changed")
+        # the slow reads are done. Everything else is asked now, while this read keeps any writer from committing
+        if not on():
+            raise mc.Unavailable("skill approvals are off in this profile")
+        _bound(con, name)
+        if verify_lead(name) != lead:
+            raise mc.Unavailable("this session is no longer the lead")
+        now = clock()
+        if _current_lead(con, name, now) != lead:
+            raise mc.Unavailable("the recorded lead is missing, expired or not this lead; run the lead command")
+        state, why = effective(item, lead, now, digest)
+        if state != "approved" or item["receipt"]["choice"] != "approved":
+            raise mc.Unavailable(f"not approved now ({state}): {why}")
     return {"state": state, "id": item["id"], "name": skill, "digest": digest, "allows": ALLOWS, "never": NEVER,
             "decided_at": item["receipt"]["at"]}
 
@@ -837,9 +868,9 @@ def main(argv: list | None = None) -> int:
         if not enabled(cfg):
             raise mc.Unavailable("skill approvals are off in this profile")
         name, now = mc.profile_name(args.pipeline), time.time()
-        if args.checkpoint is not None and args.checkpoint != str(CHECKPOINT_PATH):
+        if args.checkpoint is not None and args.checkpoint != pinned(cfg):
             raise mc.Unavailable("that isn't the trusted checkpoint")
-        lead = verify_lead()
+        lead = verify_lead(name)
         if args.command == "show":
             out = show(name, args.skill, lead, time.time, lambda: enabled(mc.load_profile(name)))
         elif args.command == "init":

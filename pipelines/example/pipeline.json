@@ -95,10 +95,11 @@
   }
  },
  "dashboard": {
-  "note": "Off. Adds the Needs, Working, Waiting and Technical trouble board to workspace/<name>/status.html. model_settings_enabled: the owner's manual model choices (docs/model-controls.md), a separate switch. owner_approvals_enabled: the owner's approval of discovered skills for private offline evaluation (docs/owner-decisions.md), another separate switch.",
+  "note": "Off. Adds the Needs, Working, Waiting and Technical trouble board to workspace/<name>/status.html. model_settings_enabled: the owner's manual model choices (docs/model-controls.md), a separate switch. owner_approvals_enabled: the owner's approval of discovered skills for private offline evaluation (docs/owner-decisions.md), another separate switch. owner_approvals_checkpoint: for that switch, the absolute path of the one checkpoint file naming the lead session (no default).",
   "enabled": false,
   "model_settings_enabled": false,
-  "owner_approvals_enabled": false
+  "owner_approvals_enabled": false,
+  "owner_approvals_checkpoint": ""
  },
  "alerts": {
   "note": "Off. One macOS notification per incident that only the creator can resolve; replaces the watcher's routine popups. min_free_gb: low disk; heartbeat_stale_min: silence that means the watcher stopped; grace_min: after a start or a sleep; persist_min: how long a disruption lasts before it alerts. The separate silence monitor is installed with engine/install-health.sh.",

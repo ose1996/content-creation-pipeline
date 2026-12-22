@@ -37,16 +37,26 @@ $V revalidate bodythesis natural-speech-editing       # after a handoff change o
 $V show bodythesis natural-speech-editing             # before acting: exit 0 only if approved now
 ```
 
-**One trusted checkpoint.** The commands read only `Documents/OseFit Notes/Start Here.md` in this account's home
-directory (`CHECKPOINT_PATH`; `HOME` is not consulted), a real file in real folders that others can't write.
-`--checkpoint` is optional and may only repeat that exact path. This pin is specific to this installation.
+**One trusted checkpoint.** Set its path in the private profile; there is no default:
 
-A command goes ahead only when the switch is on, the selector in the main checkout's `AGENTS.md`, the checkpoint's one
+```json
+"dashboard": {"owner_approvals_enabled": true, "owner_approvals_checkpoint": "/absolute/path/to/checkpoint.md"}
+```
+
+It must be absolute and already normal (no `..`, doubled or trailing separators), and a real file of this user's in real
+folders: no link anywhere on the way, and nothing another account can change. `--checkpoint` is optional and may only
+repeat that exact string. `init` binds the path into the store's immutable metadata. A missing or changed setting then
+refuses every access (commands, page, decisions, status), so editing the profile can't move authority to another file.
+The service compares the string only and never opens the file. There is no command to rebind: moving the checkpoint
+needs a separately approved step.
+
+A command goes ahead only when the switch is on, the selector in the main checkout's `AGENTS.md`, that checkpoint's one
 `## Checkpoint` section's `Lead … · session … · handoff …` line and this session (`CODEX_THREAD_ID`, or
 `CLAUDE_CODE_SESSION_ID`) agree. A Codex lead's command inside a Claude session is refused. All of it is checked again
 inside the write transaction and before its commit, and once more before `show` succeeds. `show` also needs the lead
 record to match that lead and be unexpired. Commands print one JSON line, never a candidate's content; exit 1 is a
-refusal, 2 bad usage.
+refusal, 2 bad usage. `show` and a decision read the candidate and stored snapshot first, then check the switch, lead,
+lead record, binding expiry and (for a decision) the form's own expiry at that later moment.
 
 **Renewing the lead record.** Every command but `show` records the lead in the same transaction as its write. The
 record lasts 24 hours, so a session still leading after that runs `lead` again. Each new interactive lead session has a
