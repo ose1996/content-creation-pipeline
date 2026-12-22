@@ -111,7 +111,8 @@ out = publish.run_claude(prompt, pin=pin)                      # the same pin fo
   when `pin.model` is `None`.
 - A launch made some other way that needs the marker calls `token = claim(pin, timeout)` right before it (`None`:
   nothing to mark) and `settle(pin, token)` once the outcome is known and recorded, or `settle(pin, token, hold=reason)`.
-  `claim` raises `ModelPolicyHold`; `settle` raises `StoreError` and then the marker stays. Never settle an unknown
+  `claim` raises `ModelPolicyHold`; `settle` raises `StoreError` and then the marker stays. A missing, wrong or already
+  settled token returns `False` and saves no hold. Never settle an unknown
   outcome or in a `finally`. The verified planner read doesn't claim yet.
 - `claude_cli(cmd, prompt, timeout)` and `run_claude(...)` without a pin are unchanged.
 

@@ -10,7 +10,7 @@ launches an extra call: it only reads what the owner saved and checks what the n
   check(pin, executable)                                  before a launch made some other way
   record_hold(pin, reason) -> bool                        after a launch made some other way failed its model check
   claim(pin, timeout) -> token | None                     the in-flight marker, committed before a launch
-  settle(pin, token, hold=None)                           remove that marker once the outcome is known
+  settle(pin, token, hold=None) -> bool                   remove that marker once the outcome is known
   initialize(cfg) / save(cfg, task, model, expected_revision, retry=False) / snapshot(cfg, executable=None)
 
 The store is one SQLite file per pipeline, <data>/model-settings/policy.sqlite3 (folder 0700, file 0600, this user's,
@@ -530,22 +530,22 @@ def claim(pin: Pin, timeout: float) -> str | None:
     return token
 
 
-def settle(pin: Pin, token: str | None, hold: str | None = None) -> None:
+def settle(pin: Pin, token: str | None, hold: str | None = None) -> bool:
     """Remove the marker this token claimed, once the launch's outcome is known and its usage is recorded; with hold (a
-    HOLDS reason) save that hold in the same transaction. Another call's marker is never touched. Never call it for an
-    outcome that isn't known. Raises StoreError: the marker stays."""
+    HOLDS reason) save that hold in the same transaction → True. A missing, wrong or already settled token does nothing
+    and → False: no hold is saved and any other call's marker stays. Never call it for an outcome that isn't known.
+    Raises StoreError: the marker stays."""
     if not issued(pin) or (hold is not None and hold not in HOLDS):
         raise ValueError("not an outcome of this Pin")
     if token is None:
-        if hold:
-            record_hold(pin, hold)
-        return
+        return False
     with _opened(pin.store, pin.pipeline, write=True) as con:
-        if hold:
+        own = con.execute("delete from inflight where task = ? and model = ? and revision = ? and token = ?",
+                          (pin.task, pin.model, pin.selection_revision, token)).rowcount == 1
+        if own and hold:  # only the call that owned a marker may hold its choice
             con.execute("insert or ignore into hold values (?, ?, ?, ?, ?)",
                         (pin.task, pin.model, pin.selection_revision, hold, time.strftime("%Y-%m-%dT%H:%M:%S%z")))
-        con.execute("delete from inflight where task = ? and model = ? and revision = ? and token = ?",
-                    (pin.task, pin.model, pin.selection_revision, token))
+    return own
 
 
 def access(task: str, model: str) -> str:
@@ -674,8 +674,7 @@ def run(cmd: list, prompt: str, timeout: int, pin: Pin):
 def _hold(pin: Pin, token: str | None, reason: str) -> ModelPolicyHold:
     """Save the hold and remove the marker together → the exception to raise. A failed write keeps the marker."""
     try:
-        settle(pin, token, hold=reason)
-        recorded = token is not None
+        recorded = settle(pin, token, hold=reason)
     except StoreError:
         recorded = False
     return ModelPolicyHold(pin.task, reason, pin.model, pin.selection_revision, recorded)

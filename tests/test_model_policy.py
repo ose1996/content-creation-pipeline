@@ -388,6 +388,27 @@ class Marker(Temp):
         self.assertIsNone(mp.claim(mp.resolve({**self.cfg, "dashboard": {}}, "cut-plan", self.exe), 300))
         self.assertIsNone(mp.claim(mp.resolve(self.cfg, "live-scan", self.exe), 300))  # no model: nothing to mark
 
+    def test_a_wrong_token_saves_no_hold_and_leaves_the_running_call(self):
+        pin = self.chosen()
+        token = mp.claim(pin, 300)
+        for bad in ("not-the-token", None):
+            self.assertIs(mp.settle(pin, bad, hold="receipt_mismatch"), False)
+        self.assertEqual(self.marks(), [("cut-plan", pin.selection_revision, token)])
+        self.held("in_progress", lambda: mp.check(pin, self.exe))  # no hold: a hold would be reported instead
+        self.assertIs(mp.settle(pin, token, hold="receipt_mismatch"), True)
+        self.assertEqual(self.marks(), [])
+        self.held("receipt_mismatch", lambda: mp.check(pin, self.exe))
+
+    def test_a_cleared_token_cannot_hold_a_later_call_of_the_same_revision(self):
+        pin = self.chosen()
+        stale = mp.claim(pin, 300)
+        self.assertIs(mp.settle(pin, stale), True)
+        later = mp.claim(pin, 300)
+        self.assertIs(mp.settle(pin, stale, hold="access_denied"), False)
+        self.assertEqual(self.marks(), [("cut-plan", pin.selection_revision, later)])
+        self.assertIs(mp.settle(pin, later), True)
+        mp.check(pin, self.exe)  # neither a hold nor a marker is left
+
     def test_an_unknown_outcome_keeps_the_marker_and_age_only_relabels_it(self):
         for task, run in (("cut-plan", {"raises": KeyboardInterrupt()}),
                           ("footage-look", {"raises": subprocess.TimeoutExpired("claude", 300)}),
