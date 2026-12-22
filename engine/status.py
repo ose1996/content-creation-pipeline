@@ -48,7 +48,7 @@ def running(root: Path) -> list[dict]:
     out = []
     for line in r.stdout.splitlines():
         m = re.search(r"engine/(\w+\.py)\s+\S+\s*(\w+)?", line)
-        if not m or m[1] == "status.py" or str(root) not in line:
+        if not m or m[1] in ("status.py", "model_controls.py") or str(root) not in line:
             continue
         step = STEPS.get(m[1], m[1])
         if isinstance(step, dict):
@@ -442,7 +442,62 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
 
 
 def dashboard_on(cfg: dict) -> bool:
-    return (cfg.get("dashboard") or {}).get("enabled") is True
+    section = cfg.get("dashboard")
+    return isinstance(section, dict) and section.get("enabled") is True
+
+
+def broll_waiting(log: Path, now: float) -> str:
+    """The B-roll clips the watcher last logged as holding scripts back: recorded, never counted here."""
+    last = None
+    if log.exists():
+        with open(log, "rb") as fh:
+            fh.seek(max(0, log.stat().st_size - 60000))
+            last = re.findall(rb"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) scripts wait: (\d{1,6}) B-roll clip\(s\) still being tagged\r?$",
+                              fh.read(), re.M)
+    if not last:
+        return "Pending B-roll clips: unknown (no recent count in the watcher log)."
+    when, n = (x.decode() for x in last[-1])
+    try:
+        old = now - datetime.strptime(when, "%Y-%m-%d %H:%M:%S").timestamp() > 600
+    except ValueError:
+        return "Pending B-roll clips: unknown (no recent count in the watcher log)."
+    return f"Pending B-roll clips at {local(when)}: {n}" + (" (stale: not recorded since)." if old else ".")
+
+
+def model_settings(cfg: dict, now: float) -> dict | None:
+    """The owner's model choices as recorded, when the profile's switch is on or malformed (docs/model-controls.md):
+    a read-only look at the settings store, no service call or process. The link holds only a fixed local path."""
+    try:
+        import model_policy
+        if model_policy.enabled(cfg) is False:
+            return None
+    except Exception:  # noqa: BLE001  (never breaks the page)
+        return None
+    out = {"generated": datetime.now().strftime("%b %-d, %-I:%M %p"), "link": "", "problem": None, "tasks": [],
+           "broll": ""}
+    try:
+        import model_controls
+        out["link"] = model_controls.open_page(cfg["name"]).as_uri()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        snap = model_policy.snapshot(cfg)
+        if snap["problem"]:
+            out["problem"] = model_policy.REASONS[snap["problem"]]
+        for t in snap["tasks"]:
+            if not (t["eligible"] and t["active"]):
+                continue
+            model = ("unknown" if snap["problem"] else t["selected"]
+                     or (f"profile baseline {t['baseline']}" if t["baseline"] else "Claude Code default"))
+            held = (f"Held: {model_policy.REASONS[t['hold']['reason']]}" if t["hold"] else
+                    f"{'Uncertain' if t['marker']['reason'] == 'uncertain' else 'Running'}: {t['marker']['message']}"
+                    if t["marker"] else "")
+            out["tasks"].append({"title": t["title"], "model": model, "state": held})
+            if t["key"] == "broll-tag-refine" and held:
+                out["broll"] = broll_waiting(cfg["data"] / "watch.log", now)
+    except Exception:  # noqa: BLE001
+        out["problem"] = "the model settings can't be read"
+    return out
 
 
 def usage_by_task() -> dict | None:
@@ -491,6 +546,9 @@ def data(cfg: dict) -> dict:
     queued = approved(d, rows)
     if dashboard_on(cfg):
         out["board"] = board(cfg, out["posts"], out["lives"], now)
+    models = model_settings(cfg, now)
+    if models:
+        out["models"] = models
     for row in rows:
         if pr and pr.get("post") and (row["id"] == pr["post"] or str(row["id"]).startswith(pr["post"] + "#")):
             row.update(status="Rendering" + (f" v{row['v']}" if row.get("v") else ""), tone="wait")  # rendering now
@@ -582,6 +640,7 @@ input{width:100%;padding-left:32px;caret-color:var(--cob)}input::placeholder{col
 .empty{padding:20px 0;color:var(--mute)}
 #rail>section{padding:0 0 16px;margin-bottom:16px;border-bottom:1px solid var(--line)}#rail>section:last-child{border:0}#rail h2{font-size:16px;margin-bottom:8px}
 .work.noboard #rail{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:0 32px}
+#models li{margin-top:8px}
 #sources li{display:grid;grid-template-columns:8px minmax(0,1fr) 78px 76px;gap:8px;align-items:center;padding:3px 0;font-size:13px}
 #sources i{width:8px;height:8px;border-radius:50%;background:var(--ok)}#sources .stale i{background:var(--wait);border-radius:1px}#sources .unavailable i{background:var(--bad);border-radius:0;transform:rotate(45deg)}
 #sources .age{text-align:right;color:var(--mute)}#sources .state{color:var(--ok)}#sources .stale .state{color:var(--wait)}#sources .unavailable .state{color:var(--bad)}
@@ -619,6 +678,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <div class=tools><div id=filters role=group aria-label="Filter the queue"></div><div class=search><svg width=15 height=15 viewBox="0 0 16 16" fill=none stroke=currentColor stroke-width=1.8 stroke-linecap=round aria-hidden=true><circle cx=7 cy=7 r=4.5 /><path d="M10.5 10.5 14 14"/></svg><input id=q type=search aria-label="Search the queue" placeholder="Search the queue"></div></div>
 <p class=mute id=shown role=status></p><ul id=items></ul></section>
 <aside id=rail>
+<section id=s-models hidden><h2 tabindex=-1>Model settings</h2><div id=models></div></section>
 <section id=s-backlog hidden><h2 tabindex=-1>Recorded review backlog</h2><div id=backlog></div></section>
 <section id=s-sources hidden><h2 tabindex=-1>Watcher checks</h2><ul id=sources></ul></section>
 <section><h2 tabindex=-1>Claude usage</h2><div id=use></div><details><summary><small>Today by step</small></summary><table id=steps></table></details>
@@ -815,6 +875,17 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
       (t ? `<p>Test notification ${t.accepted ? "accepted by macOS" : "failed"}.</p>` : ""));
   };
 
+  const settingsPage = u => typeof u === "string" && /^file:\/\/\/[^\s"'<>]+\/open\.html$/.test(u);
+  const models = m => {
+    $("s-models").hidden = !m;
+    if (!m) return;
+    put("models", (m.link ? `<p>${link(m.link, "Open model settings", settingsPage)} <small>configured</small></p>` : "") +
+      (m.problem ? `<p class=bad>Model tasks are held: ${esc(m.problem)}.</p>` : "") +
+      `<ul>${(m.tasks || []).map(t => `<li><b>${esc(t.title)}</b><br><small>${esc(t.model)}</small>` +
+        `${t.state ? `<br><span class=bad>${esc(t.state)}</span>` : ""}</li>`).join("") || "<li><small>No selectable task runs in this profile.</small></li>"}</ul>` +
+      (m.broll ? `<p><small>${esc(m.broll)}</small></p>` : "") + `<p><small>Recorded ${esc(m.generated)}.</small></p>`);
+  };
+
   const usage = u => {
     const tok = n => n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? Math.round(n / 1e3) + "k" : String(n);
     // a call that didn't report a figure is never counted as zero
@@ -846,6 +917,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 
   const render = d => {
     showBoard(d.board);
+    models(d.models);
     usage(d.usage);
     text("title", (d.name || "Unnamed") + " watcher");
     document.title = (d.name || "Unnamed") + " watcher";

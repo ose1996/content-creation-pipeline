@@ -174,6 +174,69 @@ mismatch is raised but not remembered.
 - A crash in the middle of a write can leave a journal that a read-only open can't recover: eligible tasks are then
   held until a `save` opens the store for writing.
 
+## The owner's page
+
+`engine/model_controls.py` is a local page where the owner chooses models. It serves one profile on `127.0.0.1:8765`
+only and launches nothing: it reads and writes this store through `snapshot`, `save` and, at setup, `initialize`.
+
+```
+engine/install-model-controls.sh <pipeline>              # stores, launchd service, readiness check
+engine/install-model-controls.sh <pipeline> --uninstall  # removes that service only; password and choices stay
+```
+
+The installer runs `$ROOT/.venv/bin/python`, adds only `com.contentstudio.<pipeline>.model-controls`, leaves the watcher
+alone and doesn't turn the switch on. A port that something else holds is reported and left alone. One profile's
+service can use the port at a time.
+
+The status page shows "Model settings" only when `model_settings_enabled` is `true` or malformed (`dashboard.enabled`
+doesn't matter): each active task's recorded choice, hold or running call, when that was written, and a link. It reads
+the store only; it makes no call, starts no process and doesn't check that the service runs ("configured"). While
+B-roll tagging is held it repeats the last "scripts wait" count in `watch.log`, marked stale after 10 minutes, or says
+unknown.
+
+### Password
+
+The link opens `open.html` in `~/Library/Application Support/ContentStudio/ModelControls/<pipeline>/` (folders
+`0700`, files `0600`, outside the repository and any synced folder). Before a password exists it leads to
+`bootstrap.html`, whose one link carries a setup token after `#`. The token lasts 10 minutes, is replaced every 5, is
+held in memory as a hash (a restart ends it) and is never printed or logged. The owner chooses a password of 12 to 128
+characters in the browser. Agents don't open these files or choose passwords; that is a working rule, not something the
+code can enforce.
+
+The password is stored as scrypt (`n=2**14`, `r=8`, `p=5`, random salt) in `auth.sqlite3`. Setup opens only on that
+store's explicit uninitialized marker, written by the installer or a reset. A missing, damaged or non-private store is
+never taken as "not set up": the page refuses, and the service doesn't start. Running the installer again is an
+authorized setup, so it recreates a store that was deleted.
+
+**Forgotten password:** `.venv/bin/python engine/model_controls.py reset <pipeline>`. It removes the password, ends
+every session and opens setup again from the status link. It does not reset a missing or damaged store; remove a
+damaged `auth.sqlite3` yourself and run the installer.
+
+### What it protects, and what it doesn't
+
+It stops other web pages and other sites in the browser: exact `Host` and `Origin`, no CORS, signed one-use form
+nonces, a CSRF token per session, `HttpOnly` `SameSite=Lax` cookie, a strict content security policy, no changes by
+`GET`, small form-encoded bodies only, and 10 sign-in or setup attempts per 5 minutes. Sessions end after 60 idle
+minutes, 8 hours, sign-out, a reset or a restart.
+
+- It doesn't stop a program running as the same macOS user: it can edit either store, run `reset` or read the local
+  files. Agents and the watcher run as that user. The audit tables are append-only, not tamper proof.
+- It is plain HTTP on the loopback address, so the cookie isn't `Secure`. Cookies aren't isolated by port: another
+  service on `127.0.0.1` that the same browser visits receives it.
+- While the service is stopped, whatever else listens on port 8765 could imitate its sign-in page.
+- Another local account can reach the port, and can use up the attempt limit.
+
+### What the page shows
+
+Selectable tasks that are active in the profile, each with its chosen model, default or planner baseline, any hold or
+running call, Save, and Retry when something is held. Inactive and fixed tasks are listed without controls. A save is
+refused unless the switch is `true`, the task is active, the model is one of the three and the installed CLI's catalog
+lists it, and the task's revision is still the one the page showed. The planner's budget is shown, not editable.
+
+History covers this profile only: usage rows that name the pipeline, and planner reads joined to its receipts by action
+ID. Rows that name no pipeline are counted apart. Each row counts once; a planner read is "ok" only with a verified
+receipt. Nothing is ranked, and these are ordinary runs, not a controlled comparison.
+
 ## The verified planner read
 
 `engine/routine_planner.py` applies the choice only when `routine_planner.verified_read` is `true`

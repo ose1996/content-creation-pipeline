@@ -1,0 +1,425 @@
+"""The owner's local model settings service, from temporary stores only: a loopback server on a spare port, a fictional
+password, a stub command line tool in a versioned-looking path. Nothing is launched and no real profile is read."""
+import contextlib
+import http.client
+import io
+import json
+import os
+import plistlib
+import re
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+from urllib.parse import urlencode
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "engine"))
+import common  # noqa: E402
+import model_controls as mc  # noqa: E402
+import model_policy as mp  # noqa: E402
+
+PASSWORD = "fictional-password-1"
+SONNET, OPUS, HAIKU = mp.MODELS
+
+
+class Clock:
+    now = 1_800_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+class Temp(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root = Path(t.name).resolve()
+        self.exe = self.cli("2.1.353")
+        self.cfg = {"name": "p", "data": self.root / "data", "dashboard": {"model_settings_enabled": True},
+                    "env": {"DRIVE_ROOT": "d", "NOTION_TOKEN": "SECRET-ENV"}, "broll": {"drive_folder": "B"},
+                    "inbox_lane": "talking_head", "routine_planner": {"verified_read": True, "model": SONNET,
+                                                                       "max_cost": 100}}
+        self.log = self.root / "usage.jsonl"
+        for target, name, new in ((mc, "BASE", self.root / "private" / "ModelControls"), (common, "USAGE_LOG", self.log),
+                                  (mc, "load_profile", lambda name: self.cfg),
+                                  (mc, "executable", lambda: self.exe)):
+            p = mock.patch.object(target, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def cli(self, version):
+        exe = self.root / "claude" / "versions" / version
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text("stub")
+        return str(exe)
+
+
+class Web(Temp):
+    def setUp(self):
+        super().setUp()
+        mc.init("p")
+        self.clock = Clock()
+        self.launch = mock.patch("subprocess.run", side_effect=AssertionError("nothing may be launched"))
+        self.said = io.StringIO()
+        for c in (contextlib.redirect_stdout(self.said), contextlib.redirect_stderr(self.said), self.launch):
+            c.__enter__()
+            self.addCleanup(c.__exit__, None, None, None)
+        self.s = mc.Service("p", 0, clock=self.clock)
+        thread = threading.Thread(target=self.s.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(self.s.server_close)
+        self.addCleanup(self.s.shutdown)
+        self.s.maintain()
+        self.cookie = ""
+        self.dir = mc.auth_dir("p")
+
+    def call(self, method, path, fields=None, headers=None, raw=None):
+        body = raw if raw is not None else urlencode(fields).encode() if fields is not None else None
+        h = [("Host", self.s.origin[7:])]
+        if method == "POST":
+            h += [("Origin", self.s.origin), ("Content-Type", "application/x-www-form-urlencoded"),
+                  ("Content-Length", str(len(body or b"")))]
+        if self.cookie:
+            h.append(("Cookie", self.cookie))
+        if headers is not None:  # name → replacement values ([] drops it)
+            h = [x for x in h if x[0] not in headers] + [(k, v) for k, vs in headers.items() for v in vs]
+        con = http.client.HTTPConnection(mc.HOST, self.s.server_address[1], timeout=10)
+        try:
+            con.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            for k, v in h:
+                con.putheader(k, v)
+            con.endheaders(body)
+            r = con.getresponse()
+            return r.status, dict(r.getheaders()), r.read().decode()
+        finally:
+            con.close()
+
+    def token(self):
+        return re.search(r"/setup#([A-Za-z0-9_-]+)", (self.dir / "bootstrap.html").read_text())[1]
+
+    def hidden(self, page, name):
+        return re.search(rf'name="{name}" value="([^"]*)"', page)[1]
+
+    def setup_fields(self, **over):
+        nonce = self.hidden(self.call("GET", "/setup")[2], "nonce")
+        return {"nonce": nonce, "token": self.token(), "password": PASSWORD, "confirm": PASSWORD, **over}
+
+    def login_fields(self, password=PASSWORD):
+        return {"nonce": self.hidden(self.call("GET", "/login")[2], "nonce"), "password": password}
+
+    def sign_in(self):
+        if mc.auth_state("p")[0] != "initialized":
+            self.assertEqual(self.call("POST", "/setup", self.setup_fields())[0], 303)
+        status, headers, _ = self.call("POST", "/login", self.login_fields())
+        self.assertEqual(status, 303)
+        self.assertIn("HttpOnly; SameSite=Lax", headers["Set-Cookie"])
+        self.cookie = headers["Set-Cookie"].split(";")[0]
+        page = self.call("GET", "/")[2]
+        return self.hidden(page, "csrf"), page
+
+    def save(self, csrf, task, model, revision, path="/save"):
+        fields = {"csrf": csrf, "task": task, "revision": str(revision)}
+        if path == "/save":
+            fields["model"] = model
+        return self.call("POST", path, fields)
+
+    def files(self):
+        return {str(p): (p.stat().st_mtime_ns, p.read_bytes()) for p in self.root.rglob("*") if p.is_file()}
+
+    def row(self, task):
+        return next(t for t in mp.snapshot(self.cfg)["tasks"] if t["key"] == task)
+
+    def test_setup_files_are_private_and_the_token_is_never_said(self):
+        token = self.token()
+        for p in [self.dir, self.dir.parent]:
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o700)
+        for p in self.dir.iterdir():
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600, p.name)
+        self.assertIn('url=bootstrap.html', (self.dir / "open.html").read_text())
+        self.assertNotIn(token, (self.dir / "open.html").read_text())
+        self.assertNotIn("<form", (self.dir / "bootstrap.html").read_text())
+        before = self.files()
+        for path in ("/", "/login", "/setup", "/health", "/save", "/logout", "/reset", "/nothing"):
+            self.call("GET", path)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(mc.auth_state("p")[0], "uninitialized")
+        _, headers, page = self.call("GET", "/setup")
+        self.assertIn("history.replaceState", page)
+        self.assertNotIn(token, page)
+        self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+        self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
+        self.assertEqual((headers["Referrer-Policy"], headers["Cache-Control"]), ("same-origin", "no-store"))
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+        self.assertEqual(json.loads(self.call("GET", "/health")[2]),
+                         {"service": mc.SERVICE, "profile": "p", "ready": True})
+
+        fields = self.setup_fields(confirm="something else 12")
+        self.assertEqual(self.call("POST", "/setup", fields)[0], 400)
+        self.assertEqual(self.call("POST", "/setup", fields)[0], 403)  # the nonce was used
+        self.assertEqual(self.call("POST", "/setup", self.setup_fields(token="x" * 43))[0], 403)
+        self.assertEqual(self.call("POST", "/setup", self.setup_fields(password="short", confirm="short"))[0], 400)
+        good = self.setup_fields()
+        self.assertEqual(self.call("POST", "/setup", good)[0], 303)
+        self.assertFalse((self.dir / "bootstrap.html").exists())
+        self.assertIn(f"{self.s.origin}/login", (self.dir / "open.html").read_text())
+        self.assertEqual(self.s.tokens, {})
+        self.assertEqual(self.call("GET", "/setup")[0], 303)
+        again = {**good, "nonce": self.s.nonce("setup")}
+        self.assertEqual(self.call("POST", "/setup", again)[0], 409)
+        self.assertNotIn(PASSWORD.encode(), mc.auth_path("p").read_bytes())
+        for secret in (token, PASSWORD):
+            self.assertNotIn(secret, self.said.getvalue())
+
+    def test_host_origin_and_body_are_strict(self):
+        fields = self.setup_fields()
+        good_host = self.s.origin[7:]
+        for hosts in ([], ["localhost:8765"], ["evil.example"], [good_host, good_host], [good_host.split(":")[0]]):
+            self.assertEqual(self.call("GET", "/health", headers={"Host": hosts})[0], 421, hosts)
+            self.assertEqual(self.call("POST", "/setup", fields, headers={"Host": hosts})[0], 421, hosts)
+        for origins in ([], ["null"], ["http://evil.example"], [self.s.origin, self.s.origin],
+                        [self.s.origin.replace("127.0.0.1", "localhost")]):
+            self.assertEqual(self.call("POST", "/setup", fields, headers={"Origin": origins})[0], 403, origins)
+        body = urlencode(fields).encode()
+        for headers, status in (({"Content-Type": ["text/plain"]}, 415), ({"Content-Length": []}, 411),
+                                ({"Content-Length": [str(len(body))] * 2}, 411), ({"Content-Length": ["9999999"]}, 413),
+                                ({"Transfer-Encoding": ["chunked"]}, 400)):
+            self.assertEqual(self.call("POST", "/setup", fields, headers=headers)[0], status, headers)
+        twice = body + b"&password=other"
+        self.assertEqual(self.call("POST", "/setup", raw=twice)[0], 400)
+        self.assertEqual(self.call("POST", "/setup", {**fields, "extra": "1"})[0], 400)
+        self.assertEqual(mc.auth_state("p")[0], "uninitialized")
+        self.assertEqual(self.call("PUT", "/setup")[0], 501)
+
+    def test_tokens_rotate_and_expire_and_a_restart_ends_them(self):
+        first = self.token()
+        self.clock.now += mc.TOKEN_ROTATE
+        self.s.maintain()
+        second = self.token()
+        self.assertNotEqual(first, second)
+        self.assertEqual(len(self.s.tokens), 2)  # the opened one stays good until its own expiry
+        for _ in range(4):
+            (self.dir / "bootstrap.html").unlink()
+            self.s.maintain()
+        self.assertEqual(len(self.s.tokens), mc.TOKEN_KEPT)
+        live = self.token()
+        self.clock.now += mc.TOKEN_TTL + 1
+        nonce = self.s.nonce("setup")
+        self.assertEqual(self.call("POST", "/setup", {"nonce": nonce, "token": live, "password": PASSWORD,
+                                                      "confirm": PASSWORD})[0], 403)
+        self.s.maintain()
+        fields = self.setup_fields()
+        other = mc.Service("p", 0, clock=self.clock)
+        self.addCleanup(other.server_close)
+        self.assertNotIn(mc._digest(fields["token"]), other.tokens)
+        self.assertFalse(other.use_nonce("setup", fields["nonce"]))
+
+    def test_only_one_of_two_setups_wins(self):
+        both = [self.setup_fields(password=p, confirm=p) for p in ("first-password-01", "second-password-2")]
+        got: dict = {}
+        threads = [threading.Thread(target=lambda i=i: got.__setitem__(i, self.call("POST", "/setup", both[i])[0]))
+                   for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(got.values()), [303, 409])
+
+    def test_leftover_bootstrap_is_removed_and_a_bad_store_fails_closed(self):
+        self.assertTrue(mc.set_password("p", PASSWORD))  # as if it stopped right after the commit
+        self.assertTrue((self.dir / "bootstrap.html").exists())
+        mc.Service.maintain(self.s)
+        self.assertFalse((self.dir / "bootstrap.html").exists())
+        self.assertIn("/login", (self.dir / "open.html").read_text())
+        path = mc.auth_path("p")
+        kept = path.read_bytes()
+        os.chmod(path, 0o644)
+        self.assertEqual(self.call("GET", "/health")[0], 503)
+        os.chmod(path, 0o600)
+        path.write_bytes(b"not a database")
+        self.assertEqual(self.call("GET", "/setup")[0], 503)
+        with self.assertRaises(mc.Unavailable):
+            mc.init_auth("p")
+        with self.assertRaises(mc.Unavailable):
+            mc.reset("p")
+        self.assertEqual(path.read_bytes(), b"not a database")
+        path.unlink()
+        self.s.maintain()
+        self.assertFalse((self.dir / "bootstrap.html").exists())
+        self.assertEqual(self.call("GET", "/setup")[0], 503)
+        with self.assertRaises(mc.Unavailable):
+            mc.Service("p", 0)
+        with self.assertRaises(mc.Unavailable):
+            mc.reset("p")
+        self.assertFalse(path.exists())
+        path.write_bytes(kept)
+        os.chmod(path, 0o600)
+        mc.init_auth("p")  # a valid store is never overwritten
+        self.assertEqual(mc.auth_state("p")[0], "initialized")
+
+    def test_sessions_expire_logout_reset_and_throttle(self):
+        csrf, _ = self.sign_in()
+        self.clock.now += mc.IDLE_S - 1
+        self.assertEqual(self.call("GET", "/")[0], 200)
+        self.clock.now += mc.IDLE_S + 1
+        self.assertEqual(self.call("GET", "/")[0], 303)
+        csrf, _ = self.sign_in()
+        for _ in range(9):
+            self.clock.now += mc.IDLE_S - 1
+            status = self.call("GET", "/")[0]
+        self.assertEqual(status, 303)  # past the absolute limit although never idle
+        csrf, _ = self.sign_in()
+        self.assertEqual(self.call("POST", "/logout", {"csrf": "wrong"})[0], 403)
+        self.assertEqual(self.call("POST", "/logout", {"csrf": csrf})[0], 303)
+        self.assertEqual(self.call("GET", "/")[0], 303)
+        csrf, _ = self.sign_in()
+        mc.reset("p")
+        self.assertEqual(self.call("GET", "/")[0], 303)
+        self.assertEqual(self.save(csrf, "pending-edit-direction", OPUS, 0)[0], 401)
+        self.s.maintain()
+        self.assertTrue((self.dir / "bootstrap.html").exists())
+        self.cookie = ""
+        self.sign_in()
+        self.cookie = ""
+        for _ in range(mc.ATTEMPTS):
+            self.assertEqual(self.call("POST", "/login", self.login_fields("wrong password 1"))[0], 401)
+        self.assertEqual(self.call("POST", "/login", self.login_fields())[0], 429)
+        self.clock.now += mc.ATTEMPT_WINDOW
+        self.assertEqual(self.call("POST", "/login", self.login_fields())[0], 303)
+
+    def test_save_is_checked_compared_and_launches_nothing(self):
+        csrf, page = self.sign_in()
+        self.assertIn("Nothing chosen: verified planner baseline " + SONNET, page)
+        self.assertIn("cut-plan".replace("-", " ").capitalize(), page)
+        self.assertIn("inactive", page)
+        self.assertIn("Haiku 5.5: unavailable", page)
+        self.assertIn("$1.00 per read", page)
+        self.assertNotIn("SECRET-ENV", page)
+        task = "pending-edit-direction"
+        self.assertEqual(self.save(csrf, task, OPUS, 0)[0], 303)
+        first = self.row(task)["revision"]
+        self.assertEqual(self.row(task)["selected"], OPUS)
+        status, _, page = self.save(csrf, task, HAIKU, 0)  # a stale page
+        self.assertEqual(status, 409)
+        self.assertIn(f'<option value="{HAIKU}" selected>', page)
+        self.assertEqual(self.hidden(page.split(f'id="{task}"')[1], "revision"), str(first))
+        self.assertEqual(self.save("bad", task, HAIKU, first)[0], 403)
+        for bad_task, model in (("cut-plan", OPUS), ("log-answer", OPUS), ("nothing", OPUS), (task, "claude-x")):
+            self.assertEqual(self.save(csrf, bad_task, model, 0 if bad_task != task else first)[0], 400, bad_task)
+        self.assertEqual(self.save(csrf, task, "", first, "/retry")[0], 409)  # nothing held
+        with mock.patch.object(mc, "executable", return_value=self.cli("9.9.9")):
+            self.assertEqual(self.save(csrf, task, HAIKU, first)[0], 400)
+        for flag, status in ((False, 403), ("yes", 403)):
+            self.cfg["dashboard"]["model_settings_enabled"] = flag
+            self.assertEqual(self.save(csrf, task, HAIKU, first)[0], status)
+            self.assertEqual(self.call("GET", "/")[0], 200)
+        self.cfg["dashboard"]["model_settings_enabled"] = True
+        self.assertEqual(self.row(task)["revision"], first)
+        self.assertEqual(self.save(csrf, task, "", first)[0], 303)  # back to the default
+        self.assertIsNone(self.row(task)["selected"])
+
+        # a hold and then a running call: shown, and only an explicit retry gives a new revision
+        self.save(csrf, task, OPUS, self.row(task)["revision"])
+        pin = mp.resolve(self.cfg, task, self.exe)
+        mp.record_hold(pin, "access_denied")
+        page = self.call("GET", "/")[2]
+        self.assertIn("Held: access to the chosen model was denied", page)
+        self.assertIn('action="/retry"', page)
+        self.assertEqual(self.save(csrf, task, "", pin.selection_revision, "/retry")[0], 303)
+        row = self.row(task)
+        self.assertEqual((row["selected"], row["hold"]), (OPUS, None))
+        self.assertGreater(row["revision"], pin.selection_revision)
+        mp.claim(mp.resolve(self.cfg, task, self.exe), 300)
+        self.assertIn("Running: a call for this choice is already in progress", self.call("GET", "/")[2])
+        mp.initialize(self.cfg)
+        mp.store_path(self.cfg).write_bytes(b"broken")
+        status, _, page = self.save(csrf, task, HAIKU, row["revision"])
+        self.assertEqual(status, 409)
+        self.assertIn("Nothing was saved", page)
+
+    def test_history_joins_receipts_once_and_leaves_unattributed_calls_out(self):
+        now = datetime.fromtimestamp(self.clock.now).strftime("%Y-%m-%dT%H:%M:%S+0000")
+
+        def row(n, **more):
+            return {"row": "attempt", "schema": 2, "attempt_id": f"a{n}", "at": now, "step": "sync", "outcome": "ok",
+                    "error": False, "cost_usd": 0.1, "cost_basis": "cli_estimate", "seconds": 5,
+                    "requested_model": SONNET, "models": {SONNET: {"costUSD": 0.1}}, **more}
+
+        pinned = {"task": "edit-direction", "policy_task": "pending-edit-direction", "main_model": OPUS,
+                  "requested_model": OPUS, "models": {OPUS: {}, HAIKU: {}}}
+        rows = [row(1, task="planner-read", job_id="act1"), row(2, task="planner-read", job_id="act2"),
+                row(3, pipeline="p", **pinned), row(4, pipeline="other", **pinned), row(5, task="log-answer"),
+                row(6, task="planner-read", job_id="not-mine")]
+        self.log.write_text("".join(json.dumps(r) + "\n" for r in rows + [rows[2]]))
+        self.cfg["data"].mkdir(exist_ok=True)
+        with contextlib.closing(sqlite3.connect(self.cfg["data"] / mc.RECEIPTS)) as con, con:
+            con.execute("create table planner_read (action text primary key, requested_model text, actual_model text, "
+                        "status text, reason text, latency_ms integer, estimated_cost_usd real)")
+            con.executemany("insert into planner_read values (?, ?, ?, ?, null, 5, 0.1)",
+                            [("act1", SONNET, SONNET, "verified"), ("act2", SONNET, None, "unknown"),
+                             ("act3", SONNET, None, "started")])
+        h = mc.history(self.cfg, self.clock.now)
+        got = {(r["key"], r["main"]): (r["n"], r["ok"], r["failed"], r["unknown"]) for r in h["rows"]}
+        self.assertEqual(got, {("verified-planner-read", SONNET): (1, 1, 0, 0),
+                               ("verified-planner-read", ""): (1, 0, 0, 1),
+                               ("pending-edit-direction", OPUS): (1, 1, 0, 0)})
+        self.assertEqual((h["unattributed"], h["without_usage"]), (2, {"started": 1}))
+        self.assertEqual(set(h["observed"]), {("verified-planner-read", SONNET), ("pending-edit-direction", OPUS)})
+        _, page = self.sign_in()
+        self.assertIn("observed on this task in local history", page)
+        self.assertIn("name no pipeline", page)
+        self.assertIn("Most recent attempts", page)
+        self.assertNotIn("act1", page)
+
+
+class Command(Temp):
+    def test_names_cannot_name_a_path(self):
+        for bad in ("", ".", "..", "../x", "a/b", "a.b", "-x", "a b", None):
+            with self.assertRaises(ValueError):
+                mc.profile_name(bad)
+
+    def test_init_refuses_a_linked_folder(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(mode=0o700)
+        mc.BASE.parent.mkdir(parents=True)
+        mc.BASE.symlink_to(elsewhere)
+        with self.assertRaises(mc.Unavailable):
+            mc.init_auth("p")
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_an_occupied_port_gets_no_token(self):
+        mc.init("p")
+        with socket.socket() as s:
+            s.bind((mc.HOST, 0))
+            s.listen()
+            with mock.patch.object(mc, "PORT", s.getsockname()[1]), \
+                    contextlib.redirect_stderr(io.StringIO()) as said:
+                self.assertEqual(mc.serve("p"), 1)
+        self.assertIn("is in use", said.getvalue())
+        self.assertFalse((mc.auth_dir("p") / "bootstrap.html").exists())
+        self.assertFalse((mc.auth_dir("p") / "open.html").exists())
+
+    def test_the_service_definition_and_installer(self):
+        got = plistlib.loads(mc.plist("p"))
+        self.assertEqual(got["Label"], "com.contentstudio.p.model-controls")
+        self.assertEqual(got["ProgramArguments"][1:], ["-B", str(ROOT / "engine/model_controls.py"), "serve", "p"])
+        self.assertEqual((got["Umask"], got["RunAtLoad"], got["KeepAlive"]), (0o077, True, True))
+        self.assertEqual(got["StandardOutPath"], str(mc.auth_dir("p") / "service.log"))
+        script = str(ROOT / "engine/install-model-controls.sh")
+        self.assertEqual(subprocess.run(["bash", "-n", script]).returncode, 0)
+        env = {"HOME": str(self.root), "PATH": "/usr/bin:/bin"}
+        for args in ([], ["../x"], ["p", "--remove"], ["p", "--uninstall", "more"]):
+            r = subprocess.run(["bash", script, *args], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 2, args)
+        self.assertFalse((self.root / "Library").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

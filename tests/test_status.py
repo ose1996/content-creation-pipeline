@@ -276,6 +276,65 @@ class Board(unittest.TestCase):
         self.assertIn("STALE", alarm)
 
 
+class ModelSettings(unittest.TestCase):
+    """The passive model settings panel: recorded choices and holds, and a link that holds only a path."""
+    setUp = Board.setUp
+
+    def test_off_reads_no_policy_and_on_shows_recorded_holds_and_a_path_only_link(self):
+        import model_policy
+        with mock.patch("model_policy.snapshot", side_effect=AssertionError("read")) as read:
+            self.assertNotIn("models", status.data(self.cfg))
+            self.cfg["dashboard"] = {"enabled": True, "model_settings_enabled": False}
+            self.assertNotIn("models", status.data(self.cfg))
+        read.assert_not_called()
+        self.cfg["dashboard"]["model_settings_enabled"] = "yes"
+        self.assertEqual(status.data(self.cfg)["models"]["problem"],
+                         model_policy.REASONS["policy_flag_malformed"])
+
+        self.cfg.update(dashboard={"model_settings_enabled": True}, inbox_lane="talking_head",
+                        broll={"drive_folder": "B"}, env={"DRIVE_ROOT": "d"})
+        model_policy.initialize(self.cfg)
+        opus = model_policy.MODELS[1]
+        model_policy.save(self.cfg, "broll-tag-refine", opus, 0)
+        with mock.patch.object(model_policy, "supported", return_value=True):
+            model_policy.record_hold(model_policy.resolve(self.cfg, "broll-tag-refine", "unused"), "access_denied")
+        with mock.patch("subprocess.run", side_effect=AssertionError("a process")), \
+                mock.patch.object(status, "running", return_value=[]):
+            got = status.data(self.cfg)["models"]
+        self.assertTrue(got["link"].startswith("file:///") and got["link"].endswith("/t/open.html"), got["link"])
+        self.assertNotIn("#", got["link"])
+        rows = {x["title"]: x for x in got["tasks"]}
+        self.assertEqual(rows["B-roll tag refinement"]["model"], opus)
+        self.assertIn("access to the chosen model was denied", rows["B-roll tag refinement"]["state"])
+        self.assertNotIn("Cut plan", rows)
+        self.assertIn("unknown", got["broll"])
+        log = self.cfg["data"] / "watch.log"
+        log.write_text("2020-01-02 03:04:05 scripts wait: 3 B-roll clip(s) still being tagged\n")
+        self.assertRegex(status.data(self.cfg)["models"]["broll"], r": 3 \(stale")
+        log.write_text(time.strftime("%F %T") + " scripts wait: 2 B-roll clip(s) still being tagged\n")
+        self.assertRegex(status.data(self.cfg)["models"]["broll"], r": 2\.$")
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_the_panel_links_only_the_local_page_and_escapes(self):
+        m = {"generated": "now", "link": "file:///Users/x/Library/Application%20Support/a/open.html", "problem": None,
+             "tasks": [{"title": "<b>t</b>", "model": "m", "state": "Held: h"}], "broll": ""}
+        out = run_page(self, f"""
+window.showStatus({json.dumps(snapshot(models=m))});
+const a = [els["s-models"].hidden, els.models.innerHTML];
+window.showStatus({json.dumps(snapshot(models={**m, "link": "javascript:alert(1)/open.html"}))});
+a.push(els.models.innerHTML);
+window.showStatus({json.dumps(snapshot())});
+a.push(els["s-models"].hidden);
+console.log(JSON.stringify(a));
+""")
+        hidden, html, bad, after = out
+        self.assertEqual((hidden, after), (False, True))
+        self.assertIn(f'href="{m["link"]}"', html)
+        self.assertIn("configured", html)
+        self.assertNotIn("<b>t", html)
+        self.assertNotIn("href=", bad)
+
+
 class Review(unittest.TestCase):
     """OF-017 review fixes: alerts under filters, unrecorded counters, render titles, mobile usage labels."""
     setUp = Board.setUp
