@@ -82,10 +82,15 @@ Turning the switch off or changing the reviewer changes no existing row. The sta
 
 `production_contact.resolve_holds` (off, separate from `enabled`) is read by one pure function,
 `logbook.hold_ineligible`. **Nothing calls it and nothing is closed.** It answers "eligible" only when every item below
-is proven: an exact voiceover plan or QA hold (op, row, source, card, issue, failed version); a publication of the same
-source and card that names that issue, at a higher version rendered exactly, verified after the hold with an ID for
-every intended platform; and the pinned log row just read, still Open, unchanged, unedited, with no reply or comment,
-and nothing for it left in the outbox.
+is proven:
+
+- **The original hold:** op, row, log database, card and author (strict Notion IDs), `vo_` source, failed version,
+  posted `Type` and `For`, content digest, and the issue `<kind>:<source>:v<version>`.
+- **The publication:** the same source and card, naming that issue, at a higher version rendered exactly, verified after
+  the hold, with an ID for each intended platform (`tiktok`, `youtube`, `instagram`).
+- **The row, just read:** the original one, still Open and Production's, same `Ref`, `Type`, `For`, `Card`, content and
+  times, with no reply or comment.
+- **The outbox:** nothing unsent that names the source, the op, the row or the card in any field.
 
 Two things are missing before any automatic `Done`:
 

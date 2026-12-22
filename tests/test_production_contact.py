@@ -397,23 +397,26 @@ class Board(Case):
 # ---------- resolved holds ----------
 
 NOW = datetime(2026, 1, 2, tzinfo=timezone.utc).timestamp()
+CARD, AUTHOR, OTHER = "e" * 32, "1" * 32, "f" * 32
 
 
 class Holds(Case):
     def setUp(self):
         super().setUp()
         self.cfg["production_contact"] = {"resolve_holds": True}
-        op, card = "0123456789ab", "e" * 32
+        op, then = "0123456789ab", "2026-01-01T00:00:00+00:00"
         details = f"Render failed.\n[log {op}]"
-        self.hold = {"op": op, "row": ROW, "kind": "voiceover-qa", "source": "vo_1a", "card": card, "issue": "qa-1",
-                     "version": 1, "at": "2026-01-01T00:00:00+00:00", "author": "u", "edited_at": "t",
+        self.hold = {"op": op, "row": ROW, "database": LOG, "kind": "voiceover-qa", "source": "vo_1a", "card": CARD,
+                     "issue": "voiceover-qa:vo_1a:v1", "version": 1, "type": "Blocked", "for": "Dot", "at": then,
+                     "created_at": then, "edited_at": then, "author": AUTHOR,
                      "content_sha256": logbook.hold_digest("Held", details)}
-        self.pub = {"source": "vo_1a", "card": card, "resolves": "qa-1", "version": 2, "render_version": 2,
-                    "verified_at": "2026-01-01T12:00:00+00:00", "intended": ["tiktok", "youtube"],
-                    "platform_ids": {"tiktok": "1", "youtube": "2"}}
-        self.row = {"id": ROW, "database": LOG, "status": "Open", "who": "Production", "entry": "Held",
-                    "details": details, "reply": "", "comments": [], "created_by": "u", "edited_by": "u",
-                    "edited_at": "t", "read_at": "2026-01-01T23:59:30+00:00"}
+        self.pub = {"source": "vo_1a", "card": CARD, "resolves": "voiceover-qa:vo_1a:v1", "version": 2,
+                    "render_version": 2, "verified_at": "2026-01-01T12:00:00+00:00", "intended": ["tiktok", "youtube"],
+                    "platform_ids": {"tiktok": "1", "youtube": "a-B_2"}}
+        self.row = {"id": ROW, "database": LOG, "status": "Open", "who": "Production", "type": "Blocked", "for": "Dot",
+                    "ref": "vo_1a", "card": [CARD], "entry": "Held", "details": details, "reply": "", "comments": [],
+                    "created_by": AUTHOR, "created_at": then, "edited_by": AUTHOR, "edited_at": then,
+                    "read_at": "2026-01-01T23:59:30+00:00"}
 
     def why(self, hold=(), pub=(), row=(), outbox=()):
         return logbook.hold_ineligible(self.cfg, {**self.hold, **dict(hold)}, {**self.pub, **dict(pub)},
@@ -421,27 +424,54 @@ class Holds(Case):
 
     def test_eligible_only_with_every_proof_and_writes_nothing(self):
         self.assertIsNone(self.why())
+        self.assertIsNone(self.why(outbox=[{"ref": "vo_2b", "card": OTHER}]))
         self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_off_by_default_and_independent_of_routing(self):
         self.cfg["production_contact"] = {"enabled": True}
         self.assertIsNotNone(self.why())
 
-    def test_every_missing_or_wrong_proof_is_ineligible(self):
-        cases = [{"row": {"reply": "leave it"}}, {"row": {"comments": ["x"]}}, {"row": {"edited_at": "later"}},
-                 {"row": {"edited_by": "v"}}, {"row": {"details": "changed"}}, {"row": {"status": "Done"}},
-                 {"row": {"who": "Sam"}}, {"row": {"database": "f" * 32}}, {"row": {"read_at": "2026-01-01T00:00:00+00:00"}},
-                 {"pub": {"card": "f" * 32}}, {"pub": {"source": "vo_2b"}}, {"pub": {"version": 1, "render_version": 1}},
-                 {"pub": {"version": 0}}, {"pub": {"render_version": 1}}, {"pub": {"platform_ids": {"tiktok": "1"}}},
-                 {"pub": {"platform_ids": {"tiktok": "1", "youtube": ""}}}, {"pub": {"intended": []}},
-                 {"pub": {"resolves": None}}, {"pub": {"verified_at": "2025-12-31T00:00:00+00:00"}},
-                 {"hold": {"kind": "other"}}, {"hold": {"source": "src_1a"}}, {"outbox": None},
-                 {"outbox": [{"update": ROW, "props": {}}]}, {"outbox": [{"ref": "vo_1a"}]}]
+    def test_wrong_or_changed_proof_is_ineligible(self):
+        later = "2026-01-01T00:01:00+00:00"
+        cases = [{"row": {k: v}} for k, v in (
+            ("reply", "leave it"), ("comments", ["x"]), ("edited_at", later), ("created_at", later),
+            ("edited_by", OTHER), ("created_by", OTHER), ("details", "changed"), ("status", "Done"), ("who", "Sam"),
+            ("database", OTHER), ("id", OTHER), ("ref", "vo_2b"), ("type", "Held"), ("for", "Sam"),
+            ("card", [OTHER]), ("card", [CARD, OTHER]), ("card", []), ("card", CARD),
+            ("read_at", "2026-01-01T00:00:00+00:00"))]
+        cases += [{"pub": {k: v}} for k, v in (
+            ("card", OTHER), ("source", "vo_2b"), ("version", 1), ("version", 0), ("render_version", 1),
+            ("render_version", 2.0), ("render_version", True), ("resolves", None), ("resolves", "voiceover-qa:vo_1a:v2"),
+            ("verified_at", "2025-12-31T00:00:00+00:00"))]
+        cases += [{"hold": {k: v}} for k, v in (
+            ("kind", "other"), ("source", "src_1a"), ("database", OTHER), ("issue", "qa-1"), ("type", "Question"),
+            ("for", "Kit"), ("row", "b"), ("card", "https://app.notion.com/p/" + CARD), ("author", "u"),
+            ("content_sha256", ""), ("op", "xyz"))]
         for case in cases:
             self.assertIsNotNone(self.why(**case), case)
-        for field in ("resolves", "platform_ids", "verified_at"):
-            pub = {k: v for k, v in self.pub.items() if k != field}
-            self.assertIsNotNone(logbook.hold_ineligible(self.cfg, self.hold, pub, self.row, [], NOW), field)
+
+    def test_malformed_platforms_are_ineligible(self):
+        for intended, ids in (("xy", {"x": "1", "y": "2"}), ([], {}), (["x"], {"x": "1"}),
+                              (["tiktok", "tiktok"], {"tiktok": "1"}), (("tiktok",), {"tiktok": "1"}),
+                              (["tiktok"], ["tiktok"]), (["tiktok"], "tiktok"), (["tiktok"], {"tiktok": 1}),
+                              (["tiktok"], {"tiktok": " "}), (["tiktok"], {"tiktok": "a b"}),
+                              (["tiktok", "youtube"], {"tiktok": "1"})):
+            self.assertIsNotNone(self.why(pub={"intended": intended, "platform_ids": ids}), (intended, ids))
+
+    def test_missing_evidence_is_ineligible(self):
+        for name in ("hold", "pub", "row"):
+            good = {"hold": self.hold, "pub": self.pub, "row": self.row}
+            for field in good[name]:
+                got = dict(good, **{name: {k: v for k, v in good[name].items() if k != field}})
+                self.assertIsNotNone(logbook.hold_ineligible(self.cfg, got["hold"], got["pub"], got["row"], [], NOW),
+                                     (name, field))
+
+    def test_anything_pending_for_the_row_or_card_blocks(self):
+        url = "https://app.notion.com/p/" + CARD
+        for outbox in (None, [None], [{"ref": "vo_1a"}], [{"op": self.hold["op"]}], [{"update": ROW, "props": {}}],
+                       [{"update": url, "props": {}}], [{"ref": "vo_2b", "card": url}],
+                       [{"update": OTHER, "props": {"Card": [url]}}]):
+            self.assertIsNotNone(self.why(outbox=outbox), outbox)
 
 
 if __name__ == "__main__":
