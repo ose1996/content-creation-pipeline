@@ -1,10 +1,12 @@
 """OF-014 status board from temporary records only."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,12 +34,159 @@ NODE = node()
 
 # just enough of a page to run its script: every element is a plain object, the data is handed over directly
 FAKE_PAGE = """
-const els = {}; const el = () => ({innerHTML:"", textContent:"", hidden:false, dataset:{}, remove(){}});
+const els = {}; const el = () => ({innerHTML:"", textContent:"", hidden:false, dataset:{}, remove(){},
+  addEventListener(type, f){ this.on = f; }});
 globalThis.window = globalThis;
 globalThis.document = {getElementById: i => els[i] ??= el(), querySelectorAll: () => [], createElement: el,
   body: {appendChild(){}}, title: ""};
 globalThis.setInterval = () => 0;
 """
+
+
+def run_page(test, body: str):
+    """The page's own script on the fake page, then `body`, which prints one JSON value."""
+    script = status.PAGE.split("<script>")[1].split("</script>")[0]
+    r = subprocess.run([NODE, "-"], input=FAKE_PAGE + script + "\n" + body, capture_output=True, text=True,
+                       timeout=30, cwd=test.root)
+    test.assertEqual(r.returncode, 0, r.stderr)
+    return json.loads(r.stdout)
+
+
+def snapshot(**over) -> dict:
+    d = {"name": "Generic", "updated": "8:00:00 PM", "at": int(time.time()), "now": [], "busy": False,
+         "progress": None, "beat": [], "posts": [], "voiceovers": [], "lives": [], "ready": [], "broll": [],
+         "activity": [], "usage": None}
+    d.update(over)
+    return d
+
+
+def item(key, bucket, **over) -> dict:
+    d = {"id": key, "bucket": bucket, "title": "title " + key, "owner": "Sam", "next": "do " + key, "result": "",
+         "age": None, "attempt": "", "revision": None, "link": "", "timeline": [], "proof": "", "alert": False}
+    d.update(over)
+    return d
+
+
+def board(items) -> dict:
+    return {"names": {"needs": "Needs Sam", "working": "Working", "waiting": "Waiting for Kit",
+                      "trouble": "Technical trouble", "done": "Completed"},
+            "items": items, "sources": [], "reviews": {"posts": 0, "candidates": 0}, "baseline": None,
+            "cleanup": None, "remote": [], "inventory": None, "test_alert": None, "metrics": {}}
+
+
+# just enough of the DOM for morph(): elements with attributes, text nodes, ordered children
+FAKE_NODES = """
+const text = d => ({nodeType: 3, nodeName: "#text", data: d, childNodes: []});
+const node = (name, attrs = {}, ...kids) => {
+  const n = {nodeType: 1, nodeName: name, attrs: {...attrs}, childNodes: [],
+    getAttribute(k) { return this.attrs[k] ?? null; }, setAttribute(k, v) { this.attrs[k] = v; },
+    removeAttribute(k) { delete this.attrs[k]; }, hasAttribute(k) { return k in this.attrs; },
+    get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({name, value})); },
+    removeChild(c) { this.childNodes.splice(this.childNodes.indexOf(c), 1); },
+    insertBefore(c, ref) { const i = this.childNodes.indexOf(c); if (i >= 0) this.childNodes.splice(i, 1);
+      this.childNodes.splice(ref ? this.childNodes.indexOf(ref) : this.childNodes.length, 0, c); }};
+  n.childNodes.push(...kids);
+  return n;
+};
+"""
+
+
+@unittest.skipUnless(NODE, "node is needed to run the page's script")
+class Page(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.root = Path(t.name)
+
+    def test_only_https_links_and_hostile_strings_stay_text(self):
+        bad = ["javascript:alert(1)", "data:text/html,x", "http://plain.example", '"><img src=x>']
+        posts = [{"id": str(i), "v": 1, "title": "<b>t</b>", "status": "s", "tone": '"><x', "file": "",
+                  "updated": "", "card": u} for i, u in enumerate(bad + ["https://ok.example/card"])]
+        items = [item("a", "needs", link="https://elsewhere.example/p/1"),
+                 item("b", "needs", link="https://app.notion.com/p/abc", title="</script><img>")]
+        out = run_page(self, f"window.showStatus({json.dumps(snapshot(posts=posts, board=board(items)))});\n"
+                             "console.log(JSON.stringify([els.posts.innerHTML, els.items.innerHTML]));")
+        html = "".join(out)
+        self.assertEqual(sorted(re.findall(r'href="([^"]*)"', html)),
+                         ["https://app.notion.com/p/abc", "https://ok.example/card"])
+        self.assertEqual(html.count('rel="noopener noreferrer"'), 2)
+        for raw in ("<img", "<b>t", "<x", "<script"):
+            self.assertNotIn(raw, html)
+
+    def test_untrusted_or_missing_time_and_failed_loads_are_said(self):
+        out = run_page(self, f"""
+const seen = [], say = () => seen.push(els.alarm.textContent), good = {json.dumps(snapshot())};
+const real = Date.now;
+window.showStatus({{...good, at: undefined}}); say();
+window.showStatus({{...good, at: "soon"}}); say();
+window.showStatus({{...good, at: good.at + 3600}}); say();
+window.showStatus(good); say();
+Date.now = () => real() + 600000;
+window.showStatus(good); say(); seen.push(els.upd.textContent);
+console.log(JSON.stringify(seen));
+""")
+        self.assertTrue(all("UNKNOWN AGE" in x for x in out[:3]), out)
+        self.assertIn("no valid timestamp", out[0])
+        self.assertIn("future", out[2])
+        self.assertEqual(out[3], "")
+        self.assertIn("STALE", out[4])
+        self.assertIn("10 min old", out[5])
+        script = status.PAGE.split("<script>")[1].split("</script>")[0]
+        js = (FAKE_PAGE + "const made = [], timers = []; document.body.appendChild = s => made.push(s);\n"
+              "globalThis.setInterval = f => timers.push(f);\n" + script
+              + "\nmade[0].onerror(); const a = els.alarm.textContent;\n"
+              + f"window.showStatus({json.dumps(snapshot())}); const b = els.alarm.textContent;\n"
+              + "timers[0](); made[1].onload(); console.log(JSON.stringify([a, b, els.alarm.textContent]));\n")
+        r = subprocess.run([NODE, "-"], input=js, capture_output=True, text=True, timeout=30, cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        first, then, again = json.loads(r.stdout)
+        self.assertIn("UNAVAILABLE", first)
+        self.assertEqual(then, "")
+        self.assertIn("RELOAD FAILED", again)  # an onload that delivered nothing counts as a failure
+
+    def test_unrecorded_values_are_unknown_not_zero(self):
+        calls = {"calls": 2, "cost_usd": 0, "tokens": 40, "cost_unknown": 2, "tokens_unknown": 1}
+        b = board([item("n", "needs")])
+        b["remote"] = [{"name": "clip", "bytes": 0, "state": "verified", "verified_at": None}]
+        out = run_page(self, f"""
+window.showStatus({json.dumps(snapshot(board=b))});
+const none = [els.use.innerHTML, els.items.innerHTML, els.bank.innerHTML, els.remote.innerHTML, els.totals.innerHTML];
+window.showStatus({json.dumps(snapshot(usage={"today": calls, "week": calls, "steps": {}}))});
+console.log(JSON.stringify([...none, els.use.innerHTML, els.board.hidden, els.work.className]));
+""")
+        use, items, bank, remote, totals, partial, hidden, work = out
+        self.assertIn("unknown", use)
+        self.assertNotIn("$0", use)
+        self.assertIn("age unknown", items)
+        self.assertIn("Unknown", bank)
+        self.assertIn("size unknown", remote)
+        self.assertIn("not measured", totals)
+        self.assertIn("unknown", partial)
+        self.assertIn("at least 40 tokens", partial)
+        self.assertEqual((hidden, work), (True, "work noboard"))  # a snapshot without a board
+
+    def test_bank_bar_and_pilot_fields(self):
+        b = board([])
+        b.update(baseline={"rows": 103, "banked": 91, "carded": 3, "undecided_proposals": 9, "banked_explicitly": 90,
+                           "banked_by_production": 1, "duplicate_ranges": 0, "new_discoveries": 2},
+                 inventory={"eligible": 1, "eligible_bytes": 2_500_000, "listed": 3}, test_alert={"accepted": True})
+        out = run_page(self, f"window.showStatus({json.dumps(snapshot(board=b))});\n"
+                             "console.log(JSON.stringify([els.bank.innerHTML, els.cleanup.innerHTML, els.totals.innerHTML]));")
+        self.assertIn('aria-label="91 banked, 3 carded, 9 undecided"', out[0])
+        self.assertIn("2.5 MB eligible", out[1])
+        self.assertIn("accepted by macOS", out[2])
+
+    def test_refresh_patches_in_place(self):
+        out = run_page(self, FAKE_NODES + """
+const li = (k, t, extra = {}) => node("LI", {"data-k": k, ...extra}, node("DETAILS", {}, text(t)));
+const a = node("UL", {}, li("a", "one"), li("b", "two"), li("c", "three"));
+const [, b, c] = a.childNodes, details = b.childNodes[0], words = c.childNodes[0].childNodes[0];
+details.attrs.open = "";
+window.morph(a, node("UL", {}, li("b", "two, later", {hidden: ""}), li("c", "three"), li("d", "four")));
+console.log(JSON.stringify([a.childNodes.map(n => n.attrs["data-k"]), a.childNodes[0] === b, b.childNodes[0] === details,
+  "open" in details.attrs, details.childNodes[0].data, "hidden" in b.attrs, c.childNodes[0].childNodes[0] === words]));
+""")
+        self.assertEqual(out, [["b", "c", "d"], True, True, True, "two, later", True, True])
 
 
 class Board(unittest.TestCase):
@@ -75,6 +224,28 @@ class Board(unittest.TestCase):
         states = {s["what"]: s["state"] for s in status.data(self.cfg)["board"]["sources"]}
         self.assertEqual(states["Watcher heartbeat"], "stale")
 
+    def test_data_file_cannot_break_out_and_is_written_whole(self):
+        hostile = "</script><!--&\u2028\u2029"
+        text = status.encode({"a": hostile, "b": "é"})
+        for c in "<>&\u2028\u2029":
+            self.assertNotIn(c, text)
+        self.assertEqual(json.loads(text[len("showStatus("):-len(");\n")]), {"a": hostile, "b": "é"})
+        target = self.root / "status-data.js"
+        with self.assertRaises(UnicodeEncodeError):
+            status.write(target, "\ud800")
+        self.assertEqual(list(self.root.glob(".status*")), [])
+        self.assertFalse(target.exists())
+
+    def test_building_the_snapshot_calls_no_service_or_process(self):
+        (self.cfg["data"] / "health.json").write_text(json.dumps({"alerts": {"k": {"message": "m"}}}))
+        no = mock.Mock(side_effect=AssertionError("no service or process"))
+        with mock.patch("subprocess.run", no), mock.patch("subprocess.Popen", no), mock.patch("socket.socket", no):
+            out = status.data(self.cfg)
+        no.assert_not_called()
+        self.assertEqual([x["alert"] for x in out["board"]["items"] if x["id"] == "alert-k"], [True])
+        self.assertEqual(re.findall(r"fetch\(|XMLHttpRequest|WebSocket|sendBeacon|<link|@import|url\(|http://",
+                                    status.PAGE), [])
+
     def test_files_are_owner_only_and_a_full_disk_keeps_the_last_snapshot(self):
         with mock.patch("status.pipeline", return_value=self.cfg), mock.patch.object(sys, "argv", ["status.py", "t"]):
             status.main()
@@ -103,6 +274,89 @@ class Board(unittest.TestCase):
         self.assertNotIn("<img", items)
         self.assertIn("&lt;img", items)
         self.assertIn("STALE", alarm)
+
+
+class Review(unittest.TestCase):
+    """OF-017 review fixes: alerts under filters, unrecorded counters, render titles, mobile usage labels."""
+    setUp = Board.setUp
+
+    def test_decision_and_request_incidents_mark_their_rows(self):
+        rec = {"id": "R1", "state": "needs_ose", "kind": "facts", "owner": "ose", "next_action": "n", "result": "",
+               "revision": 1, "row": ROW, "tries": 0, "timeline": []}
+        incidents = [{"key": k, "message": "message " + k, "needs": True}
+                     for k in ("decision:p1", "request:R1", "decision:gone", "disk")]
+        (self.cfg["data"] / "health.json").write_text(json.dumps(
+            {"decisions": {"p1": {"entry": "E", "since": 1}}, "incidents": incidents}))
+        (self.cfg["data"] / "broll-library.json").write_text(json.dumps(
+            {"clips": [{"file": "a"}, {"file": "b", "segments": []}]}))
+        with mock.patch("dot_requests.records", return_value=[rec]):
+            out = status.data(self.cfg)
+        got = {x["id"]: (x["alert"], x["system"]) for x in out["board"]["items"]}
+        self.assertEqual(got, {"decision-p1": (True, False), "R1": (True, False), "decision:gone": (True, True),
+                               "disk": (True, True)})
+        self.assertEqual([c["usable"] for c in out["broll"]], [0, None])
+        with mock.patch("dot_requests.records", side_effect=ValueError("unreadable")):
+            out = status.data(self.cfg)
+        self.assertIsNone(out["board"]["metrics"]["unresolved"])
+        self.assertIn("request:R1", [x["id"] for x in out["board"]["items"] if x["alert"]])
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_filters_show_matches_only_and_the_alert_summary_stays(self):
+        items = [item(f"d{i}", "needs", alert=True) for i in range(13)]
+        items += [item("disk", "needs", alert=True, system=True), item("w", "working")]
+        out = run_page(self, f"""
+window.showStatus({json.dumps(snapshot(board=board(items)))});
+const shown = () => [...els.items.innerHTML.matchAll(/<li class="q[^"]*" data-k="i:([^"]+)"( hidden)?>/g)]
+  .filter(m => !m[2]).map(m => m[1]);
+const state = () => [shown(), els.shown.textContent, els.alerts.innerHTML, els.items.innerHTML, els.alerts.hidden];
+const press = (id, sel, data) => els[id].on({{target: {{closest: s => s === sel ? {{dataset: data}} : null}}}});
+press("filters", "[data-f]", {{f: "working"}});
+const out = [state()];
+els.q.on({{target: {{value: "nothing like it"}}}});
+out.push(state());
+press("alerts", "[data-alerts]", {{}});
+out.push(state());
+console.log(JSON.stringify(out));
+""")
+        working, none, affected = out
+        self.assertEqual(working[0], ["w"])
+        self.assertIn("1 match of 15", working[1])
+        self.assertEqual(none[0], [])
+        self.assertIn("No items match", none[3])
+        self.assertIn("Clear filter", none[3])
+        for _, _, summary, _, hidden in out:
+            self.assertFalse(hidden)
+            self.assertIn("14 alerts", summary)
+            self.assertIn("title disk", summary)
+            self.assertNotIn("title d0", summary)  # decisions are counted, not repeated
+        self.assertIn("14 not in these results", none[2])
+        self.assertEqual(sorted(affected[0]), sorted([f"d{i}" for i in range(13)] + ["disk"]))
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_titles_in_progress_and_zero_counters_say_what_was_recorded(self):
+        b = board([])
+        b["metrics"] = {"alerts_sent": 0, "unresolved": None, "interventions": 2, "false_alerts": 0}
+        zero = {"calls": 0, "cost_usd": 0, "tokens": 0, "cost_unknown": 0, "tokens_unknown": 0}
+        d = snapshot(board=b, progress={"post": "src_abc123", "pct": 40, "label": "Encoding"},
+                     posts=[{"id": "src_abc123", "v": 1, "title": "Cable row", "status": "s", "tone": "wait",
+                             "file": "", "updated": "", "card": ""}],
+                     broll=[{"file": "a", "what": "x", "usable": None}],
+                     usage={"today": zero, "week": zero, "steps": {}})
+        out = run_page(self, f"window.showStatus({json.dumps(d)});\n"
+                             "console.log(JSON.stringify(['now','use','totals','backlog','remote','broll']"
+                             ".map(i => els[i].innerHTML)));")
+        now, use, totals, backlog, remote, broll = out
+        self.assertIn("Cable row", now)
+        self.assertNotIn("src_abc123", now)
+        self.assertIn("none recorded", use)
+        self.assertNotIn("$0", use)
+        for text in ("Notifications sent</dt><dd>none recorded", "Unresolved requests</dt><dd>unknown",
+                     "Founder interventions</dt><dd>2 recorded"):
+            self.assertIn(text, totals)
+        self.assertIn("none recorded", backlog)
+        self.assertIn("none recorded", remote)
+        self.assertIn("usable ranges unknown", broll)
+        self.assertIn("#steps thead{display:table-header-group}", status.PAGE)  # column names stay on a phone
 
 
 if __name__ == "__main__":
