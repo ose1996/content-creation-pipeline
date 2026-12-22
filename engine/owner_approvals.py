@@ -4,16 +4,18 @@ approvals"). The only action is "skill-discovery": approving covers the exact by
 installs, activates, publishes, fetches, spends or runs anything, and nothing here can. Decisions are recorded on the
 owner's signed-in model settings page (model_controls.py); these commands only queue and read them.
 
-  python3 engine/owner_approvals.py init <pipeline> --checkpoint <file>              create the store (never overwrites)
-  python3 engine/owner_approvals.py lead <pipeline> --checkpoint <file>              record the current lead for 24 h
-  python3 engine/owner_approvals.py queue-skill <pipeline> <skill> --checkpoint <file> --provenance T --license T
-      --review T [--screen T --screen-digest HEX] [--source-url URL --source-revision R]
-  python3 engine/owner_approvals.py queue-source <pipeline> <skill> --checkpoint <file> --url URL --revision R
-      --provenance T --license T --review T [--claimed-digest HEX]                   not materialized: no approval
-  python3 engine/owner_approvals.py revalidate <pipeline> <skill> --checkpoint <file>   after a handoff change
-  python3 engine/owner_approvals.py show <pipeline> <skill> --checkpoint <file>      exit 0 only when approved now
+  python3 engine/owner_approvals.py init <pipeline>                     create the store (never overwrites) and record
+                                                                        the lead
+  python3 engine/owner_approvals.py lead <pipeline>                     record or renew the current lead for 24 h
+  python3 engine/owner_approvals.py queue-skill <pipeline> <skill> --provenance T --license T --review T
+      [--screen T --screen-digest HEX] [--source-url URL --source-revision R]
+  python3 engine/owner_approvals.py queue-source <pipeline> <skill> --url URL --revision R
+      --provenance T --license T --review T [--claimed-digest HEX]      not materialized: no approval
+  python3 engine/owner_approvals.py revalidate <pipeline> <skill>       after a handoff change
+  python3 engine/owner_approvals.py show <pipeline> <skill>             exit 0 only when approved now
 
-Every command needs "dashboard": {"owner_approvals_enabled": true} and the interactive lead session. Anyone who can
+Every command needs "dashboard": {"owner_approvals_enabled": true} (and "enabled" not false) and the interactive lead
+session named by the one trusted checkpoint, CHECKPOINT_PATH; --checkpoint may only repeat that path. Anyone who can
 write this user's files can change the store: it is a record, not tamper protection."""
 from __future__ import annotations
 
@@ -22,13 +24,16 @@ import contextlib
 import hashlib
 import json
 import os
+import pwd
 import re
 import sqlite3
 import stat
+import struct
 import sys
 import tempfile
 import time
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,7 +44,10 @@ from decision_evidence import EvidenceError, safe_text  # noqa: E402
 ACTION = "skill-discovery"
 MODE = "real-skill-discovery"
 EVIDENCE_DIFFERS = "the reported evidence differs"
-STORE, LEAD_STATE = "owner-approvals.sqlite3", "lead-state.json"
+STORE = "owner-approvals.sqlite3"
+# the canonical vault's checkpoint, under this account's real home (HOME is not consulted). No command takes another.
+CHECKPOINT_PATH = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Documents" / "OseFit Notes" / "Start Here.md"
+TREE_TAG = b"content-studio-skill-tree-v1\n"
 LEAD_TTL, BINDING_TTL = 24 * 3600, 7 * 24 * 3600
 ALLOWS = "private offline evaluation of these exact bytes only, within existing authorized limits"
 NEVER = "Never install, activation, publication, network or spending."
@@ -63,6 +71,13 @@ CREDENTIALS = (
                                    r"[\"']?(?=[A-Za-z0-9_/+.-]*[0-9])[A-Za-z0-9_/+.-]{12,}", re.I)),
 )
 CHECKPOINT = re.compile(r"Lead (Codex|Claude) · session ([A-Za-z0-9._:-]{8,128}) · handoff ([A-Za-z0-9._:-]{8,200})")
+IDENT = re.compile(r"[A-Za-z0-9._:-]{8,200}")
+CHOICES = ("approved", "declined")
+BINDING_KINDS = ("submitted", "revalidated")
+KINDS = (*BINDING_KINDS, "held", "superseded", *CHOICES)
+LEAD_FIELDS = {"schema", "profile", "role", "session", "handoff", "written", "expires"}
+RECEIPT_FIELDS = {"proposal", "name", "profile", "digest", "revision", "evidence_digest", "choice", "handoff",
+                  "binding", "at", "scope"}
 SESSION_VARIABLE = {"codex": "CODEX_THREAD_ID", "claude": "CLAUDE_CODE_SESSION_ID"}
 
 
@@ -71,9 +86,10 @@ class Conflict(Exception):
 
 
 def enabled(cfg: dict) -> bool:
-    """Off unless the profile says exactly true."""
+    """Off unless the profile says exactly true, and off with the dashboard written off."""
     section = cfg.get("dashboard") if isinstance(cfg, dict) else None
-    return isinstance(section, dict) and section.get("owner_approvals_enabled") is True
+    return (isinstance(section, dict) and section.get("owner_approvals_enabled") is True
+            and section.get("enabled") is not False)
 
 
 def _json(value) -> str:
@@ -90,14 +106,18 @@ def canonical_root() -> Path:
     """The main checkout (the first entry of `git worktree list`), read from the .git file without running git."""
     git = common.ROOT / ".git"
     try:
-        if git.is_dir():
-            return common.ROOT
-        found = re.fullmatch(r"gitdir: (.+/\.git)/worktrees/[^/\n]+\n?", git.read_text(encoding="utf-8"))
+        root = common.ROOT
+        if not git.is_dir():
+            found = re.fullmatch(r"gitdir: ([^\n]+)\n?", git.read_text(encoding="utf-8"))
+            linked = (common.ROOT / found[1]).resolve() if found else None
+            if not linked or (linked.parent.name, linked.parent.parent.name) != ("worktrees", ".git"):
+                raise OSError
+            root = linked.parents[2]
+        if not stat.S_ISDIR(os.lstat(root / ".git").st_mode):
+            raise OSError
     except (OSError, ValueError):
-        found = None
-    if not found:
-        raise mc.Unavailable("the main checkout can't be found")
-    return Path(found[1]).parent
+        raise mc.Unavailable("the main checkout can't be found") from None
+    return root
 
 
 def candidates_root() -> Path:
@@ -126,9 +146,17 @@ def read_selector() -> str:
     return found[0].strip()
 
 
-def read_checkpoint(path: Path) -> tuple[str, str, str]:
-    """(role, session, handoff) from the one "## Checkpoint" heading's first line."""
-    lines = _read_text(Path(path), 1024 * 1024, "the checkpoint").splitlines()
+def read_checkpoint() -> tuple[str, str, str]:
+    """(role, session, handoff) from the trusted checkpoint's one "## Checkpoint" heading."""
+    path = Path(CHECKPOINT_PATH)
+    mc._ancestry(path.parent)
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise mc.Unavailable("the checkpoint is missing or unreadable") from None
+    if not stat.S_ISREG(st.st_mode) or not _ours(st):
+        raise mc.Unavailable("the checkpoint is a link, or another account can change it")
+    lines = _read_text(path, 1024 * 1024, "the checkpoint").splitlines()
     heads = [i for i, line in enumerate(lines) if line.startswith("## Checkpoint")]
     after = [line.strip() for line in lines[heads[0] + 1:] if line.strip()] if len(heads) == 1 else []
     found = CHECKPOINT.fullmatch(after[0]) if after else None
@@ -137,9 +165,9 @@ def read_checkpoint(path: Path) -> tuple[str, str, str]:
     return found[1].lower(), found[2], found[3]
 
 
-def verify_lead(checkpoint: Path) -> dict:
-    """The selector, the actual checkpoint and this interactive session agree, or nothing happens."""
-    role, session, handoff = read_checkpoint(checkpoint)
+def verify_lead() -> dict:
+    """The selector, the trusted checkpoint and this interactive session agree, or nothing happens."""
+    role, session, handoff = read_checkpoint()
     if role != read_selector():
         raise mc.Unavailable("the selector and the checkpoint name different leads")
     # a Claude worker inherits a Codex lead's thread variable, and stays a worker
@@ -148,27 +176,51 @@ def verify_lead(checkpoint: Path) -> dict:
     return {"role": role, "session": session, "handoff": handoff}
 
 
-def write_lead_state(name: str, lead: dict, now: float) -> None:
-    folder = mc._folder(name)
-    state = {"schema": 1, "profile": name, **lead, "written": int(now), "expires": int(now) + LEAD_TTL}
-    mc._write(folder / LEAD_STATE, _json(state) + "\n")
+def _record_lead(con, name: str, lead: dict, now: float) -> None:
+    record = {"schema": 1, "profile": name, **lead, "written": int(now), "expires": int(now) + LEAD_TTL}
+    con.execute("insert into leads (record) values (?)", (_json(record),))
 
 
-def current_lead(name: str, now: float) -> dict | None:
-    """What the lead last recorded, if it is still good and agrees with the selector. No vault is read here."""
+def _current_lead(con, name: str, now: float) -> dict | None:
+    """The last recorded lead, if every field is good, it hasn't run out and it agrees with the selector. No vault is
+    read here."""
+    row = con.execute("select record from leads order by seq desc limit 1").fetchone()
     try:
-        path = mc._folder(name) / LEAD_STATE
-        mc._private(path)
-        got = json.loads(_read_text(path, 4096, "the lead record"))
-        ok = (set(got) == {"schema", "profile", "role", "session", "handoff", "written", "expires"}
-              and got["schema"] == 1 and got["profile"] == name
-              and all(type(got[k]) is str and got[k] for k in ("role", "session", "handoff"))
+        got = json.loads(row[0])
+        ok = (type(got) is dict and set(got) == LEAD_FIELDS and type(got["schema"]) is int and got["schema"] == 1
+              and got["profile"] == name and got["role"] in SESSION_VARIABLE
+              and all(type(got[k]) is str and IDENT.fullmatch(got[k]) for k in ("session", "handoff"))
               and type(got["written"]) is int and type(got["expires"]) is int
-              and 0 < got["expires"] - got["written"] <= LEAD_TTL and got["written"] - 60 <= now < got["expires"]
+              and got["expires"] - got["written"] == LEAD_TTL and got["written"] - 60 <= now < got["expires"]
               and got["role"] == read_selector())
-    except (mc.Unavailable, ValueError, TypeError):
+    except (mc.Unavailable, ValueError, TypeError, KeyError):
         return None
     return {k: got[k] for k in ("role", "session", "handoff")} if ok else None
+
+
+def _authority(name: str, lead: dict) -> None:
+    """The switch is still on and this session is still that lead: asked again around every write."""
+    if not enabled(mc.load_profile(name)):
+        raise mc.Unavailable("skill approvals are off in this profile")
+    if verify_lead() != lead:
+        raise mc.Unavailable("the lead changed; nothing was written")
+
+
+@contextlib.contextmanager
+def _lead_write(name: str, lead: dict, now: float):
+    """One write transaction by the current lead, which renews the lead record with it. The same lock as a decision's,
+    so no decision reads a lead record that is being replaced."""
+    _authority(name, lead)  # before the store is even opened for writing
+    with _store(name, write=True) as con:
+        _authority(name, lead)
+        _record_lead(con, name, lead, now)
+        yield con
+        _authority(name, lead)  # before the commit: anything that changed rolls it all back
+
+
+def record_lead(name: str, lead: dict, now: float) -> None:
+    with _lead_write(name, lead, now):
+        pass
 
 
 # ---------- the candidate tree ----------
@@ -186,7 +238,22 @@ def _scan(path: str, text: str) -> None:
 
 
 def tree_digest(files: list) -> str:
-    return _sha(_json({"version": 1, "files": [[f["path"], f["exec"], f["size"], f["sha256"]] for f in files]}).encode())
+    """SHA-256 over TREE_TAG, then for each file in order of its UTF-8 path bytes: the path's length (4 bytes, big
+    endian), the NFC path, one executable byte (0 or 1), the size (8 bytes, big endian) and the content's 32-byte
+    SHA-256."""
+    out = hashlib.sha256(TREE_TAG)
+    for f in sorted(files, key=lambda f: f["path"].encode()):
+        path = f["path"].encode()
+        out.update(struct.pack(">I", len(path)) + path + (b"\x01" if f["exec"] else b"\x00")
+                   + struct.pack(">Q", f["size"]) + bytes.fromhex(f["sha256"]))
+    return out.hexdigest()
+
+
+def _path_ok(path: str) -> bool:
+    parts = path.split("/")
+    return (len(path) <= MAX_PATH and len(parts) <= MAX_DEPTH and unicodedata.normalize("NFC", path) == path
+            and all(NAME.fullmatch(p) for p in parts)
+            and (path in TOP_FILES if len(parts) == 1 else parts[0] in TOP_DIRS and path.endswith(EXTENSIONS)))
 
 
 def _ours(st) -> bool:
@@ -283,7 +350,7 @@ def is_script(f: dict) -> bool:
 
 # ---------- the store ----------
 
-TABLES = ("meta", "snapshots", "proposals", "events", "receipts")
+TABLES = ("meta", "snapshots", "proposals", "events", "receipts", "leads")
 STATEMENTS = (
     "create table meta (id integer primary key check (id = 1), mode text not null, schema integer not null, "
     "profile text not null)",
@@ -294,6 +361,7 @@ STATEMENTS = (
     "create table events (seq integer primary key autoincrement, proposal text not null, kind text not null, "
     "at text not null, detail text not null)",
     "create table receipts (proposal text primary key, receipt text not null)",
+    "create table leads (seq integer primary key autoincrement, record text not null)",
     *(f"create trigger {t}_no_{verb} before {verb} on {t} begin select raise(abort, 'append-only'); end"
       for t in TABLES for verb in ("update", "delete")),
 )
@@ -307,26 +375,32 @@ def _at(now: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now))
 
 
-def init(name: str) -> None:
-    """The one explicit creation of the real store. One that exists is only validated."""
+def init(name: str, lead: dict, now: float) -> None:
+    """The one explicit creation of the real store, with its first lead record. One that exists is only validated, and
+    the lead renewed."""
+    _authority(name, lead)
     folder = mc._folder(name)
     path = store_path(name)
-    if not os.path.lexists(path):
-        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".new-", suffix=".sqlite3")  # 0600 from creation
-        os.close(fd)
-        try:
-            with contextlib.closing(sqlite3.connect(tmp, isolation_level=None)) as con:
-                con.execute("pragma journal_mode = delete")
-                con.execute("pragma synchronous = full")
-                con.execute("begin")
-                for s in STATEMENTS:
-                    con.execute(s)
-                con.execute("insert into meta values (1, ?, 1, ?)", (MODE, name))
-                con.execute("commit")
-            with contextlib.suppress(FileExistsError):
-                os.link(tmp, path)
-        finally:
-            os.unlink(tmp)
+    if os.path.lexists(path):
+        record_lead(name, lead, now)
+        return
+    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".new-", suffix=".sqlite3")  # 0600 from creation
+    os.close(fd)
+    try:
+        with contextlib.closing(sqlite3.connect(tmp, isolation_level=None)) as con:
+            con.execute("pragma journal_mode = delete")
+            con.execute("pragma synchronous = full")
+            con.execute("begin")
+            for s in STATEMENTS:
+                con.execute(s)
+            con.execute("insert into meta values (1, ?, 1, ?)", (MODE, name))
+            _record_lead(con, name, lead, now)
+            con.execute("commit")
+        _authority(name, lead)
+        with contextlib.suppress(FileExistsError):
+            os.link(tmp, path)
+    finally:
+        os.unlink(tmp)
     with _store(name):
         pass
 
@@ -374,25 +448,83 @@ def proposal_id(name: str, skill: str, *identity) -> str:
     return _sha(_json([name, ACTION, skill, *identity]).encode())[:32]
 
 
-def _item(con, pid: str) -> dict | None:
+def _require(ok) -> None:
+    if not ok:
+        raise mc.Unavailable("the approvals store isn't valid")
+
+
+def _events(con, pid: str) -> list:
+    out = []
+    for seq, kind, at, detail in con.execute("select seq, kind, at, detail from events where proposal = ? order by seq",
+                                             (pid,)):
+        got = json.loads(detail)
+        _require(kind in KINDS and type(got) is dict)
+        if kind in BINDING_KINDS:
+            _require(all(type(got.get(k)) is str and got[k] for k in ("session", "handoff"))
+                     and type(got.get("expires")) is int)
+        if kind == "held":
+            _require(type(got.get("reason")) is str)
+        out.append({**got, "seq": seq, "kind": kind, "at": at})
+    return out
+
+
+def _binding(e: dict) -> dict:
+    return {k: e[k] for k in ("session", "handoff", "expires", "seq")}
+
+
+def _receipt(con, pid: str, events: list, fixed: dict) -> dict | None:
+    """The decision, only if it is exactly shaped, says what its proposal says and matches its one decision event and
+    the binding that stood when it was made."""
+    row = con.execute("select receipt from receipts where proposal = ?", (pid,)).fetchone()
+    decisions = [e for e in events if e["kind"] in CHOICES]
+    if row is None:
+        _require(not decisions)
+        return None
+    got = json.loads(row[0])
+    _require(type(got) is dict and set(got) == RECEIPT_FIELDS and len(decisions) == 1)
+    event = decisions[0]
+    before = [e for e in events if e["kind"] in BINDING_KINDS and e["seq"] < event["seq"]]
+    at = datetime.strptime(got["at"], "%Y-%m-%dT%H:%M:%S%z").timestamp()
+    _require(all(got[k] == v and type(got[k]) is type(v) for k, v in fixed.items())
+             and fixed["digest"] is not None and got["choice"] in CHOICES and before
+             and got["binding"] == _binding(before[-1]) and got["handoff"] == got["binding"]["handoff"]
+             and at < got["binding"]["expires"]
+             and (event["kind"], event["at"], event.get("handoff"), event.get("binding"), event.get("receipt"))
+             == (got["choice"], got["at"], got["handoff"], got["binding"]["seq"], _sha(row[0].encode())))
+    return got
+
+
+def _item(con, profile: str, pid: str) -> dict | None:
     row = con.execute("select name, digest, revision, evidence, evidence_digest, created from proposals "
                       "where id = ?", (pid,)).fetchone()
     if not row:
         return None
-    name, digest, revision, evidence, evidence_digest, created = row
-    events = [{"kind": k, "at": at, **json.loads(d)} for k, at, d in
-              con.execute("select kind, at, detail from events where proposal = ? order by seq", (pid,))]
-    binding = next((e for e in reversed(events) if e["kind"] in ("submitted", "revalidated")), None)
-    if _sha(evidence.encode()) != evidence_digest or not binding:
-        raise mc.Unavailable("the approvals store isn't valid")
-    receipt = con.execute("select receipt from receipts where proposal = ?", (pid,)).fetchone()
-    return {"id": pid, "name": name, "digest": digest, "revision": revision, "evidence": json.loads(evidence),
+    name, digest, revision, body, evidence_digest, created = row
+    try:
+        evidence = json.loads(body)
+        reported = evidence["reported"]
+        _require(set(evidence) == {"reported", "scan"} and type(evidence["scan"]) is str
+                 and all(type(v) is str for v in reported.values())
+                 and SKILL.fullmatch(name) and type(revision) is int and revision >= 1
+                 and _sha(body.encode()) == evidence_digest)
+        identity = (digest,) if digest is not None else ("source", reported["source_url"], reported["source_revision"])
+        _require(pid == proposal_id(profile, name, *identity))
+        events = _events(con, pid)
+        _require(events and events[0]["kind"] == "submitted")
+        binding = _binding([e for e in events if e["kind"] in BINDING_KINDS][-1])
+        receipt = _receipt(con, pid, events, {"proposal": pid, "name": name, "profile": profile, "digest": digest,
+                                              "revision": revision, "evidence_digest": evidence_digest,
+                                              "scope": ALLOWS})
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError):
+        raise mc.Unavailable("the approvals store isn't valid") from None
+    return {"id": pid, "name": name, "digest": digest, "revision": revision, "evidence": evidence,
             "evidence_digest": evidence_digest, "created": created, "events": events, "binding": binding,
-            "handoff": binding["handoff"], "receipt": json.loads(receipt[0]) if receipt else None}
+            "handoff": binding["handoff"], "receipt": receipt}
 
 
-def _items(con) -> list:
-    return [_item(con, pid) for (pid,) in con.execute("select id from proposals order by name, revision").fetchall()]
+def _items(con, profile: str) -> list:
+    return [_item(con, profile, pid)
+            for (pid,) in con.execute("select id from proposals order by name, revision").fetchall()]
 
 
 def effective(item: dict, lead: dict | None, now: float, live: str | None) -> tuple[str, str]:
@@ -421,32 +553,51 @@ def effective(item: dict, lead: dict | None, now: float, live: str | None) -> tu
     return ("approved", "Approved for " + ALLOWS + ".") if item["receipt"] else ("pending", "Waiting for your decision.")
 
 
-def listing(name: str, now: float) -> list:
-    """Every proposal with its effective state and stored files, for the signed-in page and the status count."""
-    lead = current_lead(name, now)
+def _view(name: str, now: float) -> tuple[dict | None, list]:
     with _store(name) as con:
-        items = _items(con)
-        trees = dict(con.execute("select digest, tree from snapshots").fetchall())
+        lead = _current_lead(con, name, now)
+        items = _items(con, name)
+        for item in items:
+            item["files"] = None if item["digest"] is None else _stored(con, item["digest"])
     live: dict = {}
     for item in items:
         if item["name"] not in live:
             live[item["name"]] = live_digest(item["name"])
-        item["files"] = None
-        if item["digest"] is not None:
-            item["files"] = _verified(trees.get(item["digest"]), item["digest"])
         item["state"], item["why"] = effective(item, lead, now, live[item["name"]])
-    return items
+    return lead, items
 
 
-def _verified(tree: str | None, digest: str) -> list:
-    """The stored files, checked against the digest that names them."""
+def listing(name: str, now: float) -> list:
+    """Every proposal with its effective state and stored files, for the signed-in page and the status count."""
+    return _view(name, now)[1]
+
+
+def _stored(con, digest: str) -> list:
+    """The stored snapshot a digest names, with every property it was taken under checked again."""
+    row = con.execute("select tree from snapshots where digest = ?", (digest,)).fetchone()
     try:
-        files = json.loads(tree)
-        ok = tree_digest(files) == digest and all(_sha(f["text"].encode()) == f["sha256"] for f in files)
+        files = json.loads(row[0])
+        ok = type(files) is list and 0 < len(files) <= MAX_FILES
+        names: dict = {}
+        total = 0
+        for f in files:
+            data = f["text"].encode("utf-8")
+            total += len(data)
+            ok = ok and (set(f) == {"path", "exec", "size", "sha256", "text"} and type(f["path"]) is str
+                         and _path_ok(f["path"]) and type(f["exec"]) is bool and type(f["size"]) is int
+                         and f["size"] == len(data) <= MAX_FILE and _sha(data) == f["sha256"] and "\x00" not in f["text"])
+            parts = f["path"].split("/")
+            for i in range(1, len(parts) + 1):
+                prefix = "/".join(parts[:i])
+                ok = ok and names.setdefault(prefix.casefold(), prefix) == prefix
+            _scan(f["path"], f["text"])
+        paths = [f["path"] for f in files]
+        ok = (ok and total <= MAX_TOTAL and "SKILL.md" in paths and paths == sorted(set(paths))
+              and tree_digest(files) == digest)
     except (TypeError, ValueError, KeyError, AttributeError):
         ok = False
     if not ok:
-        raise mc.Unavailable("a stored snapshot doesn't match its digest")
+        raise mc.Unavailable("a stored snapshot is missing or doesn't match its digest")
     return files
 
 
@@ -456,9 +607,10 @@ def summary(cfg: dict, now: float) -> dict | None:
         return None
     try:
         name = cfg["name"]
-        if not current_lead(name, now):
+        lead, items = _view(name, now)
+        if not lead:
             raise mc.Unavailable("no verified lead")
-        return {"pending": sum(1 for i in listing(name, now) if i["state"] == "pending"), "problem": None}
+        return {"pending": sum(1 for i in items if i["state"] == "pending"), "problem": None}
     except Exception:  # noqa: BLE001  (never breaks the page)
         return {"pending": None, "problem": "unavailable"}
 
@@ -512,8 +664,10 @@ def _submit(name: str, skill: str, identity: tuple, digest: str | None, files: l
     body = _json(evidence)
     evidence_digest = _sha(body.encode())
     pid = proposal_id(name, skill, *identity)
-    with _store(name, write=True) as con:
-        item = _item(con, pid)
+    with _lead_write(name, lead, now) as con:
+        item = _item(con, name, pid)
+        if item and digest is not None:
+            _stored(con, digest)
         if item and item["receipt"] and item["receipt"]["choice"] == "declined":
             return {"id": pid, "revision": item["revision"], "digest": digest, "result": "declined"}
         result = "submitted"
@@ -528,16 +682,17 @@ def _submit(name: str, skill: str, identity: tuple, digest: str | None, files: l
             revision = con.execute("select count(*) from proposals where name = ?", (skill,)).fetchone()[0] + 1
             if files is not None:
                 con.execute("insert or ignore into snapshots values (?, ?)", (digest, _json(files)))
+                _stored(con, digest)
             con.execute("insert into proposals values (?, ?, ?, ?, ?, ?, ?, ?)",
                         (pid, ACTION, skill, digest, revision, body, evidence_digest, _at(now)))
             _event(con, pid, "submitted", now, _bind(lead, now))
         # new or returning bytes replace whatever of this skill is still undecided; a source link replaces nothing
         if digest is not None and result != "held":
-            for other in _items(con):
+            for other in _items(con, name):
                 if (other["name"] == skill and other["id"] != pid and not other["receipt"]
                         and effective(other, None, now, None)[0] != "superseded"):
                     _event(con, other["id"], "superseded", now, {"by": pid})
-        return {"id": pid, "revision": _item(con, pid)["revision"], "digest": digest, "result": result}
+        return {"id": pid, "revision": _item(con, name, pid)["revision"], "digest": digest, "result": result}
 
 
 def queue_skill(name: str, skill: str, lead: dict, fields: dict, now: float) -> dict:
@@ -559,14 +714,13 @@ def revalidate(name: str, skill: str, lead: dict, now: float) -> list:
     """After a handoff change or expiry: a proposal is carried forward only if its identity, bytes and evidence are all
     unchanged. It never makes or changes a decision; any mismatch holds it."""
     skill_name(skill)
-    try:
-        live = snapshot(skill)[0]
-    except mc.Unavailable:
-        live = None
     out = []
-    with _store(name, write=True) as con:
-        items = [i for i in _items(con) if i["name"] == skill and i["digest"] is not None
+    with _lead_write(name, lead, now) as con:
+        live = live_digest(skill)
+        items = [i for i in _items(con, name) if i["name"] == skill and i["digest"] is not None
                  and effective(i, None, now, None)[0] not in ("superseded", "declined")]
+        for item in items:
+            _stored(con, item["digest"])  # nothing is carried forward over a damaged snapshot
         current = [i for i in items if i["digest"] == live] or items
         for item in current:
             detail = {"from_handoff": item["handoff"]}
@@ -589,46 +743,64 @@ def revalidate(name: str, skill: str, lead: dict, now: float) -> list:
 
 # ---------- deciding (the owner's page) and reading a decision (the lead) ----------
 
-def decide(name: str, pid: str, choice: str, matches, now: float) -> dict:
+def decide(name: str, pid: str, choice: str, matches, clock, on) -> dict:
     """Record the signed-in owner's decision, once. The caller holds the sign-in store (always taken first). matches:
-    whether the request was made from the proposal as it is now."""
-    if choice not in ("approved", "declined"):
+    whether the request's signed form was made for that proposal and binding, for this session, and hasn't expired.
+    on: whether the profile's switch is still on."""
+    if choice not in CHOICES:
         raise Conflict("That isn't a choice.")
-    lead = current_lead(name, now)
+    if not on():
+        raise Conflict("Skill approvals are off. Nothing was recorded.")
     with _store(name, write=True) as con:
-        item = _item(con, pid)
+        item = _item(con, name, pid)
         if not item:
             raise Conflict("There is no such proposal.")
-        if item["receipt"]:  # a repeat returns what was recorded and records nothing
+        stale = "The proposal changed or the form expired. Reload and check it again."
+        if item["receipt"]:  # a repeat, from the form that made the decision, returns it and records nothing
+            if not matches({**item, "binding": item["receipt"]["binding"]}):
+                raise Conflict(stale)
             if item["receipt"]["choice"] == choice:
                 return item["receipt"]
             raise Conflict("The other choice was already recorded. Nothing was changed.")
         if not matches(item):
-            raise Conflict("The proposal changed or the form expired. Reload and check it again.")
-        state, why = effective(item, lead, now, live_digest(item["name"]))
+            raise Conflict(stale)
+        lead = _current_lead(con, name, clock())
+        state, why = effective(item, lead, clock(), live_digest(item["name"]))
         if state != "pending":
             raise Conflict(why + " Nothing was recorded.")
-        _verified(con.execute("select tree from snapshots where digest = ?", (item["digest"],)).fetchone()[0],
-                  item["digest"])
-        receipt = {"proposal": pid, "name": item["name"], "digest": item["digest"], "revision": item["revision"],
-                   "evidence_digest": item["evidence_digest"], "choice": choice, "handoff": item["handoff"],
-                   "at": _at(now), "scope": ALLOWS}
-        con.execute("insert into receipts values (?, ?)", (pid, _json(receipt)))
-        _event(con, pid, choice, now, {"handoff": item["handoff"]})
+        _stored(con, item["digest"])
+        now = clock()
+        if not on() or _current_lead(con, name, now) != lead or now >= item["binding"]["expires"]:
+            raise Conflict("The switch, the lead or the proposal changed. Nothing was recorded.")
+        receipt = {"proposal": pid, "name": item["name"], "profile": name, "digest": item["digest"],
+                   "revision": item["revision"], "evidence_digest": item["evidence_digest"], "choice": choice,
+                   "handoff": item["handoff"], "binding": item["binding"], "at": _at(now), "scope": ALLOWS}
+        text = _json(receipt)
+        con.execute("insert into receipts values (?, ?)", (pid, text))
+        _event(con, pid, choice, now, {"handoff": item["handoff"], "binding": item["binding"]["seq"],
+                                       "receipt": _sha(text.encode())})
     return receipt
 
 
-def show(name: str, skill: str, lead: dict, now: float) -> dict:
-    """Before acting: the current lead, the owner's receipt, the exact bytes, expiry and handoff all agree."""
+def show(name: str, skill: str, lead: dict, clock, on) -> dict:
+    """Before acting: the actual lead, its current record, the owner's receipt, the exact bytes, expiry and handoff all
+    agree."""
     digest = snapshot(skill)[0]
     with _store(name) as con:
-        item = _item(con, proposal_id(name, skill, digest))
-    if not item:
-        raise mc.Unavailable("these exact bytes were never queued")
-    state, why = effective(item, lead, now, digest)
-    if state != "approved" or item["receipt"]["digest"] != digest \
-            or item["receipt"]["evidence_digest"] != item["evidence_digest"]:
-        raise mc.Unavailable(f"not approved now ({state}): {why}")
+        item = _item(con, name, proposal_id(name, skill, digest))
+        if not item:
+            raise mc.Unavailable("these exact bytes were never queued")
+        _stored(con, digest)
+        state, why = effective(item, lead, clock(), digest)
+        if state != "approved" or item["receipt"]["choice"] != "approved":
+            raise mc.Unavailable(f"not approved now ({state}): {why}")
+        # asked again last, while this read keeps any writer from committing
+        if not on():
+            raise mc.Unavailable("skill approvals are off in this profile")
+        if verify_lead() != lead or _current_lead(con, name, clock()) != lead:
+            raise mc.Unavailable("the recorded lead is missing, expired or not this lead; run the lead command")
+        if snapshot(skill)[0] != digest:
+            raise mc.Unavailable("the candidate's bytes changed")
     return {"state": state, "id": item["id"], "name": skill, "digest": digest, "allows": ALLOWS, "never": NEVER,
             "decided_at": item["receipt"]["at"]}
 
@@ -643,7 +815,7 @@ def _parser() -> argparse.ArgumentParser:
         p.add_argument("pipeline")
         if command not in ("init", "lead"):
             p.add_argument("skill")
-        p.add_argument("--checkpoint", required=True)
+        p.add_argument("--checkpoint", help="only the trusted checkpoint's own path")
         if command.startswith("queue"):
             for flag in ("--provenance", "--license", "--review"):
                 p.add_argument(flag, required=True)
@@ -665,21 +837,22 @@ def main(argv: list | None = None) -> int:
         if not enabled(cfg):
             raise mc.Unavailable("skill approvals are off in this profile")
         name, now = mc.profile_name(args.pipeline), time.time()
-        lead = verify_lead(Path(args.checkpoint))
+        if args.checkpoint is not None and args.checkpoint != str(CHECKPOINT_PATH):
+            raise mc.Unavailable("that isn't the trusted checkpoint")
+        lead = verify_lead()
         if args.command == "show":
-            out = show(name, args.skill, lead, now)
+            out = show(name, args.skill, lead, time.time, lambda: enabled(mc.load_profile(name)))
+        elif args.command == "init":
+            init(name, lead, now)
+            out = {"result": "store ready"}
+        elif args.command == "lead":
+            record_lead(name, lead, now)
+            out = {"result": "lead recorded", "handoff": lead["handoff"], "hours": LEAD_TTL // 3600}
+        elif args.command == "revalidate":
+            out = revalidate(name, args.skill, lead, now)
         else:
-            write_lead_state(name, lead, now)
-            if args.command == "init":
-                init(name)
-                out = {"result": "store ready"}
-            elif args.command == "lead":
-                out = {"result": "lead recorded", "handoff": lead["handoff"], "hours": LEAD_TTL // 3600}
-            elif args.command == "revalidate":
-                out = revalidate(name, args.skill, lead, now)
-            else:
-                queue = queue_skill if args.command == "queue-skill" else queue_source
-                out = queue(name, args.skill, lead, vars(args), now)
+            queue = queue_skill if args.command == "queue-skill" else queue_source
+            out = queue(name, args.skill, lead, vars(args), now)
         print(json.dumps(out))
         return 0
     except ValueError:

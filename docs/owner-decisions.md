@@ -10,12 +10,13 @@ existing authorized limits**. It never means install, activation, publication, n
 here has any of those effects. General scope, commit, release, publication and skill-activation approval are not
 covered.
 
-**Switch.** `"dashboard": {"owner_approvals_enabled": true}`, exactly `true`; default `false`. Off, the page route,
-its links, the store, submissions, every command and the status panel don't exist. `"dashboard": {"enabled": false}`
-written out also hides the status panel.
+**Switch.** `"dashboard": {"owner_approvals_enabled": true}`, exactly `true`; default `false`. A written
+`"enabled": false` in the same section turns it off too. Off, the page route, its links, submissions, every command
+and the status panel don't exist and nothing is written to the store. It is asked again after the password hash and
+around every write.
 
 **Where.** `~/Library/Application Support/ContentStudio/ModelControls/<pipeline>/` (0700), the model settings folder:
-`owner-approvals.sqlite3` and `lead-state.json` (both 0600). The store is its own database with rollback journal
+`owner-approvals.sqlite3` (0600), which also holds the lead records. The store is its own database with rollback journal
 (`DELETE`) and `synchronous=FULL`. It carries an immutable mode marker, checked with the exact schema on every open, so
 a fictional or another profile's store is refused. Every table is append-only. It is created only by `init`.
 
@@ -25,22 +26,33 @@ Run from the main checkout with its `.venv`, after the sign-in store exists (`mo
 
 ```
 V=".venv/bin/python -B engine/owner_approvals.py"
-C="<vault>/Start Here.md"                       # the actual checkpoint file, always explicit
-$V init bodythesis --checkpoint "$C"            # once, when the owner has approved creating the real store
-$V lead bodythesis --checkpoint "$C"            # record or renew the current lead for 24 h
-$V queue-skill bodythesis natural-speech-editing --checkpoint "$C" \
+$V init bodythesis            # once, when the owner has approved creating the real store; records the lead
+$V lead bodythesis            # record or renew the current lead for 24 h
+$V queue-skill bodythesis natural-speech-editing \
     --provenance "Written in this project" --license "Own work" --review "Independent Codex content review" \
     --screen "3/3 synthetic text screens" --screen-digest <sha256 the screens tested>
-$V queue-source bodythesis some-skill --checkpoint "$C" --url https://example.com/skill --revision <rev> \
+$V queue-source bodythesis some-skill --url https://example.com/skill --revision <rev> \
     --provenance "Upstream" --license "Unknown" --review "None"      # shown held: nothing exact to approve
-$V revalidate bodythesis natural-speech-editing --checkpoint "$C"   # after a handoff change or expiry
-$V show bodythesis natural-speech-editing --checkpoint "$C"         # before acting: exit 0 only if approved now
+$V revalidate bodythesis natural-speech-editing       # after a handoff change or expiry
+$V show bodythesis natural-speech-editing             # before acting: exit 0 only if approved now
 ```
 
-A command goes ahead only when the switch is on, the selector in the main checkout's `AGENTS.md`, the one
+**One trusted checkpoint.** The commands read only `Documents/OseFit Notes/Start Here.md` in this account's home
+directory (`CHECKPOINT_PATH`; `HOME` is not consulted), a real file in real folders that others can't write.
+`--checkpoint` is optional and may only repeat that exact path. This pin is specific to this installation.
+
+A command goes ahead only when the switch is on, the selector in the main checkout's `AGENTS.md`, the checkpoint's one
 `## Checkpoint` section's `Lead … · session … · handoff …` line and this session (`CODEX_THREAD_ID`, or
-`CLAUDE_CODE_SESSION_ID`) agree. A Codex lead's command inside a Claude session is refused. Every command but `show`
-also records the lead. Commands print one JSON line, never a candidate's content; exit 1 is a refusal, 2 bad usage.
+`CLAUDE_CODE_SESSION_ID`) agree. A Codex lead's command inside a Claude session is refused. All of it is checked again
+inside the write transaction and before its commit, and once more before `show` succeeds. `show` also needs the lead
+record to match that lead and be unexpired. Commands print one JSON line, never a candidate's content; exit 1 is a
+refusal, 2 bad usage.
+
+**Renewing the lead record.** Every command but `show` records the lead in the same transaction as its write. The
+record lasts 24 hours, so a session still leading after that runs `lead` again. Each new interactive lead session has a
+new session ID and handoff: after it updates the checkpoint it runs `lead`, then `revalidate` for each skill still
+wanted. Until it does, the previous record stands for up to its 24 hours on the page and status; `show` refuses
+because the actual lead no longer matches. After expiry, items show as held and the status page says unavailable.
 
 ### Candidates
 
@@ -48,8 +60,23 @@ Only `workspace/skill-candidates/<name>/` of the main checkout; names are lowerc
 refused whole for: a link (symbolic or hard), a special file, a file others can write, anything outside `SKILL.md`,
 `LICENSE*`, `agents/`, `assets/`, `references/` and `scripts/`, an unlisted extension, a hidden or unusual name, names
 that differ only by case or Unicode form, a file that isn't UTF-8 text, or more than 64 files, 128 KiB per file, 1 MiB
-in all or 4 levels. The digest covers each file's path, executable bit, size and SHA-256, under a version number. The
-exact text is stored under that digest, so the page shows what was queued.
+in all or 4 levels.
+
+**Tree digest.** SHA-256 over these bytes: the tag `content-studio-skill-tree-v1` and a newline, then for every file,
+ordered by the bytes of its UTF-8 path:
+
+| Bytes | Content |
+| --- | --- |
+| 4 | path length, big endian |
+| that many | the path from the candidate's folder, `/` separated, UTF-8, Unicode NFC |
+| 1 | `00`, or `01` when any executable bit is set |
+| 8 | file size, big endian |
+| 32 | SHA-256 of the content |
+
+The exact text is stored under that digest, so the page shows what was queued. Before a stored snapshot or a decision is
+used (page, status, `revalidate`, deciding, `show`), its paths, order, types, limits, sizes, hashes, credential scan
+and tree digest are checked again, and a receipt must have exactly its fields and agree with its proposal, its one
+decision event and the binding that stood then. Anything else refuses the whole operation.
 
 A credential scan runs before anything is stored. It is a heuristic: a hit names the file and rule, never the value,
 and no hit doesn't prove there is no secret. Provenance, license, review and screen results are **reported by the
@@ -73,9 +100,11 @@ only by queueing the original evidence again. Held or expired items can't be dec
 On the owner's page (docs/model-controls.md), "Skill approvals": the files with scripts flagged, invisible characters
 written out and any truncation said. A decision needs the signed-in session, its CSRF token, the password again (same
 throttle as sign-in) and a signed, 10-minute challenge bound to the session, sign-in epoch, proposal, revision,
-evidence and handoff. The bytes, lead and binding are checked again. The sign-in store is held first and the
-approvals store second, both with bounded waits; the receipt and its event are one transaction. The same choice sent
-again returns the first receipt and records nothing; the other choice is refused. Enter in the password field submits
+digest, evidence and the binding shown (session, handoff, expiry and its event). The bytes, lead and binding are
+checked again. The sign-in store is held first and the approvals store second, both with bounded waits; lead records
+are written under that second lock, so none changes between a decision's read and its commit. The receipt and its
+event are one transaction. The same choice sent again with the original, unexpired form in the same session returns
+the first receipt and records nothing; a different form or the other choice is refused. Enter in the password field submits
 nothing.
 
 The status page shows only how many are waiting, without names, and a link to the local page. Held and expired ones
@@ -84,7 +113,7 @@ aren't counted. With no verified lead record, or a store that can't be read (an 
 
 ### Limits
 
-- Anyone who can write this user's files can change the store, the lead record, the checkpoint or the candidates. This
+- Anyone who can write this user's files can change the store, the lead records, the checkpoint or the candidates. This
   is a record of the owner's choice through the signed-in page, not tamper protection.
 - The service never reads the vault. After a handoff it trusts the previous lead record, for at most 24 hours, until
   the new lead records itself. `show` reads the actual checkpoint, so act only on it.

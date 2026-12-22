@@ -2,9 +2,11 @@
 checkout, checkpoint, lead session, password and skill. The page is a loopback server on a spare port."""
 import contextlib
 import io
+import hashlib
 import json
 import os
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -39,6 +41,7 @@ class Fixture(tm.Temp):
         self.session = "session-0001"
         self.handoff("handoff-0001")
         for p in (mock.patch.object(oa, "canonical_root", lambda: self.repo),
+                  mock.patch.object(oa, "CHECKPOINT_PATH", self.checkpoint),
                   mock.patch.dict(os.environ, {"CODEX_THREAD_ID": self.session})):
             p.start()
             self.addCleanup(p.stop)
@@ -58,9 +61,15 @@ class Fixture(tm.Temp):
         return file
 
     def lead(self):
-        lead = oa.verify_lead(self.checkpoint)
-        oa.write_lead_state("p", lead, self.now)
+        lead = oa.verify_lead()
+        oa.record_lead("p", lead, self.now)
         return lead
+
+    def init(self):
+        oa.init("p", oa.verify_lead(), self.now)
+
+    def show(self):
+        return oa.show("p", SKILL, self.lead(), lambda: self.now, lambda: True)
 
     def queue(self, skill=SKILL, **over):
         return oa.queue_skill("p", skill, self.lead(), {**FIELDS, **over}, self.now)
@@ -75,6 +84,16 @@ class Fixture(tm.Temp):
         with contextlib.closing(sqlite3.connect(oa.store_path("p"))) as con:
             return con.execute(f"select * from {table}").fetchall()
 
+    def forge(self, table, sql, *values):
+        """What someone who can write the file could do: drop a guard, change a row, restore the schema."""
+        with contextlib.closing(sqlite3.connect(oa.store_path("p"), isolation_level=None)) as con:
+            for verb in ("update", "delete"):
+                con.execute(f"drop trigger {table}_no_{verb}")
+            con.execute(sql, values)
+            for statement in oa.STATEMENTS:
+                if statement.startswith((f"create trigger {table}_no_",)):
+                    con.execute(statement)
+
     def command(self, command, *args):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -86,10 +105,10 @@ class Store(Fixture):
     def setUp(self):
         super().setUp()
         mc.init("p")
-        oa.init("p")
+        self.init()
 
     def approve(self, pid, choice="approved"):
-        return oa.decide("p", pid, choice, lambda item: True, self.now)
+        return oa.decide("p", pid, choice, lambda item: True, lambda: self.now, lambda: True)
 
     def test_private_explicit_store_and_a_fictional_or_foreign_one_is_refused(self):
         path = oa.store_path("p")
@@ -111,33 +130,180 @@ class Store(Fixture):
         owner_decisions.OwnerDecisionStore(path, owner_id="owner", authenticator=lambda c: None, clock=lambda: None,
                                            current_state=lambda: None)
         os.chmod(path, 0o600)
-        for use in (lambda: oa.listing("p", self.now), lambda: oa.init("p"), self.queue):
+        for use in (lambda: oa.listing("p", self.now), self.init, self.queue):
             with self.assertRaises(mc.Unavailable):
                 use()
 
     def test_the_lead_is_the_selector_the_checkpoint_and_this_session(self):
-        self.assertEqual(oa.verify_lead(self.checkpoint)["handoff"], "handoff-0001")
+        self.assertEqual(oa.verify_lead()["handoff"], "handoff-0001")
         good, selector = self.checkpoint.read_text(), self.selector.read_text()
         for text in ("", good + good, good.replace(self.session, "session-9999"), good.replace("Codex", "Claude")):
             self.checkpoint.write_text(text)
             with self.assertRaises(mc.Unavailable, msg=text):
-                oa.verify_lead(self.checkpoint)
+                oa.verify_lead()
         self.checkpoint.write_text(good)
         for text in ("orchestrator: claude\n", selector + "orchestrator: codex\n", "no selector\n"):
             self.selector.write_text(text)
             with self.assertRaises(mc.Unavailable, msg=text):
-                oa.verify_lead(self.checkpoint)
+                oa.verify_lead()
         self.selector.write_text(selector)
         with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}), self.assertRaises(mc.Unavailable):
-            oa.verify_lead(self.checkpoint)  # a Claude worker that inherited the lead's thread variable
+            oa.verify_lead()  # a Claude worker that inherited the lead's thread variable
 
     def test_the_main_checkout_is_found_from_a_worktree(self):
         import common
         tree = self.root / "tree"
         tree.mkdir()
+        (self.repo / ".git").mkdir()
         (tree / ".git").write_text(f"gitdir: {self.repo}/.git/worktrees/tree\n")
         with mock.patch.object(common, "ROOT", tree):
             self.assertEqual(CANONICAL(), self.repo)
+
+    def test_only_the_trusted_checkpoint_counts(self):
+        forged = self.root / "forged.md"
+        forged.write_text(self.checkpoint.read_text())  # the same format, lead and inherited session
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(oa.main(["lead", "p", "--checkpoint", str(forged)]), 1)
+        self.assertIn("isn't the trusted checkpoint", err.getvalue())
+        with mock.patch.object(oa.time, "time", lambda: self.now):
+            self.assertEqual(self.command("lead")[0], 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(oa.main(["lead", "p"]), 0)  # no path needed
+        real = self.root / "real.md"
+        self.checkpoint.rename(real)
+        self.checkpoint.symlink_to(real)
+        with self.assertRaises(mc.Unavailable):
+            oa.verify_lead()
+
+    def test_the_pinned_path_ignores_home(self):
+        import pwd
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        out = subprocess.run([sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                              "import owner_approvals as oa; print(oa.CHECKPOINT_PATH)", str(ROOT / "engine")],
+                             env={"HOME": str(self.root)}, capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(out, str(home / "Documents" / "OseFit Notes" / "Start Here.md"))
+
+    def test_show_needs_the_matching_unexpired_lead_record(self):
+        pid = self.queue()["id"]
+        self.approve(pid)
+        lead = oa.verify_lead()
+        ask = lambda now=self.now: oa.show("p", SKILL, lead, lambda: now, lambda: True)  # noqa: E731
+        self.assertEqual(ask()["state"], "approved")
+        with self.assertRaisesRegex(mc.Unavailable, "missing, expired or not this lead"):
+            ask(self.now + oa.LEAD_TTL)
+        row = json.loads(self.rows("leads")[-1][1])
+        for bad in ({**row, "handoff": "handoff-9999"}, {**row, "session": "session-9999"}, {**row, "schema": True},
+                    {**row, "expires": row["expires"] + 1}, {**row, "extra": 1}):
+            self.forge("leads", "insert into leads (record) values (?)", json.dumps(bad))
+            with self.assertRaises(mc.Unavailable, msg=bad):
+                ask()
+        with self.assertRaisesRegex(mc.Unavailable, "off"):
+            self.lead()
+            oa.show("p", SKILL, lead, lambda: self.now, lambda: False)
+        real, calls = oa.verify_lead, []
+
+        def moves():  # the handoff changes while the answer is being worked out
+            calls.append(1)
+            self.handoff("handoff-0002")
+            return real()
+
+        with mock.patch.object(oa, "verify_lead", moves), self.assertRaises(mc.Unavailable):
+            ask()
+        self.assertTrue(calls)
+
+    def test_a_lead_that_changes_during_a_write_rolls_it_back(self):
+        pid = self.queue()["id"]
+        self.approve(pid)
+        tables = ("proposals", "events", "receipts", "leads")
+        before = [self.rows(t) for t in tables]
+        real = oa._event
+
+        def moves(*args):
+            real(*args)
+            self.handoff("handoff-0003")
+
+        lead = self.lead()
+        before = [self.rows(t) for t in tables]
+        with mock.patch.object(oa, "_event", moves):
+            with self.assertRaisesRegex(mc.Unavailable, "isn't the lead|lead changed"):
+                oa.revalidate("p", SKILL, lead, self.now)
+        self.assertEqual([self.rows(t) for t in tables], before)
+        self.handoff("handoff-0001")
+
+        def off(*args):
+            real(*args)
+            self.cfg["dashboard"]["enabled"] = False
+
+        with mock.patch.object(oa, "_event", off), self.assertRaisesRegex(mc.Unavailable, "off"):
+            oa.revalidate("p", SKILL, lead, self.now)
+        self.assertEqual([self.rows(t) for t in tables], before)
+        with self.assertRaisesRegex(mc.Unavailable, "off"):  # the dashboard written off is off everywhere
+            self.lead()
+        self.assertIsNone(oa.summary(self.cfg, self.now))
+        self.assertEqual([self.rows(t) for t in tables], before)
+
+    def test_the_lead_record_waits_for_a_decision_being_saved(self):
+        pid = self.queue()["id"]
+        lead, real, seen = oa.verify_lead(), oa._event, []
+
+        def during(*args):
+            try:
+                oa.record_lead("p", lead, self.now)
+            except mc.Unavailable:
+                seen.append("waited")
+            real(*args)
+
+        with mock.patch.object(oa, "_event", during):
+            self.approve(pid)
+        self.assertEqual(seen, ["waited"])
+
+    def test_a_damaged_or_contradicted_receipt_is_refused(self):
+        pid = self.queue()["id"]
+        good = self.approve(pid)
+        stored = self.rows("receipts")[0][1]
+        changes = [{"choice": "declined"}, {"choice": "maybe"}, {"profile": "other"}, {"name": "other"},
+                   {"digest": "0" * 64}, {"revision": True}, {"evidence_digest": "0" * 64}, {"scope": "everything"},
+                   {"at": "soon"}, {"handoff": "handoff-9999"}, {"binding": {**good["binding"], "seq": 99}},
+                   {"extra": 1}]
+        for bad in [json.dumps({**good, **c}) for c in changes] + ["not json", "[]"]:
+            self.forge("receipts", "update receipts set receipt = ?", bad)
+            for use in (self.show, self.items, lambda: oa.revalidate("p", SKILL, self.lead(), self.now),
+                        lambda: self.approve(pid)):
+                with self.assertRaises(mc.Unavailable, msg=bad):
+                    use()
+        self.forge("receipts", "update receipts set receipt = ?", stored)
+        self.assertEqual(self.show()["state"], "approved")
+        self.forge("receipts", "delete from receipts")  # a decision event with no receipt
+        with self.assertRaises(mc.Unavailable):
+            self.show()
+
+    def test_a_damaged_or_missing_snapshot_is_refused(self):
+        pid = self.queue()["id"]
+        stored = self.rows("snapshots")[0][1]
+        one = json.loads(stored)[0]
+        bad = [[{**one, "text": one["text"] + "x"}], [{**one, "size": one["size"] + 1}], [{**one, "exec": 0}],
+               [{**one, "path": "../SKILL.md"}], [one, one], [], [{**one, "extra": 1}]]
+        for files in [json.dumps(f) for f in bad] + [None]:
+            if files is None:
+                self.forge("snapshots", "delete from snapshots")
+            else:
+                self.forge("snapshots", "update snapshots set tree = ?", files)
+            for use in (self.items, lambda: self.approve(pid), lambda: oa.revalidate("p", SKILL, self.lead(), self.now),
+                        self.show):
+                with self.assertRaises(mc.Unavailable, msg=files):
+                    use()
+        self.assertEqual(self.rows("receipts"), [])
+
+    def test_the_tree_digest_format_is_pinned(self):
+        files = [{"path": p, "exec": x, "size": len(d), "sha256": hashlib.sha256(d).hexdigest()}
+                 for p, x, d in (("scripts/run.py", True, b"print(1)\n"), ("SKILL.md", False, b"# a\n"))]
+        want = hashlib.sha256(b"content-studio-skill-tree-v1\n")
+        for f in (files[1], files[0]):  # ordered by the path's bytes
+            path = f["path"].encode()
+            want.update(struct.pack(">I", len(path)) + path + bytes([f["exec"]]) + struct.pack(">Q", f["size"])
+                        + bytes.fromhex(f["sha256"]))
+        self.assertEqual(oa.tree_digest(files), want.hexdigest())
+        self.assertEqual(oa.tree_digest(files), "a1768e1ae9d69726ec4b895c0717e62266d5a79a83d37bbf513743835be89f71")
 
     def test_the_tree_is_bounded_and_refused_whole(self):
         digest, _ = oa.snapshot(SKILL)
@@ -223,20 +389,20 @@ class Store(Fixture):
     def test_a_handoff_renewal_carries_an_approval_only_when_nothing_changed(self):
         pid = self.queue()["id"]
         receipt = self.approve(pid)
-        self.assertEqual(oa.show("p", SKILL, self.lead(), self.now)["state"], "approved")
+        self.assertEqual(self.show()["state"], "approved")
         self.handoff("handoff-0002")
         with self.assertRaisesRegex(mc.Unavailable, "earlier handoff"):
-            oa.show("p", SKILL, self.lead(), self.now)
+            self.show()
         self.assertEqual(self.item(pid)["state"], "held")
         self.assertEqual(oa.revalidate("p", SKILL, self.lead(), self.now)[0]["result"], "revalidated")
-        self.assertEqual(oa.show("p", SKILL, self.lead(), self.now)["state"], "approved")
+        self.assertEqual(self.show()["state"], "approved")
         item = self.item(pid)
         self.assertEqual((item["events"][-1]["from_handoff"], item["handoff"]), ("handoff-0001", "handoff-0002"))
         self.assertEqual(item["receipt"], receipt)  # the decision itself is never remade or altered
         self.assertEqual(self.queue(license="something else")["result"], "held")
         self.assertEqual((self.item(pid)["state"], self.item(pid)["receipt"]), ("held", receipt))
         with self.assertRaises(mc.Unavailable):
-            oa.show("p", SKILL, self.lead(), self.now)
+            self.show()
         self.assertEqual(oa.revalidate("p", SKILL, self.lead(), self.now)[0]["result"], "held")
         self.assertEqual(self.item(pid)["state"], "held")
         self.assertEqual(self.queue()["result"], "revalidated")  # exactly the original evidence again
@@ -244,7 +410,7 @@ class Store(Fixture):
         self.assertEqual(oa.revalidate("p", SKILL, self.lead(), self.now)[0]["result"], "held")
         self.assertIn("bytes differ", self.item(pid)["why"])
         with self.assertRaisesRegex(mc.Unavailable, "never queued"):  # no approval transfers to new bytes
-            oa.show("p", SKILL, self.lead(), self.now)
+            self.show()
         self.assertEqual(len(self.rows("receipts")), 1)
 
     def test_status_counts_only_what_can_be_decided_and_never_claims_zero_blindly(self):
@@ -253,7 +419,7 @@ class Store(Fixture):
         self.assertNotIn(SKILL, json.dumps(oa.summary(self.cfg, self.now)))
         unavailable = {"pending": None, "problem": "unavailable"}
         later = self.now + oa.BINDING_TTL
-        oa.write_lead_state("p", oa.verify_lead(self.checkpoint), later)
+        oa.record_lead("p", oa.verify_lead(), later)
         self.assertEqual(oa.summary(self.cfg, later)["pending"], 0)  # expired
         self.assertEqual(oa.listing("p", later)[0]["state"], "expired")
         self.lead()
@@ -261,7 +427,8 @@ class Store(Fixture):
         self.assertEqual(oa.summary(self.cfg, self.now)["pending"], 0)  # held
         self.assertEqual(self.items()[0]["state"], "held")
         self.assertEqual(oa.summary(self.cfg, self.now + oa.LEAD_TTL), unavailable)  # the lead record ran out
-        (mc.auth_dir("p") / oa.LEAD_STATE).unlink()
+        self.lead()
+        self.forge("leads", "insert into leads (record) values ('{}')")  # a last record that says nothing
         self.assertEqual(oa.summary(self.cfg, self.now), unavailable)
         self.assertEqual(self.items()[0]["why"], "No current lead is recorded and verified.")
         self.lead()
@@ -313,7 +480,7 @@ class Page(Fixture):
     def setUp(self):
         super().setUp()
         mc.init("p")
-        oa.init("p")
+        self.init()
         self.clock = tm.Clock()
         for c in (contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
             c.__enter__()
@@ -445,6 +612,45 @@ class Page(Fixture):
         self.assertEqual(self.post(fields)[0], 409)
         self.assertEqual(self.rows("receipts"), [])
         self.assertIn(f'name="id" value="{shown}"', page)
+
+    def test_a_replay_needs_the_exact_form_that_decided(self):
+        pid = self.queue()["id"]
+        self.sign_in()
+        fields = self.form(pid)
+        sid = self.cookie.split("=", 1)[1]
+        self.assertEqual(self.post(fields)[0], 303)
+        state = (self.rows("receipts"), self.rows("events"))
+        item, epoch = self.item(pid), mc.auth_state("p")[1]
+        other = {**item, "binding": {**item["binding"], "expires": item["binding"]["expires"] + 1}}
+        for forged in ("1." + "0" * 64, self.s.challenge(sid, epoch, other), self.s.challenge("other", epoch, item)):
+            self.assertEqual(self.post({**fields, "challenge": forged})[0], 409)
+        self.assertEqual(self.post(fields)[0], 303)
+        self.handoff("handoff-0002")  # a later renewal doesn't unmake the original form
+        oa.revalidate("p", SKILL, self.lead(), self.now)
+        state = (self.rows("receipts"), self.rows("events"))
+        self.assertEqual(self.post(fields)[0], 303)
+        self.clock.now += mc.NONCE_TTL + 1
+        self.assertEqual(self.post(fields)[0], 409)  # an expired form returns nothing
+        self.assertEqual((self.rows("receipts"), self.rows("events")), state)
+
+    def test_a_switch_turned_off_during_the_password_hash_records_nothing(self):
+        pid = self.queue()["id"]
+        self.sign_in()
+        fields, real = self.form(pid), mc._hash
+        for key, value in (("owner_approvals_enabled", False), ("enabled", False)):
+            before = self.cfg["dashboard"].get(key)
+
+            def switched(password, salt, key=key, value=value):
+                self.cfg["dashboard"][key] = value
+                return real(password, salt)
+
+            with mock.patch.object(mc, "_hash", side_effect=switched):
+                self.assertEqual(self.post(fields)[0], 404, key)
+            if before is None:
+                del self.cfg["dashboard"][key]
+            else:
+                self.cfg["dashboard"][key] = before
+        self.assertEqual(self.rows("receipts"), [])
 
     def test_off_has_no_route_link_or_store_access(self):
         pid = self.queue()["id"]

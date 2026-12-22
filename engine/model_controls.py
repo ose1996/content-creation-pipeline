@@ -200,7 +200,7 @@ STATEMENTS = (
 
 
 def approvals():
-    """owner_approvals, imported only when a profile has it on (it imports this module)."""
+    """owner_approvals, imported when asked for, because it imports this module. Importing it opens nothing."""
     import owner_approvals
     return owner_approvals
 
@@ -965,8 +965,10 @@ class Service(ThreadingHTTPServer):
 
     def challenge(self, sid: str, epoch: int, item: dict, expires: int | None = None) -> str:
         expires = expires or int(self.clock() + NONCE_TTL)
-        bound = json.dumps(["skill-decision", _digest(sid), epoch, item["id"], item["revision"],
-                            item["evidence_digest"], item["handoff"], expires])
+        binding = item["binding"]
+        bound = json.dumps(["skill-decision", _digest(sid), epoch, item["id"], item["revision"], item["digest"],
+                            item["evidence_digest"], binding["session"], binding["handoff"], binding["expires"],
+                            binding["seq"], expires])
         return f"{expires}." + hmac.new(self.secret, bound.encode(), "sha256").hexdigest()
 
     def check_challenge(self, value: str, sid: str, epoch: int, item: dict) -> bool:
@@ -1258,8 +1260,7 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def approvals_on(self) -> bool:
-        section = load_profile(self.server.name).get("dashboard")
-        return isinstance(section, dict) and section.get("owner_approvals_enabled") is True
+        return approvals().enabled(load_profile(self.server.name))
 
     def approvals_page(self, session: dict) -> None:
         s, sid = self.server, self.sid()
@@ -1291,11 +1292,14 @@ class Handler(BaseHTTPRequestHandler):
             raise Refused(401, "That password didn't match. Nothing was recorded.")
         with s.lock:
             s.attempts.clear()
+        if not self.approvals_on():  # the hash took a while
+            raise Refused(404, "Not found.")
         oa, sid = approvals(), self.sid()
         with s.authorized(sid, f["csrf"], (epoch, cred)) as session:
             try:
                 receipt = oa.decide(s.name, f["id"], f["choice"],
-                                    lambda item: s.check_challenge(f["challenge"], sid, epoch, item), s.clock())
+                                    lambda item: s.check_challenge(f["challenge"], sid, epoch, item), s.clock,
+                                    self.approvals_on)
             except oa.Conflict as e:
                 raise Refused(409, str(e)) from None
             session["flash"] = f"{receipt['name']}: {receipt['choice']}, recorded for the exact digest shown."

@@ -509,11 +509,9 @@ def skill_approvals(cfg: dict, now: float) -> dict | None:
     """How many skills wait for the owner, when the profile's switch is on (docs/owner-decisions.md): a read-only look,
     with no names. Unreadable or unverified is "unavailable", never zero. The link holds only a fixed local path."""
     try:
-        section = cfg.get("dashboard")
-        if not isinstance(section, dict) or section.get("owner_approvals_enabled") is not True \
-                or section.get("enabled") is False:
-            return None
         import owner_approvals
+        if not owner_approvals.enabled(cfg):
+            return None
         out = owner_approvals.summary(cfg, now)
     except Exception:  # noqa: BLE001  (never breaks the page)
         out = {"pending": None, "problem": "unavailable"}
