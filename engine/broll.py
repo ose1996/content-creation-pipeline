@@ -412,7 +412,7 @@ def index(cfg: dict, tagger=None) -> dict:
                 emit(cfg, f"broll:{name}", "Question", f"Couldn't tag B-roll {name}",
                      f"Production tried {rec['attempts']} times and stopped. Last error: {rec['error'][-300:]}. The "
                      "planner can't use this clip until it's tagged. Fix the cause and reply here; nothing else "
-                     "happens to it meanwhile.", status="Open", for_="creator")
+                     "happens to it meanwhile.", status="Open", for_="creator", contact_class="technical")
             else:
                 rec["next_try"] = (now() + timedelta(minutes=BACKOFF_MIN[rec["attempts"] - 1])).isoformat(timespec="seconds")
                 res["FAILED"] += 1

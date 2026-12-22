@@ -9,15 +9,136 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
 
+# ---------- reviewer contact (pipeline.json "production_contact", off by default; docs/production-contact.md) ----------
+
+CONTACT_CLASSES = ("operational", "technical", "owner-relay", "protected")  # closed: a call site names one or none
+ROUTES = "contact-routes"  # data/: one file per routed row, named by its op
+# only ever makes a notice stay direct: safety, security, device and sign-in troubles reach the creator themselves
+PROTECTED = re.compile(r"safety|security|sign(?:ed)?[ -]?in\b|logged[ -]in|log[ -]in to|\blogin\b|password|credential|token|"
+                       r"unauthori[sz]ed|forbidden|\bapi 40[13]\b|permission denied|not permitted|access was refused|"
+                       r"usage limit|quota|rate limit|setup-token|no space|disk space|\bdevice\b", re.I)
+
+
+def _same(name: str) -> str:
+    """A name compared whatever its case, spacing or dashes."""
+    return re.sub(r"[\s_\-\u2010-\u2015\u2212]+", "", unicodedata.normalize("NFKC", name)).casefold()
+
+
+def contact(cfg: dict) -> dict:
+    """{"on": opted in, "reviewer": the follow-up contact's For name or None, "creator": name or None,
+    "problem": why an opted-in profile can't route, or None}. Both names must be written in people (no default is ever
+    guessed) and differ; Notion identities, when both are set, must be two different Notion IDs. They are For options,
+    never proof of who anyone is."""
+    sec = cfg.get("production_contact")
+    out = {"on": isinstance(sec, dict) and sec.get("enabled") is True, "reviewer": None, "creator": None, "problem": None}
+    if not out["on"]:
+        return out
+
+    def bad(why: str) -> dict:
+        return dict(out, problem=why)
+
+    people_ = cfg.get("people") if isinstance(cfg.get("people"), dict) else {}
+    names = {}
+    for role in ("creator", "reviewer"):
+        v = people_.get(role)
+        v = v.strip() if isinstance(v, str) else ""
+        if not v or len(v) > 100 or "," in v or any(unicodedata.category(c)[0] == "C" for c in v) \
+                or _same(v) in ("", "everyone", "production"):
+            return bad(f"people.{role} isn't set to a usable name")
+        names[role] = v
+    if _same(names["creator"]) == _same(names["reviewer"]):
+        return bad("people.reviewer is the creator")
+    review = cfg.get("production_review")
+    ids = review.get("identities") if isinstance(review, dict) else None
+    if ids is not None:
+        import common
+        if not isinstance(ids, dict):
+            return bad("production_review.identities isn't a mapping")
+        got = {r: ids.get(r) for r in ("creator", "reviewer") if ids.get(r)}
+        if any(common.notion_uuid(v) is None for v in got.values()):
+            return bad("a Notion identity isn't a Notion ID")
+        if len(got) == 2 and common.notion_uuid(got["creator"]) == common.notion_uuid(got["reviewer"]):
+            return bad("the reviewer's Notion identity is the creator's")
+    return dict(out, **names)
+
+
+def contact_for(cfg: dict, for_: str, cls: str | None, *text: str) -> str:
+    """Who an unresolved notice goes to: the reviewer in place of the creator, only for a routed class of an opted-in,
+    valid profile; otherwise for_ unchanged (unknown, unnamed and protected classes included). text: the notice itself,
+    which can only keep it direct."""
+    c = contact(cfg)
+    if not c["reviewer"] or for_ != c["creator"] or cls not in CONTACT_CLASSES or cls == "protected":
+        return for_
+    return for_ if PROTECTED.search("\n".join(str(t or "") for t in text)) else c["reviewer"]
+
+
+def _write_route(cfg: dict, op: str, rec: dict) -> None:
+    d = cfg["data"] / ROUTES
+    d.mkdir(exist_ok=True)
+    tmp = d / f"{op}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, d / f"{op}.json")
+
+
+def _route(p: Path) -> dict | None:
+    """A route record, whole and well formed, or None (the row is then unclassified)."""
+    try:
+        r = json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+    ok = isinstance(r, dict) and r.get("op") == p.stem and r.get("class") in CONTACT_CLASSES \
+        and isinstance(r.get("to"), str) and (r.get("row") is None or isinstance(r.get("row"), str))
+    return r if ok else None
+
+
+def bind_route(cfg: dict, op: str, found: list) -> None:
+    """Tie a route to its Notion row, from the API's own readback of the row that carries this op (exactly one). Best
+    effort: it never raises, so it can't delay or repeat a notice."""
+    try:
+        r = _route(cfg["data"] / ROUTES / f"{op}.json")
+        pid = str(found[0].get("id") or "").replace("-", "") if len(found) == 1 else ""
+        if r and not r.get("row") and re.fullmatch(r"[0-9a-f]{32}", pid):
+            _write_route(cfg, op, dict(r, row=pid))
+    except Exception:  # noqa: BLE001
+        print("log: a contact route couldn't be tied to its row; it stays unclassified")
+
+
+def routes(cfg: dict) -> dict:
+    """Notion row ID → its route record, for the rows that have a readable, bound one."""
+    out = {}
+    for p in (cfg["data"] / ROUTES).glob("*.json"):
+        r = _route(p)
+        if r and r.get("row"):
+            out[r["row"]] = r
+    return out
+
+
+def _warn_contact(cfg: dict, problem: str) -> None:
+    """Say once per distinct problem that an opted-in profile's notices stay with the creator."""
+    p = cfg["data"] / ".contact-warning"
+    try:
+        if p.exists() and p.read_text() == problem:
+            return
+        p.write_text(problem)
+    except OSError:
+        return
+    print(f"WARNING: production_contact is on but unusable ({problem}); notices go to the creator")
+
+
 def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card: str | None = None,
          status: str = "Done", for_: str = "Everyone", prod_status: str | None = None,
-         blocked_reason: str | None = None) -> None:
+         blocked_reason: str | None = None, contact_class: str | None = None) -> None:
     """Queue one log row. kind: a Type option of the log (Held, Rendered, Question, ...). status Open = needs an answer.
     for_: "creator" or "reviewer" (the profile's people, by name in the log) or a For option as is.
     prod_status: also set the card's "Production status" to this value. Any status but the blocked one clears the
@@ -37,9 +158,23 @@ def emit(cfg: dict, ref: str, kind: str, entry: str, details: str = "", *, card:
             if st.pop(ref, None) is not None:
                 _save(cfg, "blocked.json", st)
     import common
-    if common.one_pass(cfg):  # the row's own id, written with it: an interrupted send is recognised, never repeated
+    routed = None
+    if status == "Open":
+        problem = contact(cfg)["problem"]
+        if problem:
+            _warn_contact(cfg, problem)
+        to = contact_for(cfg, row["for"], contact_class, row["entry"], row["details"])
+        if to != row["for"]:
+            row["for"], row["contact"], routed = to, contact_class, to
+    if routed or common.one_pass(cfg):  # the row's own id, written with it: an interrupted send is recognised, never repeated
         import uuid
         row["op"] = uuid.uuid4().hex[:12]
+    if routed:  # recorded before the row can be created; a failure leaves it unclassified and never stops the notice
+        try:
+            _write_route(cfg, row["op"], {"op": row["op"], "class": contact_class, "to": routed, "ref": ref,
+                                          "at": row["at"], "row": None})
+        except OSError:
+            print("log: a contact route couldn't be recorded; the row will be unclassified")
     with open(cfg["data"] / "outbox.jsonl", "a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -240,7 +375,7 @@ def status_props(cfg: dict, row: dict) -> dict:
 
 
 def blocked(cfg: dict, ref: str, entry: str, reason: str, *, card: str | None = None, for_: str = "reviewer",
-            unblock: str = "", key: str | None = None) -> bool:
+            unblock: str = "", key: str | None = None, contact_class: str | None = None) -> bool:
     """Production can't do something. One Blocked log row (Open) and, on the card, Production status Blocked with the
     reason, so nobody has to dig for it. The same block is reported once; a different reason reports again.
     entry: what production couldn't do. reason: why. unblock: what would let it go on. Returns whether it reported."""
@@ -258,7 +393,7 @@ def blocked(cfg: dict, ref: str, entry: str, reason: str, *, card: str | None = 
     details = reason.strip() + (f"\nTo unblock: {unblock.strip()}" if unblock else "")
     short = f"{entry.rstrip('.')}. {reason.strip()}"[:1400] + (f" To unblock: {unblock.strip()}" if unblock else "")
     emit(cfg, ref, "Blocked", entry, details, card=card, status="Open", for_=for_,
-         prod_status=blocking(cfg)["status"] if card else None, blocked_reason=short)
+         prod_status=blocking(cfg)["status"] if card else None, blocked_reason=short, contact_class=contact_class)
     old = st.get(ref) or {}
     st[ref] = {"key": k, "at": now_iso(), "entry": entry[:180], "card": card,
                "prev": old.get("prev") if old.get("prev") else (prev if prev != blocking(cfg)["status"] else None)}
@@ -278,7 +413,7 @@ def is_blocked(cfg: dict, ref: str) -> bool:
 
 
 def trouble(cfg: dict, ref: str, what: str, error: str, *, card: str | None = None, for_: str = "creator",
-            unblock: str = "", after_min: float = 30, after_tries: int = 3) -> bool:
+            unblock: str = "", after_min: float = 30, after_tries: int = 3, contact_class: str | None = None) -> bool:
     """A step that failed for what may be a passing reason (Notion or Drive not ready, a time-out): kept quiet while
     it retries, then reported as blocked once it has failed after_tries times over at least after_min minutes.
     trouble_cleared() when the step works again. Returns whether it reported."""
@@ -295,7 +430,7 @@ def trouble(cfg: dict, ref: str, what: str, error: str, *, card: str | None = No
     _save(cfg, "trouble.json", st)
     if report:
         blocked(cfg, ref, f"Stuck: {what}", f"It has failed {rec['tries']} times since {rec['first'][:16].replace('T', ' ')} "
-                f"UTC. Last error: {rec['last_error']}", card=card, for_=for_, key=what,
+                f"UTC. Last error: {rec['last_error']}", card=card, for_=for_, key=what, contact_class=contact_class,
                 unblock=unblock or "fix the cause. Production keeps retrying by itself and clears this once it works.")
     return report
 

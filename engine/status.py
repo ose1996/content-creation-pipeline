@@ -363,9 +363,24 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
                       "age": _age(since, now), "attempt": "", "revision": None, "link": link, "timeline": [],
                       "proof": "", "alert": alert, "system": system})
 
+    contact = logbook.contact(cfg)
     for pid, v in (health.get("decisions") or {}).items():
+        # opted in, a row still with the creator has no recorded class: not every assigned row is a reserved decision
         plain_item("decision-" + pid, "needs", v.get("entry") or "Decision in the Production log", ose,
+                   "unclassified: see the row in the Production log" if contact["on"] else
                    "decide in the Production log", v.get("since"), "https://app.notion.com/p/" + pid)
+    if contact["on"]:
+        for pid, v in (health.get("contacts") or {}).items():
+            kind = {"owner-relay": ("waiting", "Owner decision to relay", v["to"], f"relay to {ose}; only {ose} decides"),
+                    "operational": ("waiting", "Reviewer follow-up", v["to"], "follow up"),
+                    "technical": ("trouble", "Technical work", "Technical queue", f"Production's to fix; {v['to']} follows up")
+                    }.get(v.get("class"))
+            if kind:
+                plain_item("contact-" + pid, kind[0], f"{kind[1]}: {v.get('entry') or 'Production log row'}", kind[2],
+                           kind[3], v.get("since"), "https://app.notion.com/p/" + pid)
+        if contact["problem"]:
+            plain_item("contact-config", "trouble", f"Reviewer contact is off: {contact['problem']}. Notices go to "
+                       f"{ose}.", "Technical queue", "fix the profile's people", system=True)
     for i in health.get("incidents") or []:
         if i["key"].startswith(("request:", "decision:", "trouble:")):
             continue

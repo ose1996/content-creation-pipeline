@@ -1045,7 +1045,8 @@ def new_scripts(cfg: dict, con: sqlite3.Connection, only: str | None) -> None:
                         (sid, now(), json.dumps({"reason": "script: " + str(e)[-400:]})))
             print(f"  FAILED {str(e)[-300:]}")
             blocked(cfg, sid, f"No script written for the take {man.get('filename') or sid}", str(e)[-600:],
-                    for_="creator", unblock="tell the creator: this take needs a look before it can be planned.")
+                    for_="creator", unblock="tell the creator: this take needs a look before it can be planned.",
+                    contact_class="technical")
         con.commit()
     print(f"SCRIPTS_POSTED={posted}")
 
@@ -1961,7 +1962,7 @@ def check_live(cfg: dict, con: sqlite3.Connection, rows: list, ready_dir: Path |
                 trouble_cleared(cfg, "live-cards", "reading the live highlights' cards")
             except notion_api.NotionError as e:
                 print(f"live cards: not read ({str(e)[:200]}); will retry")
-                trouble(cfg, "live-cards", "reading the live highlights' cards", str(e)[-400:])
+                trouble(cfg, "live-cards", "reading the live highlights' cards", str(e)[-400:], contact_class="technical")
                 return n
             store = cfg["data"] / LIVE_CARDS
             for r in rows:
@@ -1980,7 +1981,7 @@ def check_live(cfg: dict, con: sqlite3.Connection, rows: list, ready_dir: Path |
                     did = "held"
                 except Exception as e:  # noqa: BLE001  (this card only; the others go on)
                     print(f"{r[0]}: not done yet ({str(e)[-300:]}); will retry")
-                    trouble(cfg, r[0], "acting on the card", str(e)[-400:], card=r[2].split("?")[0])
+                    trouble(cfg, r[0], "acting on the card", str(e)[-400:], card=r[2].split("?")[0], contact_class="technical")
                     did = "retry: " + str(e)[-120:]
                 if did:
                     common.clip_stage(r[0], "card", did, t0)
@@ -2243,7 +2244,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                                    tools=NOTION_READ, timeout=600))
         except Exception as e:  # noqa: BLE001
             print(f"{sid}: could not read Notion ({str(e)[-200:]}); will retry")
-            trouble(cfg, sid, "reading the card", str(e)[-400:], card=page.split("?")[0])
+            trouble(cfg, sid, "reading the card", str(e)[-400:], card=page.split("?")[0], contact_class="technical")
             continue
         trouble_cleared(cfg, sid, "reading the card")
         review, ver = (r.get("review") or "").strip(), (r.get("version") or "")
@@ -2600,7 +2601,8 @@ def cuts_from_takes(cfg: dict, con: sqlite3.Connection, only: str | None) -> int
             where = traceback.extract_tb(e.__traceback__)[-1]
             print(f"{key}: couldn't post the requested cut ({type(e).__name__}: {str(e)[-300:]} at "
                   f"{Path(where.filename).name}:{where.lineno}); will retry")
-            trouble(cfg, key, "posting the requested cut", f"{type(e).__name__}: {str(e)[-300:]}", for_="creator")
+            trouble(cfg, key, "posting the requested cut", f"{type(e).__name__}: {str(e)[-300:]}", for_="creator",
+                    contact_class="technical")
             continue
         trouble_cleared(cfg, key, "posting the requested cut")
         con.commit()

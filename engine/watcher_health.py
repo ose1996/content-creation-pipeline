@@ -64,14 +64,23 @@ def snapshot(cfg: dict) -> dict:
 
 
 def decisions(cfg: dict, open_rows: list[dict]) -> None:
-    """The open log rows that are for the creator, as of the inbox read just made."""
-    name, out = common.creator(cfg), {}
+    """The open log rows that are for the creator, as of the inbox read just made; with production_contact on, also
+    the open rows its route records name (still assigned to the contact they were routed to)."""
+    name, out, contacts = common.creator(cfg), {}, {}
+    routed = logbook.routes(cfg) if logbook.contact(cfg)["on"] else {}
     requests = {r["row"] for r in dot_requests.records(cfg)}  # those have their own incident
     for r in open_rows:
         pid = dot_requests.page_id(r.get("url"))
         if pid and pid not in requests and r.get("For") == name and r.get("Status") in (None, "Open"):
             out[pid] = {"entry": str(r.get("Entry") or "")[:180]}
+        rec = routed.get(pid)
+        if rec and pid not in requests and r.get("For") == rec["to"] and r.get("Status") in (None, "Open"):
+            contacts[pid] = {"entry": str(r.get("Entry") or "")[:180], "class": rec["class"], "to": rec["to"],
+                             "since": dot_requests.seconds(rec.get("at"))}
     with state(cfg) as st:
+        st.pop("contacts", None)
+        if contacts:
+            st["contacts"] = contacts
         old = st.get("decisions") or {}
         st["decisions"] = {k: dict(v, since=(old.get(k) or {}).get("since") or time.time()) for k, v in out.items()}
 

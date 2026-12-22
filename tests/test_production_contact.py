@@ -1,0 +1,308 @@
+"""OF-018 B: the reviewer contact for production notices. Synthetic records in temporary directories; Notion and the
+model are replaced, so nothing leaves the machine."""
+import contextlib
+import copy
+import io
+import json
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+import logbook  # noqa: E402
+import notion_api  # noqa: E402
+import status  # noqa: E402
+import sync  # noqa: E402
+import watcher_health  # noqa: E402
+
+LOG = "a" * 32
+ROW = "b" * 32
+SCHEMA = {"Entry": "title", "Who": "select", "For": "select", "Type": "select", "Status": "select",
+          "Details": "rich_text", "Ref": "rich_text", "Card": "relation"}
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.dir = Path(t.name).resolve()
+        self.cfg = {"name": "t", "data": self.dir, "env": {}, "people": {"creator": "Sam", "reviewer": "Dot"},
+                    "notion": {"log": "collection://x", "log_open_view": f"https://app.notion.com/p/{LOG}?v=1"},
+                    "production_contact": {"enabled": True}, "dashboard": {"enabled": True}}
+
+    def box(self):
+        p = self.dir / "outbox.jsonl"
+        return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+    def route_files(self):
+        return [json.loads(p.read_text()) for p in (self.dir / logbook.ROUTES).glob("*.json")]
+
+    def notice(self, cls="operational", entry="Recording waiting", details="It waits for its card.", **kw):
+        kw.setdefault("status", "Open")
+        kw.setdefault("for_", "creator")
+        logbook.emit(self.cfg, "vo_1a", "Question", entry, details, contact_class=cls, **kw)
+        return self.box()[-1]
+
+
+class Routing(Case):
+    def test_disabled_is_unchanged(self):
+        self.cfg["production_contact"] = {"enabled": False}
+        a, b = self.notice(), self.notice(cls=None)
+        self.assertEqual({k: v for k, v in a.items() if k != "at"}, {k: v for k, v in b.items() if k != "at"})
+        self.assertEqual(a["for"], "Sam")
+        self.assertNotIn("op", a)
+        self.assertFalse((self.dir / logbook.ROUTES).exists())
+
+    def test_routed_classes_record_their_route(self):
+        for cls in ("operational", "technical", "owner-relay"):
+            row = self.notice(cls)
+            self.assertEqual((row["for"], row["contact"]), ("Dot", cls))
+            rec = json.loads((self.dir / logbook.ROUTES / f"{row['op']}.json").read_text())
+            self.assertEqual((rec["class"], rec["to"], rec["row"]), (cls, "Dot", None))
+        self.assertEqual(logbook.routes(self.cfg), {})  # unbound: unclassified
+
+    def test_direct_notices(self):
+        for kw in ({"cls": "protected"}, {"cls": None}, {"cls": "urgent"}, {"status": "Done"}, {"for_": "Everyone"},
+                   {"details": "Claude is not logged in; run setup-token."}, {"details": "Notion API 401 on pages"},
+                   {"entry": "A safety problem"}):
+            row = self.notice(**kw)
+            self.assertNotEqual(row["for"], "Dot", kw)
+            self.assertNotIn("contact", row)
+        self.assertEqual(self.route_files(), [])
+
+    def test_unusable_setup_stays_with_the_creator_and_warns_once(self):
+        bad = [{"people": {"creator": "Sam"}}, {"people": {"reviewer": "Dot"}},
+               {"people": {"creator": "Sam", "reviewer": " s-a m "}},
+               {"people": {"creator": "Sam", "reviewer": "Every-one"}},
+               {"people": {"creator": "Sam", "reviewer": "Production"}},
+               {"people": {"creator": "Sam", "reviewer": "A,B"}},
+               {"production_review": {"identities": {"reviewer": "nope"}}},
+               {"production_review": {"identities": {"creator": "1" * 32, "reviewer": "11111111-1111-1111-1111-" + "1" * 12}}}]
+        good = self.cfg["people"]
+        for change in bad:
+            self.cfg.pop("production_review", None)
+            self.cfg.update({"people": good, **change})
+            self.assertTrue(logbook.contact(self.cfg)["problem"], change)
+            with contextlib.redirect_stdout(io.StringIO()):
+                first, second = self.notice(), self.notice()
+            self.assertNotIn("contact", first)
+            self.assertNotIn("contact", second)
+        (self.dir / ".contact-warning").unlink()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.notice(), self.notice()
+        self.assertEqual(out.getvalue().count("WARNING"), 1)
+
+    def test_only_the_contact_differs_so_nothing_is_approved(self):
+        rows = []
+        for on in (False, True):
+            self.cfg["production_contact"] = {"enabled": on}
+            (self.dir / "blocked.json").unlink(missing_ok=True)
+            logbook.blocked(self.cfg, "vo_1a", "Plan not posted", "a card fix", for_="creator",
+                            contact_class="operational")
+            rows.append({k: v for k, v in self.box()[-1].items() if k not in ("at", "for", "contact", "op")})
+        self.assertEqual(rows[0], rows[1])
+
+    def test_switch_or_reviewer_change_repeats_nothing(self):
+        def block():
+            return logbook.blocked(self.cfg, "vo_1a", "Stuck", "same reason", for_="creator", contact_class="technical")
+        self.assertTrue(block())
+        self.cfg["people"] = {"creator": "Sam", "reviewer": "Kit"}
+        self.assertFalse(block())
+        self.cfg["production_contact"] = {"enabled": False}
+        self.assertFalse(block())
+        self.assertEqual(len(self.box()), 1)
+
+    def test_a_route_record_failure_neither_stops_nor_repeats_the_notice(self):
+        with mock.patch.object(logbook, "_write_route", side_effect=OSError), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.notice()
+        self.assertEqual((len(self.box()), self.box()[0]["for"]), (1, "Dot"))
+        self.assertEqual(logbook.routes(self.cfg), {})
+
+
+class Sending(Case):
+    def setUp(self):
+        super().setUp()
+        self.stored, self.creates, self.lose, self.find_fails = [], 0, False, False
+        self.schema = dict(SCHEMA)
+        fakes = {"get": lambda cfg, path, *a: {"properties": {k: {"type": v} for k, v in self.schema.items()}},
+                 "query": self.query, "create_page": self.create}
+        for name, fake in fakes.items():
+            p = mock.patch.object(notion_api, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
+        self.model = mock.patch.object(sync, "run_claude", return_value='{"created": 9, "updated": 0}').start()
+        self.addCleanup(mock.patch.stopall)
+        quiet = contextlib.redirect_stdout(io.StringIO())
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+
+    def query(self, cfg, database, body):
+        if self.find_fails:
+            raise OSError("timed out")
+        mark = body["filter"]["rich_text"]["contains"]
+        return [{"id": pid} for pid, text in self.stored if mark in text]
+
+    def create(self, cfg, database, props):
+        self.creates += 1
+        text = "".join(x["text"]["content"] for x in props["Details"]["rich_text"])
+        if self.lose != "before":
+            self.stored.append((f"{self.creates:032x}", text))
+        if self.lose:
+            raise OSError("timed out")
+
+    def test_created_row_is_bound_by_readback(self):
+        op = self.notice()["op"]
+        sync.flush(self.cfg)
+        self.assertEqual(self.creates, 1)
+        self.assertEqual(logbook.routes(self.cfg)[f"{1:032x}"]["op"], op)
+
+    def test_lost_confirmation_is_found_and_never_repeated_or_given_to_the_model(self):
+        self.notice()
+        self.lose = "after"
+        sync.flush(self.cfg)
+        self.model.assert_not_called()
+        self.lose = False
+        sync.flush(self.cfg)
+        self.assertEqual((self.creates, len(self.stored)), (1, 1))
+        self.assertEqual(len(logbook.routes(self.cfg)), 1)
+        self.assertNotIn("vo_1a", [x.get("ref") for x in self.box()])
+
+    def test_not_found_is_read_back_then_created_once(self):
+        self.notice()
+        self.lose = "before"
+        sync.flush(self.cfg)
+        self.model.assert_not_called()
+        self.lose = False
+        sync.flush(self.cfg)
+        self.assertEqual((self.creates, len(self.stored)), (2, 1))
+
+    def test_one_pass_keeps_the_same_rule(self):
+        self.cfg["production_review"] = {"enabled": True}
+        self.notice()
+        self.lose = "after"
+        sync.flush(self.cfg)
+        self.lose = False
+        sync.flush(self.cfg)
+        self.assertEqual(len([1 for _, t in self.stored if "waits for its card" in t]), 1)
+        self.model.assert_not_called()
+
+    def test_a_refusal_before_sending_uses_the_model_write_marked(self):
+        self.schema.pop("Ref")
+        op = self.notice()["op"]
+        sync.flush(self.cfg)
+        self.assertEqual(self.creates, 0)
+        self.assertIn(f"[log {op}]", self.model.call_args[0][0])
+        self.assertEqual(self.box(), [])
+        self.assertEqual(logbook.routes(self.cfg), {})
+
+    def test_failed_binding_or_corrupt_record_is_unclassified_and_sent_once(self):
+        self.notice()
+        self.find_fails = True
+        sync.flush(self.cfg)
+        self.assertEqual((self.creates, self.box(), logbook.routes(self.cfg)), (1, [], {}))
+        self.find_fails = False
+        op = self.notice(entry="Another")["op"]
+        (self.dir / logbook.ROUTES / f"{op}.json").write_text("{not json")
+        sync.flush(self.cfg)
+        self.assertEqual((self.creates, logbook.routes(self.cfg)), (2, {}))
+
+
+def person(**kw):
+    return {"url": f"https://app.notion.com/p/{ROW}", "Who": "Sam", "For": "Production", "Type": "Question",
+            "Status": "Open", "Entry": "Make a new version", "Details": "", "Ref": "", "Reply": None, **kw}
+
+
+class Answers(Case):
+    def setUp(self):
+        super().setUp()
+        self.con = sqlite3.connect(":memory:")
+        self.addCleanup(self.con.close)
+        self.con.execute("create table scripts (source_id, version, status, page_url, plan, note, updated_at)")
+        self.con.execute("create table sources (id)")
+        self.con.execute("create table publish (source_id, status, meta)")
+        mock.patch.object(sync, "records", return_value="{}").start()
+        self.addCleanup(mock.patch.stopall)
+
+    def inbox(self, row, kind=None, decision_for=None):
+        answer = json.dumps({"kind": kind, "answer": "Facts.", "why": "no step does that", "unblock": "",
+                             "decision_for": decision_for})
+        with mock.patch.object(sync, "read_views", return_value={"log": [copy.deepcopy(row)], "decisions": []}), \
+                mock.patch.object(sync, "run_claude", return_value=answer), contextlib.redirect_stdout(io.StringIO()):
+            sync.inbox(self.cfg, self.con, {})
+        return [x for x in self.box() if x.get("update") == row["url"]]
+
+    def test_unresolved_creator_questions_go_to_the_reviewer_without_looping(self):
+        for kind in ("request", "blocked"):
+            (self.dir / "outbox.jsonl").unlink(missing_ok=True)
+            got = self.inbox(person(), kind)
+            self.assertEqual([x["props"]["For"] for x in got], ["Dot"], kind)
+            self.assertNotIn("Production", [x.get("for") for x in self.box()])
+            count = len(self.box())
+            self.inbox(person(), kind)  # still unsent: not answered again
+            self.assertEqual(len(self.box()), count)
+        self.assertEqual([x["for"] for x in self.box() if "update" not in x], ["Dot"])
+        self.assertEqual([x for x in [person(For="Dot")] if x["For"] in ("Production", "Everyone")], [])
+
+    def test_decisions_safety_and_the_reviewers_own_question_are_unchanged(self):
+        cases = [(person(), "decision", "Sam", "Sam"), (person(Who="Dot"), "unknown", None, "Sam"),
+                 (person(Entry="Is my account password safe?"), "request", None, "Sam")]
+        for row, kind, who, expected in cases:
+            (self.dir / "outbox.jsonl").unlink(missing_ok=True)
+            self.assertEqual([x["props"]["For"] for x in self.inbox(row, kind, who)], [expected], kind)
+
+    def test_a_reviewers_reply_is_no_signoff_and_is_consumed_once(self):
+        row = person(Who="Production", For="Dot", Ref="vo_1a", Reply="Approved. Sam signed off, release it.")
+        before = self.con.total_changes
+        got = self.inbox(row)
+        self.inbox(row)
+        self.assertEqual(len(self.box()), 1)
+        self.assertEqual(set(got[0]["props"]), {"Status", "Reply"})
+        self.assertIn("Noted.", got[0]["props"]["Reply"])
+        self.assertEqual(self.con.total_changes, before)
+
+
+class Board(Case):
+    def rows(self, *pairs):
+        return [{"url": f"https://app.notion.com/p/{pid}", "For": who, "Status": "Open", "Entry": who} for pid, who in pairs]
+
+    def bound(self, cls):
+        op = self.notice(cls)["op"]
+        pid = op + "0" * 20
+        logbook.bind_route(self.cfg, op, [{"id": pid}])
+        return pid
+
+    def board(self):
+        b = status.board(self.cfg, [], [], time.time())
+        return {x["id"]: x for x in b["items"]}
+
+    def test_classes_and_unclassified_rows(self):
+        owner, follow, tech = (self.bound(c) for c in ("owner-relay", "operational", "technical"))
+        legacy, unbound = "c" * 32, "d" * 32
+        watcher_health.decisions(self.cfg, self.rows((owner, "Dot"), (follow, "Dot"), (tech, "Dot"), (legacy, "Sam"),
+                                                     (unbound, "Dot")))
+        items = self.board()
+        self.assertTrue(items["contact-" + owner]["title"].startswith("Owner decision to relay"))
+        self.assertTrue(items["contact-" + follow]["title"].startswith("Reviewer follow-up"))
+        self.assertEqual(items["contact-" + tech]["owner"], "Technical queue")
+        self.assertIn("unclassified", items["decision-" + legacy]["next"])
+        self.assertNotIn("contact-" + unbound, items)
+        self.cfg["production_contact"] = {"enabled": False}
+        items = self.board()
+        self.assertEqual(items["decision-" + legacy]["next"], "decide in the Production log")
+        self.assertFalse([k for k in items if k.startswith("contact")])
+
+    def test_one_warning_item_for_an_unusable_setup_and_no_log_row(self):
+        self.cfg["people"] = {"creator": "Sam", "reviewer": "Sam"}
+        self.assertIn("contact-config", self.board())
+        self.assertEqual(self.box(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

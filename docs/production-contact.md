@@ -1,0 +1,73 @@
+# Reviewer contact for production notices
+
+Off by default. With `"production_contact": {"enabled": true}`, a **new, open** Production log row that would go to the
+creator goes to `people.reviewer` instead, when its call site classes it as below. The reviewer is a contact, not an
+authority: nothing about approval, sign-off, release, `Who`, the card or the requester changes, and no extra review is
+added.
+
+## Turning it on
+
+`people.creator` and `people.reviewer` must both be written in the profile and differ (compared without case, spaces or
+dashes; `Everyone` and `Production` are not names). When `production_review.identities` holds both, they must be two
+different Notion IDs. `For` uses names, so a name never proves who anyone is. An unusable setup leaves every notice with
+the creator, prints one warning per distinct problem and shows one item on the status page. No log row is written for it.
+
+## Classes
+
+| Class | Who is asked | Status page |
+| --- | --- | --- |
+| `operational` | reviewer follows up | Reviewer follow-up |
+| `technical` | reviewer follows up; Production owns the work (`For` is never set to `Production`) | Technical work |
+| `owner-relay` | reviewer passes it to the creator, who alone decides | Owner decision to relay |
+| `protected` | creator, directly | unchanged |
+
+A call site without a class stays direct. So does any notice whose text names a safety, security, device, sign-in,
+permission, quota or disk problem. That text match can only keep a notice direct, so it errs that way: a read that
+mentions "safety bars" also stays with the creator.
+
+## Creator-facing call sites
+
+| Call site | Class | Why |
+| --- | --- | --- |
+| `intake.py` Drive copy or file ID stuck | operational | someone checks the upload |
+| `intake.py` transcription gave up | technical | a production step failed |
+| `broll.py` clip couldn't be tagged | technical | a production step failed |
+| `voiceover.py` Drive copy stuck | operational | someone checks the upload |
+| `voiceover.py` recording couldn't be read; plan failed | technical | a production step failed |
+| `voiceover.py` waiting for its card | operational; `owner-relay` when a take needs re-recording | only the creator records |
+| `voiceover.py` rendered on the wrong card | owner-relay | the creator's choice; production doesn't act on the reply |
+| `voiceover.py` footage needed | owner-relay | only the creator films |
+| `voiceover.py` plan not posted (creator's) | operational | card or footage fix |
+| `script.py` no script; card read, card action or requested cut failing | technical | a production step failed |
+| `live.py` live step, decision or moment failing | technical | a production step failed |
+| `publish.py` package step failing | technical | a production step failed |
+| `sync.py` log send or read, Metricool read, format write failing | technical | a production step failed |
+| `sync.py` a creator's question production can't finish (blocked, request) | operational | unresolved follow-up |
+| `sync.py` the whole sync failing | protected | may be a sign-in |
+| `sync.py` supervised hand-off and its withdrawal | unclassed, direct | a person acts in Metricool |
+| `sync.py` release stopped or blocked after sign-off; size conflict | unclassed, direct | release and the creator's facts |
+| `sync.py` a question the answerer calls the creator's decision | unclassed, direct | a model's label decides nothing |
+| `sync.py` the reviewer's own question passed to the creator | unchanged | sending it back would loop |
+| `script.py` two instructions conflict; approved but opener held | unclassed, direct | a log reply is used as the choice and isn't verified as the creator's |
+| `release.py`, `revise.py`, `dot_requests.py`, `watcher_health.py` alerts | untouched | not reserved, reviewer-facing already, or protected |
+| `Done` notes to the creator (rendered, drafts, matched, packages ready) | unchanged | nothing is unresolved |
+
+## Who reads a routed row
+
+| Reader | Effect of `For` = reviewer |
+| --- | --- |
+| `watcher_health.decisions` | no creator alert; the status page lists it under its recorded class |
+| `sync.inbox` | unchanged: production's own rows are read only once they have a `Reply`, whatever `For` says |
+| `sync.inbox` reply handling | unchanged, and never verified who replied: a reply is never a sign-off or approval |
+| `live.open_requests` | unchanged: skips production's own rows |
+| `dot_requests` intake | unchanged: production's notices carry no request marker |
+| release and sign-off checks | unchanged: they read the card and verified comments, never `For` |
+
+## Route records
+
+Before a routed row is created, `data/contact-routes/<op>.json` records its class and contact. After the API creates it,
+the row is read back by `[log <op>]` and its ID is added. A missing, corrupt or unbound record leaves the row
+unclassified, as are all older rows. A record failure never blocks, delays or repeats a notice. A routed row whose create
+may have arrived is retried only through the API, which reads it back first. A row the model write sends has no bound ID.
+
+Turning the switch off or changing the reviewer changes no existing row. The status page reads only local records.
