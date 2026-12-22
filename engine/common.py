@@ -20,12 +20,16 @@ CLI:  python3 engine/common.py shell <name>   → prints shell variables for the
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
+import math
 import os
+import re
 import shlex
 import sys
 import time
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -86,12 +90,106 @@ def trim_flags(cmd: list) -> list:
     return flags
 
 
+# ---------- attempt metadata: one bounded, content-free row per claude_cli launch (docs/learning-metrics.md) ----------
+
+_ATTEMPT = contextvars.ContextVar("attempt_context", default={})
+_IDENT = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+_MODEL = r"[A-Za-z0-9][A-Za-z0-9._:@\[\]-]{0,99}"
+MODEL_FIELDS = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "costUSD")
+
+
+def ident(v) -> str | None:
+    """v if it is a short identifier (no spaces or slashes, so no prompt or path), else None."""
+    return v if isinstance(v, str) and re.fullmatch(_IDENT, v) else None
+
+
+def model_name(v) -> str | None:
+    return v if isinstance(v, str) and re.fullmatch(_MODEL, v) else None
+
+
+def amount(v, whole: bool = False):
+    """A reported count or cost: a finite number from 0 to 1e15 (an integer when whole), never a bool; else None."""
+    if isinstance(v, bool) or not isinstance(v, int if whole else (int, float)):
+        return None
+    return v if 0 <= v <= 1e15 else None  # NaN fails both comparisons
+
+
+def clean_models(v) -> dict | None:
+    """Claude Code's modelUsage cut down to model names and their valid numbers. An invalid number is left out; a name
+    that can't be kept makes the whole breakdown unknown, so a cost is never worked out from part of it."""
+    if not isinstance(v, dict) or not v or len(v) > 20:
+        return None
+    out = {}
+    for name, u in v.items():
+        if not model_name(name) or not isinstance(u, dict):
+            return None
+        out[name] = {k: u[k] for k in MODEL_FIELDS if amount(u.get(k), whole=k != "costUSD") is not None}
+    return out
+
+
+@contextlib.contextmanager
+def attempt_context(job_id: str | None = None, task: str | None = None, skill_version: str | None = None,
+                    effort: str | None = None, cohort: str | None = None, assignment: str | None = None):
+    """What the caller explicitly knows about the model calls made inside; nothing is guessed or read from the
+    environment. Values that aren't short identifiers are dropped. A nested context adds to the outer one."""
+    given = {"job_id": job_id, "task": task, "skill_version": skill_version, "effort": effort, "cohort": cohort,
+             "assignment": assignment}
+    token = _ATTEMPT.set({**_ATTEMPT.get(), **{k: v for k, v in given.items() if ident(v)}})
+    try:
+        yield
+    finally:
+        _ATTEMPT.reset(token)
+
+
+def _requested_model(cmd: list) -> str | None:
+    """The model the command asks for (--model), if it names one."""
+    found = None
+    for i, c in enumerate(cmd):
+        if c == "--model" and i + 1 < len(cmd):
+            found = cmd[i + 1]
+        elif isinstance(c, str) and c.startswith("--model="):
+            found = c[len("--model="):]
+    return model_name(found)
+
+
+def _record_attempt(cmd: list, t0: float, outcome: str, reply: dict | None, error: bool) -> dict:
+    """Append one attempt to USAGE_LOG and return what count_model needs. Only numbers, fixed categories and short
+    identifiers are kept. Never raises: metering must not block the work or replace its result or exception."""
+    rec = {"error": error}
+    try:
+        d = reply or {}
+        u = d.get("usage") if isinstance(d.get("usage"), dict) else {}
+        tokens = {k: amount(u.get(src), whole=True) for k, src in zip(
+            TOKEN_KEYS, ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"))}
+        models = clean_models(d.get("modelUsage"))
+        cost = amount(d.get("total_cost_usd"))  # Claude Code's estimate, not a charge
+        rec.update(tokens, models=models)
+        known = [v is not None for v in tokens.values()]
+        context = _ATTEMPT.get()
+        step = Path(sys.argv[0]).stem if sys.argv else ""
+        row = {"row": "attempt", "schema": 2, "attempt_id": uuid.uuid4().hex,
+               "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "step": step[:60] or "?", "purpose": ident(PURPOSE[-1]),
+               **{k: context.get(k) for k in ("job_id", "task", "skill_version", "effort", "cohort", "assignment")},
+               "cost_usd": cost, "cost_basis": "unknown" if cost is None else "cli_estimate", **tokens,
+               "usage": "reported" if all(known) else "partial" if any(known) else "unavailable",
+               "seconds": round(max(0.0, time.time() - t0), 1), "outcome": outcome, "error": error,
+               "billing": billing(), "requested_model": _requested_model(cmd), "models": models,
+               "actual_models": sorted(models) if models else None,
+               "model_status": "unknown" if not models else "single" if len(models) == 1 else "multiple"}
+        line = json.dumps(row, allow_nan=False) + "\n"
+        USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(USAGE_LOG, "a") as f:
+            f.write(line)
+    except Exception:  # noqa: BLE001
+        pass
+    return rec
+
+
 def claude_cli(cmd: list, prompt: str, timeout: int):
-    """Run headless Claude (`claude -p ...`) with only what the call uses (trim_flags) and record what it used (tokens and Claude Code's estimated cost)
-    in USAGE_LOG, for the status page. Returns a CompletedProcess whose stdout is the reply text, as with
-    --output-format text."""
+    """Run headless Claude (`claude -p ...`) with only what the call uses (trim_flags) and record each attempt, failed
+    ones included (tokens and Claude Code's estimated cost, null when not reported), in USAGE_LOG, for the status page
+    and learning_metrics. Returns a CompletedProcess whose stdout is the reply text, as with --output-format text."""
     import subprocess
-    import time
     cmd = [("json" if i and cmd[i - 1] == "--output-format" else c) for i, c in enumerate(cmd)]
     if "--output-format" not in cmd:
         cmd[2:2] = ["--output-format", "json"]
@@ -99,31 +197,23 @@ def claude_cli(cmd: list, prompt: str, timeout: int):
     t0 = time.time()
     try:
         r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        count_model({"error": True})  # it ran, and what it used isn't known
+    except BaseException as e:
+        outcome = ("timeout" if isinstance(e, subprocess.TimeoutExpired) else
+                   "os_error" if isinstance(e, OSError) else
+                   "exception" if isinstance(e, Exception) else "interrupted")
+        count_model(_record_attempt(cmd, t0, outcome, None, True))  # it ran, and what it used isn't known
         raise
-    except OSError:
-        count_model({"error": True})
-        raise
-    text, rec = r.stdout, {"error": bool(r.returncode)}
+    text, reply = r.stdout, None
     try:
         d = json.loads(r.stdout)
         text = d.get("result") or ""
-        u = d.get("usage") or {}
-        rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "step": Path(sys.argv[0]).stem or "?",
-               "cost_usd": d.get("total_cost_usd"), "input": u.get("input_tokens"),
-               "cache_write": u.get("cache_creation_input_tokens"),
-               "cache_read": u.get("cache_read_input_tokens"), "output": u.get("output_tokens"),
-               "seconds": round(time.time() - t0, 1), "error": bool(d.get("is_error") or r.returncode), "billing": billing(),
-               "models": d.get("modelUsage") if isinstance(d.get("modelUsage"), dict) else None}
-        known = [rec[k] is not None for k in TOKEN_KEYS]  # a field the reply left out stays null, never 0
-        rec["usage"] = "reported" if all(known) else "partial" if any(known) else "unavailable"
-        USAGE_LOG.parent.mkdir(parents=True, exist_ok=True)
-        with open(USAGE_LOG, "a") as f:
-            f.write(json.dumps(rec) + "\n")
-    except (ValueError, AttributeError, OSError):
-        pass  # not JSON (an older CLI or a crash): the raw output is the reply
-    count_model(rec)
+        reply = d
+    except (ValueError, AttributeError, RecursionError):
+        pass  # not a JSON object (an older CLI or a crash): the raw output is the reply
+    error = bool(r.returncode or (reply or {}).get("is_error"))
+    outcome = ("nonzero_exit" if r.returncode else "invalid_reply" if reply is None else
+               "reported_error" if error else "ok")
+    count_model(_record_attempt(cmd, t0, outcome, reply, error))
     return subprocess.CompletedProcess(r.args, r.returncode, stdout=text, stderr=r.stderr)
 
 
