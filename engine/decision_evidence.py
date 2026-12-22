@@ -203,9 +203,13 @@ def validate_evidence(record, now):
     capture = fields(record["capture"], ("version", "captured_at", "captured_by", "environment", "handoff"))
     for name in ("version", "captured_by", "environment", "handoff"):
         token(capture[name])
-    utc(capture["captured_at"])
+    captured = utc(capture["captured_at"])
     token(record["access"])  # a label only; nothing here grants or enforces access
     expires = utc(record["expires_at"])
+    if captured > now:
+        raise EvidenceError("future-capture")
+    if captured >= expires:
+        raise EvidenceError("bad-capture-time")
     if record["waveform"] not in ("none", "illustrative"):
         raise EvidenceError("bad-waveform")
     timebase = fields(record["timebase"], ("fps", "speed", "tolerance_frames"))
@@ -226,21 +230,24 @@ def validate_evidence(record, now):
         findings.add("edit-overlap")
 
     def locate(frame):
-        found = []
+        """Status, mapped (edit frame, exact position, edit interval) rows, and every edit interval retaining it."""
+        found, retained = [], []
         for (start, end), (edit_start, edit_end) in segments:
             if start <= frame < end:
+                retained.append((edit_start, edit_end))
                 exact = edit_start + (frame - start) / speed
-                found.append((min(int(exact), edit_end - 1), exact))
+                if int(exact) < edit_end:  # a position past a shortened segment is absent, never clamped into it
+                    found.append((int(exact), exact, (edit_start, edit_end)))
+        if len(retained) > 1:
+            findings.add("ambiguous")
+            return "ambiguous", found, retained
         if not found:
             findings.add("missing")
-            return "missing", found
-        if len(found) > 1:
-            findings.add("ambiguous")
-            return "ambiguous", found
-        return "mapped", found
+            return "missing", found, retained
+        return "mapped", found, retained
 
     def mapped(status, found):
-        frames = [frame for frame, _ in found]
+        frames = [frame for frame, _, _ in found]
         times = [Fraction(frame) / fps for frame in frames]
         return {"status": status, "edit_frames": frames,
                 "edit_seconds": [{"num": t.numerator, "den": t.denominator} for t in times]}
@@ -251,11 +258,15 @@ def validate_evidence(record, now):
         if token(point["id"]) in seen:
             raise EvidenceError("duplicate-id")
         seen.add(point["id"])
-        status, found = locate(integer(point["source_frame"]))
+        status, found, retained = locate(integer(point["source_frame"]))
         claimed = point["edit_frame"]
         if claimed is not None:
             integer(claimed)
-            if found and all(abs(claimed - exact) > tolerance for _, exact in found):
+            # The claim must lie inside a segment retaining the source frame and within tolerance of that mapping.
+            inside = any(start <= claimed < end for start, end in retained)
+            near = not found or any(start <= claimed < end and abs(claimed - exact) <= tolerance
+                                    for _, exact, (start, end) in found)
+            if retained and not (inside and near):
                 findings.add("timestamp-conflict")
                 status = "conflicting"
         points.append(dict(mapped(status, found), id=point["id"]))
@@ -268,7 +279,7 @@ def validate_evidence(record, now):
         seen.add(item["id"])
         if item["field"] not in ("transcript", "caption"):
             raise EvidenceError("bad-comparison")
-        status, found = locate(integer(item["source_frame"]))
+        status, found, _ = locate(integer(item["source_frame"]))
         comparisons.append(dict(mapped(status, found), id=item["id"], field=item["field"],
                                 changes=token_changes(item["before"], item["after"])))
 
@@ -296,5 +307,7 @@ def coverage_entry(record, now):
     result = validate_evidence(record, now)
     if result["status"] != "consistent":
         raise EvidenceError("not-consistent")
+    capture = record["capture"]
     return result["evidence_id"], {"digest": result["digest"], "revision": record["revision"]["id"],
-                                   "expires_at": record["expires_at"]}
+                                   "environment": capture["environment"], "handoff": capture["handoff"],
+                                   "captured_at": capture["captured_at"], "expires_at": record["expires_at"]}

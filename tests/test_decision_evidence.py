@@ -75,6 +75,27 @@ class DecisionEvidenceTest(unittest.TestCase):
                      timebase={"fps": {"num": 30, "den": 1}, "speed": {"num": 2, "den": 1}, "tolerance_frames": 0})
         self.assertEqual((fast["status"], fast["points"][0]["edit_frames"]), ("consistent", [30]))
 
+    def test_tolerance_never_extends_a_half_open_edit_segment(self):
+        short = dict(segments=[{"source": [0, 31], "edit": [0, 30]}], comparisons=[])
+        for claimed, status in ((30, "conflicting"), (29, "missing"), (None, "missing")):
+            with self.subTest(claimed=claimed):
+                result = check(points=at(30, claimed), **short)
+                self.assertEqual((result["status"], result["points"][0]["edit_frames"]), (status, []))
+        self.assertEqual(check(points=at(29, 30), **short)["status"], "conflicting")
+        self.assertEqual(check(points=at(29, 29), **short)["status"], "consistent")
+        later = dict(segments=[{"source": [30, 90], "edit": [10, 70]}], comparisons=[])
+        self.assertEqual(check(points=at(30, 9), **later)["status"], "conflicting")
+
+    def test_capture_context_and_chronology(self):
+        entry = evidence.coverage_entry(record(), NOW)[1]
+        self.assertEqual((entry["environment"], entry["handoff"], entry["captured_at"]),
+                         ("sandbox", "SYN-HANDOFF-1", "2030-01-15T11:00:00Z"))
+        for code, captured, expires in (("future-capture", "2030-01-15T12:00:01Z", "2030-01-16T12:00:00Z"),
+                                        ("bad-capture-time", "2030-01-15T11:00:00Z", "2030-01-15T11:00:00Z")):
+            capture = dict(record()["capture"], captured_at=captured)
+            with self.subTest(code=code), self.assertRaisesRegex(evidence.EvidenceError, code):
+                evidence.coverage_entry(record(capture=capture, expires_at=expires), NOW)
+
     def test_ntsc_rate_is_exact(self):
         result = check(timebase={"fps": {"num": 30000, "den": 1001}, "speed": {"num": 1, "den": 1},
                                  "tolerance_frames": 1})

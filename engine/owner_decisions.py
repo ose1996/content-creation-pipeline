@@ -134,7 +134,8 @@ class OwnerDecisionStore:
     current_state() -> {"fictional": True, "handoff", "environment",
                         "targets": {"<action> <target>": {"revision", "scope", "budget", "coverage"
                                                           [, "require_review"]}},
-                        "evidence": {id: {"digest", "revision", "expires_at"}}}
+                        "evidence": {id: {"digest", "revision", "environment", "handoff", "captured_at",
+                                          "expires_at"}}}
     """
 
     def __init__(self, path, *, owner_id, authenticator, clock, current_state, busy_timeout=5.0):
@@ -236,9 +237,11 @@ class OwnerDecisionStore:
         for item in proposal["evidence"]:
             entry = state["evidence"].get(item["id"])
             try:
-                fields(entry, ("digest", "revision", "expires_at"))
-                live = (entry["digest"] == item["digest"] and entry["revision"] == proposal["revision"]
-                        and now < utc(entry["expires_at"]))
+                fields(entry, ("digest", "revision", "environment", "handoff", "captured_at", "expires_at"))
+                captured, expires = utc(entry["captured_at"]), utc(entry["expires_at"])
+                live = (entry["digest"] == item["digest"]
+                        and all(entry[name] == proposal[name] for name in ("revision", "environment", "handoff"))
+                        and captured <= now and captured < expires and now < expires)
             except EvidenceError:
                 live = False
             if not live:

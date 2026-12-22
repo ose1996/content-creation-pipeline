@@ -46,7 +46,8 @@ class OwnerDecisionTest(unittest.TestCase):
             "targets": {"spend syn/quota": {"revision": "SYN-REV-02", "scope": "fictional captions",
                                             "budget": {"currency": "USD", "minor_units": 500, "calls": 20},
                                             "coverage": "none"}},
-            "evidence": {"SYN-EV-1": {"digest": "a" * 64, "revision": "SYN-REV-02",
+            "evidence": {"SYN-EV-1": {"digest": "a" * 64, "revision": "SYN-REV-02", "environment": "sandbox",
+                                      "handoff": "SYN-HANDOFF-1", "captured_at": "2030-01-15T11:00:00Z",
                                       "expires_at": "2030-01-16T00:00:00Z"}},
         }
         self.store = self.open()
@@ -151,6 +152,22 @@ class OwnerDecisionTest(unittest.TestCase):
         self.refused("expired", self.store.decide, identity, value, "approved", nonce, "good")
         self.assert_undecided()
 
+    def test_evidence_from_another_capture_context_never_satisfies(self):
+        identity, value, nonce = self.pending()
+        original = deepcopy(self.state)
+        for name, wrong in (("environment", "other"), ("handoff", "SYN-HANDOFF-0"),
+                            ("captured_at", "2030-01-15T12:00:01Z"), ("captured_at", "2030-01-16T00:00:00Z")):
+            with self.subTest(name=name, wrong=wrong):
+                self.state = deepcopy(original)
+                self.state["evidence"]["SYN-EV-1"][name] = wrong
+                self.refused("evidence-unavailable", self.store.decide, identity, value, "approved", nonce, "good")
+                self.assert_undecided()
+        # A new handoff needs new evidence, even for the same revision.
+        self.state = deepcopy(original)
+        self.state["handoff"] = "SYN-HANDOFF-2"
+        self.refused("evidence-unavailable", self.store.submit,
+                     proposal(proposal_id="SYN-DEC-02", supersedes=identity, handoff="SYN-HANDOFF-2"))
+
     def test_replay_and_conflict(self):
         identity, value, nonce = self.pending()
         second = self.store.challenge(identity, value, "good")
@@ -233,6 +250,7 @@ class OwnerDecisionTest(unittest.TestCase):
         self.assertEqual(self.store.get(identity)["state"], "superseded")
         self.refused("not-pending", self.store.decide, identity, value, "approved", nonce, "good")
         self.state["handoff"] = "SYN-HANDOFF-2"
+        self.state["evidence"]["SYN-EV-1"]["handoff"] = "SYN-HANDOFF-2"
         self.store.submit(proposal(proposal_id="SYN-DEC-03", supersedes="SYN-DEC-02", handoff="SYN-HANDOFF-2",
                                    expires_at="2030-01-15T13:00:00Z"))
         self.assertEqual(self.store.get("SYN-DEC-02")["state"], "superseded")

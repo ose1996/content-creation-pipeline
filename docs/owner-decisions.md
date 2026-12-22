@@ -37,7 +37,12 @@ Fields (all required; unknown fields are rejected; `schema_version` 1, `fictiona
 
 `speed` is source frames per edit frame, separate from the frame rate. Each segment's edit length must agree with its
 source length at that speed within the tolerance. Retained frames are mapped to edit frames and to exact rational
-seconds. A frame at a segment's end belongs to whatever follows it.
+seconds. A frame at a segment's end belongs to whatever follows it. The tolerance never extends an interval: a
+position past the end of a shortened edit segment is `missing`, and a claimed position outside the segment that
+retains the frame is `conflicting`.
+
+`captured_at` must not be after `now` (`future-capture`) and must be before `expires_at` (`bad-capture-time`); such
+records are refused.
 
 The computed `status`, worst first: `expired`, `conflicting` (length, claimed position or overlapping edit intervals),
 `ambiguous` (a frame reused by more than one segment), `missing` (a frame in no segment, or nothing to check),
@@ -49,8 +54,8 @@ Text is capped at 512 characters and lists at 200 entries. Floats, control bytes
 absolute or `file:` paths, URLs carrying credentials or a query, and obvious credential strings are rejected. This is a
 guard against mistakes, not a secret scanner.
 
-`coverage_entry(record, now)` returns the `(id, {digest, revision, expires_at})` a current state lists for a
-consistent record.
+`coverage_entry(record, now)` returns the `(id, {digest, revision, environment, handoff, captured_at,
+expires_at})` a current state lists for a consistent record. Environment and handoff are the ones recorded at capture.
 
 ## Proposals
 
@@ -98,7 +103,8 @@ The database is marked fictional and bound to one owner ID; any other database i
   handoff is lost.
 - **Deciding.** Authentication comes first. Then, in one `BEGIN IMMEDIATE` transaction, the clock and current state are
   read and the digest, nonce, handoff, environment, revision, scope, budget, coverage, expiry and evidence (listed,
-  same digest and revision, unexpired) are checked before the receipt is written. A busy database or any error rolls
+  same digest; captured at the proposal's revision, environment and handoff; capture time not in the future; unexpired)
+  are checked before the receipt is written. A busy database or any error rolls
   everything back. A request is expired from the instant of `expires_at`.
 - **Replay.** The same nonce, digest, owner and choice returns the original receipt, even after expiry, to an
   authenticated owner. Anything else after a decision is a conflict: journalled, with no change of state.
