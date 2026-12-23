@@ -243,6 +243,36 @@ class Upgrade(Base):
         self.assertEqual((problems[0].qa_code, binding), ("coverage", None))
         self.assertIn(room.EARLIER, problems[0])
 
+    def held_without_a_call(self, record: str, words: str, path=None):
+        store = self.cfg["data"] / "locker-room-checks.json"
+        store.write_text(record)
+        with patch("ingest.probe", return_value={"duration_s": 3}), \
+                patch("locker_room._sample", side_effect=AssertionError("a visual call")):
+            ok, why, code = room.inspect(self.cfg, path or self.file, 0.0, 3.0)
+        self.assertEqual((ok, code), (None, "coverage"), why)
+        self.assertIn(words, why)
+        self.assertEqual(store.read_text(), record)  # nothing migrated or rewritten
+
+    def test_any_earlier_verdict_stops_new_checks_of_every_file(self):
+        other = self.root / "out" / "substitute.mp4"
+        other.write_bytes(b"another clip")
+        for path in (self.file, other):
+            self.held_without_a_call(json.dumps({"locker:of-some-other-range": True}), room.EARLIER, path)
+
+    def test_a_record_that_cannot_be_read_holds(self):
+        for record in ("{", "[]", "null"):
+            self.held_without_a_call(record, room.BAD_CACHE)
+
+    def test_a_current_pass_is_still_read_beside_earlier_verdicts(self):
+        store = self.cfg["data"] / "locker-room-checks.json"
+        with patch("locker_room._sample", return_value=True):
+            self.assertIs(room.inspect(self.cfg, self.file, 0.0, 3.0)[0], True)
+        store.write_text(json.dumps(dict(json.loads(store.read_text()), **{"locker:x": True})))
+        with patch("locker_room._sample", side_effect=AssertionError("a visual call")):
+            self.assertIs(room.inspect(self.cfg, self.file, 0.0, 3.0)[0], True)
+        key = next(k for k in json.loads(store.read_text()) if k != "locker:x")
+        self.held_without_a_call(json.dumps({key: True}), room.BAD_CACHE)
+
     def test_a_render_recorded_before_the_upgrade_is_reused_not_made_again(self):
         plan = {"scenes": [], "version": 1, "mode": "full_take"}
         man = {"path": str(self.file), "source_id": "s", "transcript": {}}

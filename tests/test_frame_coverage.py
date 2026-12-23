@@ -219,7 +219,9 @@ class Verdicts(Case):
             ok, why, code = self.ask(path, start=0.0, end=end)
             self.assertEqual((ok, code, self.sheets_seen), (None, "coverage", 0))
             self.assertIn(room.EARLIER, why)
-        numbered(path, 90)  # a new file has no earlier verdict
+        numbered(path, 90)  # a new file isn't asked about either while earlier verdicts are on record
+        self.assertEqual((self.ask(path, start=0.0, end=3.0)[0], self.sheets_seen), (None, 0))
+        (self.dir / "locker-room-checks.json").unlink()  # a record with none of them
         self.assertIs(self.ask(path, start=0.0, end=3.0)[0], True)
         self.assertIs(self.ask(path, start=0.0, end=3.0)[0], True)
         self.assertEqual(self.sheets_seen, 1)
@@ -366,6 +368,16 @@ class RoundedDuration(Case):
         cov._planned()
         self.assertEqual([t for t, _ in cov.sheets[0]], [Fraction(k, 4) for k in range(6)])
         self.assertEqual(len(cov.sheets), 1)
+
+    def test_a_target_is_not_dropped_for_showing_the_same_picture(self):
+        class Line:
+            tick, video_end, container_end = Fraction(1, 1000), Fraction(12004, 1000), Fraction(12)
+            starts = [Fraction(k, 4) for k in range(48)]
+            ends = starts[1:] + [Fraction(12004, 1000)]
+            audio_end = staticmethod(lambda: None)
+            on_screen = fc.Timeline.on_screen
+        with self.assertRaisesRegex(fc.QAError, "one more sheet"):
+            fc.plan(Line(), Fraction(0), Fraction(12), whole=True)
 
     def test_it_never_takes_another_sheet(self):
         class Line:

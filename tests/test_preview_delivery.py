@@ -881,6 +881,25 @@ class ReleaseBoundaries(LockerEvidence):
             REAL_SHARE(self.cfg, self.synced)
         ran.assert_called_once()
 
+    def test_every_link_attempt_asks_again(self):
+        waiting = subprocess.CompletedProcess([], 1, "", "object not found")
+        other = b"a replacement render" * 20
+        sha = hashlib.sha256(other).hexdigest()
+
+        def replaced():  # with a pass of its own
+            self.synced.write_bytes(other)
+            self.new_p.write_text(json.dumps(dict(current_pass(sha256=sha), sha256=sha)))
+
+        for change, words in ((lambda: self.new_p.unlink(), "playback check"), (replaced, "changed while it waited")):
+            self.synced.write_bytes(BYTES)
+            self.current()
+            ran = mock.Mock(return_value=waiting)
+            with mock.patch.object(publish.subprocess, "run", ran), \
+                    mock.patch.object(publish.time, "sleep", lambda s: change()):
+                with self.assertRaisesRegex(RuntimeError, words):
+                    REAL_SHARE(self.cfg, self.synced)
+            ran.assert_called_once()
+
     def test_an_unchanged_package_file_needs_a_current_pass(self):
         self.cfg["preview_delivery"]["enabled"] = False
         self.con.execute("update scripts set plan = ?", (json.dumps({"networks": ["tiktok"]}),))

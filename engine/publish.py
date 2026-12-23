@@ -448,15 +448,30 @@ def drive_link(path: Path, wait_s: int) -> str | None:
 def share_anyone_with_link(cfg: dict, copy: Path, wait_s: int = 600) -> None:
     """Metricool only fetches Drive videos shared as "anyone with the link" (view only). rclone turns that on for
     just this file. Needs RCLONE_REMOTE (an rclone Google Drive remote for the same account) in local.env."""
-    from logbook import file_problem
-    if why := file_problem(cfg, copy):
-        raise RuntimeError(f"not shared: {why}")
+    import locker_room
+    from logbook import file_problem, fingerprint
+    began: list = []  # the SHA-256 first seen here
+
+    def recheck() -> None:  # these bytes and their current pass, before every attempt
+        if not locker_room.enabled(cfg):
+            return
+        try:
+            sha = fingerprint(copy)["sha256"]
+        except OSError as e:
+            raise RuntimeError(f"{DRIVE_UNREADABLE}: {copy.name} ({e})") from None
+        if why := file_problem(cfg, copy):
+            raise RuntimeError(f"not shared: {why}")
+        began[:] = began or [sha]
+        if sha != began[0]:
+            raise RuntimeError("not shared: the file changed while it waited to be shared")
+    recheck()
     remote, root = cfg["env"].get("RCLONE_REMOTE"), cfg["env"].get("DRIVE_ROOT")
     if not remote or not root:
         raise RuntimeError("RCLONE_REMOTE / DRIVE_ROOT not set in local.env; can't share the video for Metricool")
     rel = copy.relative_to(root)
     deadline = time.time() + wait_s
     while True:  # Drive for desktop can still be uploading after the file has its Drive id
+        recheck()
         r = subprocess.run([shutil.which("rclone") or "/usr/local/bin/rclone", "link", f"{remote}:{rel}"],
                            capture_output=True, text=True, timeout=120)
         if not r.returncode:

@@ -230,13 +230,10 @@ def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole:
     sheets = [[] for _ in range(math.ceil((end - start) / WINDOW_S))]
     for k in range(shown):
         t = start + Fraction(k, RATE)
-        frame = line.on_screen(t)
-        if k // SHEET >= len(sheets):
-            if sheets[-1] and sheets[-1][-1][1] == frame:
-                continue  # already on the last sheet: nothing unseen is left out
+        if k // SHEET >= len(sheets):  # no target is ever dropped, not even one showing the same picture again
             raise QAError("frame coverage: the last quarter second needs one more sheet than the authorized visual calls",
                           qa_facts=facts(expected_samples=shown, decoded_samples=k))
-        sheets[k // SHEET].append((t, frame))
+        sheets[k // SHEET].append((t, line.on_screen(t)))
     used = max(i for i, s in enumerate(sheets) if s)
     if final > sheets[used][-1][1]:
         if len(sheets[used]) >= SHEET:

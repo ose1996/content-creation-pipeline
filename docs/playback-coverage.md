@@ -11,7 +11,7 @@ The old sampler asked FFmpeg for `ceil(seconds × 4)` pictures from the containe
 - Times are exact fractions from the container's start. The frame table comes from the container's samples; every frame in a window is then decoded and its time compared with the table.
 - Every window of a range is decoded and drawn before the first visual call, so a fault late in the range costs no call.
 - Four targets a second over the half-open range, in windows of 12 s, at most 48 pictures a sheet. Each target gets the picture on screen at that moment. A long-held picture covers several targets only as far as its own stated duration reaches; where the next picture starts later than that, or no picture has started yet, the range is held. Some variable-rate files with reordered (B) pictures state durations that fall short and are held for this.
-- For a whole export the targets run to where the picture ends, even when the container's length is rounded down below it. If that needs one more sheet than the calls allow, and shows an unseen picture, the export is held.
+- For a whole export the targets run to where the picture ends, even when the container's length is rounded down below it. No target is dropped: if one needs more than the authorized sheets, the export is held, even if it would show a picture already sampled.
 - The last picture that comes on screen before the end is always shown. It is added only if no target already shows it. For a whole export this is the file's last picture, even where the container's rounded length stops just short of it.
 - The range's end may pass the picture's end by 0.02 s (container rounding), or by up to 0.25 s when decoded sound reaches the end. Nothing is padded.
 - A finished export's picture must be within 0.5 s of its approved length, and its sound may outlast the picture by at most 0.25 s. These are the tolerances `autoedit.qa_video` already uses.
@@ -24,7 +24,7 @@ Limits, enforced while FFmpeg runs: 128 MB for each output stream of a listing (
 
 A range of L seconds never takes more than `ceil(L / 12)` calls, the same ceiling as before. One case needs a decision: if every available sheet is full and the last picture isn't on it (a range whose final window is longer than 11.75 s and at most 12 s, with a new picture in its last quarter second), the range is held instead of spending another call. Allowing it would mean one more call for such a range.
 
-A range with a verdict cached by the earlier sampler is held: the verdict isn't reused, and the range isn't asked about again. No other stretch of that file is asked about in the same run, so a search for a substitute opener spends none on it either. That second guard lasts one process and one file: a search that moves on to a different clip, or a later run that asks about an unanswered stretch first, makes calls as for any new range. Releasing held ranges needs an authorized decision (it costs one set of calls per range, up to 300 per hour of footage).
+**Limitation: one earlier verdict stops all new checks.** While `data/locker-room-checks.json` holds any verdict from another sampler, nothing that isn't already saved under this one is inspected: no range, substitute clip, new recording or finished export, in this run or any later one. Each is held. On a profile that used the rule before the upgrade, that is every new check, until a separately authorized migration, which this change doesn't include. Saved passes of this sampler are still read. A saved-verdict file that can't be read, or a malformed entry, also holds. Earlier code writes its own verdicts after a rollback, so upgrading again stops new checks again. A profile with no saved verdicts checks as usual.
 
 A render recorded before the upgrade is still recognized as the same edit, so it is checked or held, not rendered again.
 
@@ -42,8 +42,9 @@ With the rule on, a passed export check carries `locker: {sampler, policy, sha25
 
 Asked fresh at each release step, for exactly the released bytes (`logbook.sha_problem`, or `evidence_problem` for a file):
 
-- `publish.py` and `preview_delivery.py`: package posting (also for an unchanged file), sharing by link, before each Metricool send, and the private-preview gate. An unreadable Drive copy is still reported and retried as unreadable.
+- `publish.py` and `preview_delivery.py`: package posting (also for an unchanged file), sharing by link (before every `rclone link` attempt, for the bytes first seen), before each Metricool send, and the private-preview gate. An unreadable Drive copy is still reported and retried as unreadable.
 - `release.release()`: before anything when an entry is still a draft, and again before each schedule. Entries already queued as approved are only confirmed. The voiceover record check also compares the pass's SHA-256 with the released bytes.
+- **Open:** the automatic release's Drive copy (`metricool_auto.drive_copy`) copies, checks the copy's MD5 and links it without asking for the evidence again between the copy and the link. It is asked before the copy and before each send.
 - Stored packages (`release.package_asset_problems`, used by the adapter, automatic and supervised routes): before the first write and before each later one. A supervised handoff already delivered is also blocked if its bytes have no current pass.
 
 - New code accepts a pass only with this sampler, this policy and the same bytes. A render in flight, or a delivered preview not yet released, that has only an earlier check is held at its next delivery or release step. Nothing rechecks or releases it automatically.

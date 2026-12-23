@@ -1,5 +1,6 @@
 """Optional visual exclusion for a creator's shirtless locker-room shots."""
 import hashlib
+import json
 import math
 from pathlib import Path
 import subprocess
@@ -24,8 +25,8 @@ VERSION = common.digest(PROMPT, 24)
 STILLS = {".jpg", ".jpeg", ".png", ".heic"}
 UNKNOWN = "Could not verify the locker-room shot"
 EXCLUDE = "Another person is visible in shirtless locker-room footage"
-EARLIER = "this file has a verdict from the earlier sampler; checking it again takes new visual calls, not authorized"
-_earlier: set = set()  # files (path and identity) that hit such a verdict in this process
+EARLIER = "verdicts from the earlier sampler are on record: no new visual check until an authorized migration"
+BAD_CACHE = "the saved verdicts can't be read, so nothing new is checked"
 
 
 def enabled(cfg):
@@ -96,6 +97,26 @@ def _identity(path: Path) -> tuple:
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
+def _saved(store: Path) -> dict:
+    """The saved verdicts. No file yet is an empty record; a file that can't be read is never taken for one."""
+    try:
+        got = json.loads(store.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        got = None
+    if not isinstance(got, dict):
+        raise frame_coverage.QAError(BAD_CACHE)
+    return got
+
+
+def _may_ask(store: Path) -> None:
+    """Asked right before visual work. Any verdict not of this sampler stops all of it: a new call for a held range,
+    or for whatever a caller tries in its place, would be a call the earlier verdicts already paid for."""
+    if any(not k.startswith(f"locker-{SAMPLER}:") for k in _saved(store)):
+        raise frame_coverage.QAError(EARLIER)
+
+
 def inspect(cfg, path, start=0.0, end=None, expected_s=None, known=None):
     """(True, False or None; why; qa_code) for the proposed stretch, or the complete finished file if no end is
     supplied. expected_s: the approved cut length of a finished file. known: a dict that receives the checked "end" and
@@ -124,23 +145,20 @@ def inspect(cfg, path, start=0.0, end=None, expected_s=None, known=None):
         key = f"locker-{SAMPLER}:" + common.digest(identity, 48)
         store = cfg["data"] / "locker-room-checks.json"
         known["sha256"] = sha
-        cache = common.read_json(store, {})
-        saved = cache.get(key)
-        result = saved.get("ok") if isinstance(saved, dict) else None
-        picture = saved.get("picture_s") if isinstance(saved, dict) else None
-        if type(result) is not bool:
-            # A range the earlier sampler answered is held, never asked again: that would add visual calls. Nor is any
-            # other stretch of that file in this run, so a caller looking for a substitute spends none either.
-            old = "locker:" + common.digest([str(path.resolve()), *before, start, end, VERSION], 48)
-            file = (str(path.resolve()), *before)
-            if key in cache or old in cache:
-                _earlier.add(file)
-            if file in _earlier:
-                return None, f"{UNKNOWN} ({EARLIER})", COVERAGE
+        cache = _saved(store)
+        result = picture = None
+        if key in cache:
+            saved = cache[key]
+            if not isinstance(saved, dict) or type(saved.get("ok")) is not bool:
+                raise frame_coverage.QAError(BAD_CACHE)
+            result, picture = saved["ok"], saved.get("picture_s")
+        if result is None:
+            _may_ask(store)
             coverage = None if still else frame_coverage.Coverage(FFMPEG, path, start, end, expected_s, whole)
             at = start
             while at < end:
                 until = min(at + 12, end)
+                _may_ask(store)
                 result = _sample(path, at, until - at, still, coverage=coverage)
                 if result is not True:
                     break
@@ -151,7 +169,7 @@ def inspect(cfg, path, start=0.0, end=None, expected_s=None, known=None):
                 return None, UNKNOWN, COVERAGE
             # where the verified timing says the picture of a whole file ends
             picture = coverage.picture_s() if result and whole else None
-            seen = common.read_json(store, {})
+            seen = _saved(store)
             seen[key] = {"ok": result, "picture_s": picture}
             common.write_json(store, seen)
         known["picture_s"] = picture
