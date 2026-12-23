@@ -871,34 +871,81 @@ class ReleaseBoundaries(LockerEvidence):
         share.side_effect = None
         self.assertEqual((run(), sent.call_count), ("draft", 1))
 
+    def fake_rclone(self, link=0, md5=None):
+        """rclone: Drive holds what the Ready folder holds (or `md5`); the link call answers `link`."""
+        def run(cmd, **kw):
+            if cmd[1] == "md5sum":
+                said = md5 or hashlib.md5(self.synced.read_bytes()).hexdigest()
+                return subprocess.CompletedProcess(cmd, 0, f"{said}  {self.synced.name}", "")
+            return subprocess.CompletedProcess(cmd, link, "", "object not found" if link else "")
+        return mock.Mock(side_effect=run)
+
+    def links(self, ran) -> int:
+        return sum(c.args[0][1] == "link" for c in ran.call_args_list)
+
+    def test_a_ready_copy_that_differs_from_the_render_is_never_linked(self):
+        self.current()
+        other = b"not the render" * 20
+        sha = hashlib.sha256(other).hexdigest()
+        self.synced.write_bytes(other)  # valid evidence for the Ready copy, a different local render
+        self.new_p.write_text(json.dumps(dict(current_pass(sha256=sha), sha256=sha)))
+        ran = self.fake_rclone()
+        with mock.patch.object(publish.subprocess, "run", ran):
+            with self.assertRaisesRegex(RuntimeError, "local render"):
+                REAL_SHARE(self.cfg, self.synced)
+        ran.assert_not_called()
+
+    def test_a_file_that_changes_while_it_is_read_is_never_linked(self):
+        self.current()
+        real, ran = logbook.fingerprint, self.fake_rclone()
+
+        def changes(path):
+            got = real(path)
+            if path == self.out:
+                self.synced.write_bytes(BYTES + b"!")
+            return got
+        with mock.patch.object(logbook, "fingerprint", changes), mock.patch.object(publish.subprocess, "run", ran):
+            with self.assertRaisesRegex(RuntimeError, "unchanged"):
+                REAL_SHARE(self.cfg, self.synced)
+        ran.assert_not_called()
+
+    def test_drive_bytes_that_are_not_the_renders_are_never_linked(self):
+        self.current()
+        ran = self.fake_rclone(md5="0" * 32)
+        with mock.patch.object(publish.subprocess, "run", ran):
+            with self.assertRaisesRegex(RuntimeError, "isn't shared"):
+                REAL_SHARE(self.cfg, self.synced, wait_s=-1)
+        self.assertEqual(self.links(ran), 0)
+
     def test_sharing_by_link_needs_a_current_pass(self):
-        ran = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        ran = self.fake_rclone()
         with mock.patch.object(publish.subprocess, "run", ran):
             with self.assertRaisesRegex(RuntimeError, "not shared"):
                 REAL_SHARE(self.cfg, self.synced)
             ran.assert_not_called()
             self.current()
             REAL_SHARE(self.cfg, self.synced)
-        ran.assert_called_once()
+        self.assertEqual(self.links(ran), 1)
 
     def test_every_link_attempt_asks_again(self):
-        waiting = subprocess.CompletedProcess([], 1, "", "object not found")
         other = b"a replacement render" * 20
         sha = hashlib.sha256(other).hexdigest()
 
         def replaced():  # with a pass of its own
+            self.out.write_bytes(other)
             self.synced.write_bytes(other)
             self.new_p.write_text(json.dumps(dict(current_pass(sha256=sha), sha256=sha)))
 
         for change, words in ((lambda: self.new_p.unlink(), "playback check"), (replaced, "changed while it waited")):
+            self.out.write_bytes(BYTES)
             self.synced.write_bytes(BYTES)
             self.current()
-            ran = mock.Mock(return_value=waiting)
+            ran = self.fake_rclone(link=1)
             with mock.patch.object(publish.subprocess, "run", ran), \
                     mock.patch.object(publish.time, "sleep", lambda s: change()):
                 with self.assertRaisesRegex(RuntimeError, words):
                     REAL_SHARE(self.cfg, self.synced)
-            ran.assert_called_once()
+            self.assertEqual(self.links(ran), 1)
 
     def test_an_unchanged_package_file_needs_a_current_pass(self):
         self.cfg["preview_delivery"]["enabled"] = False

@@ -126,12 +126,15 @@ class Timeline:
         for (dts, pts, dur, _), following in zip(rows, rows[1:] + [None]):
             if NOPTS in (dts, pts) or dur <= 0:
                 raise QAError("frame coverage: a frame has no timestamp or duration")
-            if following and abs(following[0] - dts - dur) > 1:
+            if following and following[0] - dts != dur:
                 raise QAError("frame coverage: unexplained gap or overlap between frames")
         shown = sorted((pts, dur) for _, pts, dur, flags in rows if not flags & DISCARD)
         if not shown:
             raise QAError("frame coverage: no visible frames")
-        self.tick = base
+        # FFmpeg prints the container's start to the microsecond: a first picture that close to it is the start itself,
+        # and every time below is then exact. Nothing else is rounded away.
+        if abs(shown[0][0] * base - self.origin) <= Fraction(1, 1_000_000):
+            self.origin = shown[0][0] * base
         self.starts = [pts * base - self.origin for pts, _ in shown]
         # how long each picture is stated to stay: the next one starting later than that is not proven on screen
         self.ends = [(pts + dur) * base - self.origin for pts, dur in shown]
@@ -199,7 +202,7 @@ def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole:
     if expected_s and abs(video_end - exact(expected_s)) > LENGTH_S:
         raise QAError(f"frame coverage: the picture is {float(video_end):.2f} s, the approved cut "
                       f"{float(expected_s):.2f} s", qa_facts=facts(expected_s=expected_s, decoded_s=video_end))
-    if start < line.starts[0] - line.tick:
+    if start < line.starts[0]:
         raise QAError(f"frame coverage: no picture before {float(line.starts[0]):.3f} s")
     sound = line.audio_end() if whole or end - video_end > ROUNDING_S else None
     streams = video_end
@@ -225,11 +228,18 @@ def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole:
     if visible <= start:
         raise QAError("frame coverage: no picture in the range",
                       qa_facts=facts(expected_samples=asked, decoded_samples=0, decoded_s=video_end))
+    # A target past the picture is left only to a verified audio-only tail: a rounded length alone proves nothing there.
+    beyond = start + Fraction(shown, RATE)  # the first target with no picture, if it lies in the range at all
+    if beyond < end:
+        heard = sound if sound is not None else line.audio_end()
+        if heard is None or heard <= beyond or heard < end - AUDIO_END_S:
+            raise QAError(f"frame coverage: no picture is shown to be on screen at {float(beyond):.3f} s",
+                          qa_facts=facts(expected_samples=asked, decoded_samples=shown, decoded_s=video_end))
     # the last picture that comes on screen before the end
     final = len(line.starts) - 1 if whole else bisect.bisect_left(line.starts, visible) - 1
     horizon = video_end if whole else visible
     for i in range(line.on_screen(start), min(final + 1, len(line.starts) - 1)):
-        if line.starts[i + 1] - line.ends[i] > line.tick and line.ends[i] < horizon:
+        if line.starts[i + 1] > line.ends[i] and line.ends[i] < horizon:  # not one tick is assumed
             raise QAError(f"frame coverage: nothing is shown to be on screen from {float(line.ends[i]):.3f} s "
                           f"to {float(line.starts[i + 1]):.3f} s")
     sheets = [[] for _ in range(math.ceil((end - start) / WINDOW_S))]

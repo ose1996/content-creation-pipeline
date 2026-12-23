@@ -104,10 +104,10 @@ class Timing(Case):
     def test_quarter_seconds_and_short_clips(self):
         path = self.file("three.mp4", 90)
         times = [Fraction(n, 30) for n in range(90)]
-        for start, end in ((0, 3.0), (0, 2.75), (0, 2.76), (0.25, 1.6), (1.3, 2.9), (0, 0.1), (2.95, 3.0),
-                           (0, 3.01)):
+        for start, end in ((0, 3.0), (0, 2.75), (0, 2.76), (0.25, 1.6), (1.3, 2.9), (0, 0.1), (2.95, 3.0)):
             self.assertEqual(sum(self.sheets(path, start, end), []), oracle(times, start, end, 3), (start, end))
         self.assertEqual(self.sheets(path, 0, 0.1), [[0, 2]])
+        self.held(path, 0, 3.01, "no picture is shown")          # a target at 3.000 s: no picture, no sound
         self.held(path, 0, 3.1, "incomplete frame coverage")     # no sound to explain the excess
         self.held(path, 0, 3.0, "approved cut", expected_s=3.6)
 
@@ -432,6 +432,42 @@ class ContinuousDecode(Case):
             ok, why, code = room.inspect(cfg, path, 0.0, 15.0)
         self.assertEqual((ok, code), (None, "coverage"), why)
         ask.assert_not_called()
+
+
+class EveryTick(unittest.TestCase):
+    """One tick (1/1000 s here) is never assumed to be covered."""
+    TICK = Fraction(1, 1000)
+
+    def line(self, starts, ends, video_end=None, sound=None):
+        class Line:
+            tick, on_screen = self.TICK, fc.Timeline.on_screen
+            audio_end = staticmethod(lambda: sound)
+        line = Line()
+        line.starts, line.ends = starts, ends
+        line.video_end = video_end or ends[-1]
+        line.container_end = line.video_end
+        return line
+
+    def held(self, line, start, end, words):
+        with self.assertRaisesRegex(fc.QAError, words):
+            fc.plan(line, Fraction(start), Fraction(end))
+
+    def test_before_the_first_picture(self):
+        line = self.line([self.TICK], [Fraction(1)])
+        self.held(line, 0, 1, "no picture before")
+        self.held(line, 0, self.TICK / 2, "no picture before")
+
+    def test_a_gap_between_two_pictures(self):
+        half = Fraction(1, 2)
+        self.held(self.line([Fraction(0), half], [half - self.TICK, Fraction(1)]), 0, 1, "nothing is shown")
+        self.assertTrue(fc.plan(self.line([Fraction(0), half], [half, Fraction(1)]), Fraction(0), Fraction(1)))
+
+    def test_a_target_past_the_picture_without_sound(self):
+        line = self.line([Fraction(0)], [1 - self.TICK])
+        self.held(self.line([Fraction(0)], [Fraction(1, 2)]), 0, Fraction(51, 100), "no picture is shown")
+        self.assertTrue(fc.plan(line, Fraction(0), Fraction(1)))  # no target lies in the last tick
+        tail = self.line([Fraction(0)], [Fraction(1)], sound=Fraction(6, 5))
+        self.assertTrue(fc.plan(tail, Fraction(0), Fraction(6, 5)))  # a verified audio-only tail
 
 
 if __name__ == "__main__":

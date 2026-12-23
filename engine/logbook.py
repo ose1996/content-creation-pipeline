@@ -536,6 +536,21 @@ def fingerprint(path: Path) -> dict:
     return {"sha256": sha.hexdigest(), "md5": md5.hexdigest(), "bytes": path.stat().st_size}
 
 
+def _stamp(path: Path) -> tuple:
+    s = path.stat()
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
+def same_file_bytes(*paths: Path) -> dict | None:
+    """fingerprint() of the bytes all these files hold, or None when they differ. OSError when one can't be read, or
+    any of them changed while they were being read."""
+    before = [_stamp(p) for p in paths]
+    got = [fingerprint(p) for p in paths]
+    if [_stamp(p) for p in paths] != before:
+        raise OSError("a file changed while it was read")
+    return got[0] if all(g["sha256"] == got[0]["sha256"] for g in got) else None
+
+
 def render_record(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None) -> dict:
     """The exact render the creator is shown: version, file, Drive file ID and fingerprints of the Drive copy."""
     from common import ready_dir
@@ -643,7 +658,8 @@ def evidence_problem(cfg: dict, ref: str, path: Path, version=None) -> str | Non
 
 
 def file_problem(cfg: dict, path: Path) -> str | None:
-    """evidence_problem() for a step that only has the file: the one render that goes by this name."""
+    """evidence_problem() for a step that only has the Ready copy: it must hold the bytes of the one local render that
+    goes by this name, and they must have a current pass."""
     if not locker_room.enabled(cfg):
         return None
     try:
@@ -654,10 +670,16 @@ def file_problem(cfg: dict, path: Path) -> str | None:
             con.close()
     except sqlite3.Error:
         return "production's render records can't be read"
-    refs = [r for r, out in rows if out and Path(out).name == path.name]
-    if len(refs) != 1:
+    found = [(r, Path(out)) for r, out in rows if out and Path(out).name == path.name]
+    if len(found) != 1:
         return f"which render {path.name} is can't be told"
-    return evidence_problem(cfg, refs[0], path)
+    ref, local = found[0]
+    try:
+        if not same_file_bytes(local, path):
+            return f"the Ready copy of {path.name} doesn't have the local render's bytes"
+    except OSError as e:
+        return f"{path.name} and its local render couldn't both be read unchanged ({e.strerror or e})"
+    return evidence_problem(cfg, ref, path)
 
 
 def link_preview(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None) -> dict:

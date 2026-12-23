@@ -349,7 +349,7 @@ def local_change(cfg: dict, con: sqlite3.Connection, ref: str, render: dict) -> 
     """With the locker-room rule on: why this Mac's copy of the render no longer matches what is being released. None
     when it matches, or isn't here (what goes out is the planner's copy, compared by SHA-256)."""
     import locker_room
-    from logbook import fingerprint
+    from logbook import same_file_bytes
     if not locker_room.enabled(cfg):
         return None
     try:
@@ -358,7 +358,8 @@ def local_change(cfg: dict, con: sqlite3.Connection, ref: str, render: dict) -> 
         return None
     local = Path((row or [""])[0] or "")
     try:
-        if local.name != render.get("file") or not local.is_file() or fingerprint(local)["sha256"] == render.get("sha256"):
+        if local.name != render.get("file") or not local.is_file() \
+                or same_file_bytes(local)["sha256"] == render.get("sha256"):
             return None
     except OSError as e:
         return f"{local.name} couldn't be read, so it can't be matched to the release ({e.strerror or e})"
@@ -1363,11 +1364,14 @@ RECORD_CHANGED = ("production's record of this post changed while it was being r
 def package_asset_problems(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict) -> list[str]:
     """[] when the finished file on this Mac is exactly the package's (name and SHA-256), its playback check passed for
     those bytes, and the Drive file with its ID holds them (drive_check); otherwise why not."""
-    from autoedit import file_sha256
-    from logbook import sha_problem
+    from logbook import same_file_bytes, sha_problem
     out = Path((con.execute("select output from drafts where source_id = ?", (ref,)).fetchone() or [""])[0] or "")
     common.tally("media hashes")
-    if out.name != pk["file"] or not out.is_file() or file_sha256(out) != pk["sha256"]:
+    try:
+        here = out.name == pk["file"] and out.is_file() and same_file_bytes(out)["sha256"] == pk["sha256"]
+    except OSError:  # unreadable, or changed while it was read
+        here = False
+    if not here:
         return [f"the finished file on this Mac isn't the package's {pk['file']} (SHA-256 {pk['sha256'][:12]}…)"]
     if why := sha_problem(cfg, ref, pk.get("version"), pk["sha256"]):
         return [why]

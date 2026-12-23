@@ -248,7 +248,7 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     link and nothing goes to Metricool here. Returns whether a package was posted."""
     import notion_api
     from logbook import blocking, changed, export_check, fingerprint, is_blocked, playback, queue_update, unblocked
-    from logbook import evidence_problem, sha_problem
+    from logbook import evidence_problem, same_file_bytes, sha_problem
     from release import make_package, package_blocks, slot_problem, local_time
     from script import approval_problem, plan_code
     row = con.execute("select version, status, plan, page_url, markdown from scripts where source_id = ?", (sid,)).fetchone()
@@ -318,8 +318,13 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         bad = drive_copy_problem(copy, out)
         if bad and bad.startswith(DRIVE_UNREADABLE):
             raise RuntimeError(bad)
-        if not bad and (not out.is_file() or fingerprint(out)["sha256"] != render["sha256"]):
-            bad = "the finished file isn't the bytes this package names"
+        if not bad:
+            try:
+                got = same_file_bytes(out, copy)
+            except OSError as e:
+                raise RuntimeError(f"{DRIVE_UNREADABLE}: {copy.name} ({e})") from None
+            if not got or got["sha256"] != render["sha256"]:
+                bad = "the local render and the Ready copy aren't both the bytes this package names"
         if why := bad or sha_problem(cfg, sid, version, render["sha256"]):
             print(f"{sid}: no package yet: {why[:300]}")
             return False
@@ -450,20 +455,21 @@ def share_anyone_with_link(cfg: dict, copy: Path, wait_s: int = 600) -> None:
     just this file. Needs RCLONE_REMOTE (an rclone Google Drive remote for the same account) in local.env."""
     import locker_room
     from logbook import file_problem, fingerprint
-    began: list = []  # the SHA-256 first seen here
+    began: list = []  # the fingerprint first proven here
 
-    def recheck() -> None:  # these bytes and their current pass, before every attempt
+    def recheck() -> dict | None:  # the Ready and local render bytes and their current pass, before every attempt
         if not locker_room.enabled(cfg):
-            return
+            return None
         try:
-            sha = fingerprint(copy)["sha256"]
+            got = fingerprint(copy)
         except OSError as e:
             raise RuntimeError(f"{DRIVE_UNREADABLE}: {copy.name} ({e})") from None
+        if began and got["sha256"] != began[0]["sha256"]:
+            raise RuntimeError("not shared: the file changed while it waited to be shared")
         if why := file_problem(cfg, copy):
             raise RuntimeError(f"not shared: {why}")
-        began[:] = began or [sha]
-        if sha != began[0]:
-            raise RuntimeError("not shared: the file changed while it waited to be shared")
+        began[:] = began or [got]
+        return got
     recheck()
     remote, root = cfg["env"].get("RCLONE_REMOTE"), cfg["env"].get("DRIVE_ROOT")
     if not remote or not root:
@@ -471,7 +477,18 @@ def share_anyone_with_link(cfg: dict, copy: Path, wait_s: int = 600) -> None:
     rel = copy.relative_to(root)
     deadline = time.time() + wait_s
     while True:  # Drive for desktop can still be uploading after the file has its Drive id
-        recheck()
+        if proof := recheck():  # what gets shared is Drive's object: it must hold these bytes too
+            r = subprocess.run([shutil.which("rclone") or "/usr/local/bin/rclone", "md5sum", f"{remote}:{rel}"],
+                               capture_output=True, text=True, timeout=120)
+            there = (r.stdout or "").split()[:1]
+            if r.returncode and "not found" not in (r.stderr or r.stdout):
+                raise RuntimeError("rclone md5sum failed: " + (r.stderr or r.stdout)[-300:])
+            if r.returncode or there != [proof["md5"]]:  # still uploading
+                if time.time() > deadline:
+                    raise RuntimeError(f"{DRIVE_UNREADABLE}: Drive doesn't hold {copy.name}'s bytes yet, so it isn't shared")
+                time.sleep(30)
+                continue
+            recheck()
         r = subprocess.run([shutil.which("rclone") or "/usr/local/bin/rclone", "link", f"{remote}:{rel}"],
                            capture_output=True, text=True, timeout=120)
         if not r.returncode:
@@ -755,18 +772,22 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
 
             began: list = []  # the SHA-256 this send's checks first saw
 
-            def same_bytes(path: Path) -> None:
+            def same_bytes(path: Path) -> None:  # the Ready copy against the local render, on every ask
                 import locker_room
-                from logbook import fingerprint
+                from logbook import same_file_bytes
                 if not locker_room.enabled(cfg):
                     return
+                if not out.is_file():
+                    raise preview_delivery.ReleaseHeld(f"the local render {out.name} isn't here to compare")
                 try:
-                    sha = fingerprint(path)["sha256"]
+                    got = same_file_bytes(out, path)
                 except OSError as e:
                     raise RuntimeError(f"{DRIVE_UNREADABLE}: {path.name} ({e})") from None
+                if not got:
+                    raise preview_delivery.ReleaseHeld("the Ready copy doesn't have the local render's bytes")
                 if not began:
-                    began.append(sha)
-                elif sha != began[0]:
+                    began.append(got["sha256"])
+                elif got["sha256"] != began[0]:
                     raise preview_delivery.ReleaseHeld("the file changed since this send's checks began")
 
             def cleared(path: Path = copy) -> None:  # the locker-room evidence, read fresh at every boundary
@@ -788,7 +809,7 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                 if why:
                     hold_release(cfg, con, sid, title or "", gate_card, why, scheduled, now)
                     continue
-                same_bytes(out)
+                same_bytes(copy)
             else:
                 cleared()
                 share_anyone_with_link(cfg, copy)
@@ -835,7 +856,7 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
 
                 def gate() -> None:
                     boundary()
-                    same_bytes(out)
+                    same_bytes(copy)
                 media = preview_delivery.release_copy(cfg, sid, out, link, gate)
             entries = {}  # one unpublished entry per network, each with its own copy
             try:
