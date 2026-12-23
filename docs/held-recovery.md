@@ -59,6 +59,11 @@ unsettled: a receipt that isn't verified for these bytes, a preview or matching 
 From then on that file must still be there and unchanged: if it disappears, or another file stands in for it, the item is held and nothing is uploaded, across restarts. `report` writes nothing, so a
 file only `report` has seen is not remembered.
 
+The same holds for every other item while one is evaluated. Its matching files in the listing are recorded for it; its
+card is marked while it is read; downstream, doubtful, duplicate and malformed evidence is saved as its own hold; and a
+file it was ever seen with, or its recorded preview, that is now missing or changed holds it. So tidying the records
+before that item's own run doesn't clear anything.
+
 ## Durable holds
 Malformed or conflicting records, uncertain or duplicate delivery, an observed downstream delivery, a preview that no
 longer verifies and records that moved during verification hold the item for good in that journal. Repairing the data

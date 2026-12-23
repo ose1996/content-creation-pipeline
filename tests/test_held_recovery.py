@@ -1507,7 +1507,7 @@ class EighthReviewHold(Base):
 
     def test_unusable_holds_or_an_earlier_version_stop_everything(self):
         for n, statement in enumerate(("drop table holds", "insert into holds values ('%s', 'nonsense')" % IID,
-                                       "pragma user_version = 11")):
+                                       "pragma user_version = 12")):
             with self.subTest(case=n):
                 world = self.build()
                 hr._journal(self.state, write=True).close()
@@ -2129,6 +2129,137 @@ class ThirteenthReviewHold(Base):
         self.assertEqual(self.codes(hr.recover(world, "syn-pipe/syn_z/syn-card-z@v1", self.state)),
                          ["evidence_unavailable"])
         self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+
+
+class FourteenthReviewHold(Base):
+    """The finding of the independent review of a1f1e00, and the audit it asked for: what is seen of another item while
+    this one is evaluated is kept for that item by the rules its own evaluation has."""
+
+    pair = EleventhReviewHold.pair
+
+    def setUp(self):
+        super().setUp()
+        self.sha = hashlib.sha256(b"other media").hexdigest()
+
+    def file(self, world, file_id="syn-b1", **kw):
+        name = hr._preview_name(world.items[1]["key"], self.sha)
+        return drive_file(file_id, name, self.sha, size=len(b"other media"), **kw)
+
+    def receipt(self, kind="drive_preview", state="verified", file_id="syn-b1"):
+        return {"kind": kind, "state": state, "file_id": file_id, "sha256": self.sha}
+
+    def other_stays_held(self, world, saved, drive, code):
+        """The other item's records are tidy again and only these files are left, over the same journal."""
+        world.__dict__.pop("observe", None)
+        world.items[1], world.drive = copy.deepcopy(saved), dict(world.drive, **drive)
+        del world.effects[:]
+        for e in (hr.recover(world, OTHER, self.state), hr.report(world, self.state)[1]):
+            self.assertEqual(e["state"], "held")
+            self.assertIn(code, self.codes(e))
+        self.assertEqual(world.effects, [])
+
+    def test_downstream_receipt_that_disappears_still_holds_that_item(self):
+        for kind in hr.DOWNSTREAM:
+            for state in ("verified", "sent"):
+                with self.subTest(kind=kind, state=state):
+                    world = self.pair()
+                    saved = copy.deepcopy(world.items[1])
+                    world.drive["syn-b1"] = self.file(world)
+                    world.items[1]["current"]["receipts"].append(self.receipt(kind, state))
+                    first = hr.recover(world, IID, self.state)
+                    self.assertEqual(first["state"], "recovered" if state == "verified" else "held")
+                    self.other_stays_held(world, saved, {}, "downstream_delivery")
+
+    def test_doubt_about_another_item_is_kept_for_it(self):
+        preview = {"status": hr.READY, "file_id": "syn-b1", "version": 1, "qa": "passed",
+                   "link": "synthetic://drive/syn-b1"}
+
+        def card(**kw):
+            return lambda w: w.items[1]["current"]["card"].update(kw)
+
+        def receipts(*entries):
+            return lambda w: w.items[1]["current"]["receipts"].extend(entries)
+        cases = {
+            "uncertain receipt": ("uncertain_delivery", lambda w: receipts(self.receipt(state="uncertain"))(w)),
+            "preview elsewhere": ("uncertain_delivery",
+                                  lambda w: card(preview={**preview, "sha256": self.sha, "qa": "failed"})(w)),
+            "two files": ("duplicate_delivery",
+                          lambda w: receipts(self.receipt(), self.receipt(file_id="syn-b2"))(w)),
+            "malformed card": ("evidence_malformed", card(publish_decision="bank")),
+            "file shared": ("uncertain_delivery",
+                            lambda w: w.drive["syn-b1"]["access"].append("syn-stranger"))}
+        for name, (code, spoil) in cases.items():
+            with self.subTest(case=name):
+                world = self.pair()
+                saved = copy.deepcopy(world.items[1])
+                world.drive["syn-b1"] = self.file(world)
+                spoil(world)
+                hr.recover(world, IID, self.state)
+                self.other_stays_held(world, saved, {"syn-b1": self.file(world)}, code)
+
+    def test_file_of_another_item_seen_in_drive_and_then_gone(self):
+        world = self.pair()
+        saved = copy.deepcopy(world.items[1])
+        world.drive["syn-b1"] = self.file(world)  # no card or receipt names it
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+        del world.drive["syn-b1"]
+        self.other_stays_held(world, saved, {}, "uncertain_delivery")
+        self.assertNotIn(hr.preview_id(OTHER, self.sha), world.drive)
+
+    def test_file_that_vanishes_and_returns_between_other_items_looks(self):
+        world = self.pair()
+        saved = copy.deepcopy(world.items[1])
+        world.drive["syn-b1"] = self.file(world)
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+        del world.drive["syn-b1"]
+        hr.recover(world, IID, self.state)  # seen missing while the first item is verified
+        self.other_stays_held(world, saved, {"syn-b1": self.file(world)}, "uncertain_delivery")
+
+    def test_drive_is_kept_for_every_item_before_a_later_read_fails(self):
+        def crash(*_):
+            raise Crash()
+        world = self.pair()
+        saved = copy.deepcopy(world.items[1])
+        world.drive["syn-b1"] = self.file(world)
+        world.observe = crash
+        with self.assertRaises(Crash):
+            hr.recover(world, IID, self.state)
+        del world.drive["syn-b1"]
+        self.other_stays_held(world, saved, {}, "uncertain_delivery")
+
+    def test_interrupted_read_of_another_card_leaves_that_item_unresolved(self):
+        for error in (Crash, OSError):
+            with self.subTest(error=error.__name__):
+                world = self.pair()
+                saved = copy.deepcopy(world.items[1])
+
+                def observe(iid, world=world, error=error):
+                    if iid == OTHER:
+                        raise error("synthetic")
+                    return hr.SyntheticWorld.observe(world, iid)
+                world.observe = observe
+                if error is Crash:
+                    with self.assertRaises(Crash):
+                        hr.recover(world, IID, self.state)
+                else:
+                    hr.recover(world, IID, self.state)
+                self.other_stays_held(world, saved, {}, "observation_incomplete")
+
+    def test_completed_preview_missing_while_another_item_is_evaluated(self):
+        world = self.pair()
+        self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "recovered")
+        saved, reads = copy.deepcopy(world.items[1]), []
+
+        def observe(iid):
+            look = hr.SyntheticWorld.observe(world, iid)
+            if iid == OTHER:
+                reads.append(iid)
+                if len(reads) == 3:  # after its own two-look verification
+                    look["card"]["preview"] = None
+            return look
+        world.observe = observe
+        hr.recover(world, IID, self.state)
+        self.other_stays_held(world, saved, {}, "preview_unverified")
 
 
 class Command(Base):
