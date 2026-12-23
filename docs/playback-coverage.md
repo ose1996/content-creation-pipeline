@@ -8,7 +8,7 @@ The old sampler asked FFmpeg for `ceil(seconds × 4)` pictures from the containe
 
 ## Sampling
 
-- Times are exact fractions from the container's start. The frame table comes from the container's samples; every frame in a window is then decoded and its time compared with the table.
+- Times are exact fractions from the container's start. The frame table comes from the container's samples; before any sheet is drawn, every frame from the first sample to the last is decoded in one run and its time compared with the table, including frames between two sheets. Each sheet's stretch is decoded and compared again when drawn.
 - Every window of a range is decoded and drawn before the first visual call, so a fault late in the range costs no call.
 - Four targets a second over the half-open range, in windows of 12 s, at most 48 pictures a sheet. Each target gets the picture on screen at that moment. A long-held picture covers several targets only as far as its own stated duration reaches; where the next picture starts later than that, or no picture has started yet, the range is held. Some variable-rate files with reordered (B) pictures state durations that fall short and are held for this.
 - For a whole export the targets run to where the picture ends, even when the container's length is rounded down below it. No target is dropped: if one needs more than the authorized sheets, the export is held, even if it would show a picture already sampled.
@@ -18,7 +18,7 @@ The old sampler asked FFmpeg for `ceil(seconds × 4)` pictures from the containe
 
 Held, with no model call: a missing or repeated timestamp, a frame without a duration, a gap in the frame table, any FFmpeg error message (including with exit status 0), fewer decoded frames than listed, a container longer than its streams explain, a picture that ends early, a finished export with no approved length, or a file that changed during the check.
 
-Limits, enforced while FFmpeg runs: 128 MB for each output stream of a listing (the exact picture bytes for a decode), 2,000,000 frames, 300 s per listing, 90 s per decode, and 900 s to prepare one range's sheets (checked between windows).
+Limits, enforced while FFmpeg runs: 128 MB for each output stream of a listing (the exact picture bytes for a decode), 2,000,000 frames, 300 s per listing, 900 s for the whole-range decode, 90 s per sheet decode, and 900 s to prepare one range's sheets (checked between windows).
 
 ## Visual calls
 
@@ -44,7 +44,7 @@ Asked fresh at each release step, for exactly the released bytes (`logbook.sha_p
 
 - `publish.py` and `preview_delivery.py`: package posting (also for an unchanged file), sharing by link (before every `rclone link` attempt, for the bytes first seen), before each Metricool send, and the private-preview gate. An unreadable Drive copy is still reported and retried as unreadable.
 - `release.release()`: before anything when an entry is still a draft, and again before each schedule. Entries already queued as approved are only confirmed. The voiceover record check also compares the pass's SHA-256 with the released bytes.
-- **Open:** the automatic release's Drive copy (`metricool_auto.drive_copy`) copies, checks the copy's MD5 and links it without asking for the evidence again between the copy and the link. It is asked before the copy and before each send.
+- The automatic release's Drive copy (`metricool_auto.drive_copy`): after the copy is read back and right before it is shared by link, every release check is asked again. A failure leaves the copy unshared and ends that release for a person, like any other stop after it is claimed.
 - Stored packages (`release.package_asset_problems`, used by the adapter, automatic and supervised routes): before the first write and before each later one. A supervised handoff already delivered is also blocked if its bytes have no current pass.
 
 - New code accepts a pass only with this sampler, this policy and the same bytes. A render in flight, or a delivered preview not yet released, that has only an earlier check is held at its next delivery or release step. Nothing rechecks or releases it automatically.

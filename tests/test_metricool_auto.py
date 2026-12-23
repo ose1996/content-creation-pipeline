@@ -14,6 +14,7 @@ import json
 import os
 import runpy
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ import common  # noqa: E402
 import metricool_auto as ma  # noqa: E402
 import release  # noqa: E402
 import supervised  # noqa: E402
+from test_release import evidence  # noqa: E402
 
 COPY_ID = "C" * 28  # the Drive copy's own file ID (the original's is "D" * 30)
 PLANNER_URL = "https://app.metricool.com/planner"
@@ -238,6 +240,41 @@ class Success(Auto):
         self.assertFalse(Path(c["cwd"]).exists())  # cleaned up
         for private in (self.pk["drive_id"], self.pk["sha256"], self.pk["md5"], tpa.SECRET):
             self.assertNotIn(private, c["prompt"])
+
+
+class EvidenceAtShare(Auto):
+    """With the locker-room rule on, the pass is asked again between the copy's readback and its link."""
+
+    def ready_with_evidence(self):
+        pk = self.go()
+        self.w.cfg.setdefault("broll", {})["locker_room_exclusion"] = True
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        meta = json.loads(con.execute("select meta from drafts where source_id = ?", (self.key,)).fetchone()[0] or "{}")
+        meta.update(expected_s=3.0, version=pk["version"])
+        con.execute("update drafts set meta = ? where source_id = ?", (json.dumps(meta), self.key))
+        con.commit()
+        con.close()
+        return evidence(self.w.cfg["data"], self.key, pk["version"], pk["sha256"])
+
+    def test_a_current_pass_is_shared(self):
+        self.ready_with_evidence()
+        self.turn(self.sync)
+        self.assertEqual((len(self.copies()), len(self.links()), len(self.cli.posts)), (1, 1, 2))
+
+    def test_a_pass_withdrawn_during_the_copy_readback_is_never_shared(self):
+        saved = self.ready_with_evidence()
+        real = self.sh
+
+        def withdraws(cmd, **kw):
+            done = real(cmd, **kw)
+            if cmd[1:3] == ["lsjson", "--stat"]:
+                saved.unlink()
+            return done
+        with mock.patch("subprocess.run", withdraws):
+            self.turn(self.sync)
+        self.assertEqual((len(self.copies()), self.links(), self.writer.calls, self.cli.posts), (1, [], [], []))
+        self.assertIn("isn't shared by link", self.manual()[0]["details"])
+        self.assertIn("playback check", self.manual()[0]["details"])
 
 
 class Refused(Auto):

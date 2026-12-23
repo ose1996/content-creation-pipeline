@@ -153,10 +153,9 @@ class Timeline:
         """The frame showing at time t (first picture <= t < video_end; plan() holds anything else)."""
         return max(0, bisect.bisect_right(self.starts, t) - 1)
 
-    def decode(self, wanted: list[int]) -> bytes:
-        """RGB pictures of the wanted frames (ascending, may repeat). Every frame from the first to the last wanted one
-        is decoded and its time compared with the sample table."""
-        first, last = wanted[0], wanted[-1]
+    def verify(self, first: int, last: int, timeout: int = DECODE_TIMEOUT_S) -> list:
+        """Decode every frame from `first` to `last` in one run and compare each one's time with the sample table.
+        Returns the FFmpeg command start that decodes from `first`."""
         count = last - first + 1
         known = facts(expected_samples=count)
         seek = []
@@ -165,12 +164,18 @@ class Timeline:
         head = [self.ffmpeg, "-v", "error", "-nostdin", "-xerror", "-copyts", *seek, "-i", self.path]
         base, rows = _table(_clean(_run([*head, "-map", "0:v:0", "-vf", "scale=16:16", "-fps_mode", "passthrough",
                                          "-enc_time_base", "demux", "-frames:v", count, "-f", "framecrc", "-"],
-                                        DECODE_TIMEOUT_S), "decoding", known))
+                                        timeout), "decoding", known))
         got = [pts * base - self.origin for _, pts, _, _ in rows]
         if len(got) != count or any(abs(a - b) > base for a, b in zip(got, self.starts[first:last + 1])):
             raise QAError(f"frame coverage: incomplete frame coverage (expected {count} decoded frames, "
                           f"got {len(got)}, or their times differ)",
                           qa_facts=facts(expected_samples=count, decoded_samples=len(got)))
+        return head
+
+    def decode(self, wanted: list[int]) -> bytes:
+        """RGB pictures of the wanted frames (ascending, may repeat), after verify() of the stretch they span."""
+        first, last = wanted[0], wanted[-1]
+        head = self.verify(first, last)
         unique = sorted(set(wanted))
         pick = "+".join(f"eq(n,{i - first})" for i in unique)
         filters = (f"select='{pick}',scale={W}:{H}:force_original_aspect_ratio=decrease,"
@@ -273,7 +278,12 @@ class Coverage:
     def _planned(self) -> None:
         if self.sheets is None:
             self.line = Timeline(self.ffmpeg, self.path)
-            self.sheets = plan(self.line, self.start, self.end, self.expected_s, self.whole)
+            sheets = plan(self.line, self.start, self.end, self.expected_s, self.whole)
+            # Every picture from the first shown to the last, in one run: what lies between two sheets is verified too.
+            shown = [i for samples in sheets for _, i in samples]
+            if shown:
+                self.line.verify(min(shown), max(shown), PREPARE_S)
+            self.sheets = sheets
 
     def picture_s(self) -> float | None:
         """Where the verified picture ends; None when nothing was verified."""

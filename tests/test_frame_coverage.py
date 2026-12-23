@@ -390,5 +390,49 @@ class RoundedDuration(Case):
             fc.plan(Line(), Fraction(0), Fraction(12), whole=True)
 
 
+class ContinuousDecode(Case):
+    """30 fps over two sheets: the first ends on frame 352, the next starts on 360."""
+
+    def test_a_missing_picture_between_two_sheets_holds(self):
+        path = self.file("a.mp4", 450)
+        real = fc._run
+
+        def drops(cmd, timeout, limit=None):
+            done = real(cmd, timeout, limit)
+            if "scale=16:16" in cmd:
+                first = 0
+                if "-ss" in cmd:
+                    first = math.ceil(float(cmd[cmd.index("-ss") + 1]) * 30)
+                if first <= 355 < first + int(cmd[cmd.index("-frames:v") + 1]):
+                    lines = done.stdout.decode().splitlines(True)
+                    at = next(i for i, x in enumerate(lines) if not x.startswith("#")) + 355 - first
+                    done.stdout = "".join(lines[:at] + lines[at + 1:]).encode()
+            return done
+        cov = fc.Coverage(FF, path, 0.0, 15.0)
+        with patch.object(fc, "_run", drops), patch.object(fc, "contact_sheet") as drawn:
+            for _ in range(2):  # and asking again doesn't skip it
+                with self.assertRaisesRegex(fc.QAError, "expected 450 decoded frames"):
+                    cov.prepare()
+        drawn.assert_not_called()
+
+    def test_a_corrupt_picture_between_two_sheets_costs_no_call(self):
+        path = self.dir / "a.mp4"
+        ffmpeg("-f", "lavfi", "-i", "testsrc=size=160x120:rate=30", "-frames:v", 450, "-c:v", "mjpeg",
+               "-pix_fmt", "yuvj420p", path)
+        data = bytearray(path.read_bytes())
+        starts, at = [], data.find(b"\xff\xd8\xff")
+        while at >= 0:
+            starts.append(at)
+            at = data.find(b"\xff\xd8\xff", at + 3)
+        self.assertEqual(len(starts), 450)
+        data[starts[355]:starts[356]] = bytes(starts[356] - starts[355])
+        path.write_bytes(bytes(data))
+        cfg = {"data": self.dir, "broll": {"locker_room_exclusion": True}}
+        with patch("ingest.FFMPEG", FF), patch("publish.run_claude", side_effect=AssertionError("a visual call")) as ask:
+            ok, why, code = room.inspect(cfg, path, 0.0, 15.0)
+        self.assertEqual((ok, code), (None, "coverage"), why)
+        ask.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

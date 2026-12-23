@@ -255,10 +255,11 @@ def readback(cfg: dict, pk: dict, net: str) -> tuple[str | None, str]:
     return u, ""
 
 
-def drive_copy(cfg: dict, pk: dict, folder: str) -> tuple[str | None, str]:
+def drive_copy(cfg: dict, pk: dict, folder: str, recheck=None) -> tuple[str | None, str]:
     """(the shared copy's file ID, "") or (None, why): the Drive file copied server side into folder (the original is
     never changed or shared), the copy's bytes (MD5 from Drive) and ID checked, then only the copy shared as anyone with
-    the link can view."""
+    the link can view. recheck(): asked after the copy is read back, right before it is shared; any problem it returns
+    stops the link."""
     remote, root, rdir = cfg["env"].get("RCLONE_REMOTE"), cfg["env"].get("DRIVE_ROOT"), common.ready_dir(cfg)
     if not (remote and root and rdir):
         return None, "RCLONE_REMOTE, DRIVE_ROOT or the ready folder isn't set"
@@ -278,6 +279,8 @@ def drive_copy(cfg: dict, pk: dict, folder: str) -> tuple[str | None, str]:
     fid = st.get("ID") if isinstance(st, dict) and st.get("IsDir") is False and st.get("Name") == pk["file"] else None
     if not (isinstance(fid, str) and DRIVE_ID.fullmatch(fid)) or fid == pk["drive_id"]:
         return None, "the Drive copy's own file ID couldn't be read, or it isn't a separate file"
+    if recheck and (why := recheck()):  # the copy and its readback take a while
+        return None, "after the copy was read back, this no longer holds, so it isn't shared by link: " + "; ".join(why)
     r = rclone(["link", dst])
     if r is None or r.returncode or fid not in (r.stdout or "") or "drive.google.com" not in (r.stdout or ""):
         return None, "the Drive copy couldn't be shared by link (it may be shared all the same)"
@@ -479,7 +482,7 @@ def run(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
         said = [f"Automatic release of package {d12} stopped: " + "; ".join(why)
                 + (f". Already in Metricool: {', '.join(f'{n} ({s})' for n, s in nets.items())}" if sent else
                    ". Nothing was scheduled in Metricool")
-                + (f". The shared Drive copy is in \"{folder}\"" if folder else "") + f". {NEXT}"]
+                + (f". The Drive copy for sharing is in \"{folder}\"" if folder else "") + f". {NEXT}"]
         write("stopped", "stopped", {"problems": said})  # if even this can't be written, the open row says as much
         res.update(state="manual", nets=dict(nets))
         problems.extend(said)
@@ -502,7 +505,8 @@ def run(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
     folder = f"{FOLDER}/{secrets.token_hex(16)}"
     if not write("open", "copying"):
         return stop(["production's record of this release couldn't be moved on before the Drive copy"])
-    fid, why = drive_copy(cfg, pk, folder)
+    import locker_room
+    fid, why = drive_copy(cfg, pk, folder, gate if locker_room.enabled(cfg) else None)
     if not fid:
         return stop([why])
     if not write("open", "shared"):
