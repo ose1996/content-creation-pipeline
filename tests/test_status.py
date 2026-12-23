@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -189,7 +190,7 @@ console.log(JSON.stringify([a.childNodes.map(n => n.attrs["data-k"]), a.childNod
         self.assertEqual(out, [["b", "c", "d"], True, True, True, "two, later", True, True])
 
 
-class Board(unittest.TestCase):
+class Records(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
@@ -203,6 +204,8 @@ class Board(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+
+class Board(Records):
     def test_off_has_no_board(self):
         self.cfg["dashboard"]["enabled"] = False
         self.assertNotIn("board", status.data(self.cfg))
@@ -500,6 +503,76 @@ console.log(JSON.stringify(out));
         self.assertIn("none recorded", remote)
         self.assertIn("usable ranges unknown", broll)
         self.assertIn("#steps thead{display:table-header-group}", status.PAGE)  # column names stay on a phone
+
+
+class Overview(Records):
+    """The first screen from local records: who acts, what is held and why; unknown is never zero."""
+
+    def records(self):
+        data = self.cfg["data"]
+        self.cfg["live"] = {"max_candidates": 3}
+        con = sqlite3.connect(data / "studio.db")
+        con.execute("create table scripts (source_id text, version int, status text, page_url text, plan text, "
+                    "updated_at text, note text)")
+        con.execute("create table drafts (source_id text, output text)")
+        con.execute("create table publish (source_id text, status text, created_at text, meta text)")
+        for sid, st, note in (("review", "pending", ""), ("blocked", "pending", ""), ("package", "rendered", ""),
+                              ("sent", "rendered", ""), ("banked", "held", "banked by the reviewer")):
+            con.execute("insert into scripts values (?, 1, ?, null, ?, '2026-12-21T10:00:00+00:00', ?)",
+                        (sid, st, json.dumps({"title": f"<b>{sid}</b> post"}), note))
+        con.execute("insert into publish values ('package', 'package', '', ?)", (json.dumps({"at": "x"}),))
+        con.execute("insert into publish values ('sent', 'published', '', '{}')")
+        con.commit()
+        con.close()
+        (data / "blocked.json").write_text(json.dumps({"blocked": {"entry": "Not rendered after approval: blocked v1"}}))
+        (data / "outbox-sent.jsonl").write_text(json.dumps({
+            "ref": "blocked", "type": "Blocked", "entry": "Not rendered after approval: blocked v1", "for": "Dot",
+            "details": "Asks for slow motion, see https://x.test/a and /Users/me/private.mp4\nTo unblock: say."}) + "\n")
+        (data / "live.json").write_text(json.dumps({"lives": {}}))
+        logbook.beat(self.cfg, "watch")
+
+    def test_counts_reasons_and_next_actor(self):
+        self.records()
+        out = status.data(self.cfg)
+        o = out["overview"]
+        self.assertEqual(o["waiting"], {"reviews": 1, "candidates": 0, "holds": 1})
+        self.assertEqual({k: o["ready"][k] for k in ("package", "published", "rendered")},
+                         {"package": 1, "published": 1, "rendered": 0})
+        rows = {a["id"]: a for a in o["actions"]}
+        self.assertEqual(sorted(rows), ["blocked", "package"])
+        self.assertEqual((rows["blocked"]["who"], rows["blocked"]["note"]), ("Dot", "sent in the Production log"))
+        self.assertEqual(rows["blocked"]["why"], "Not rendered after approval: Asks for slow motion, see … and …")
+        self.assertEqual(rows["package"]["why"], "Release package pending: publish time unknown")
+        self.assertIsNone(o["needs"]["count"], "no current log read: not a zero")
+        self.assertEqual(o["limit"], 3)
+        self.assertEqual(o["work"]["heartbeat"], "ok")
+        self.assertIn("Held at review", next(p["status"] for p in out["posts"] if p["id"] == "blocked"))
+        logbook.beat(self.cfg, "inbox-read")
+        self.assertEqual(status.data(self.cfg)["overview"]["needs"]["count"], 0)
+
+    def test_missing_or_damaged_records_are_unknown(self):
+        (self.cfg["data"] / "blocked.json").write_text("{")
+        (self.cfg["data"] / "live.json").write_text("{")
+        o = status.data(self.cfg)["overview"]
+        self.assertEqual(o["waiting"], {"reviews": None, "candidates": None, "holds": None})
+        self.assertIsNone(o["ready"]["rendered"])
+        self.assertIsNone(o["bank"])
+        self.assertIsNone(o["limit"])
+        self.assertEqual(o["unreadable"], ["Posts", "Lives", "Recorded holds"])
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_the_first_screen_escapes_and_says_unknown(self):
+        self.records()
+        got = run_page(self, f"window.showStatus({json.dumps(status.data(self.cfg))});" + """
+console.log(JSON.stringify(Object.fromEntries(["o-needs", "o-wait", "o-ready", "o-actions", "o-bank", "o-work"]
+  .map(i => [i, els[i].innerHTML]))));""")
+        self.assertIn("unknown", got["o-needs"])
+        self.assertIn("&lt;b&gt;blocked&lt;/b&gt; post", got["o-actions"])
+        self.assertNotIn("<b>blocked", got["o-actions"])
+        self.assertIn("Next: Dot", got["o-actions"])
+        self.assertIn("publish time unknown", got["o-actions"])
+        self.assertIn("at most 3 candidates", got["o-bank"])
+        self.assertIn("checking in", got["o-work"])
 
 
 if __name__ == "__main__":

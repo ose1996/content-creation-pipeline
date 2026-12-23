@@ -1,6 +1,7 @@
 """Post copy is Dot's to write (production never proposes it), and every headless Claude call is recorded for the
 status page. Fixtures only: no Claude, Notion or Metricool call is made."""
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -9,9 +10,11 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import release  # noqa: E402
 import script  # noqa: E402
+import test_production_review as tpr  # noqa: E402
 
 from test_release import Fixture, ReleaseTest, heading, para  # noqa: E402
 
@@ -173,6 +176,111 @@ class CallsAreTrimmed(unittest.TestCase):
 
 
 del ReleaseTest  # only the subclass runs here
+
+
+
+class HeldFullTake(tpr.Review):
+    """A lift-only clip held after approval by a reading that didn't know what a full take renders gets one more."""
+
+    def setUp(self):
+        super().setUp()
+        self.carded("L2")
+        self.pid = self.w.card(tpr.LIFT)
+        self.w.notion.comment(self.pid, "Keep the gym sound.")
+        self.answer({"changed": True, "unsupported": ["the whole recording"]})
+        self.w.approve(self.pid, prop=False)
+        self.turn()
+        self.assertEqual((self.calls(), self.renders()), (1, 0))
+        self.key = self.plan(tpr.LIFT)["key"]
+        self.answer({"changed": False})
+
+    def answer(self, value):
+        self.w.model.say["reconcile"] = lambda p: value
+
+    def calls(self):
+        return self.w.model.calls.count("reconcile")
+
+    def renders(self):
+        return self.w.local.count("render")
+
+    def cards(self) -> dict:
+        return json.loads((self.w.cfg["data"] / "live-cards.json").read_text())
+
+    def held_by_the_old_engine(self):
+        st = self.cards()
+        del st[self.key]["full_take_read"]
+        (self.w.cfg["data"] / "live-cards.json").write_text(json.dumps(st))
+        # the old prompt didn't describe a full take, so its cached answer isn't an answer to the new one
+        (self.w.cfg["data"] / "derived-cache.json").unlink(missing_ok=True)
+
+    def test_an_unchanged_card_is_read_once_more_and_renders(self):
+        self.held_by_the_old_engine()
+        sig = self.cards()[self.key]["sig"]
+        self.turn()
+        self.assertEqual((self.calls(), self.renders(), self.plan(tpr.LIFT)["status"]), (1, 1, "rendered"))
+        self.assertIn('"mode": "full_take"', self.w.model.prompts[0])
+        self.assertIn("planned_duration_s", self.w.model.prompts[0])
+        self.assertEqual(self.cards()[self.key]["sig"], sig)
+        self.turn()
+        self.assertEqual(self.calls(), 0)
+
+    def test_still_unsupported_keeps_the_hold_and_asks_only_once(self):
+        for answer in ({"changed": False, "unsupported": ["a slow motion ending"]},
+                       {"changed": True, "scene_times": [{"scene": 1, "start_at": 2.0}]}):  # another range
+            with self.subTest(answer=answer):
+                self.held_by_the_old_engine()
+                self.answer(answer)
+                self.turn()
+                self.assertEqual((self.calls(), self.renders(), self.plan(tpr.LIFT)["status"]), (1, 0, "pending"))
+                self.turn()
+                self.assertEqual(self.calls(), 0)
+
+    def test_a_failed_or_unusable_reading_saves_nothing_and_is_retried(self):
+        self.held_by_the_old_engine()
+        for answer in (RuntimeError("the model is away"), {"note": "no verdict"}):
+            self.answer(answer)
+            self.turn()
+            self.assertEqual((self.calls(), self.renders()), (1, 0))
+            self.assertNotIn("full_take_read", self.cards()[self.key])
+        self.answer({"changed": False})
+        self.turn()
+        self.assertEqual((self.calls(), self.renders()), (1, 1))
+
+    def test_another_hold_or_a_rendered_clip_is_never_read_again(self):
+        blocked = self.w.cfg["data"] / "blocked.json"
+        was = blocked.read_text()
+        self.held_by_the_old_engine()
+        blocked.write_text(was.replace("Not rendered after approval", "Some other hold"))
+        self.turn()
+        self.assertEqual((self.calls(), self.renders()), (0, 0))
+        blocked.write_text(was)
+        self.turn()
+        self.assertEqual((self.calls(), self.renders()), (1, 1))
+        blocked.write_text(was)
+        self.held_by_the_old_engine()
+        self.turn()
+        self.assertEqual((self.calls(), self.renders()), (0, 0))
+
+    def manifest(self) -> Path:
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        path = con.execute("select manifest from sources where id = ?", (self.key.split("#")[0],)).fetchone()[0]
+        con.close()
+        return Path(path)
+
+    def test_a_different_length_is_held_with_its_own_reason_and_no_reading(self):
+        path = self.manifest()
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), duration_s=12.0)))
+        self.held_by_the_old_engine()
+        self.turn()
+        self.assertEqual((self.calls(), self.renders()), (0, 0))
+        self.assertIn("length doesn't match", json.loads((self.w.cfg["data"] / "blocked.json").read_text())[self.key]["entry"])
+
+    def test_a_missing_manifest_takes_the_trouble_path(self):
+        self.manifest().unlink()
+        self.held_by_the_old_engine()
+        self.turn()
+        self.assertEqual((self.calls(), self.renders()), (0, 0))
+        self.assertIn("can't verify the clip", (self.w.cfg["data"] / "trouble.json").read_text())
 
 
 if __name__ == "__main__":

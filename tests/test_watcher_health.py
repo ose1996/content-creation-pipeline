@@ -1,6 +1,7 @@
 """OF-014 alerts on temporary records, a synthetic clock and a recorded sender. Nothing is shown or installed."""
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -18,7 +19,7 @@ from test_dot_requests import ROW, config  # noqa: E402
 LOW = shutil._ntuple_diskusage(100, 100, 0)
 
 
-class Alerts(unittest.TestCase):
+class Records(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
         self.addCleanup(t.cleanup)
@@ -38,6 +39,8 @@ class Alerts(unittest.TestCase):
         logbook.beat(self.cfg, "watch")
         os.utime(self.cfg["data"] / ".beat-watch", (self.t0 + after,) * 2)
 
+
+class Alerts(Records):
     def test_off_does_nothing(self):
         self.cfg["alerts"]["enabled"] = False
         with mock.patch.object(shutil, "disk_usage", return_value=LOW):
@@ -117,6 +120,68 @@ class Alerts(unittest.TestCase):
     def test_state_is_owner_only(self):
         self.check(0)
         self.assertEqual(os.stat(self.cfg["data"] / "health.json").st_mode & 0o777, 0o600)
+
+
+
+class HeldSummary(Records):
+    """watch.sh's "scripts held" line is a review hold with a next actor, not an owner alert; nothing else changes."""
+
+    def line(self) -> str:
+        sh = (Path(health.__file__).parent / "watch.sh").read_text()
+        said = re.search(r'notify "\$h (script\(s\) held:[^"]*)" Basso', sh)[1]
+        return "3 " + said.replace("$P_REVIEWER", "Dot")
+
+    def repeat(self, message, start=0):
+        for t in (0, 900, 1900):
+            health.note_failure(self.cfg, message, now=self.t0 + start + t)
+        return self.check(start + 1900)
+
+    def record(self, *holds):
+        """(ref, outbox file or None): a recorded block and, if any, its log row."""
+        data = self.cfg["data"]
+        (data / "blocked.json").write_text(json.dumps({ref: {"entry": f"Not rendered: {ref}"} for ref, _ in holds}))
+        for name in ("outbox.jsonl", "outbox-sent.jsonl"):
+            (data / name).write_text("".join(json.dumps({"ref": ref, "type": "Blocked", "entry": f"Not rendered: {ref}",
+                                                         "for": "Dot"}) + "\n" for ref, f in holds if f == name))
+
+    def incident(self):
+        return next(i for i in health.snapshot(self.cfg)["incidents"] if i["key"].startswith("failure:"))
+
+    def test_the_watchers_own_line_is_a_quiet_hold_with_the_next_actor(self):
+        self.record(("a", "outbox-sent.jsonl"))
+        self.assertEqual(self.repeat(self.line()), [])
+        i = self.incident()
+        self.assertEqual((i["needs"], i["owner"], self.sent), (False, "Dot", []))
+        self.assertIn("Sent in the Production log; next: Dot.", i["message"])
+
+    def test_an_unsent_or_unrecorded_hold_is_said_first(self):
+        self.record(("a", "outbox.jsonl"), ("b", None))
+        self.repeat(self.line())
+        i = self.incident()
+        self.assertEqual(i["owner"], "Production")
+        self.assertIn("1 hold(s) NOT SENT yet (queued); 1 hold(s) with NO DELIVERY RECORD", i["message"])
+        self.record()
+        self.check(1960)
+        self.assertIn("NO ROUTE RECORDED", self.incident()["message"])
+
+    def test_anything_added_and_real_failures_still_alert(self):
+        for n, message in enumerate((self.line() + " Rendering an approved script failed.",
+                                     "Rendering an approved script failed. See workspace/t/data/watch.log")):
+            self.repeat(message, start=n * 10)
+        self.assertEqual(len(self.sent), 2)
+
+    def test_the_old_owner_alert_closes_and_other_alerts_stay(self):
+        with mock.patch.object(health, "held_summary", return_value=False):  # as the old code alerted
+            for t in (0, 900, 1900):
+                health.note_failure(self.cfg, "Production log sync failed", now=self.t0 + t)
+            self.repeat(self.line())
+        self.assertEqual(len(health.snapshot(self.cfg)["alerts"]), 2)
+        self.check(1960)
+        st = health.snapshot(self.cfg)
+        self.assertEqual([a["message"].split(".")[0] for a in st["alerts"].values()], ["A watcher step keeps failing"])
+        self.assertCountEqual([h.get("resolution") for h in st["history"]], ["reclassified", None])
+        self.assertEqual(len(st["incidents"]), 2)
+        self.assertEqual(len(self.sent), 2)
 
 
 if __name__ == "__main__":

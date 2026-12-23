@@ -30,6 +30,9 @@ import logbook  # noqa: E402
 DEFAULTS = {"min_free_gb": 2, "heartbeat_stale_min": 10, "grace_min": 10, "persist_min": 30}
 MONITOR_EVERY_S = 300
 FAILURE_FRESH_S = 3600  # a failure not seen for this long has stopped
+# watch.sh's aggregate for scripts held at review, word for word: an editorial hold, not a fault or an owner's job
+HELD_SUMMARY = ("{n} script(s) held: production couldn't make a version that does what {who} asked. The reasons are in "
+                "the Production log.")
 
 
 def rules(cfg: dict) -> dict:
@@ -90,7 +93,7 @@ def decisions(cfg: dict, open_rows: list[dict]) -> None:
 def note_failure(cfg: dict, message: str, now: float | None = None) -> None:
     """A failure the watcher reported. Alone it stays on the page; repeated over time it becomes an incident."""
     now = time.time() if now is None else now
-    text = re.sub(r"\d+", "#", message)[:200]
+    text = normalized(message)
     key = hashlib.sha256(text.encode()).hexdigest()[:10]
     with state(cfg) as st:
         fails = st.setdefault("failures", {})
@@ -136,6 +139,67 @@ def mark_false(cfg: dict, alert_id: str) -> bool:
     return bool(found)
 
 
+def normalized(message: str) -> str:
+    return re.sub(r"\d+", "#", message)[:200]
+
+
+def held_summary(cfg: dict, text: str) -> bool:
+    """Whether a recorded failure is exactly the held-scripts aggregate. Anything added to it is a failure as before."""
+    return text == normalized(HELD_SUMMARY.format(n=0, who=common.reviewer(cfg)))
+
+
+def holds(cfg: dict) -> list[dict] | None:
+    """What production has recorded as blocked (data/blocked.json), each with who its log row was addressed to and
+    whether that row went out ("sent", "queued", or None: no record of it). None: the record can't be read."""
+    try:
+        st = json.loads((cfg["data"] / "blocked.json").read_text())
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        return None
+    if not isinstance(st, dict):
+        return None
+    rows = {}
+    for name, state_ in (("outbox-sent.jsonl", "sent"), ("outbox.jsonl", "queued")):  # still queued wins
+        try:
+            lines = (cfg["data"] / name).read_text().splitlines()
+        except (OSError, ValueError):
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict) and r.get("type") == "Blocked":
+                rows[(str(r.get("ref")), str(r.get("entry")))] = (r, state_)
+    out = []
+    for ref, b in st.items():
+        if not isinstance(b, dict):
+            continue
+        row, state_ = rows.get((ref, str(b.get("entry"))), ({}, None))
+        out.append({"ref": ref, "entry": str(b.get("entry") or ""), "at": b.get("at"), "for": row.get("for"),
+                    "delivery": state_, "details": str(row.get("details") or "")})
+    return out
+
+
+def held_route(cfg: dict) -> tuple[str, str]:
+    """(who acts next on the held scripts, one sentence saying so) from the recorded blocks and their log rows.
+    A hold that wasn't sent, or has no record, is said first: nobody is assumed to be handling it."""
+    recorded = holds(cfg)
+    found = [h for h in recorded or [] if not h["entry"].startswith("Stuck:")]
+    if not found:
+        return "Production", ("NO ROUTE RECORDED: no hold reason or delivery can be read here, so nobody is confirmed "
+                              "to be handling it. Next: Production checks the Production log.")
+    sent = sorted({str(h["for"]) for h in found if h["delivery"] == "sent" and h["for"]})
+    queued = sum(h["delivery"] == "queued" for h in found)
+    unknown = sum(h["delivery"] is None or (h["delivery"] == "sent" and not h["for"]) for h in found)
+    warn = ([f"{queued} hold(s) NOT SENT yet (queued)"] if queued else []) + (
+        [f"{unknown} hold(s) with NO DELIVERY RECORD"] if unknown else [])
+    who = " and ".join(sent) or "Production"
+    said = f"Sent in the Production log; next: {who}." if sent else "Next: Production gets the reason delivered."
+    return "Production" if warn else who, (f"{'; '.join(warn)}. " if warn else "") + said
+
+
 def trouble_items(cfg: dict) -> list[dict]:
     """Steps that keep failing (data/trouble.json), as a fixed category: the error text stays in the file."""
     try:
@@ -157,8 +221,8 @@ def incidents(cfg: dict, st: dict, now: float, monitor: bool) -> list[dict]:
     r, out = rules(cfg), []
     persist = r["persist_min"] * 60
 
-    def add(key, message, digest="", needs=True):
-        out.append({"key": key, "message": message, "digest": digest or message, "needs": needs})
+    def add(key, message, digest="", needs=True, **more):
+        out.append({"key": key, "message": message, "digest": digest or message, "needs": needs, **more})
 
     if shutil.disk_usage(cfg["data"]).free < r["min_free_gb"] * 1e9:
         add("disk", "The Mac is low on disk space. Free some space; details on the status page.", "low")
@@ -181,6 +245,11 @@ def incidents(cfg: dict, st: dict, now: float, monitor: bool) -> list[dict]:
         add("trouble:" + t["key"], f"{why}. Next step: {step}. See the status page.", t["category"], who == "ose")
     for k, f in (st.get("failures") or {}).items():
         if f["count"] >= 3 and now - f["first"] >= persist and now - f["last"] <= FAILURE_FRESH_S:
+            if held_summary(cfg, str(f.get("text"))):
+                who, said = held_route(cfg)
+                add("failure:" + k, "Scripts held at review: production couldn't make the version asked. " + said, k,
+                    False, owner=who, next="see the recorded reason; other work carries on", reclassified=True)
+                continue
             add("failure:" + k, "A watcher step keeps failing. See Technical trouble on the status page.", k)
     for rec in dot_requests.records(cfg) if dot_requests.enabled(cfg) else []:
         if rec["state"] == "needs_ose":
@@ -233,6 +302,10 @@ def check(cfg: dict, monitor: bool = False, now: float | None = None, send=None)
         found = incidents(cfg, st, now, monitor)
         alerts = st.setdefault("alerts", {})
         live = {i["key"] for i in found}
+        for i in found:  # an owner alert raised for what is now only a review hold ends here; the incident stays
+            if i.get("reclassified") and i["key"] in alerts:
+                _close(st, i["key"], now, "reclassified")
+                del alerts[i["key"]]
         for key in list(alerts):
             # the watcher's own run proves it is back; the monitor concludes nothing during a grace period
             if key not in live and not (key == "watcher" and monitor and now < st.get("grace_until", 0)):

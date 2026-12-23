@@ -356,6 +356,35 @@ class NarrowRevisions(unittest.TestCase):
         self.assertIn("none of the captions", vo.caption_lines_for(plan, "Use a newer opener clip"))
 
 
+
+LIFT_ONLY = {"title": "Curls", "mode": "full_take", "start_at": 0.0, "format": "title_only", "scenes": [], "drop": [],
+             "duration_s": 63.0, "source": {"filename": "private-gym.mp4", "duration_s": 63.0},
+             "live": {"file": "private live.mp4", "start": 1637.0, "end": 1700.0, "lift": True}}
+
+
+class FullTakeView(unittest.TestCase):
+    def test_a_revision_sees_what_the_renderer_will_play(self):
+        v = script.revision_view(LIFT_ONLY, "Keep the gym sound.")
+        self.assertEqual({k: v[k] for k in ("mode", "format", "start_at", "planned_duration_s", "source_duration_s")},
+                         {"mode": "full_take", "format": "title_only", "start_at": 0.0, "planned_duration_s": 63.0,
+                          "source_duration_s": 63.0})
+        self.assertEqual(v["live"], {"start": 1637.0, "end": 1700.0, "lift": True})
+        self.assertIn("to the end of the recording", v["renders"])
+        self.assertNotIn("private", json.dumps(v))
+        self.assertNotIn("audio", v, "a setting the plan doesn't state isn't invented")
+        self.assertEqual(script.full_take_view(PLAN), {}, "other plans' prompts and cache keys are unchanged")
+
+    def test_lengths_agree_to_a_frame_from_the_start_trim(self):
+        plan = dict(LIFT_ONLY, start_at=5.0, duration_s=58.0)
+        self.assertIsNone(script.full_take_mismatch(plan, {"duration_s": 63.0}))
+        self.assertIsNone(script.full_take_mismatch(plan, {"duration_s": 63.03}))
+        self.assertIn("planned length", script.full_take_mismatch(dict(plan, duration_s=63.0), {"duration_s": 63.0}))
+        self.assertIn("source length", script.full_take_mismatch(plan, {"duration_s": 62.5}))
+        for man in ({}, {"duration_s": None}, {"duration_s": "63"}, {"duration_s": 0}):
+            with self.subTest(man=man), self.assertRaisesRegex(RuntimeError, "can't verify"):
+                script.full_take_mismatch(plan, man)
+
+
 if __name__ == "__main__":
     unittest.main()
 

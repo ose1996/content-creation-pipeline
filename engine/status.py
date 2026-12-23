@@ -386,7 +386,7 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
         if i["key"].startswith(("request:", "decision:", "trouble:")):
             continue
         plain_item(i["key"], "needs" if i["needs"] else "trouble", i["message"], ose if i["needs"] else
-                   "Technical queue", "see the message", alert=True, system=True)
+                   i.get("owner") or "Technical queue", i.get("next") or "see the message", alert=True, system=True)
     # a decision or request incident is about a row already listed: that row is the alert
     listed = {x["id"]: x for x in items}
     for i in health.get("incidents") or []:
@@ -554,6 +554,112 @@ def usage_by_task() -> dict | None:
         return None
 
 
+def recorded_reason(h: dict) -> str:
+    """A recorded block in plain words: its headline and the reason on its log row. Never raw errors, links or paths."""
+    head = h["entry"].split(":", 1)[0]
+    why = h["details"].split("\nTo unblock:")[0]
+    if head.startswith("Render failed") or re.search(r"Last error|Traceback|Error:", why):
+        why = ""  # the row holds a tool's own words: they stay in the log
+    why = re.sub(r"https?://\S+|(?<!\w)/(?:[\w.~-]+/)+\S*", "…", " ".join(why.split()))
+    return f"{head}: {why[:220]}" if why else head
+
+
+def publish_slot(meta: dict) -> str:
+    pk = meta.get("package")
+    return local(pk.get("slot")) if isinstance(pk, dict) and isinstance(pk.get("slot"), str) else ""
+
+
+def overview(cfg: dict, scripts: list | None, pubs: dict, vos: list | None, lives_: list | None, queued: set,
+             board_: dict) -> dict:
+    """The first screen: what needs the owner, what waits on the reviewer, what is ready or held and why. From local
+    records only; anything that can't be read is None ("unknown"), never zero. It decides and changes nothing."""
+    import watcher_health
+    ose, dot = common.creator(cfg), common.reviewer(cfg)
+    states = {x["what"]: x["state"] for x in board_["sources"]}
+    mine = [x for x in board_["items"] if x["bucket"] == "needs"]
+    recorded = watcher_health.holds(cfg)
+    held = {h["ref"]: h for h in recorded or [] if not h["entry"].startswith("Stuck:")}
+    titles = {r["id"]: r["title"] for r in scripts or []} | {r["id"]: r["title"] for r in vos or []}
+    actions, seen = [], set()
+
+    def act(ref, title, who, why, note=""):
+        if ref not in seen:
+            seen.add(ref)
+            actions.append({"id": ref, "title": str(title)[:140], "who": who, "why": why, "note": note})
+
+    status_of = {r["id"]: r for r in scripts or []}
+    for ref, h in held.items():
+        note = {"sent": "sent in the Production log", "queued": "NOT SENT yet (queued)"}.get(
+            h["delivery"], "NO DELIVERY RECORD")
+        pub, meta = pubs.get(ref, ("", {}))
+        if pub == "package" and not publish_slot(meta):
+            note += " · publish time unknown"
+        title = titles.get(ref) or h["entry"].split(":", 1)[-1].strip()
+        act(ref, title, h["for"] or "Unknown", recorded_reason(h), note)
+    counts = {"reviews": 0, "queued": 0, "rendered": 0, "copy": 0, "package": 0, "scheduled": 0, "published": 0}
+    latest = ""
+    for r in scripts or []:
+        ref, st = r["id"], r["status"]
+        pub, meta = pubs.get(ref, ("", {}))
+        if st == "pending":
+            if ref in queued:
+                counts["queued"] += 1
+            elif ref not in held:
+                counts["reviews"] += 1
+        elif st == "held" and not r["note"].startswith("banked") and ref not in held:
+            act(ref, r["title"], "Unknown", "Held: no reason recorded here")
+        elif st == "rendered":
+            latest = max(latest, r["updated"])
+            counts[pub if pub in ("copy", "package", "scheduled", "published") else "rendered"] += 1
+            if pub == "package":
+                slot = publish_slot(meta)
+                if isinstance(meta.get("package"), dict):
+                    act(ref, r["title"], dot, "Release package waiting for sign-off",
+                        f"publish time {slot}" if slot else "publish time unknown")
+                else:
+                    act(ref, r["title"], "Unknown", "Release package pending: publish time unknown",
+                        "no reason recorded")
+            elif pub == "copy":
+                act(ref, r["title"], dot, "Rendered: waiting for post copy")
+            elif pub == "failed":
+                act(ref, r["title"], "Production", "Rendered, but not in Metricool")
+    for r in vos or []:
+        if r["id"] in queued:
+            counts["queued"] += 1
+        elif r["_waiting"] and r["id"] not in held:
+            counts["reviews"] += 1
+        elif r["tone"] == "bad":
+            act(r["id"], r["title"], "See the log", r["status"])
+    waiting_dot = sum(a["who"] == dot for a in actions)
+    actions.sort(key=lambda a: (a["who"] != ose, "NOT" not in a["note"] and "NO " not in a["note"], a["who"] != dot))
+    bank = None
+    live_records = common.read_json(cfg["data"] / "live.json", {}).get("lives")
+    if isinstance(live_records, dict) and isinstance(board_["baseline"], dict):
+        bank = dict(board_["baseline"])
+    limit = None
+    if cfg.get("live"):
+        try:
+            import live
+            limit = int(live.rules(cfg)["max_candidates"])
+        except Exception:  # noqa: BLE001
+            limit = None
+    unreadable = [what for what, value in (("Posts", scripts), ("Voiceovers", vos), ("Lives", lives_),
+                                           ("Recorded holds", recorded)) if value is None]
+    known = scripts is not None and vos is not None
+    return {"ose": ose, "dot": dot,
+            "needs": {"count": len(mine) if mine or states.get("Production log read") == "ok" else None,
+                      "items": [str(x["title"])[:140] for x in mine[:3]]},
+            "waiting": {"reviews": counts["reviews"] if known else None,
+                        "candidates": None if lives_ is None else sum(1 for x in lives_ for c in x["candidates"] if c["open"]),
+                        "holds": waiting_dot if known and recorded is not None else None},
+            "ready": dict({k: (counts[k] if known else None) for k in
+                           ("queued", "rendered", "copy", "package", "scheduled", "published")}, latest=local(latest)),
+            "work": {"heartbeat": states.get("Watcher heartbeat", "unavailable"),
+                     "trouble": sum(x["bucket"] == "trouble" for x in board_["items"])},
+            "actions": actions[:8], "more": max(0, len(actions) - 8), "unreadable": unreadable,
+            "bank": bank, "limit": limit, "held": sorted(held)}
+
+
 def data(cfg: dict) -> dict:
     WHO["reviewer"] = common.reviewer(cfg)
     d, root = cfg["data"], Path(__file__).resolve().parents[1]
@@ -566,28 +672,52 @@ def data(cfg: dict) -> dict:
            "beat": [{"what": k, "min": int((now - p.stat().st_mtime) // 60)} for k, p in stamps if p.exists()],
            "posts": [], "ready": [], "broll": [], "activity": []}
     db = d / "studio.db"
+    scripts, records = None, {}  # scripts None: the posts can't be read, which is never "none waiting"
     if db.exists():
         con = sqlite3.connect(db)
-        pubs = dict(con.execute("select source_id, status from publish").fetchall()) \
-            if con.execute("select name from sqlite_master where name='publish'").fetchone() else {}
+        scripts = []
+        if con.execute("select name from sqlite_master where name='publish'").fetchone():
+            for sid, st, meta in con.execute("select source_id, status, meta from publish"):
+                try:
+                    meta = json.loads(meta or "{}")
+                except ValueError:
+                    meta = {}
+                records[sid] = (st, meta if isinstance(meta, dict) else {})
+        pubs = {k: v[0] for k, v in records.items()}
         outs = dict(con.execute("select source_id, output from drafts where output is not null").fetchall())
         today = datetime.now().astimezone().isoformat()[:10]
         for sid, v, st, page, plan_s, upd, note in con.execute(
                 "select source_id, version, status, page_url, plan, updated_at, note from scripts "
                 "where status != 'superseded' order by updated_at desc"):
             label, tone = plain(st, note, v, pubs.get(sid))
+            try:
+                title = json.loads(plan_s or "{}").get("title") or sid
+            except (ValueError, AttributeError):
+                title = sid
+            scripts.append({"id": sid, "v": v, "status": st, "note": note or "", "title": title, "updated": upd or ""})
             if tone == "off" and (upd or "") < today:
                 continue  # banked or finished before today: off the board
-            out["posts"].append({"id": sid, "v": v, "_waiting": st == "pending", "title": json.loads(plan_s or "{}").get("title") or sid, "status": label, "tone": tone,
+            out["posts"].append({"id": sid, "v": v, "_waiting": st == "pending", "title": title, "status": label, "tone": tone,
                                  "file": (outs.get(sid) or "").rsplit("/", 1)[-1] if st == "rendered" else "",
                                  "updated": local(upd), "card": (page or "").split("?")[0]})
         con.close()
-    out["voiceovers"] = voiceovers(d)
-    out["lives"] = lives(d, cfg)
+    unread = set()
+    for key, read in (("voiceovers", lambda: voiceovers(d)), ("lives", lambda: lives(d, cfg))):
+        try:
+            out[key] = read()
+        except Exception:  # noqa: BLE001  (one bad record never takes the page down)
+            out[key] = []
+            unread.add(key)
     pr, rows = out["progress"], out["posts"] + out["voiceovers"]
     queued = approved(d, rows)
     if dashboard_on(cfg):
         out["board"] = board(cfg, out["posts"], out["lives"], now)
+        out["overview"] = overview(cfg, scripts, records, None if "voiceovers" in unread else out["voiceovers"],
+                                   None if "lives" in unread else out["lives"], queued, out["board"])
+        held = set(out["overview"].pop("held"))
+        for row in out["posts"]:
+            if row["id"] in held and row["_waiting"] and row["id"] not in queued:
+                row.update(status=f"Held at review (v{row['v']}): the reason is above", tone="bad")
     models = model_settings(cfg, now)
     if models:
         out["models"] = models
@@ -655,14 +785,20 @@ main{max-width:1320px;margin:0 auto;padding:20px 20px 40px;display:grid;grid-tem
 .panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px}
 #alarm{background:var(--bad);color:var(--page);padding:10px 20px;font-weight:600}
 ul{list-style:none;margin:0;padding:0}small,.mute{color:var(--mute);font-size:13px}p{margin:8px 0 0}
-.nowp{background:var(--zone);border-radius:12px;padding:14px 20px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,340px);gap:8px 40px;align-items:start}
-.nowp h2{font-size:13px;color:var(--mute);margin:0 0 4px;letter-spacing:0}
-.now{font-size:18px;font-weight:600;display:flex;align-items:center;gap:10px;flex-wrap:wrap}.now small{font-weight:400}
+.nowp{background:var(--zone)}.beat{margin-top:8px}
+.now{font-size:15px;font-weight:600;display:flex;align-items:center;gap:10px;flex-wrap:wrap}.now small{font-weight:400}
 .idle{color:var(--mute);font-weight:500;font-size:16px}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--cob);animation:p 1.4s infinite}@keyframes p{50%{opacity:.3}}
 .beat li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;font-size:13px}.beat span{color:var(--mute);text-align:right}
-.work{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:32px;align-items:start}
-.work.noboard{grid-template-columns:minmax(0,1fr)}
+.over{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:stretch}.over.solo{grid-template-columns:minmax(0,1fr)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}.card h2,#s-why h2{font-size:15px;margin-bottom:6px}
+.card li{margin-top:4px;font-size:13px}.num{font-size:30px;font-weight:700;letter-spacing:-.02em;line-height:1.15;margin-right:8px}
+.card.hot{border-color:var(--bad);border-width:2px}
+.acts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(440px,100%),1fr));gap:0 28px}
+.acts li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;padding:8px 0;border-bottom:1px solid var(--rule);align-content:start}
+.acts b{font-size:14px}.acts .by{font-size:13px;font-weight:600;color:var(--cob)}.acts span.why{grid-column:1/-1;font-size:13px}
+.acts small{grid-column:1/-1}
+#o-bank{margin:0;padding:10px 16px}
 #board h2{font-size:22px}
 button,input{font:inherit;color:inherit;border:1px solid var(--line);background:var(--card);border-radius:8px;min-height:32px;padding:4px 12px}
 button{cursor:pointer}button:hover{border-color:var(--cob);color:var(--cob)}button:active{background:var(--zone)}
@@ -686,8 +822,10 @@ input{width:100%;padding-left:32px;caret-color:var(--cob)}input::placeholder{col
 .q.alert .t::before{content:"Alert · ";color:var(--bad)}
 .open{padding:10px 0;white-space:nowrap;font-size:13px;text-align:right}.body{padding:0 0 12px 16px}.body li{margin-top:3px}
 .empty{padding:20px 0;color:var(--mute)}
-#rail>section{padding:0 0 16px;margin-bottom:16px;border-bottom:1px solid var(--line)}#rail>section:last-child{border:0}#rail h2{font-size:16px;margin-bottom:8px}
-.work.noboard #rail{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:0 32px}
+#rail{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:16px 32px;margin:12px 0 24px;align-items:start}
+#rail h2{font-size:16px;margin-bottom:8px}#diag>summary{font-weight:600;min-height:32px}
+.none thead,.none small,#board.none #shown{display:none}.none h2,#board.none h2{margin:0;font-size:15px}.none td{border:0;padding-bottom:0}
+#board.none .empty{padding:4px 0 0}.nowp .now{display:block}.nowp .dot{display:inline-block;margin-right:8px}
 #models li{margin-top:8px}
 #sources li{display:grid;grid-template-columns:8px minmax(0,1fr) 78px 76px;gap:8px;align-items:center;padding:3px 0;font-size:13px}
 #sources i{width:8px;height:8px;border-radius:50%;background:var(--ok)}#sources .stale i{background:var(--wait);border-radius:1px}#sources .unavailable i{background:var(--bad);border-radius:0;transform:rotate(45deg)}
@@ -705,8 +843,9 @@ th{font-size:12px;color:var(--mute);font-weight:600;border-bottom-color:var(--li
 .nowbar{flex-basis:100%;max-width:560px;font-size:13px;font-weight:400}
 .cand td:first-child{padding-left:20px}
 .three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px;align-items:start}.three li{margin-bottom:7px}.three h2{font-size:16px}
-@media(max-width:980px){.work{grid-template-columns:minmax(0,1fr)}.three,.nowp{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:700px){main{padding:12px;gap:16px}header{padding:12px}.panel{padding:14px}button,input,#filters button{min-height:44px}.search{max-width:none}
+@media(max-width:1100px){.over{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:980px){.three{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:700px){.over{grid-template-columns:minmax(0,1fr)}.card a{display:inline-flex;align-items:center;min-height:44px}main{padding:12px;gap:12px}header{padding:12px}.panel{padding:14px}button,input,#filters button{min-height:44px}.search{max-width:none}
 thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid var(--rule)}td{border:0;padding:1px 0}td:empty{display:none}
 td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summary{min-height:44px}
 .cand td{padding-left:12px}.cand td:first-child{padding-left:12px}
@@ -719,12 +858,26 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <header><div><div class=brand><svg width=34 height=30 viewBox="0 0 34 30" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><rect x=2 y=3 width=30 height=20 rx=4 /><path d="M7 13h4l3-6 5 12 3-6h5M12 27h10"/></svg><h1 id=title>Watcher status</h1></div><p id=upd>Loading…</p></div></header>
 <div id=alarm role=alert hidden></div>
 <main>
-<section class=nowp aria-labelledby=nowh><div><h2 id=nowh tabindex=-1>Right now</h2><ul id=now></ul></div><ul class=beat id=beat aria-label="Age of each check"></ul></section>
-<div class=work id=work>
+<div class="over solo" id=over>
+<section class=card id=o-c1 hidden><h2 id=o-needsh tabindex=-1>Needs you</h2><div id=o-needs></div></section>
+<section class=card id=o-c2 hidden><h2 id=o-waith tabindex=-1>Waiting on the reviewer</h2><div id=o-wait></div></section>
+<section class=card id=o-c3 hidden><h2 tabindex=-1>Ready and release</h2><div id=o-ready></div></section>
+<section class="card nowp" aria-labelledby=nowh><h2 id=nowh tabindex=-1>Right now</h2><ul id=now></ul><div id=o-work></div><ul class=beat id=beat aria-label="Age of each check"></ul></section>
+</div>
+<section class=panel id=s-why hidden><h2 tabindex=-1>What’s waiting, and why</h2><ul class=acts id=o-actions></ul><div id=o-more></div></section>
+<p class=panel id=o-bank hidden></p>
+<div id=work>
 <section class=panel id=board hidden aria-labelledby=qh><h2 id=qh tabindex=-1>Queue</h2>
 <div id=alerts hidden></div>
-<div class=tools><div id=filters role=group aria-label="Filter the queue"></div><div class=search><svg width=15 height=15 viewBox="0 0 16 16" fill=none stroke=currentColor stroke-width=1.8 stroke-linecap=round aria-hidden=true><circle cx=7 cy=7 r=4.5 /><path d="M10.5 10.5 14 14"/></svg><input id=q type=search aria-label="Search the queue" placeholder="Search the queue"></div></div>
-<p class=mute id=shown role=status></p><ul id=items></ul></section>
+<div class=tools id=tools><div id=filters role=group aria-label="Filter the queue"></div><div class=search><svg width=15 height=15 viewBox="0 0 16 16" fill=none stroke=currentColor stroke-width=1.8 stroke-linecap=round aria-hidden=true><circle cx=7 cy=7 r=4.5 /><path d="M10.5 10.5 14 14"/></svg><input id=q type=search aria-label="Search the queue" placeholder="Search the queue"></div></div>
+<p class=mute id=shown role=status></p><ul id=items></ul></section></div>
+<section class=panel id=s-posts><h2 tabindex=-1>Posts</h2><table><thead><tr><th>Post</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=posts></tbody></table>
+<small>From production's records. The reviewer's latest card change shows here after the next card check (every 10 min).</small></section>
+<section class=panel id=s-vo><h2 tabindex=-1>Voiceovers</h2><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=vo></tbody></table>
+<small>Recordings from the voiceover folder, matched to their cards.</small></section>
+<section class=panel id=s-live><h2 tabindex=-1>Lives</h2><table><thead><tr><th>Livestream</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=lives></tbody></table>
+<small>Livestreams from the lives folder: moments found, then the reviewer's keep, rework or bank in Live candidates.</small></section>
+<details class=panel id=diag><summary>Diagnostics: approvals, models, checks, usage, storage, activity</summary>
 <aside id=rail>
 <section id=s-approvals hidden><h2 tabindex=-1>Skill approvals</h2><div id=approvals></div></section>
 <section id=s-engineering hidden><h2 tabindex=-1>Engineering approvals</h2><div id=engineering></div></section>
@@ -739,16 +892,11 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <section id=s-play hidden><h2 tabindex=-1>Playback</h2><ul id=playback></ul></section>
 <section id=s-store hidden><h2 tabindex=-1>Storage and cleanup</h2><p id=remote></p><p id=cleanup></p></section>
 <section id=s-alerts hidden><h2 tabindex=-1>Response and alerts</h2><div id=totals></div></section>
-</aside></div>
-<section class=panel><h2 tabindex=-1>Posts</h2><table><thead><tr><th>Post</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=posts></tbody></table>
-<small>From production's records. The reviewer's latest card change shows here after the next card check (every 10 min).</small></section>
-<section class=panel><h2 tabindex=-1>Voiceovers</h2><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=vo></tbody></table>
-<small>Recordings from the voiceover folder, matched to their cards.</small></section>
-<section class=panel><h2 tabindex=-1>Lives</h2><table><thead><tr><th>Livestream</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=lives></tbody></table>
-<small>Livestreams from the lives folder: moments found, then the reviewer's keep, rework or bank in Live candidates.</small></section>
+</aside>
 <div class=three><section class=panel><h2 tabindex=-1>Recent activity</h2><ul id=act></ul></section>
 <section class=panel><h2 tabindex=-1>Ready folder</h2><ul id=ready></ul></section>
 <section class=panel><h2 tabindex=-1>B-roll library, newest</h2><ul id=broll></ul></section></div>
+</details>
 </main>
 <script>
 {
@@ -881,6 +1029,8 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     ["s-backlog", "s-sources", "s-bank", "s-play", "s-store", "s-alerts"].forEach(i => $(i).hidden = !b);
     $("work").className = b ? "work" : "work noboard";
     if (!b) return;
+    $("tools").hidden = !b.items.length;
+    $("board").className = b.items.length ? "panel" : "panel none";
     queue(b);
     const rv = b.reviews || {}, v = n => isNum(n) ? n : "unknown", seen = n => !isNum(n) ? "unknown" : n ? n + " recorded" : "none recorded";
     put("backlog", `<dl><dt>Posts waiting for review</dt><dd>${seen(rv.posts)}</dd>` +
@@ -981,8 +1131,58 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
       "Older or unlabelled calls are Unclassified." + (g && g.skipped ? ` ${g.skipped} log line(s) couldn't be used and are left out.` : ""));
   };
 
+  const overview = d => {
+    const o = d.overview;
+    ["o-c1", "o-c2", "o-c3", "s-why", "o-bank"].forEach(i => $(i).hidden = !o);
+    $("over").className = o ? "over" : "over solo";
+    put("o-work", "");
+    if (!o) return;
+    const n = v => isNum(v) ? v : "unknown", plural = (v, one, many) => v === 1 ? one : many;
+    const lines = list => `<ul>${list.filter(Boolean).map((x, i) => `<li data-k="l${i}">${x}</li>`).join("")}</ul>`;
+    const approval = (a, what) => !a ? "" : (a.problem || !isNum(a.pending) ? `${what}: count unavailable`
+      : a.pending ? `<b>${a.pending} ${what.toLowerCase().replace(/s$/, a.pending === 1 ? "" : "s")} waiting</b>` : `${what}: none waiting`) +
+      (a.link ? " · " + link(a.link, "Open approvals", settingsPage) : "");
+    const pending = [d.engineering, d.approvals].reduce((s, a) => s + (a && isNum(a.pending) ? a.pending : 0), 0);
+    const mine = o.needs.count;
+    text("o-needsh", "Needs " + o.ose);
+    $("o-c1").className = "card" + (mine || pending ? " hot" : "");
+    put("o-needs", `<p><span class=num>${isNum(mine) ? mine + pending : "unknown"}</span>` +
+      `${mine === 0 && !pending ? "nothing recorded for you" : ""}</p>` + lines([
+        !isNum(mine) ? "Decisions: the Production log read is not current" : "",
+        ...o.needs.items.map(esc), approval(d.engineering, "Engineering approvals"), approval(d.approvals, "Skill approvals")]));
+    const w = o.waiting;
+    text("o-waith", "Waiting on " + o.dot);
+    put("o-wait", `<p><span class=num>${[w.reviews, w.candidates, w.holds].every(isNum) ? w.reviews + w.candidates + w.holds : "unknown"}</span></p>` +
+      lines([`${n(w.reviews)} ${plural(w.reviews, "script", "scripts")} to review`,
+        `${n(w.candidates)} open live ${plural(w.candidates, "candidate", "candidates")} (listed lives)`,
+        `${n(w.holds)} held or waiting ${plural(w.holds, "item", "items")} addressed to ${esc(o.dot)}`]));
+    const r = o.ready, some = (v, label) => v === 0 ? "" : `${n(v)} ${label}`;
+    const none = ["queued", "rendered", "copy", "package", "scheduled", "published"].every(k => r[k] === 0);
+    put("o-ready", lines(none ? ["Nothing rendered or queued"] : [some(r.queued, "approved, in the render queue"),
+      some(r.rendered, "rendered, not scheduled"), some(r.copy, "waiting for post copy"),
+      some(r.package, "waiting on a release package"), some(r.scheduled, "scheduled"), some(r.published, "published")]) +
+      `<p><small>Latest render: ${esc(r.latest || "none recorded")}${r.published ? " · publish times aren't recorded here" : ""}</small></p>`);
+    const k = o.work;
+    put("o-work", `<p class="${k.heartbeat === "ok" ? "ok" : "bad"}"><b>${k.heartbeat === "ok" ? "Watcher is checking in"
+      : k.heartbeat === "stale" ? "Watcher heartbeat is stale" : "Watcher heartbeat unknown"}</b></p>` +
+      `<p><small>${k.trouble ? k.trouble + " technical " + plural(k.trouble, "item", "items") + " in the queue below" : "No technical trouble recorded"}</small></p>`);
+    const unread = o.unreadable.length ? `<li class=bad data-k=unread>Unknown: ${o.unreadable.map(esc).join(", ")} couldn't be read, so this list may be incomplete.</li>` : "";
+    const key = keys();
+    put("o-actions", unread + (o.actions.map(a => `<li${key(a.id)}><b>${esc(a.title)}</b><span class=by>Next: ${esc(a.who)}</span>` +
+      `<span class=why>${esc(a.why)}</span>${a.note ? `<small class="${/NOT|NO /.test(a.note) ? "bad" : ""}">${esc(a.note)}</small>` : ""}</li>`).join("")
+      || (unread ? "" : "<li><span class=why>No held or blocked content recorded.</span></li>")));
+    put("o-more", o.more ? `<p><small>${o.more} more in the tables below.</small></p>` : "");
+    const b = o.bank;
+    put("o-bank", "<b>Live bank</b> " + (!b || !isNum(b.rows) ? "unknown" : (b.rows ? `(history, not a queue): ` +
+      `${n(b.banked_by_production)} banked by Production · ${n(b.banked_explicitly)} banked by ${esc(o.dot)} · ` +
+      `${n(b.carded)} carded · ${n(b.undecided_proposals)} undecided` : "(history): no rows recorded") +
+      (b.new_discoveries ? ` · ${n(b.new_discoveries)} newer, counted apart` : "")) +
+      (isNum(o.limit) ? ` — each new live proposes at most ${o.limit} candidates` : ""));
+  };
+
   const render = d => {
     showBoard(d.board);
+    overview(d);
     models(d.models);
     approvals(d.approvals);
     engineering(d.engineering);
@@ -1019,6 +1219,8 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
         `<td>${c.card ? link(c.card, "card") : link(c.row, "row")}</td></tr>`).join("") +
       (p.banked ? `<tr class=cand${key("b:" + p.id)}><td colspan=4><small>${esc(p.banked)} more moment(s) banked by production, with reasons in Live candidates</small></td></tr>` : "")
     ).join("") || none("No livestreams recorded."));
+    [["s-posts", d.posts], ["s-vo", d.voiceovers], ["s-live", d.lives]].forEach(([i, rows]) =>
+      $(i).className = (rows || []).length ? "panel" : "panel none");
     key = keys();
     put("act", (d.activity || []).map(a => `<li${key(a.when + " " + a.text)}><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>No activity recorded.</li>");
     key = keys();
