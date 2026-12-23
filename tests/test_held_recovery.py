@@ -210,10 +210,13 @@ class Rehearsal(Base):
             self.assertEqual(card[name], kept[name])
         self.assertEqual((card["production_status"], card["preview"]["sha256"]), ("Rendered", SHA))
         self.assertEqual(world.original(IID).read_bytes(), MEDIA.encode())
-        journal = (self.state / "held-recovery.db").read_bytes()
+        def journal():
+            with contextlib.closing(sqlite3.connect(self.state / "held-recovery.db")) as db:
+                return list(db.iterdump())
+        before = journal()
         for again in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
             self.assertEqual(again["state"], "recovered")
-        self.assertEqual((len(world.effects), (self.state / "held-recovery.db").read_bytes()), (4, journal))
+        self.assertEqual((len(world.effects), journal()), (4, before))
 
     def test_qa_and_preview_are_reported_separately(self):
         world = self.build()
@@ -221,7 +224,7 @@ class Rehearsal(Base):
         world.drive[PID]["access"].append("syn-stranger")
         e = hr.recover(world, IID, self.state)
         self.assertEqual((e["state"], e["qa_passed"], e["preview_verified"]), ("held", True, False))
-        self.assertEqual((self.codes(e), len(world.effects)), (["preview_unverified"], 4))
+        self.assertEqual((self.codes(e), len(world.effects)), (["preview_unverified", "uncertain_delivery"], 4))
 
     def test_needs_exact_authorization(self):
         for auth in (None, {"item_id": OTHER, "export_sha256": SHA, "actions": list(hr.ACTIONS)},
@@ -836,7 +839,9 @@ class FourthReviewHold(Base):
                 world = self.build()
                 world.drive["syn-x"] = bad
                 for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
-                    self.assertEqual((e["state"], self.codes(e)), ("held", ["evidence_malformed"]))
+                    self.assertEqual(e["state"], "held")
+                    self.assertIn("evidence_malformed", self.codes(e))
+                self.assertIn("observation_incomplete", self.codes(e))  # report, first, writes no mark
                 self.assertEqual(world.effects, [])
 
     def test_evidence_that_turns_malformed_after_a_claim_stops_that_effect(self):
@@ -847,7 +852,8 @@ class FourthReviewHold(Base):
                 world = self.build()
                 with self.at_claim(step, lambda world=world: world.drive.update({"syn-x": bad})):
                     e = hr.recover(world, IID, self.state)
-                self.assertEqual((e["state"], self.codes(e)), ("held", ["evidence_malformed"]))
+                self.assertEqual(e["state"], "held")
+                self.assertLessEqual({"evidence_malformed", "observation_incomplete"}, set(self.codes(e)))
                 self.assertEqual(self.kinds(world), list(steps[:n]))
 
     def test_malformed_records_of_any_kind_hold(self):
@@ -865,8 +871,9 @@ class FourthReviewHold(Base):
             with self.subTest(case=n):
                 world = self.build(item(), item("b", None, 1, "other media"))
                 change(world)
-                for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
-                    self.assertEqual((e["state"], self.codes(e)), ("held", ["evidence_malformed"]))
+                for e, want in ((hr.report(world, self.state)[0], ["evidence_malformed"]),
+                                (hr.recover(world, IID, self.state), ["evidence_malformed", "observation_incomplete"])):
+                    self.assertEqual((e["state"], self.codes(e)), ("held", want))
                 self.assertEqual(world.effects, [])
 
     def test_a_pass_is_reported_only_for_the_bytes_that_are_there_now(self):
@@ -945,11 +952,14 @@ class FifthReviewHold(Base):
         self.assertIn("post_banked", self.codes(e))
         self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
 
-    def assert_staging_failure_recorded(self, world, first, code, repair):
-        self.assertEqual((first["state"], first["qa_passed"], self.codes(first)), ("held", False, [code]))
+    def assert_staging_failure_recorded(self, world, first, code, repair, incomplete=False):
+        # incomplete: the original couldn't be read, so the observation never completed either
+        allowed = {code} | ({"observation_incomplete"} if incomplete else set())
+        self.assertEqual((first["state"], first["qa_passed"], set(self.codes(first))), ("held", False, allowed))
         repair()
         for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
-            self.assertEqual((e["state"], self.codes(e)), ("held", [code]))
+            self.assertEqual(e["state"], "held")
+            self.assertTrue(self.codes(e) and set(self.codes(e)) <= allowed, self.codes(e))
         for e in (hr.recover(world, OTHER, self.state), hr.report(world, self.state)[1]):
             self.assertEqual((e["state"], self.codes(e)), ("held", ["expansion_stopped"]))
         self.assertEqual(world.effects, [])
@@ -972,7 +982,7 @@ class FifthReviewHold(Base):
                     path.write_bytes(MEDIA.encode())
                 with self.at_claim("stage", lambda world=world, spoil=spoil: spoil(world)):
                     first = hr.recover(world, IID, self.state)
-                self.assert_staging_failure_recorded(world, first, code, repair)
+                self.assert_staging_failure_recorded(world, first, code, repair, code == "evidence_unavailable")
 
     def test_staging_folder_or_copy_that_cannot_be_written_stops_expansion(self):
         with self.subTest("folder"):
@@ -1371,7 +1381,7 @@ class EighthReviewHold(Base):
         world.items[0]["current"]["receipts"].append(self.receipt())
         world.drive["syn-f"] = drive_file("syn-f", NAME)
         world.items[0]["key"]["extra"] = 1
-        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["evidence_malformed"])
+        self.assertIn("evidence_malformed", self.codes(hr.recover(world, IID, self.state)))
         self.assertEqual(world.effects, [])
         self.assert_held_after_restart("evidence_malformed", "uncertain_delivery", "duplicate_delivery")
 
@@ -1458,14 +1468,15 @@ class EighthReviewHold(Base):
             with self.subTest(bad=sorted(bad)):
                 world = self.build()
                 world.drive["syn-r"] = bad
-                self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["evidence_malformed"])
+                self.assertLessEqual({"evidence_malformed", "observation_incomplete"},
+                                     set(self.codes(hr.recover(world, IID, self.state))))
                 self.assert_held_after_restart("evidence_malformed", "uncertain_delivery")
 
     def test_unreadable_trusted_hash_still_keeps_a_file_named_for_the_item(self):
         world = self.build()
         world.drive["syn-r"] = drive_file("syn-r", NAME)
         world.items[0]["trusted"] = None
-        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["evidence_malformed"])
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["evidence_malformed", "observation_incomplete"])
         self.assert_held_after_restart("uncertain_delivery")
 
     def test_doubt_stays_after_the_data_is_tidied(self):
@@ -1496,7 +1507,7 @@ class EighthReviewHold(Base):
 
     def test_unusable_holds_or_an_earlier_version_stop_everything(self):
         for n, statement in enumerate(("drop table holds", "insert into holds values ('%s', 'nonsense')" % IID,
-                                       "pragma user_version = 6")):
+                                       "pragma user_version = 7")):
             with self.subTest(case=n):
                 world = self.build()
                 hr._journal(self.state, write=True).close()
@@ -1506,6 +1517,132 @@ class EighthReviewHold(Base):
                 for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
                     self.assertEqual(self.codes(e), ["store_unavailable"])
                 self.assertEqual(world.effects, [])
+
+
+class NinthReviewHold(Base):
+    """The findings of the independent review of fa154f0: nothing seen is lost to a crash or a partial read."""
+
+    def restarted(self, world, files=()):
+        """Another process over the same journal and records, with only these files in Drive."""
+        self.n += 1
+        d = doc()
+        d["drive"] = list(files)
+        later = Faulty(d, self.tmp / f"restart{self.n}")
+        later.items = copy.deepcopy(world.items)
+        return later
+
+    def receipt(self, state="verified"):
+        return {"kind": "drive_preview", "state": state, "file_id": "syn-r", "sha256": SHA}
+
+    def held(self, world, *codes):
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual(e["state"], "held")
+            for code in codes:
+                self.assertIn(code, self.codes(e))
+        self.assertEqual(world.effects, [])
+
+    def crash(self, *_):
+        raise Crash()
+
+    def test_crash_at_the_card_read_after_drive_showed_a_match(self):
+        world = self.build()
+        world.drive["syn-r"] = drive_file("syn-r", NAME)
+        world.observe = self.crash
+        with self.assertRaises(Crash):
+            hr.recover(world, IID, self.state)
+        later = self.restarted(world)  # the file is gone
+        self.held(later, "observation_incomplete", "uncertain_delivery")
+        self.assertEqual(later.drive, {})
+
+    def test_crash_at_every_card_and_drive_read(self):
+        for name in ("observe", "listing"):
+            real = getattr(hr.SyntheticWorld, name)
+            counter, looks = self.build(), []
+
+            def count(*a, world=counter, looks=looks, real=real):
+                looks.append(1)
+                return real(world, *a)
+            setattr(counter, name, count)
+            self.assertEqual(hr.recover(counter, IID, self.state)["state"], "recovered")
+            for k in range(len(looks)):
+                with self.subTest(read=name, look=k):
+                    world, n = self.build(), [0]
+
+                    def crash(*a, world=world, n=n, k=k, real=real):
+                        if n[0] == k:
+                            raise Crash()
+                        n[0] += 1
+                        return real(world, *a)
+                    setattr(world, name, crash)
+                    with self.assertRaises(Crash):
+                        hr.recover(world, IID, self.state)
+                    later = self.restarted(world)
+                    self.held(later, "observation_incomplete")
+                    self.assertEqual(later.drive, {})
+
+    def test_crash_at_each_other_read_of_the_first_observation(self):
+        for name in ("trusted", "key", "authorization", "records", "original"):
+            with self.subTest(read=name):
+                world = self.build()
+                setattr(world, name, self.crash)
+                with self.assertRaises(Crash):
+                    hr.recover(world, IID, self.state)
+                self.held(self.restarted(world), "observation_incomplete")
+
+    def test_uncertain_receipt_outlives_a_failed_read(self):
+        def fail(*_):
+            raise OSError("unreadable")
+        for name in ("listing", "trusted"):
+            for state in ("uncertain", "sent"):
+                with self.subTest(read=name, state=state):
+                    world = self.build()
+                    world.items[0]["current"]["receipts"].append(self.receipt(state))
+                    setattr(world, name, fail)
+                    self.assertIn("uncertain_delivery", self.codes(hr.recover(world, IID, self.state)))
+                    world.items[0]["current"]["receipts"] = []
+                    later = self.restarted(world, [drive_file("syn-r", NAME)])  # receipt gone, private file left
+                    self.held(later, "uncertain_delivery", "observation_incomplete")
+
+    def test_each_doubt_is_kept_when_the_other_read_fails(self):
+        def fail(*_):
+            raise OSError("unreadable")
+
+        def card(key, value):
+            return lambda w: w.items[0]["current"]["card"].__setitem__(key, value)
+
+        def shared(w):
+            w.drive["syn-r"] = drive_file("syn-r", NAME, access=["syn-owner", "syn-other"])
+
+        def two(w):
+            w.drive.update({i: drive_file(i, NAME) for i in ("syn-r", "syn-s")})
+        preview = {"status": hr.READY, "file_id": "syn-r", "sha256": SHA, "version": 2, "qa": "failed",
+                   "link": "synthetic://drive/syn-r"}
+        for code, spoil, broken in (("uncertain_delivery", card("preview", preview), "listing"),
+                                    ("uncertain_delivery", shared, "observe"),
+                                    ("duplicate_delivery", two, "observe")):
+            with self.subTest(code=code, broken=broken):
+                world = self.build()
+                spoil(world)
+                setattr(world, broken, fail)
+                self.assertIn(code, self.codes(hr.recover(world, IID, self.state)))
+                self.held(self.restarted(world), code, "observation_incomplete")
+
+    def test_a_read_that_failed_once_holds_for_good(self):
+        world = self.build()
+
+        def once(iid):
+            del world.observe
+            raise OSError("unreadable")
+        world.observe = once
+        self.assertIn("observation_incomplete", self.codes(hr.recover(world, IID, self.state)))
+        self.held(world, "observation_incomplete")
+
+    def test_a_completed_observation_leaves_no_mark(self):
+        world = self.build()
+        world.items[0]["current"]["permissions"]["drive_write"] = False
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["permission_missing"])
+        with contextlib.closing(sqlite3.connect(self.state / "held-recovery.db")) as db:
+            self.assertEqual(db.execute("select code from holds").fetchall(), [])
 
 
 class Command(Base):

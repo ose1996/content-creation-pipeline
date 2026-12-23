@@ -22,12 +22,12 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 7  # 7: ambiguous or malformed evidence is a durable hold
+JOURNAL_V = 8  # 8: an observation that never completed is a durable hold
 DOWNSTREAM = ("metricool", "publish", "release")
 LINK = "synthetic://drive/"
 # seen once, these hold the item for good: a later tidy read can't show what the doubtful one meant
 DURABLE = ("evidence_malformed", "conflicting_records", "uncertain_delivery", "duplicate_delivery",
-           "downstream_delivery", "preview_unverified", "state_changed")
+           "downstream_delivery", "preview_unverified", "state_changed", "observation_incomplete")
 MARKER = ".held-recovery.initialized"
 RECOVERABLE = ("incomplete_frame_coverage",)  # every other failure needs its own evidence and scope
 ACTIONS = ("qa", "transition", "upload", "card")  # what an authorization names
@@ -75,6 +75,7 @@ REASONS = {
     "effect_uncertain": ("engineering", "Reconcile by stable ID. Don't repeat the write."),
     "state_changed": ("engineering", "The records moved while they were verified. Inspect again."),
     "preview_unverified": ("engineering", "Check the private file and the card by ID."),
+    "observation_incomplete": ("engineering", "An observation never completed. Reconcile what it may have shown."),
 }
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
 CARD_VALUES = {"approval": ("Approved", "Changes requested", "Pending"), "production_status": ("Blocked", "Rendered"),
@@ -391,6 +392,24 @@ class _Seen:
             raise Stop("store_unavailable")
         return codes
 
+    def begin(self, iid: str) -> bool:
+        """Durably marks an observation as under way. False: nothing to remove later, either because nothing is
+        written here or because an earlier observation never completed and its mark stays."""
+        if self.db is None or not self.keep:
+            return False
+        try:
+            return self.db.execute("insert or ignore into holds (item, code) values (?, 'observation_incomplete')",
+                                   (iid,)).rowcount == 1
+        except sqlite3.Error as e:
+            raise Stop("store_unavailable") from e
+
+    def end(self, iid: str, mine: bool) -> None:
+        if mine:
+            try:
+                self.db.execute("delete from holds where item = ? and code = 'observation_incomplete'", (iid,))
+            except sqlite3.Error as e:
+                raise Stop("store_unavailable") from e
+
     def hold(self, iid: str, codes) -> None:
         if self.db is None or not self.keep:
             return
@@ -418,63 +437,104 @@ def _identity(value) -> bool:
     return isinstance(value, str) and bool(_ID.match(value))
 
 
+def _doubts(card, sha) -> set:
+    """What the card shows as unsettled, readable on its own even when the rest of the observation isn't."""
+    found = set()
+    for d in _dicts(card):
+        if d.get("kind") in DOWNSTREAM:
+            found.add("downstream_delivery")
+        elif d.get("state") in ("sent", "uncertain") or d.get("kind") == "drive_preview" and (
+                d.get("state") != "verified" or sha and d.get("sha256") != sha):
+            found.add("uncertain_delivery")
+        p = d.get("preview")
+        if isinstance(p, dict) and (p.get("status") != READY or p.get("qa") != "passed"
+                                    or p.get("link") != f"{LINK}{p.get('file_id')}" or sha and p.get("sha256") != sha):
+            found.add("uncertain_delivery")
+    return found
+
+
 def _observe(world, iid: str, seen: _Seen) -> tuple:
-    """The only read of the card and of Drive. Before anything is validated, every identity that can be made out in
-    them is kept, from partial or invalid data too. (trusted, card, listing, every identity ever observed)."""
-    got, failed = {}, []
-    for name, read in (("trusted", lambda: world.trusted(iid)), ("listing", world.listing),
-                       ("card", lambda: world.observe(iid))):
+    """The only read of the card and of Drive. What each read shows, identities and doubts, is kept before the next
+    read and before anything is validated, from partial or invalid data too. (trusted, card, listing, identities)."""
+    got, failed, known = {}, [], set()
+
+    def read(name, call):
         try:
-            got[name] = read()
+            got[name] = call()
         except Exception as e:  # noqa: BLE001  (what the other reads show is still kept)
             got[name] = None
             failed.append(e)
-    sha = got["trusted"].get("export_sha256") if isinstance(got["trusted"], dict) else None
+        return got[name]
+
+    def keep(ids, doubts):
+        known.update(seen.add(iid, ids))
+        seen.hold(iid, sorted(doubts | ({"duplicate_delivery"} if len(known) > 1 else set())))
+
+    trusted = read("trusted", lambda: world.trusted(iid))
+    sha = trusted.get("export_sha256") if isinstance(trusted, dict) else None
     sha = sha.lower() if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha) else None
-    ids, downstream = set(), False
-    for d in _dicts(got["card"]):
-        if d.get("kind") in DOWNSTREAM:
-            downstream = True
-            continue
-        ids.add(d.get("file_id") if _identity(d.get("file_id")) else None)
-        ids.update(v[len(LINK):] for v in d.values()
-                   if isinstance(v, str) and v.startswith(LINK) and _identity(v[len(LINK):]))
     # from the item's ID, not its key record: that hasn't been validated yet, and may not pass
     m = re.fullmatch(r"[^/]+/([^/#]+)(?:#c(\d+))?/[^/]+@v(\d+)", iid)
     key = {"source": m[1], "cut": int(m[2] or 0), "version": int(m[3])} if m else None
     prefix = _preview_name(key, "").removesuffix(".mp4") if key else None
-    for f in _dicts(got["listing"]):
+
+    ids, doubts = set(), set()
+    for f in _dicts(read("listing", world.listing)):
         name, file_id = f.get("name"), f.get("file_id")
         if sha:
             match = (key and name == _preview_name(key, sha)) or str(f.get("sha256")).lower() == sha \
                 or file_id == preview_id(iid, sha)
         else:  # the hash can't be read: any file named for this source, cut and version
             match = bool(prefix) and isinstance(name, str) and name.startswith(prefix)
-        if match and _identity(file_id):
-            ids.add(file_id)
-    known = seen.add(iid, ids - {None})
-    if downstream:
-        seen.hold(iid, ["downstream_delivery"])
+        if match:
+            if _identity(file_id):
+                ids.add(file_id)
+            if (f.get("owner"), f.get("access"), f.get("mime")) != (world.owner, [world.owner], "video/mp4") \
+                    or sha and f.get("sha256") != sha:
+                doubts.add("uncertain_delivery")
+    keep(ids, doubts)
+
+    card = read("card", lambda: world.observe(iid))
+    ids = set()
+    for d in _dicts(card):
+        if d.get("kind") in DOWNSTREAM:
+            continue
+        if _identity(d.get("file_id")):
+            ids.add(d["file_id"])
+        ids.update(v[len(LINK):] for v in d.values()
+                   if isinstance(v, str) and v.startswith(LINK) and _identity(v[len(LINK):]))
+    keep(ids, _doubts(card, sha))
+
     if failed:
         raise failed[0] if isinstance(failed[0], Stop) else Stop("evidence_unavailable")
     return got["trusted"], got["card"], got["listing"], known
 
 
 def _evaluate(world, iid: str, steps: dict, seen: _Seen) -> tuple[dict, dict, dict, dict]:
-    """_judge, with every hold that was ever made durable for this item."""
+    """One observation, judged. A sentinel hold is written before the first read and removed only once everything has
+    been read, validated and what it showed persisted. A crash, a failed read or an invalid record leaves it."""
+    mine = seen.begin(iid)
     try:
-        result = _judge(world, iid, steps, seen)
+        observed = _collect(world, iid, seen)
     except Stop as e:
+        if "store_unavailable" in e.codes:  # nothing more can be read from it or kept
+            raise
         seen.hold(iid, e.codes)
         raise Stop(*e.codes, *seen.holds(iid)) from e
+    try:
+        result = _judge(world, iid, steps, observed)
+    except Stop as e:
+        seen.hold(iid, e.codes)
+        seen.end(iid, mine)
+        raise Stop(*e.codes, *seen.holds(iid)) from e
+    seen.end(iid, mine)
     if held := seen.holds(iid):
         raise Stop(*held)
     return result
 
 
-def _judge(world, iid: str, steps: dict, seen: _Seen) -> tuple[dict, dict, dict, dict]:
-    """(key, trusted, current, files), all of it validated before any of it is used, or Stop with every reason found. steps: this item's journal, which says how far a
-    recovery already got (and so what the card may show)."""
+def _collect(world, iid: str, seen: _Seen) -> dict:
+    """Every read an evaluation needs, all of it validated before any of it is used."""
     t_raw, c_raw, raw, known = _observe(world, iid, seen)  # before anything is validated
     key = _read(lambda: world.key(iid), check_key)
     t = _read(lambda: t_raw, check_trusted)
@@ -482,6 +542,18 @@ def _judge(world, iid: str, steps: dict, seen: _Seen) -> tuple[dict, dict, dict,
     _read(lambda: world.authorization(iid), check_authorization)
     files = _read(lambda: check_listing(raw))
     others = _read(world.records, lambda all_: [(check_key(k), check_trusted(x)) for k, x in all_])
+    original = size = None
+    if t["export_sha256"]:
+        path = _read(lambda: world.original(iid))
+        original, size = _read(lambda: file_sha256(path)), _read(lambda: path.stat().st_size)
+    return {"key": key, "t": t, "c": c, "files": files, "others": others, "known": known,
+            "original": original, "size": size}
+
+
+def _judge(world, iid: str, steps: dict, observed: dict) -> tuple[dict, dict, dict, dict]:
+    """(key, trusted, current, files), or Stop with every reason found. Reads nothing. steps: this item's journal,
+    which says how far a recovery already got (and so what the card may show)."""
+    key, t, c, files, others, known = (observed[k] for k in ("key", "t", "c", "files", "others", "known"))
     card, why = c["card"], []
     sha = t["export_sha256"]
     if any(item_id(k) != iid and (k["card"] == key["card"] or (sha and x["export_sha256"] == sha)) for k, x in others):
@@ -499,7 +571,7 @@ def _judge(world, iid: str, steps: dict, seen: _Seen) -> tuple[dict, dict, dict,
         why.append("failure_record_missing")
     elif failure["reason"] not in RECOVERABLE:
         why.append("failure_not_recoverable")
-    if sha and _read(lambda: file_sha256(world.original(iid))) != sha:
+    if sha and observed["original"] != sha:
         why.append("original_changed")
     if card["archived"] or (card["source"], card["cut"], card["version"]) != (key["source"], key["cut"], key["version"]):
         why.append("card_drift")
@@ -536,7 +608,7 @@ def _judge(world, iid: str, steps: dict, seen: _Seen) -> tuple[dict, dict, dict,
         found = _existing(iid, key, sha, c, files)
         if len(known | found | ({saved} if saved else set())) > 1:  # a substitute counts beside what vanished
             why.append("duplicate_delivery")
-        size = _read(lambda: world.original(iid).stat().st_size)
+        size = observed["size"]
         for file_id in sorted(known | found):  # anything ever observed must still be there, unchanged
             if not _file_ok(files, world.owner, file_id, sha, size):
                 why.append("preview_unverified" if delivered and file_id == saved else "uncertain_delivery")

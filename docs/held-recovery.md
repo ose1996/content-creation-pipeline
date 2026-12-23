@@ -40,16 +40,21 @@ next action.
 
 ## Observed files
 The card and Drive are read in one place. Every Drive ID that can be made out there, in a receipt, a preview, a link or
-a matching file, even in partial or invalid data, is written to the journal before anything is validated, also when the
-run then holds. From then on that file must still be there and unchanged: if it disappears, or
-another file stands in for it, the item is held and nothing is uploaded, across restarts. `report` writes nothing, so a
+a matching file, even in partial or invalid data, is written to the journal right after the read that showed it, before
+the next read and before anything is validated, also when the run then holds. So is what a single read shows as
+unsettled: a receipt that isn't verified for these bytes, a preview or matching file that disagrees, a second file.
+From then on that file must still be there and unchanged: if it disappears, or another file stands in for it, the item is held and nothing is uploaded, across restarts. `report` writes nothing, so a
 file only `report` has seen is not remembered.
 
 ## Durable holds
 Malformed or conflicting records, uncertain or duplicate delivery, an observed downstream delivery, a preview that no
 longer verifies and records that moved during verification hold the item for good in that journal. Repairing the data
-doesn't clear it. An unreadable record holds that run only. A malformed Drive record holds every item evaluated while it
-is there.
+doesn't clear it. A malformed Drive record holds every item evaluated while it is there.
+
+Before the first read of an evaluation, `rehearse` writes an `observation_incomplete` hold, and removes it only after
+every record has been read and validated and its findings persisted. A crash, a failed read or an invalid record leaves
+it, so each of those holds the item for good, also a read that failed only once. Ordinary eligibility holds found by a
+complete observation, such as a missing permission, can still clear.
 
 ## Recovery
 Exclusive lock, then: verified staging copy, playback and visual checks, Blocked → Rendered, one private file, the
