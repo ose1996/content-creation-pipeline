@@ -358,7 +358,7 @@ class Rehearsal(Base):
         with self.assertRaises(Crash):
             hr.recover(world, IID, self.state)
         world.items[0]["trusted"]["qa_requirements"]["sampler"] = "s3"
-        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["qa_evidence_mismatch"])
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["identity_changed", "qa_evidence_mismatch"])
         self.assertEqual(self.kinds(world), ["qa", "transition"])
 
 
@@ -412,7 +412,9 @@ class ReviewHold(Base):
                         change()
                     for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
                         self.assertEqual((e["state"], e["qa_passed"]), ("held", False))
-                        self.assertIn("qa_evidence_mismatch", self.codes(e))
+                        self.assertIn("identity_changed", self.codes(e))
+                        if after != "qa":  # that step's own record of the mismatch is behind the identity hold
+                            self.assertIn("qa_evidence_mismatch", self.codes(e))
                     self.assertEqual(self.kinds(world), done)
 
     def test_changed_staging_copy_is_never_uploaded(self):
@@ -660,10 +662,13 @@ class ThirdReviewHold(Base):
         self.assertEqual(self.kinds(world), sent)
         world.items[0], world.drive = saved["item"], saved["drive"]  # the cause goes away; the step stays spent
         # a file that was observed and is now gone still holds the item
-        after = {"duplicate_delivery": ["duplicate_delivery", "uncertain_delivery"],
-                 "downstream_delivery": ["downstream_delivery"]}.get(code, ["not_sent"])
+        after = {"duplicate_delivery": ["duplicate_delivery", "uncertain_delivery"]}.get(code, ["not_sent"])
         for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
-            self.assertEqual((e["state"], e["qa_passed"], self.codes(e)), ("held", qa, after))
+            self.assertEqual((e["state"], e["qa_passed"]), ("held", qa))
+            if code == "downstream_delivery":  # the file its receipt named isn't there either
+                self.assertIn(code, self.codes(e))
+            else:
+                self.assertEqual(self.codes(e), after)
         self.assertEqual(self.kinds(world), sent)
 
     def test_authority_or_matches_changing_while_the_upload_id_is_made(self):
@@ -1138,8 +1143,10 @@ class SixthReviewHold(Base):
                 self.assertIn(code, self.codes(e))
                 self.assertFalse((self.state / "staging").exists())
                 world.items[0] = saved
-                spent = code if code == "downstream_delivery" else "not_sent"
-                self.assertEqual(self.codes(hr.recover(world, IID, self.state)), [spent])
+                if code == "downstream_delivery":
+                    self.assertIn(code, self.codes(hr.recover(world, IID, self.state)))
+                else:
+                    self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["not_sent"])
                 self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
                 self.assertEqual(world.effects, [])
 
@@ -1507,7 +1514,7 @@ class EighthReviewHold(Base):
 
     def test_unusable_holds_or_an_earlier_version_stop_everything(self):
         for n, statement in enumerate(("drop table holds", "insert into holds values ('%s', 'nonsense')" % IID,
-                                       "pragma user_version = 12")):
+                                       "pragma user_version = 13")):
             with self.subTest(case=n):
                 world = self.build()
                 hr._journal(self.state, write=True).close()
@@ -1687,7 +1694,8 @@ class TenthReviewHold(Base):
                 world, saved = self.recovered()
                 lose(world)
                 self.assertEqual(hr.recover(world, IID, self.state)["state"], "held")
-                self.stays_held(world, saved, "preview_unverified")
+                self.stays_held(world, saved,
+                                "identity_changed" if name == "requirements changed" else "preview_unverified")
 
     def test_original_file_changed_then_restored(self):
         world, saved = self.recovered()
@@ -2260,6 +2268,145 @@ class FourteenthReviewHold(Base):
         world.observe = observe
         hr.recover(world, IID, self.state)
         self.other_stays_held(world, saved, {}, "preview_unverified")
+
+
+class FifteenthReviewHold(Base):
+    """The findings of the independent review of 5b61da9: the identity found eligible is pinned, and one card
+    observation serves every item."""
+
+    pair = EleventhReviewHold.pair
+    at_claim = FourthReviewHold.at_claim
+
+    def supersede(self, world, media="replacement bytes"):
+        """A new original with every record and the authority updated to match it."""
+        sha = hashlib.sha256(media.encode()).hexdigest()
+        world.original(IID).write_bytes(media.encode())
+        it = world.items[0]
+        it["trusted"]["export_sha256"] = it["trusted"]["failure"]["export_sha256"] = sha
+        it["authorization"]["export_sha256"] = sha
+
+    def assert_stays_superseded(self, world, saved, effects):
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual(e["state"], "held")
+            self.assertIn("identity_changed", self.codes(e))
+        world.items[0] = saved  # putting the old records back clears nothing
+        world.original(IID).write_bytes(MEDIA.encode())
+        e = hr.recover(world, IID, self.state)
+        self.assertIn("identity_changed", self.codes(e))
+        self.assertEqual(self.kinds(world), effects)
+
+    def test_original_superseded_after_any_claim_reaches_no_effect(self):
+        for n, step in enumerate(EleventhReviewHold.STEPS):
+            with self.subTest(step=step):
+                world = self.build()
+                saved = copy.deepcopy(world.items[0])
+                with self.at_claim(step, lambda world=world: self.supersede(world)):
+                    e = hr.recover(world, IID, self.state)
+                self.assertIn("identity_changed", self.codes(e))
+                effects = ["qa", "transition", "upload"][:max(n - 1, 0)]
+                self.assertEqual(self.kinds(world), effects)
+                self.assert_stays_superseded(world, saved, effects)
+
+    def test_any_trusted_field_or_requirement_changing_after_eligibility_holds(self):
+        def both(name, value):
+            def change(it):
+                it["trusted"][name] = it["trusted"]["approval"][name] = it["current"]["card"][name] = value
+            return change
+
+        def requirement(name, value):
+            return lambda it: it["trusted"]["qa_requirements"].update({name: value})
+        changes = {"plan": both("plan_hash", "plan2"), "copy": both("copy_hash", "copy2"),
+                   "sampler": requirement("sampler", "s3"), "policy": requirement("policy", "p2"),
+                   "interval": requirement("interval", [0, 60]),
+                   "failure record": lambda it: it["trusted"].update(failure=None)}
+        for name, change in changes.items():
+            for crash in (False, True):
+                with self.subTest(changed=name, across_restart=crash):
+                    world = self.build()
+                    saved = copy.deepcopy(world.items[0])
+
+                    def act(world=world, change=change, crash=crash):
+                        change(world.items[0])
+                        if crash:
+                            raise Crash()
+                    with self.at_claim("qa", act):
+                        if crash:
+                            with self.assertRaises(Crash):
+                                hr.recover(world, IID, self.state)
+                        else:
+                            hr.recover(world, IID, self.state)
+                    self.assertEqual(world.effects, [])
+                    self.assert_stays_superseded(world, saved, [])
+
+    def test_identity_changing_while_the_checks_run_is_kept(self):
+        world = self.build()
+        saved = copy.deepcopy(world.items[0])
+
+        def qa(*a):
+            out = hr.SyntheticWorld.qa(world, *a)
+            self.supersede(world)
+            return out
+        world.qa = qa
+        self.assertIn("identity_changed", self.codes(hr.recover(world, IID, self.state)))
+        self.assert_stays_superseded(world, saved, ["qa"])
+
+    def test_staged_copy_changed_after_any_later_claim_stops_that_effect(self):
+        for n, step in enumerate(("transition", "upload", "card")):
+            with self.subTest(step=step):
+                world = self.build()
+                path = self.state / "staging" / f"{SHA}.mp4"
+                with self.at_claim(step, lambda path=path: path.write_bytes(b"substitute")):
+                    e = hr.recover(world, IID, self.state)
+                self.assertIn("staged_changed", self.codes(e))
+                self.assertEqual(self.kinds(world), ["qa", "transition", "upload"][:n + 1])
+
+    def test_a_change_before_eligibility_is_not_pinned(self):
+        world = self.build()
+        approval = world.items[0]["trusted"]["approval"]
+        world.items[0]["trusted"]["approval"] = None
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["approval_missing"])
+        world.items[0]["trusted"]["approval"] = approval
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+
+    def test_another_items_identity_change_is_kept_for_it(self):
+        world = self.pair()
+        self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "recovered")
+        saved = copy.deepcopy(world.items[1])
+        world.items[1]["trusted"]["qa_requirements"]["sampler"] = "s3"
+        hr.recover(world, IID, self.state)
+        world.items[1] = saved
+        e = hr.recover(world, OTHER, self.state)
+        self.assertEqual(e["state"], "held")
+        self.assertIn("identity_changed", self.codes(e))
+
+    def test_downstream_file_id_of_this_item_is_kept_like_anothers(self):
+        theirs = hashlib.sha256(b"other media").hexdigest()
+        for kind in hr.DOWNSTREAM:
+            with self.subTest(kind=kind):
+                world = self.pair()
+                saved = copy.deepcopy(world.items[1])
+                world.items[1]["current"]["receipts"].append(
+                    {"kind": kind, "state": "verified", "file_id": PID, "sha256": theirs})
+                self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "held")
+                world.items[1] = saved
+                for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                    self.assertEqual(e["state"], "held")
+                    self.assertIn("conflicting_records", self.codes(e))
+                self.assertEqual((world.effects, world.drive), ([], {}))
+
+    def test_missing_or_unusable_pin_stops_everything_for_that_item(self):
+        for statement, code in (("delete from pins", "store_unavailable"),
+                                ("update pins set record = '{}'", "store_unavailable")):
+            with self.subTest(statement=statement):
+                world = self.build()
+                self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+                with contextlib.closing(sqlite3.connect(self.state / "held-recovery.db")) as db:
+                    db.execute(statement)
+                    db.commit()
+                for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                    self.assertEqual(e["state"], "held")
+                    self.assertIn(code, self.codes(e))
+                self.assertEqual(len(world.effects), 4)
 
 
 class Command(Base):

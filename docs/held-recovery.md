@@ -64,6 +64,13 @@ card is marked while it is read; downstream, doubtful, duplicate and malformed e
 file it was ever seen with, or its recorded preview, that is now missing or changed holds it. So tidying the records
 before that item's own run doesn't clear anything.
 
+## Pinned identity
+The first evaluation that passes every gate saves the item's key and trusted record (plan and copy hashes, export hash,
+approval, failure record, QA requirements) in the journal, before anything is done with them. Every later gate, in the
+same run or after a restart, compares against it: any difference is `identity_changed`, held for good, also if the
+records and authorization were updated to agree with each other. Changes before that first pass aren't pinned. Every
+effect also rehashes the staged copy.
+
 ## Durable holds
 Malformed or conflicting records, uncertain or duplicate delivery, an observed downstream delivery, a preview that no
 longer verifies and records that moved during verification hold the item for good in that journal. Repairing the data

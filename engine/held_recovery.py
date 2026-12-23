@@ -22,13 +22,13 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 13  # 13: another item's observation is kept by the same rules as this one's
+JOURNAL_V = 14  # 14: the identity an item was found eligible with is pinned
 DOWNSTREAM = ("metricool", "publish", "release")
 LINK = "synthetic://drive/"
 # seen once, these hold the item for good: a later tidy read can't show what the doubtful one meant
 DURABLE = ("evidence_malformed", "conflicting_records", "uncertain_delivery", "duplicate_delivery",
            "downstream_delivery", "preview_unverified", "state_changed", "observation_incomplete",
-           "effect_uncertain")
+           "effect_uncertain", "identity_changed")
 MARKER = ".held-recovery.initialized"
 RECOVERABLE = ("incomplete_frame_coverage",)  # every other failure needs its own evidence and scope
 ACTIONS = ("qa", "transition", "upload", "card")  # what an authorization names
@@ -76,6 +76,7 @@ REASONS = {
     "effect_uncertain": ("engineering", "Reconcile by stable ID. Don't repeat the write."),
     "state_changed": ("engineering", "The records moved while they were verified. Inspect again."),
     "preview_unverified": ("engineering", "Check the private file and the card by ID."),
+    "identity_changed": ("engineering", "The trusted identity or requirements changed. Reconcile what was checked."),
     "observation_incomplete": ("engineering", "An observation never completed. Reconcile what it may have shown."),
 }
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
@@ -376,6 +377,29 @@ class _Seen:
         """hashes together with every content hash ever recorded in this item's evidence."""
         return self._union("content", "sha256", _HASH, iid, hashes)
 
+    def pinned(self, iid: str):
+        """The key and trusted record this item was first found eligible with, or None."""
+        if self.db is None:
+            return None
+        try:
+            row = self.db.execute("select record from pins where item = ?", (iid,)).fetchone()
+            record = None if row is None else _json(row[0])
+            if record is not None:
+                _keys(record, "key trusted")
+        except (sqlite3.Error, ValueError, TypeError, RecursionError, Stop) as e:
+            raise Stop("store_unavailable") from e
+        return record
+
+    def pin(self, iid: str, record: dict) -> None:
+        """Set once; nothing replaces it."""
+        if self.db is None or not self.keep:
+            return
+        try:
+            self.db.execute("insert or ignore into pins (item, record) values (?, ?)",
+                            (iid, json.dumps(record, sort_keys=True)))
+        except sqlite3.Error as e:
+            raise Stop("store_unavailable") from e
+
     def history(self, iid: str) -> tuple[set, set, dict]:
         """What the journal keeps on every other item, listed now or not: (file IDs it was seen with or would upload
         under, content hashes, {item: its durable holds})."""
@@ -469,12 +493,10 @@ def _identity(value) -> bool:
     return isinstance(value, str) and bool(_ID.match(value))
 
 
-def _references(card, downstream: bool = False) -> set:
+def _references(card) -> set:
     """Every file ID a card names, in any shape: receipts, preview and links."""
     ids = set()
     for d in _dicts(card):
-        if not downstream and d.get("kind") in DOWNSTREAM:
-            continue
         if _identity(d.get("file_id")):
             ids.add(d["file_id"])
         ids.update(v[len(LINK):] for v in d.values()
@@ -553,6 +575,13 @@ def _keep(seen: _Seen, iid: str, ids: set, doubts: set) -> set:
     return known
 
 
+def _keep_card(seen: _Seen, iid: str, card, sha, doubts=frozenset()) -> set:
+    """The one way a card is observed, this item's or another's: every hash, every file ID (downstream receipts'
+    included) and every doubt in it, made durable."""
+    seen.content(iid, _hashes(card))
+    return _keep(seen, iid, _references(card), _doubts(card, sha) | doubts)
+
+
 def _export(trusted):
     sha = trusted.get("export_sha256") if isinstance(trusted, dict) else None
     return sha.lower() if isinstance(sha, str) and _HASH.fullmatch(sha.lower()) else None
@@ -594,8 +623,7 @@ def _observe(world, iid: str, seen: _Seen) -> tuple:
         _keep(seen, other, *_matches(world, other, theirs, listing))
 
     card = read("card", lambda: world.observe(iid))
-    seen.content(iid, _hashes(card))
-    known |= _keep(seen, iid, _references(card), _doubts(card, sha))
+    known |= _keep_card(seen, iid, card, sha)
 
     if failed:
         raise failed[0] if isinstance(failed[0], Stop) else Stop("evidence_unavailable")
@@ -609,10 +637,9 @@ def _observe_other(world, other: str, x: dict, version: int, files: dict, seen: 
     mark = seen.begin(other)
     card = _read(lambda: world.observe(other))
     sha = x["export_sha256"]
-    recorded = seen.content(other, _hashes(card))
     unsettled = _inconsistent(card, sha, version)
-    named = _keep(seen, other, _references(card, downstream=True),
-                  _doubts(card, sha) | ({"uncertain_delivery"} if unsettled else set()))
+    named = _keep_card(seen, other, card, sha, {"uncertain_delivery"} if unsettled else set())
+    recorded = seen.content(other, set())
     done = _steps(seen.db, other).get("card", {})
     done = done["evidence"] if done.get("state") == "done" else None
     lost = "preview_unverified" if done else "uncertain_delivery"
@@ -657,6 +684,8 @@ def _evaluate(world, iid: str, steps: dict, seen: _Seen, expect=None, looks: int
             result = _judge(world, iid, steps, observed, expect)
         except Stop as e:
             found(e.codes)
+        else:
+            seen.pin(iid, {"key": result[0], "trusted": result[1]})  # before anything is done with it
     if any(one != snapshots[0] for one in snapshots):
         found(["state_changed"])
     seen.end(iid, mine)
@@ -681,6 +710,9 @@ def _collect(world, iid: str, seen: _Seen) -> dict:
         other = item_id(k)
         if other == iid:
             continue
+        pin = seen.pinned(other)
+        if pin is not None and pin != {"key": k, "trusted": x}:
+            seen.hold(other, ["identity_changed"])
         named, recorded, unsettled, card, mark = _observe_other(world, other, x, k["version"], files, seen)
         if x["export_sha256"]:
             named = named | {preview_id(other, x["export_sha256"])}
@@ -711,7 +743,7 @@ def _collect(world, iid: str, seen: _Seen) -> dict:
         original, size = _read(lambda: file_sha256(path)), _read(lambda: path.stat().st_size)
     return {"key": key, "t": t, "c": c, "files": files, "others": others, "known": known, "theirs": theirs,
             "their_content": their_content, "doubtful": doubtful,
-            "unresolved": unresolved,
+            "unresolved": unresolved, "pin": seen.pinned(iid),
             "original": original, "size": size}
 
 
@@ -731,6 +763,11 @@ def _judge(world, iid: str, steps: dict, observed: dict, expect=None) -> tuple[d
         why.append("conflicting_records")
     if observed["unresolved"] and steps.get("card", {}).get("state") != "done":  # verifying expands nothing
         why.append("expansion_stopped")
+    pin = observed["pin"]
+    if item_id(key) != iid or (pin is not None and pin != {"key": key, "trusted": t}):
+        why.append("identity_changed")
+    if pin is None and steps:  # effects were recorded for an identity that isn't
+        why.append("store_unavailable")
     if sha is None:
         why.append("original_hash_missing")
     if t["approval"] is None:
@@ -845,7 +882,8 @@ def _create(path: Path) -> None:
                          "evidence text not null, primary key (item, step)); create table seen (item text, "
                          "file_id text, primary key (item, file_id)); create table holds (item text, code text, "
                          "primary key (item, code)); create table content (item text, sha256 text, "
-                         f"primary key (item, sha256)); pragma user_version = {JOURNAL_V}; commit;")
+                         "primary key (item, sha256)); create table pins (item text primary key, record text not null); "
+                         f"pragma user_version = {JOURNAL_V}; commit;")
     os.replace(tmp, path)
 
 
@@ -869,6 +907,7 @@ def _journal(state: Path, write: bool):
             db.execute("select item, file_id from seen limit 1")
             db.execute("select item, code from holds limit 1")
             db.execute("select item, sha256 from content limit 1")
+            db.execute("select item, record from pins limit 1")
             if write:
                 db.execute("pragma synchronous = full")
                 _mark(Path(state))
@@ -1160,14 +1199,17 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
             _, _, now, files = gate()
             if still and not still(now):
                 raise Stop("card_drift")
-        except Stop:
-            settle(step, "failed", {**evidence, "code": "not_sent"})
+            if not _intact(staged, sha):  # the staged bytes are still the pinned ones
+                raise Stop("staged_changed")
+        except Stop as e:
+            code = "staged_changed" if e.codes[0] == "staged_changed" and step in ("qa", "upload") else "not_sent"
+            settle(step, "failed", {**evidence, "code": code})
             raise
         return effect(now, files)
 
     key, t, c, _ = gate()
     _spent(steps)
-    sha = t["export_sha256"]
+    sha, trusted = t["export_sha256"], t
 
     # 0. the staging copy. Recorded first, so a failure or a crash here also stops any other item. A crash leaves
     # nothing outside this folder, so the same item may stage again.
@@ -1213,6 +1255,9 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
             settle("qa", "failed", {"baseline": baseline, "code": "qa_uncertain"})
             raise Stop("qa_uncertain")
         t = _read(lambda: world.trusted(iid), check_trusted)
+        if t != trusted:  # what was checked is no longer what is trusted
+            settle("qa", "failed", {"baseline": baseline, "code": "qa_evidence_mismatch"})
+            raise Stop("identity_changed", "qa_evidence_mismatch")
         code = None
         if result["visual"] == "excluded":
             code = "qa_excluded"
