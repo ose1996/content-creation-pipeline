@@ -273,12 +273,17 @@ def to_markdown(cfg: dict, plan: dict, man: dict | None = None, approval: str | 
                f"under \"{common.notes_heading(cfg)}\"); <b>Pre-edit review</b> alone doesn't render it. Or set "
                f"<b>Pre-edit review</b> to <b>Changes requested</b>" if common.one_pass(cfg, plan) else
                f"set <b>Pre-edit review</b> to <b>Approved</b>, or to <b>Changes requested</b>")
+    if common.one_pass(cfg, plan) and common.post_mode(cfg):  # one posting instruction: the creator approves nothing
+        after = (f"Approving the edit clears rendering only: {common.reviewer(cfg)} then posts the finished package with one "
+                 f"instruction in the card's \"{common.reviewer(cfg)} posting\" section. No approval from {speaker(cfg)} is needed.")
+    else:
+        after = (f"Approving the edit clears rendering only: release needs {speaker(cfg)}'s sign-off on the finished render "
+                 "under the card's Founder sign-off heading.")
     L = [f"## {heading(plan)}" + (f" · post {plan['cut']}: {plan.get('cut_name')}" if plan.get("cut") else ""), "",
          f"<b>For {common.reviewer(cfg)}:</b> production renders nothing until this exact version is approved. Correct anything below "
          f"directly (title, subtitle, data card, spoken excerpts to drop, caption spelling, post copy), then {approve} "
          f"with the reason under "
-         f"\"{common.notes_heading(cfg)}\". Approving the edit clears rendering only: release needs {speaker(cfg)}'s sign-off on the "
-         f"finished render under the card's Founder sign-off heading.", "", *([approval, ""] if approval else []),
+         f"\"{common.notes_heading(cfg)}\". {after}", "", *([approval, ""] if approval else []),
          "<b>Renderer limits</b> (not editorial rules): production can keep, drop or restore whole scenes, remove exact "
          "words inside a scene, set a scene's exact source start or end time, change on-screen text and caption spelling, and pick B-roll; it can't add words, reorder "
          "sentences, crop, reframe, or change speed. A request beyond that is named under \"Not possible from this "

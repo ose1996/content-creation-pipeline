@@ -318,6 +318,10 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         return False
     # how the package is shown on the card, kept so the release compares the card with exactly these blocks
     view = {"checks": playback(export_check(cfg, sid, version), cfg), "replaces": (prev.get("digest") or "")[:12] or None}
+    blocks = package_blocks(cfg, pk, view["checks"], view["replaces"])
+    if pk.get("post") and not heading_places(notion_api.children(cfg, notion_api.page_id(card)), posting_heading(pk)):
+        # the empty section the instruction is typed in, once: not part of the package, and nothing is written in it
+        blocks.append({"object": "block", "type": "heading_1", "heading_1": {"rich_text": notion_api.rt(posting_heading(pk))}})
     if common.exact_export(cfg):  # immediately before posting: the package's bytes are here now, and they passed
         bad = drive_copy_problem(copy, out)
         if bad and bad.startswith(DRIVE_UNREADABLE):
@@ -332,10 +336,6 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         if why := bad or sha_problem(cfg, sid, version, render["sha256"]):
             print(f"{sid}: no package yet: {why[:300]}")
             return False
-    blocks = package_blocks(cfg, pk, view["checks"], view["replaces"])
-    if pk.get("post") and not heading_places(notion_api.children(cfg, notion_api.page_id(card)), posting_heading(pk)):
-        # the empty section the instruction is typed in, once: not part of the package, and nothing is written in it
-        blocks.append({"object": "block", "type": "heading_1", "heading_1": {"rich_text": notion_api.rt(posting_heading(pk))}})
     notion_api.put_blocks(cfg, f"package:{sid}:{pk['digest'][:24]}", card, blocks)
     for k in ("decision_applied", "release_reported"):
         meta.pop(k, None)

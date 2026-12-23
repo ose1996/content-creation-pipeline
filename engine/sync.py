@@ -753,9 +753,12 @@ def schedule_post(cfg: dict, con: sqlite3.Connection, ref: str, card: str, d: di
                 + "; ".join(r["problems"]) + ". Nothing was shared or written to Metricool.", card=card, for_="creator",
                 unblock="schedule it by hand from the package on the card, or give production direct planner access.")
     elif r["state"] == "expired":
+        then = (f"{reviewer(cfg)} sets a new Publish time on the card; production then makes a new package, posted by its "
+                "own instruction." if own and meta["package"].get("post") else
+                f"Set a new Publish time on the card once {creator(cfg)} has approved it.")
         emit(cfg, ref, "Question", f"Need a new Publish time: {d.get('Name')}",
-             "Not scheduled: " + "; ".join(r["problems"]) + ". Production never moves a slot on its own. Set a new "
-             f"Publish time on the card once {creator(cfg)} has approved it.", card=card, status="Open", for_="reviewer")
+             "Not scheduled: " + "; ".join(r["problems"]) + ". Production never moves a slot on its own. " + then,
+             card=card, status="Open", for_="reviewer")
     elif r["state"] == "spacing":  # an editorial call for the reviewer, not a failure: the reviewer clears it or picks another time
         meta["spacing_asked"] = r["spacing"]["sig"]
         mark = f"\n[spacing {r['spacing']['sig']}]" if own else ""  # the answer counts for exactly this question

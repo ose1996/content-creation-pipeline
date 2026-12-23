@@ -1,6 +1,7 @@
 """One posting instruction (production_review.single_post_instruction): a new automatic package is released by one exact
 line on the shared account, read through the Notion API alone, completely or not at all. Offline: synthetic Notion,
 planner, Drive and models only."""
+import hashlib
 import io
 import json
 import sqlite3
@@ -13,8 +14,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_metricool_auto as tm  # noqa: E402  (module only: its test classes aren't collected here)
 import common  # noqa: E402
+import logbook  # noqa: E402
 import notion_api  # noqa: E402
 import release  # noqa: E402
+import script  # noqa: E402
 import sync  # noqa: E402
 
 tpr, tpc = tm.tpr, tm.tpr.tpc
@@ -402,6 +405,60 @@ class Reads(Base):
         self.turn(self.sync)
         self.nothing_sent()
         self.assertIn("Need a new Publish time", self.said())
+
+
+class Wording(Base):
+    def test_the_script_says_the_edit_approval_only_renders(self):
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        plan = json.loads(con.execute("select plan from scripts where source_id = ?", (self.key,)).fetchone()[0])
+        con.close()
+        man = json.loads((self.w.cfg["data"] / "sources" / self.key.partition("#")[0] / "manifest.json").read_text())
+        self.assertTrue(common.one_pass(self.w.cfg, plan))
+        md = script.to_markdown(self.w.cfg, plan, man)
+        self.assertIn("clears rendering only: Dot then posts the finished package with one instruction", md)
+        self.assertIn("\"Dot posting\" section. No approval from Ose is needed.", md)
+        self.assertNotIn("release needs", md)
+        self.assertNotIn("Founder sign-off", md)
+        self.w.cfg["production_review"][ONE] = False
+        self.assertIn("release needs Ose's sign-off on the finished render under the card's Founder sign-off heading",
+                      script.to_markdown(self.w.cfg, plan, man))
+
+    def test_a_missed_slot_asks_the_reviewer_for_a_time_and_nobody_for_approval(self):
+        self.order()
+        self.w.cfg["release"]["min_lead_min"] = 10 ** 8  # the slot has passed
+        self.turn(self.sync)
+        self.nothing_sent()
+        asked = [r for r in self.log("Question") if r["entry"].startswith("Need a new Publish time")]
+        self.assertEqual(len(asked), 1)
+        self.assertIn("Dot sets a new Publish time on the card", asked[0]["details"])
+        self.assertIn("its own instruction", asked[0]["details"])
+        self.assertNotIn("approved it", asked[0]["details"])
+
+
+class ByteGate(Base):
+    def test_the_heading_is_read_before_the_last_byte_check_and_only_the_write_follows(self):
+        self.w.cfg["require_exact_export"] = True
+        self.fill()
+        base, _, cut = self.key.partition("#")
+        saved = self.w.cfg["data"] / "drafts" / base / logbook.check_name(self.w.cfg, f"-{cut}" if cut else "", 1)
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        sha = hashlib.sha256(Path(self.local_file()).read_bytes()).hexdigest()
+        saved.write_text(json.dumps({"problems": [], "sha256": sha}))
+        seen, real = [], logbook.same_file_bytes
+
+        def checked(*a):
+            got = real(*a)
+            seen.append("bytes")
+            return got
+        self.w.notion.before = lambda method, path: seen.append(f"{method} {path.split('/')[0]}")
+        with mock.patch.object(logbook, "same_file_bytes", checked):
+            self.turn(self.publish)
+        self.assertEqual(seen.count("bytes"), 1)
+        at = seen.index("bytes")
+        self.assertIn("GET blocks", seen[:at])
+        self.assertEqual([x for x in seen[:at] if x.startswith(("PATCH blocks", "POST pages"))], [])
+        self.assertEqual(seen[at + 1], "PATCH blocks")  # nothing read between the check and the package's write
+        self.assertIn("Dot posting", self.w.notion.lines(self.pid))
 
 
 class NotOptedIn(Base):
