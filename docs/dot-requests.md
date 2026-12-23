@@ -29,6 +29,8 @@ Only these fields are read. Other text is never interpreted and a request row ne
 
 A private record of the reviewer's creative hypotheses and the outcomes behind them. Off unless `creative-patterns` (read) or `creative-pattern-review` (record) is listed in `operations`. Production stores and shows records; the reviewer decides what they say. It scores nothing, calls no model, and never changes a card, post copy, edit plan, render, schedule or publication.
 
+It is on only when `dot_requests.enabled` is `true` and `operations` is a list naming the operation. A row is answered only if it is Open in the pinned channel, its Who is the reviewer's name, it is new or opted in, and it is For Production (or whoever production itself last handed it to; never Everyone). Otherwise it is left alone or held. A row whose Entry or Details names a creative operation stays one: a Reply or a later edit can't turn it into another request, and a second, different request line is refused. The profile and the row are read again right before anything is added and before the reply.
+
 The Entry is exactly `<reviewer> request: <operation>`. Details hold only `Key: value` lines, one line each, at most 800 characters. A later field line in Reply corrects one. Any other line in Details, a repeated or empty field, or a hidden character gets a question on the row.
 
 Read (the list; one pattern, or an earlier version of it; one evidence record):
@@ -37,7 +39,7 @@ Read (the list; one pattern, or an earlier version of it; one evidence record):
 Entry:   Dot request: creative-patterns
 Details: (empty for the list)
          Pattern: <ID>            optionally with Version: <n>
-         Evidence: <source ID>@<version>      (instead of Pattern)
+         Evidence: <source ID>@<version>      alone: the latest snapshot; with Pattern (and Version): as that version cited it
 ```
 
 Record:
@@ -64,12 +66,19 @@ Details: Pattern: <ID>
 
 Optional text fields for `propose` and `revise`: `Suggestion`, `Confounders`, `Checks`, `Cost`. Fields left out keep their current value.
 
-- A reference is `<source ID>@<render version>`, optionally `:<first 12+ characters of the plan SHA-256>`. One that isn't in the evidence is refused.
-- With no cited outcomes (`Untested: yes`, or records without metrics) a version is labeled untested, and Confidence is left out. Otherwise `propose` and `revise` need Confidence. Nothing is ever labeled verified performance: windows and view counts differ.
-- `Version` must be the current one, so a stale choice is refused rather than applied. The same row saying the same thing again adds nothing.
-- Every version is kept. The row is answered once and marked Done; a further choice is a new row.
+- A reference is `<source ID>@<render version>`, optionally `:<first 12+ characters of the plan SHA-256>`. It is taken from the latest snapshot that records it and then pinned: the version keeps that snapshot's name, SHA-256 and retrieval time, the plan digest and its own sanitized copy of the outcomes. Later snapshots, and removing a snapshot, don't change a stored version. A snapshot's own pattern is pinned to the snapshot that first holds that version.
+- With no cited outcomes (`Untested: yes`, or records without metrics) a version is labeled untested, and Confidence is left out. Otherwise `propose` and `revise` need Confidence. Nothing can be recorded as verified performance: `Confidence: verified` is refused.
+- A snapshot reference with no version or no matching record is shown as unlinked, and records without a citable ID and version are counted. No version is made up.
+- `Version` must be the current one, so a stale choice is refused rather than applied; correct it on the same row. A row records at most once: the same choice again returns that version (without reading evidence), and any other choice on it is refused. Send it on a new row.
+- Every version is kept. A reply too long for a row says how much is not shown and keeps the caveat.
 
-**Files**, in the pipeline's ignored data folder, `workspace/<name>/data/creative-learning/`: reviewed evidence snapshots named `initial-review-YYYY-MM-DD.json` (schema 1: `retrieved_at`, `records`, `patterns`, `limits`; read only, at most 20 files of 2 MB) and `patterns.db` (only added to). When snapshots repeat a record, the latest retrieval counts. A stored pattern takes precedence over the same ID in a snapshot. A malformed, oversized or linked snapshot blocks the request as an error. No request can name a file or path.
+**Files**, in the pipeline's ignored data folder, `workspace/<name>/data/creative-learning/`:
+
+- The folder must be mode 0700 and its files 0600, owned by the account that runs the watcher, with no symbolic or hard links, and no folder above it may be a link or writable by another account. Production creates them that way and never changes a mode: a snapshot placed by hand needs `chmod 700` on the folder and `600` on the file.
+- Snapshots: `initial-review-YYYY-MM-DD.json` (schema 1: `retrieved_at`, `records`, `patterns`, `limits`; read only, at most 200 files of 2 MB, more is refused). A snapshot pattern's status must be `proposed` (or absent), its confidence `low`, `medium`, `high`, `untested` or absent, and each text field at most 1500 characters. Metrics must be non-negative numbers; only `completion_raw` and `for_you_raw` may also be a plain decimal or percentage in text. Anything else counts as not recorded. When snapshots repeat a record, the latest retrieval counts; an unreadable date is labeled unknown and counts as oldest.
+- `patterns.db`: made for this profile, only added to, and checked whole on every use. A stored pattern takes precedence over the same ID in a snapshot.
+
+Anything malformed, linked or not private blocks the request as an error. No request can name a file or path.
 
 Like every request here, a row can't prove who wrote it (the shared Notion account).
 

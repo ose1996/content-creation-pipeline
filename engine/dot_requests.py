@@ -112,8 +112,26 @@ def enabled(cfg: dict) -> bool:
 
 
 def creative(cfg: dict) -> tuple[str, ...]:
-    """The creative-library operations this profile lists. Unlisted, their names mean nothing here."""
-    return tuple(x for x in creative_library.OPERATIONS if x in (settings(cfg).get("operations") or []))
+    """The creative-library operations that are on: the handler enabled and each named in a real list of names."""
+    ops = settings(cfg).get("operations")
+    if not enabled(cfg) or type(ops) not in (list, tuple) or not all(type(x) is str for x in ops):
+        return ()
+    return tuple(x for x in creative_library.OPERATIONS if x in ops)
+
+
+def markers(cfg: dict, row: dict) -> list[str]:
+    """Every request line's kind in the Entry and Details."""
+    return [m[1].lower() for k in ("entry", "details") for line in str(row.get(k) or "").replace("\\", "").splitlines()
+            if (m := marker(cfg).match(line))]
+
+
+def family(cfg: dict, row: dict) -> str | None:
+    """The creative operation a row's Entry or Details names, listed or not; None for every other row."""
+    named = [x for x in markers(cfg, row) if x in creative_library.OPERATIONS]
+    if not named:
+        return None
+    kind = request_kind(cfg, row)
+    return kind if kind in creative_library.OPERATIONS else named[0]
 
 
 def standing(cfg: dict) -> dict | None:
@@ -444,8 +462,8 @@ def parse(cfg: dict, row: dict, pid: str | None = None) -> dict:
     if pid and standing_row(cfg, pid, row):
         strict(cfg, row, out)
         out["standing"] = True
-    kind = request_kind(cfg, row) if request_kind(cfg, row) in creative(cfg) else out["kind"]
-    if kind in creative(cfg):
+    kind = family(cfg, row) or (out["kind"] if out["kind"] in creative(cfg) else None)  # a Reply never leaves it
+    if kind:
         creative_fields(cfg, row, kind, out)
     return out
 
@@ -456,6 +474,8 @@ def creative_fields(cfg: dict, row: dict, kind: str, out: dict) -> None:
     want = f"{common.reviewer(cfg)} request: {kind}"
     if row["entry"].strip(" ") != want:
         bad.insert(0, f"The Entry must be exactly \"{want}\"")
+    if any(x != kind for x in markers(cfg, row)):
+        bad.append("The Details name a different operation from the Entry")
     if not all(plain(row[k]) for k in ("entry", "details", "reply_user")):
         bad.append("The row can't hold tabs, carriage returns or hidden characters")
     out.update(kind=kind, source=None, candidate=None, ref=None, interval=None, confirm=False, problems=bad,
@@ -482,8 +502,8 @@ def refusal(cfg: dict, rec: dict, row: dict) -> tuple[str, str] | None:
         return "closed", "Withdrawn: the request line was removed"
     if row["status"] != "Open":
         return "held", "The row isn't Open"
-    if rec.get("creative") and rec.get("kind") in creative_library.OPERATIONS and rec["kind"] not in creative(cfg):
-        return "held", "The creative library operation is no longer listed"
+    if rec.get("creative") or family(cfg, row):
+        return creative_refusal(cfg, rec, row)
     if standing_rec(rec) or standing_row(cfg, rec["row"], row):
         # Standing mode never falls back to the fixed path: if it is off or changed, the request waits.
         s = standing(cfg)
@@ -506,10 +526,30 @@ def refusal(cfg: dict, rec: dict, row: dict) -> tuple[str, str] | None:
     return None
 
 
+def creative_refusal(cfg: dict, rec: dict, row: dict) -> tuple[str, str] | None:
+    """A creative-library row (its channel and Open status already checked): listed, from the reviewer's label, new or
+    opted in, and For production or whoever production itself last handed it to. The shared Notion account still means
+    a label isn't proof of who wrote it."""
+    kind = family(cfg, row)
+    if kind is None:
+        return "held", "The row is a creative library request and no longer names one"
+    if kind not in creative(cfg):
+        return "held", "The creative library operation isn't listed"
+    if row["who"] != common.reviewer(cfg):
+        return "held", "The row isn't from the configured reviewer"
+    if not opted(cfg, rec["row"], row):
+        return "held", "The row isn't new or opted in"
+    if row["for"] not in {"Production", rec.get("for_set")}:
+        return "held", "The row isn't addressed to production"
+    return None
+
+
 def new_record(cfg: dict, pid: str, row: dict) -> dict:
     p = parse(cfg, row, pid)
     at = stamp()
     extra = {"standing": True, "policy": policy(cfg)} if p.get("standing") else {}
+    if family(cfg, row):
+        extra["creative"] = True  # pinned: an edit can't turn the row into another kind of request
     return {**extra, "id": "dr-" + hashlib.sha256(pid.encode()).hexdigest()[:8], "row": pid, "revision": 1,
             "digest": digest(row), "kind": p["kind"], "params": p, "state": "queued", "owner": "production",
             "next_action": "answer on the next run", "created": row.get("created"), "received": at, "updated": at,
@@ -905,6 +945,10 @@ def creative_answer(cfg: dict, rec: dict) -> None:
     edit, render, schedule or publication."""
     rec["creative"] = True
     got = rec["params"].get("creative") or {}
+    cfg = live(cfg)  # the profile and the row as they are right before anything is read or added
+    row = read_row(cfg, rec["row"])
+    if refusal(cfg, rec, row) or digest(row) != rec["digest"]:
+        raise Changed()
     try:
         if rec["kind"] == creative_library.READ:
             text, said = creative_library.read(cfg, got), f"Answered: {rec['kind']}"
@@ -912,9 +956,10 @@ def creative_answer(cfg: dict, rec: dict) -> None:
             v, added = creative_library.record(cfg, got, rec["row"], f"{rec['id']}.r{rec['revision']}",
                                                common.reviewer(cfg), stamp())
             said = f"Recorded {v['id']} version {v['version']}"
+            refs = ", ".join(creative_library.cited(x) for x in v["evidence_refs"]) or "none"
             text = (f"{'Recorded' if added else 'Already recorded; nothing added:'} pattern {v['id']} version "
                     f"{v['version']} ({v['action']}) · status {v['status']} · confidence {v['confidence']}.\n"
-                    f"Basis: {v['basis']}. Nothing else was changed.")
+                    f"Basis: {v['basis']}. Evidence: {refs}.\nNothing else was changed.")
     except creative_library.Refused as e:
         ask(cfg, rec, str(e))
         return
@@ -922,7 +967,7 @@ def creative_answer(cfg: dict, rec: dict) -> None:
         raise Blocked("error") from None
     rec.update(result=said, done_at=stamp(), blocker=None)
     outcome(rec, "done", "none", "none")
-    reply(cfg, rec, text, "dot", "Done", limit=12000)
+    reply(cfg, rec, creative_library.bounded(text), "dot", "Done", limit=creative_library.REPLY_MAX)
 
 
 def ask(cfg: dict, rec: dict, question: str) -> None:
