@@ -44,6 +44,10 @@ class Temp(unittest.TestCase):
 
 
 class Cycles(Temp):
+    def test_passive_marker_read_does_not_create_the_guard_folder(self):
+        self.assertIsNone(guard.read_marker(self.root))
+        self.assertFalse((self.root / "workspace").exists())
+
     def test_initial_clear_guard_status_is_available_to_the_passive_page(self):
         where = guard.folder(self.root)
         guard.publish(self.root, "")

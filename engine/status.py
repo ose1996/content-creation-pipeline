@@ -837,7 +837,8 @@ def data(cfg: dict) -> dict:
     waiting = engineering_approvals(cfg, now)
     if waiting:
         out["engineering"] = waiting
-    from approved_deploy import summary as deployments
+    from approved_deploy import guard_status, summary as deployments
+    out["deployment_guard"] = guard_status()
     if deployment_jobs := deployments(cfg, now):
         out["auto_deploy"] = deployment_jobs
     for row in rows:
@@ -1231,7 +1232,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     && (served ? /^\/[a-z]+$/ : /^file:\/\/\/[^\s"'<>]+\/open\.html$/).test(u);
   const deploymentJobs = d => {
     const a = d.auto_deploy;
-    if (served || !guardSeen) guardBanner({paused: !!(a && a.paused), reason: a && a.paused});
+    if (served || !guardSeen) guardBanner(d.deployment_guard || {paused: !!(a && a.paused), reason: a && a.paused});
     const jobs = a && Array.isArray(a.jobs) ? a.jobs : [];
     $("s-deploy").hidden = !(a && (a.problem || jobs.length));
     if ($("s-deploy").hidden) return;

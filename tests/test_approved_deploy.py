@@ -596,3 +596,48 @@ class AutomaticLocalLink(Fixture):
         self.assertEqual(items[0]["receipt"]["auth_method"], mc.LINK_MODE)
         self.run_worker()
         self.assert_job("applied")
+
+    def test_missing_or_corrupt_job_store_blocks_new_owner_approval(self):
+        self.cfg["dashboard"]["owner_auth_mode"] = mc.LINK_MODE
+        self.serve_page()
+        self.clock.now = self.now
+        pid = self.queue()["id"]
+        self.pair()
+        form = self.form(pid)
+        cookie, self.cookie = self.cookie, ""
+        try:
+            with mock.patch.object(ad, "ready", side_effect=AssertionError("unauthenticated job read")):
+                self.assertEqual(self.post(form, "/decide-auto-deploy"), 401)
+        finally:
+            self.cookie = cookie
+        path = ad.jobs_path("p")
+        path.unlink()
+        for damage in ("missing", "corrupt"):
+            if damage == "corrupt":
+                path.write_bytes(b"not a job database")
+                path.chmod(0o600)
+            page = self.call("GET", "/engineering")[2]
+            self.assertIn("Automatic deployment records are unavailable.", page)
+            self.assertNotIn('action="/decide-auto-deploy"', page)
+            self.assertEqual(self.post(form, "/decide-auto-deploy"), 503)
+            self.assertIsNone(ea.auto_listing("p", self.now)[0]["receipt"])
+            self.assertEqual(ad.summary(self.cfg, self.now)["problem"], "unavailable")
+
+    def test_global_guard_pause_is_reported_even_when_auto_is_off(self):
+        self.cfg["dashboard"]["owner_auth_mode"] = mc.LINK_MODE
+        self.serve_page()
+        self.clock.now = self.now
+        self.pair()
+        self.cfg["dashboard"]["automatic_deploy_enabled"] = False
+        folder = guard.folder(self.repo)
+        marker = folder / "state.json"
+        marker.write_text("{")
+        marker.chmod(0o600)
+        path = self.cfg["data"].parent / "status-data.js"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("showStatus({});\n")
+        path.chmod(0o600)
+        code, _, body = self.call("GET", "/overview.json")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["deployment_guard"], {"paused": True, "reason": guard.PAUSED["unsafe"]})
+        self.assertEqual(marker.read_text(), "{")

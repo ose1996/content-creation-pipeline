@@ -473,6 +473,25 @@ def _expiry(name: str, job: dict) -> float:
 
 # ---------- for the pages (read-only) ----------
 
+def ready(name: str) -> bool:
+    """A new owner approval is only useful while its existing, private job store can record an outcome."""
+    try:
+        jobs(name)
+        return True
+    except (mc.Unavailable, OSError, ValueError, TypeError):
+        return False
+
+
+def guard_status() -> dict:
+    """Global, passive and independent of the per-pipeline job store or switch. Never clear a marker here."""
+    try:
+        marker = guard.read_marker(oa.canonical_root())
+        reason = guard.PAUSED[marker["state"]] if marker else ""
+    except (mc.Unavailable, guard.GuardError, KeyError, OSError, ValueError, TypeError):
+        reason = guard.PAUSED["unsafe"]
+    return {"paused": bool(reason), "reason": reason}
+
+
 def decisions(name: str, now: float) -> list:
     """Every automatic request (ea.auto_listing) with its job under "job", or None. A job's state, once there is one,
     is what stands: an applied request reads as "held" by the live checks, since the checkout has moved."""
@@ -494,17 +513,18 @@ def summary(cfg: dict, now: float) -> dict | None:
             return None
         found = jobs(name) if recorded else []
         pending = None
+        if on and not recorded:
+            raise mc.Unavailable("the deployment job store isn't initialized")
         if on:
             with oa._store(name, book=ea.AUTO_BOOK) as con:
                 lead = oa._recorded_lead(con, name, now, lapsed=True)
                 items = ea._items(con, name, auto=True)
             pending = sum(ea.auto_effective(i, lead, now, lambda _: "")[0] == "pending" for i in items)
-        marker = guard.read_marker(oa.canonical_root())
         keys = ("state", "candidate", "head", "at", "reason", "next", "refresh")
-        return {"pending": pending, "paused": guard.PAUSED[marker["state"]] if marker else "",
+        return {"pending": pending, "paused": guard_status()["reason"],
                 "jobs": [{k: j.get(k) for k in keys} for j in found], "problem": None}
     except Exception:  # noqa: BLE001  (never breaks the page)
-        return {"pending": None, "paused": "", "jobs": [], "problem": "unavailable"}
+        return {"pending": None, "paused": guard_status()["reason"], "jobs": [], "problem": "unavailable"}
 
 
 # ---------- launchd and the command line ----------

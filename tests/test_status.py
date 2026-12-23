@@ -115,7 +115,8 @@ class Page(unittest.TestCase):
             self.assertNotIn(raw, html)
 
     def test_deployment_jobs_and_guard_status_show_without_creating_approval(self):
-        d = snapshot(auto_deploy={"paused": "Paused for recovery.", "problem": None,
+        d = snapshot(deployment_guard={"paused": True, "reason": "Paused for recovery."},
+                     auto_deploy={"paused": "", "problem": None,
                                  "jobs": [{"state": "blocked", "candidate": "abcdef1234567890",
                                            "reason": "A check failed <unsafe>", "next": "Production checks",
                                            "at": "now", "refresh": False}]},
@@ -216,6 +217,7 @@ class Records(unittest.TestCase):
         self.cfg = config(self.root)
         self.cfg["alerts"] = {"enabled": False}
         for target, value in (("status.running", lambda root: []), ("common.USAGE_LOG", self.root / "usage.jsonl"),
+                              ("approved_deploy.guard_status", lambda: {"paused": False, "reason": ""}),
                               ("notion_api.get", mock.Mock(side_effect=AssertionError("no service call"))),
                               ("notion_api.query", mock.Mock(side_effect=AssertionError("no service call")))):
             p = mock.patch(target, value)

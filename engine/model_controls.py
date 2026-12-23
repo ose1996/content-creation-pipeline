@@ -1622,7 +1622,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path not in (*entry, "/save", "/retry", "/logout") \
                 and not (self.path == "/decide" and self.approvals_on()) \
                 and not (self.path == "/decide-engineering" and self.engineering_on()) \
-                and not (self.path == "/decide-auto-deploy" and self.auto_on()):
+                and not (self.path == "/decide-auto-deploy" and engineering().auto_enabled(load_profile(self.server.name))):
             raise Refused(404, "Not found.")
         fields = self.form()
         {"/pair": self.pair, "/login": self.login, "/setup": self.setup_password, "/save": self.save, "/retry": self.save,
@@ -1757,7 +1757,8 @@ class Handler(BaseHTTPRequestHandler):
         return engineering().enabled(load_profile(self.server.name))
 
     def auto_on(self) -> bool:
-        return engineering().auto_enabled(load_profile(self.server.name))
+        cfg = load_profile(self.server.name)
+        return engineering().auto_enabled(cfg) and automatic_deploy().ready(self.server.name)
 
     def shell(self, session: dict, here: str, title: str, sub: str = "") -> str:
         s = self.server
@@ -1803,6 +1804,7 @@ class Handler(BaseHTTPRequestHandler):
             if key in counts:
                 found[field] = {**counts[key], "link": BACK["/engineering" if key == "engineering" else "/approvals"]}
         found.pop("auto_deploy", None)
+        found["deployment_guard"] = automatic_deploy().guard_status()
         if jobs := automatic_deploy().summary(cfg, s.clock()):
             found["auto_deploy"] = jobs
         models = found.pop("models", None)
@@ -1823,8 +1825,9 @@ class Handler(BaseHTTPRequestHandler):
                 for item in ad.decisions(s.name, now):
                     if job := item.get("job"):
                         item = {**item, "state": job["state"], "why": job.get("reason") or ""}
-                    elif not ea.auto_enabled(cfg) and item["state"] == "pending":
-                        item = {**item, "state": "held", "why": "Automatic deployment is off."}
+                    elif item["state"] == "pending" and (auto_problem or not ea.auto_enabled(cfg)):
+                        why = "Automatic deployment records unavailable." if auto_problem else "Automatic deployment is off."
+                        item = {**item, "state": "held", "why": why}
                     items.append(item)
         except Unavailable:
             auto_problem = True
@@ -1897,6 +1900,10 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         self.decision_fields(f, "action")
         auto = self.path == "/decide-auto-deploy"
+        if auto:
+            self.signed_in(f)
+            if not self.auto_on():
+                raise Refused(503, "Automatic deployment records are unavailable. Nothing was recorded.")
         on = self.auto_on if auto else self.engineering_on
         epoch, cred = self.confirmed(f, on)
         oa, ea, sid = approvals(), engineering(), self.sid()

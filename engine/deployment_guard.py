@@ -40,15 +40,20 @@ class GuardError(Exception):
     """The guard can't be used safely. The message is fixed words."""
 
 
-def folder(root: Path) -> Path:
-    """workspace/.deploy-guard: this user's own real folders, the last one private. Made when missing."""
+def folder(root: Path, create: bool = True) -> Path | None:
+    """Validate the guard directories. A passive reader can ask without creating them."""
     path = Path(root)
     for i, part in enumerate(FOLDER):
         path = path / part
         try:
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(path, 0o700 if i else 0o755)
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(path, 0o700 if i else 0o755)
             st = os.lstat(path)
+        except FileNotFoundError:
+            if not create:
+                return None
+            raise GuardError("the guard folder can't be made") from None
         except OSError:
             raise GuardError("the guard folder can't be made") from None
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & (0o077 if i else 0o022):
@@ -128,7 +133,10 @@ def _path_ok(path) -> bool:
 
 def read_marker(root: Path) -> dict | None:
     """The record, or None when there is none. Anything unexpected is GuardError, never "none"."""
-    path = folder(root) / "state.json"
+    where = folder(root, create=False)
+    if where is None:
+        return None
+    path = where / "state.json"
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:

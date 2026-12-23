@@ -709,6 +709,12 @@ class Web(Client):
 class Dashboard(Client):
     """One signed-in shell with tabs: the overview reads the status page's data file and holds no decision form."""
 
+    def setUp(self):
+        super().setUp()
+        p = mock.patch("approved_deploy.guard_status", return_value={"paused": False, "reason": ""})
+        p.start()
+        self.addCleanup(p.stop)
+
     def snapshot_file(self, data) -> Path:
         path = self.cfg["data"].parent / "status-data.js"
         path.write_text(status.encode(data) if isinstance(data, dict) else data)
