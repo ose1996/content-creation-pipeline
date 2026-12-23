@@ -1514,7 +1514,7 @@ class EighthReviewHold(Base):
 
     def test_unusable_holds_or_an_earlier_version_stop_everything(self):
         for n, statement in enumerate(("drop table holds", "insert into holds values ('%s', 'nonsense')" % IID,
-                                       "pragma user_version = 13")):
+                                       "pragma user_version = 14")):
             with self.subTest(case=n):
                 world = self.build()
                 hr._journal(self.state, write=True).close()
@@ -2407,6 +2407,145 @@ class FifteenthReviewHold(Base):
                     self.assertEqual(e["state"], "held")
                     self.assertIn(code, self.codes(e))
                 self.assertEqual(len(world.effects), 4)
+
+
+class SixteenthReviewHold(Base):
+    """The finding of the independent review of ac3a560: the delivery owner is pinned with the rest of the identity."""
+
+    pair = EleventhReviewHold.pair
+    at_claim = FourthReviewHold.at_claim
+    NEW = "syn-other"
+
+    def move(self, world):
+        world.owner = self.NEW
+
+    def assert_stays_held(self, world, effects):
+        for owner in (world.owner, "syn-owner"):  # moving it back clears nothing
+            world.owner = owner
+            for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                self.assertEqual((e["state"], e["preview_verified"]), ("held", False))
+                self.assertIn("identity_changed", self.codes(e))
+        self.assertEqual(self.kinds(world), effects)
+
+    def test_owner_change_after_any_claim_reaches_no_effect(self):
+        for n, step in enumerate(EleventhReviewHold.STEPS):
+            with self.subTest(step=step):
+                world = self.build()
+                with self.at_claim(step, lambda world=world: self.move(world)):
+                    e = hr.recover(world, IID, self.state)
+                self.assertIn("identity_changed", self.codes(e))
+                self.assert_stays_held(world, ["qa", "transition", "upload"][:max(n - 1, 0)])
+
+    def test_new_owner_after_a_restart_uploads_nothing(self):
+        for fault, sent in (("qa", []), ("set_status", ["transition"])):
+            with self.subTest(crash_at=fault):
+                world = self.build()
+                world.fault = (fault, "after", Crash)
+                with self.assertRaises(Crash):
+                    hr.recover(world, IID, self.state)
+                self.n += 1
+                d = doc()
+                d["owner"] = self.NEW
+                later = Faulty(d, self.tmp / f"restart{self.n}")
+                later.items = copy.deepcopy(world.items)
+                for e in (hr.recover(later, IID, self.state), hr.report(later, self.state)[0]):
+                    self.assertEqual(e["state"], "held")
+                    self.assertIn("identity_changed", self.codes(e))
+                self.assertEqual((later.effects, later.drive), ([], {}))
+
+    def test_owner_change_during_staging(self):
+        world = self.build()
+        real = world.original
+
+        def original(iid):
+            if (self.state / "staging").exists():  # the copy is being made
+                self.move(world)
+            return real(iid)
+        world.original = original
+        self.assertIn("identity_changed", self.codes(hr.recover(world, IID, self.state)))
+        del world.original
+        self.assert_stays_held(world, [])
+
+    def test_owner_change_during_any_effect_is_never_recovered(self):
+        effects = (("qa", ["qa"]), ("set_status", ["qa", "transition"]), ("upload", ["qa", "transition", "upload"]),
+                   ("write_preview", ["qa", "transition", "upload", "card"]))
+        for name, sent in effects:
+            for back in (False, True):
+                with self.subTest(effect=name, moves_back=back):
+                    world = self.build()
+
+                    def during(*a, world=world, real=getattr(hr.SyntheticWorld, name), back=back):
+                        self.move(world)
+                        out = real(world, *a)
+                        if back:  # only the file, if any, shows it happened
+                            world.owner = "syn-owner"
+                        return out
+                    setattr(world, name, during)
+                    e = hr.recover(world, IID, self.state)
+                    if back and name != "upload":  # nothing observed it and nothing was made under it
+                        self.assertEqual(e["state"], "recovered")
+                        continue
+                    self.assertEqual(e["state"], "held")
+                    self.assertEqual(self.kinds(world), sent)
+
+    def test_owner_change_while_authority_is_read(self):
+        world = self.build()
+        calls = []
+
+        def authorization(iid):
+            calls.append(iid)
+            if len(calls) == 2:  # the gate's own read, after its observation
+                self.move(world)
+            return hr.SyntheticWorld.authorization(world, iid)
+        world.authorization = authorization
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["identity_changed"])
+        del world.authorization
+        self.assert_stays_held(world, [])
+
+    def test_owner_change_after_completion_stops_verification_and_expansion(self):
+        world = self.pair()
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+        del world.effects[:]
+        self.move(world)
+        self.assert_stays_held(world, [])
+        self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
+        self.assertEqual(world.effects, [])
+
+    def test_report_never_stands_across_an_owner_change(self):
+        for read in ("authorization", "listing", "observe", "original"):
+            for completed in (False, True):
+                with self.subTest(read=read, completed=completed):
+                    world = self.build()
+                    if completed:
+                        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+                    real = getattr(hr.SyntheticWorld, read)
+
+                    def moving(*a, world=world, real=real):
+                        self.move(world)
+                        return real(world, *a)
+                    setattr(world, read, moving)
+                    [e] = hr.report(world, self.state)
+                    self.assertEqual((e["state"], e["preview_verified"]), ("held", False))
+                    self.assertIn("identity_changed", self.codes(e))
+
+    def test_owner_change_between_two_items_of_one_report_withdraws_both(self):
+        world = self.pair()
+
+        def observe(iid):
+            if iid == OTHER and len(looks) > 1:
+                self.move(world)
+            looks.append(iid)
+            return hr.SyntheticWorld.observe(world, iid)
+        looks = []
+        self.assertEqual([e["state"] for e in hr.report(world, self.state)], ["eligible", "eligible"])
+        world.observe = observe
+        self.assertEqual([e["state"] for e in hr.report(world, self.state)], ["held", "held"])
+
+    def test_unreadable_owner_holds(self):
+        world = self.build()
+        world.owner = "not an owner"
+        self.assertIn("evidence_malformed", self.codes(hr.recover(world, IID, self.state)))
+        self.assertEqual(world.effects, [])
 
 
 class Command(Base):

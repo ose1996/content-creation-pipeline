@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 14  # 14: the identity an item was found eligible with is pinned
+JOURNAL_V = 15  # 15: the delivery owner is part of the pinned identity
 DOWNSTREAM = ("metricool", "publish", "release")
 LINK = "synthetic://drive/"
 # seen once, these hold the item for good: a later tidy read can't show what the doubtful one meant
@@ -378,14 +378,15 @@ class _Seen:
         return self._union("content", "sha256", _HASH, iid, hashes)
 
     def pinned(self, iid: str):
-        """The key and trusted record this item was first found eligible with, or None."""
+        """The key, trusted record and owner this item was first found eligible with, or None."""
         if self.db is None:
             return None
         try:
             row = self.db.execute("select record from pins where item = ?", (iid,)).fetchone()
             record = None if row is None else _json(row[0])
             if record is not None:
-                _keys(record, "key trusted")
+                _keys(record, "key trusted owner")
+                _ident(record["owner"])
         except (sqlite3.Error, ValueError, TypeError, RecursionError, Stop) as e:
             raise Stop("store_unavailable") from e
         return record
@@ -685,7 +686,8 @@ def _evaluate(world, iid: str, steps: dict, seen: _Seen, expect=None, looks: int
         except Stop as e:
             found(e.codes)
         else:
-            seen.pin(iid, {"key": result[0], "trusted": result[1]})  # before anything is done with it
+            # before anything is done with it
+            seen.pin(iid, {"key": result[0], "trusted": result[1], "owner": observed["owner"]})
     if any(one != snapshots[0] for one in snapshots):
         found(["state_changed"])
     seen.end(iid, mine)
@@ -696,7 +698,9 @@ def _evaluate(world, iid: str, steps: dict, seen: _Seen, expect=None, looks: int
 
 def _collect(world, iid: str, seen: _Seen) -> dict:
     """Every read an evaluation needs, all of it validated before any of it is used."""
+    held_by = getattr(world, "owner", None)  # whose Drive these reads are
     t_raw, c_raw, raw, records, known = _observe(world, iid, seen)  # before anything is validated
+    owner = _read(lambda: held_by, _ident)
     key = _read(lambda: world.key(iid), check_key)
     t = _read(lambda: t_raw, check_trusted)
     c = _read(lambda: c_raw, check_current)
@@ -711,7 +715,7 @@ def _collect(world, iid: str, seen: _Seen) -> dict:
         if other == iid:
             continue
         pin = seen.pinned(other)
-        if pin is not None and pin != {"key": k, "trusted": x}:
+        if pin is not None and pin != {"key": k, "trusted": x, "owner": owner}:
             seen.hold(other, ["identity_changed"])
         named, recorded, unsettled, card, mark = _observe_other(world, other, x, k["version"], files, seen)
         if x["export_sha256"]:
@@ -743,7 +747,7 @@ def _collect(world, iid: str, seen: _Seen) -> dict:
         original, size = _read(lambda: file_sha256(path)), _read(lambda: path.stat().st_size)
     return {"key": key, "t": t, "c": c, "files": files, "others": others, "known": known, "theirs": theirs,
             "their_content": their_content, "doubtful": doubtful,
-            "unresolved": unresolved, "pin": seen.pinned(iid),
+            "unresolved": unresolved, "pin": seen.pinned(iid), "owner": owner,
             "original": original, "size": size}
 
 
@@ -764,7 +768,9 @@ def _judge(world, iid: str, steps: dict, observed: dict, expect=None) -> tuple[d
     if observed["unresolved"] and steps.get("card", {}).get("state") != "done":  # verifying expands nothing
         why.append("expansion_stopped")
     pin = observed["pin"]
-    if item_id(key) != iid or (pin is not None and pin != {"key": key, "trusted": t}):
+    owner = observed["owner"] if pin is None else pin["owner"]  # the one delivery is, and stays, private to
+    if item_id(key) != iid or world.owner != owner \
+            or (pin is not None and pin != {"key": key, "trusted": t, "owner": observed["owner"]}):
         why.append("identity_changed")
     if pin is None and steps:  # effects were recorded for an identity that isn't
         why.append("store_unavailable")
@@ -817,7 +823,7 @@ def _judge(world, iid: str, steps: dict, observed: dict, expect=None) -> tuple[d
             why.append("preview_unverified")
         f = files.get(done["file_id"])
         if f is None or (f["sha256"], f["owner"], f["access"], f["mime"]) \
-                != (done["sha256"], world.owner, [world.owner], "video/mp4"):
+                != (done["sha256"], owner, [owner], "video/mp4"):
             why.append("preview_unverified")
     elif elsewhere:  # a link elsewhere is conflicting evidence
         why.append("uncertain_delivery")
@@ -829,7 +835,7 @@ def _judge(world, iid: str, steps: dict, observed: dict, expect=None) -> tuple[d
             why.append("duplicate_delivery")
         size = observed["size"]
         for file_id in sorted(known | found):  # anything ever observed must still be there, unchanged
-            if not _file_ok(files, world.owner, file_id, sha, size):
+            if not _file_ok(files, owner, file_id, sha, size):
                 why.append("preview_unverified" if delivered and file_id == saved else "uncertain_delivery")
         if delivered and saved not in known | found:
             why.append("preview_unverified")
@@ -1049,10 +1055,18 @@ def _recorded(state: Path, iid: str) -> dict:
         return {}
 
 
+def _same_owner(world, owner: str) -> None:
+    if world.owner != owner:
+        raise Stop("identity_changed")
+
+
 def _finished(world, iid: str, steps: dict, seen: _Seen) -> dict:
     """The report entry of a recovery whose last step is recorded. Reads only."""
     try:
+        owner = world.owner
         _verify(world, iid, steps, seen)
+        pin = seen.pinned(iid)
+        _same_owner(world, owner if pin is None else pin["owner"])  # still, as it is reported
     except Stop as e:
         seen.hold(iid, e.codes)
         return _entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps))
@@ -1084,7 +1098,7 @@ def _spent(steps: dict) -> None:
 
 def report(world, state: Path | None = None) -> list[dict]:
     """Every listed item's eligibility. Writes nothing: no journal, lock, staging copy, check or card."""
-    out = []
+    out, owner = [], world.owner
     for iid in world.ids_listed():
         steps: dict = {}
         try:
@@ -1099,13 +1113,19 @@ def report(world, state: Path | None = None) -> list[dict]:
                 _spent(steps)
                 if any(v["state"] != "done" for name, v in steps.items() if name != "stage"):  # staging may be redone
                     raise Stop("effect_uncertain")
-                out.append(_entry(iid, "eligible", qa=_qa_current(world, iid, steps),
-                                  authorized=_authorized(world, iid, t["export_sha256"])))
+                entry = _entry(iid, "eligible", qa=_qa_current(world, iid, steps),
+                               authorized=_authorized(world, iid, t["export_sha256"]))
+                pin = seen.pinned(iid)
+                _same_owner(world, owner if pin is None else pin["owner"])
+                out.append(entry)
             finally:
                 if db is not None:
                     db.close()
         except Stop as e:
             out.append(_entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps)))
+    if world.owner != owner:  # it moved during the report: nothing above stands
+        out = [e if e["state"] == "held" else _entry(e["item"], "held", ["identity_changed"], qa=e["qa_passed"])
+               for e in out]
     return out
 
 
@@ -1176,6 +1196,7 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
         key, t, c, files = _evaluate(world, iid, steps, seen)
         if not _authorized(world, iid, t["export_sha256"]):
             raise Stop("not_authorized")
+        _same_owner(world, seen.pinned(iid)["owner"])  # after the last read, right before what follows
         return key, t, c, files
 
     def claim(step: str, evidence: dict) -> None:
@@ -1209,7 +1230,7 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
 
     key, t, c, _ = gate()
     _spent(steps)
-    sha, trusted = t["export_sha256"], t
+    sha, trusted, owner = t["export_sha256"], t, seen.pinned(iid)["owner"]
 
     # 0. the staging copy. Recorded first, so a failure or a crash here also stops any other item. A crash leaves
     # nothing outside this folder, so the same item may stage again.
@@ -1271,6 +1292,7 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
             settle("qa", "failed", {"baseline": baseline, "code": code})
             raise Stop(code)
         settle("qa", "done", {"baseline": baseline, "result": result})
+        _same_owner(world, owner)  # a move while the checks ran is kept even if it moves back
     if not _qa_bound(steps["qa"]["evidence"], t):  # other bytes, interval, policy or sampler: never reused
         raise Stop("qa_evidence_mismatch")
 
@@ -1296,7 +1318,7 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
             raise Stop("duplicate_delivery")
         if existing:  # reconcile what is there; never upload beside it
             file_id = existing.pop()
-            if not _file_ok(files, world.owner, file_id, sha, size):
+            if not _file_ok(files, owner, file_id, sha, size):
                 raise Stop("uncertain_delivery")
             claim("upload", {"file_id": file_id})
         else:
@@ -1317,7 +1339,7 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
     file_id = steps["upload"]["evidence"]["file_id"]
     missing = "effect_uncertain" if steps["upload"]["state"] != "done" else "preview_unverified"
     _evaluate(world, iid, steps, seen, expect=lambda _k, _t, _c, now:
-              None if _file_ok(now, world.owner, file_id, sha, size) else missing)
+              None if _file_ok(now, owner, file_id, sha, size) else missing)
     if steps["upload"]["state"] != "done":
         settle("upload", "done", {"file_id": file_id})
 

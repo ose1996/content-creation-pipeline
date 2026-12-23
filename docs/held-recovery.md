@@ -71,6 +71,11 @@ same run or after a restart, compares against it: any difference is `identity_ch
 records and authorization were updated to agree with each other. Changes before that first pass aren't pinned. Every
 effect also rehashes the staged copy.
 
+The Drive owner the item was eligible under is pinned with it. It is compared at every gate, after the gate's last read,
+after the checks, at each readback, when a completed recovery is verified and again before any result is reported; a
+report during which the owner moves says `held` for everything. Files are judged against the pinned owner. A move that
+reverts before any of those looks can't be seen.
+
 ## Durable holds
 Malformed or conflicting records, uncertain or duplicate delivery, an observed downstream delivery, a preview that no
 longer verifies and records that moved during verification hold the item for good in that journal. Repairing the data
