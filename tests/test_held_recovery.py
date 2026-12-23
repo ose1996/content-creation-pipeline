@@ -1507,7 +1507,7 @@ class EighthReviewHold(Base):
 
     def test_unusable_holds_or_an_earlier_version_stop_everything(self):
         for n, statement in enumerate(("drop table holds", "insert into holds values ('%s', 'nonsense')" % IID,
-                                       "pragma user_version = 10")):
+                                       "pragma user_version = 11")):
             with self.subTest(case=n):
                 world = self.build()
                 hr._journal(self.state, write=True).close()
@@ -2018,6 +2018,117 @@ class TwelfthReviewHold(Base):
         for iid in (IID, OTHER, IID):
             self.assertEqual(hr.recover(world, iid, self.state)["state"], "recovered")
         self.assertEqual(self.kinds(world).count("upload"), 2)
+
+
+class ThirteenthReviewHold(Base):
+    """The finding of the independent review of 097f340: the journal's history counts for items no longer listed."""
+
+    pair = EleventhReviewHold.pair
+    receipt = TwelfthReviewHold.receipt
+
+    def alone(self, change=None):
+        """Another process over the same journal whose records list only the first item."""
+        self.n += 1
+        d = doc()
+        world = Faulty(d, self.tmp / f"restart{self.n}")
+        if change:
+            change(world)
+        return world
+
+    def history_of_the_other(self, spoil):
+        world = self.pair()
+        spoil(world)
+        e = hr.recover(world, OTHER, self.state)
+        self.assertEqual((e["state"], world.effects), ("held", []))
+        return world
+
+    def assert_held(self, world, code):
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual(e["state"], "held")
+            self.assertIn(code, self.codes(e))
+        self.assertEqual(world.effects, [])
+
+    def test_omitted_items_hashes(self):
+        for kind in ("drive_preview", "publish"):
+            with self.subTest(kind=kind):
+                self.history_of_the_other(
+                    lambda w: w.items[1]["current"]["receipts"].append(self.receipt(SHA, kind)))
+                later = self.alone()
+                self.assert_held(later, "conflicting_records")
+                self.assertEqual(later.drive, {})
+
+    def test_omitted_items_hashes_count_without_any_hold_of_its_own(self):
+        world = self.pair()
+        world.items[1]["trusted"]["failure"]["export_sha256"] = SHA
+        world.items[1]["current"]["permissions"]["drive_write"] = False
+
+        self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "held")
+        with contextlib.closing(sqlite3.connect(self.state / "held-recovery.db")) as db:
+            db.execute("delete from holds")
+            db.commit()
+        self.assert_held(self.alone(), "conflicting_records")
+
+    def test_omitted_items_file_ids(self):
+        def names(file_id):
+            return lambda w: w.items[1]["current"]["receipts"].append(self.receipt("0" * 64, file_id=file_id))
+        theirs = hr.preview_id(OTHER, hashlib.sha256(b"other media").hexdigest())
+        cases = {
+            "names the planned file": (names(PID), None),
+            "was seen with a file that now matches": (
+                names("syn-x"), lambda w: w.drive.update({"syn-x": drive_file("syn-x", NAME)})),
+            "would upload under an ID this card names": (
+                names("syn-y"), lambda w: w.items[0]["current"]["receipts"].append(
+                    self.receipt(SHA, file_id=theirs)))}
+        for name, (spoil, now) in cases.items():
+            with self.subTest(case=name):
+                self.history_of_the_other(spoil)
+                self.assert_held(self.alone(now), "conflicting_records")
+
+    def test_omitted_items_incomplete_observation(self):
+        def crash(*_):
+            raise Crash()
+
+        def unreadable(*_):
+            raise OSError("unreadable")
+        for read, fail in (("trusted", crash), ("observe", crash), ("listing", crash), ("observe", unreadable)):
+            with self.subTest(read=read, how=fail.__name__):
+                world = self.pair()
+                setattr(world, read, fail)
+                if fail is crash:
+                    with self.assertRaises(Crash):
+                        hr.recover(world, OTHER, self.state)
+                else:
+                    self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "held")
+                later = self.alone()
+                self.assert_held(later, "expansion_stopped")
+                self.assertEqual(later.drive, {})
+                world.__dict__.pop(read)
+                self.assert_held(world, "expansion_stopped")  # the same while it is still listed
+
+    def test_omitted_items_failed_observation(self):
+        for name, spoil in (
+                ("malformed card", lambda w: w.items[1]["current"]["card"].update(publish_decision="bank")),
+                ("uncertain delivery", lambda w: w.items[1]["current"]["receipts"].append(
+                    self.receipt("0" * 64, state="uncertain")))):
+            with self.subTest(case=name):
+                self.history_of_the_other(spoil)
+                self.assert_held(self.alone(), "expansion_stopped")
+
+    def test_omitted_items_unfinished_and_completed_recoveries(self):
+        world = self.pair()
+        self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "recovered")
+        self.assert_held(self.alone(), "expansion_stopped")  # it can no longer be verified
+
+    def test_omitted_item_with_a_clean_history_stops_nothing(self):
+        world = self.history_of_the_other(lambda w: w.items[1]["current"]["permissions"].update(drive_write=False))
+        self.assertEqual(world.drive, {})
+        self.assertEqual(hr.recover(self.alone(), IID, self.state)["state"], "recovered")
+
+    def test_an_id_that_was_never_listed_leaves_no_mark(self):
+        world = self.pair()
+        self.assertEqual(self.codes(hr.recover(world, "syn-pipe/syn_z/syn-card-z@v1", self.state)),
+                         ["evidence_unavailable"])
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
 
 
 class Command(Base):

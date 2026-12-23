@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 11  # 11: content hashes are kept and checked across items
+JOURNAL_V = 12  # 12: history is checked whether or not its item is still listed
 DOWNSTREAM = ("metricool", "publish", "release")
 LINK = "synthetic://drive/"
 # seen once, these hold the item for good: a later tidy read can't show what the doubtful one meant
@@ -376,6 +376,29 @@ class _Seen:
         """hashes together with every content hash ever recorded in this item's evidence."""
         return self._union("content", "sha256", _HASH, iid, hashes)
 
+    def history(self, iid: str) -> tuple[set, set, dict]:
+        """What the journal keeps on every other item, listed now or not: (file IDs it was seen with or would upload
+        under, content hashes, {item: its durable holds})."""
+        if self.db is None:
+            return set(), set(), {}
+        try:
+            ids, hashes, items = set(), set(), []
+            for other, value in self.db.execute("select item, file_id from seen where item != ?", (iid,)):
+                if not (isinstance(value, str) and _ID.fullmatch(value)):
+                    raise Stop("store_unavailable")
+                ids.add(value)
+            for other, value in self.db.execute("select item, sha256 from content where item != ?", (iid,)):
+                if not (isinstance(other, str) and isinstance(value, str) and _HASH.fullmatch(value)):
+                    raise Stop("store_unavailable")
+                hashes.add(value)
+                ids.add(preview_id(other, value))
+            items = [r[0] for r in self.db.execute("select distinct item from holds where item != ?", (iid,))]
+            if not all(isinstance(v, str) for v in items):
+                raise Stop("store_unavailable")
+        except sqlite3.Error as e:
+            raise Stop("store_unavailable") from e
+        return ids, hashes, {other: self.holds(other) for other in items}
+
     def _union(self, table: str, column: str, shape, iid: str, values: set) -> set:
         if self.db is None:
             return set(values)
@@ -628,12 +651,22 @@ def _collect(world, iid: str, seen: _Seen) -> dict:
         their_content |= recorded
         doubtful = doubtful or unsettled
         _read(lambda: card, check_current)
+    # and what the journal remembers, of items the records no longer list too
+    listed = {item_id(k) for k, _ in others}
+    old_ids, old_content, held = seen.history(iid)
+    if old_ids & mine or t["export_sha256"] in old_content:
+        seen.hold(iid, ["conflicting_records"])
+    theirs |= old_ids
+    their_content |= old_content
+    # an observation that never completed may hide anything; an unlisted item's doubt can't be looked at again
+    unresolved = any("observation_incomplete" in codes or other not in listed for other, codes in held.items())
     original = size = None
     if t["export_sha256"]:
         path = _read(lambda: world.original(iid))
         original, size = _read(lambda: file_sha256(path)), _read(lambda: path.stat().st_size)
     return {"key": key, "t": t, "c": c, "files": files, "others": others, "known": known, "theirs": theirs,
             "their_content": their_content, "doubtful": doubtful,
+            "unresolved": unresolved,
             "original": original, "size": size}
 
 
@@ -651,6 +684,8 @@ def _judge(world, iid: str, steps: dict, observed: dict, expect=None) -> tuple[d
         why.append("conflicting_records")
     if sha in observed["their_content"] or observed["doubtful"]:  # one delivery proves one item only
         why.append("conflicting_records")
+    if observed["unresolved"] and steps.get("card", {}).get("state") != "done":  # verifying expands nothing
+        why.append("expansion_stopped")
     if sha is None:
         why.append("original_hash_missing")
     if t["approval"] is None:
@@ -1034,6 +1069,8 @@ def recover(world, iid: str, state: Path) -> dict:
             db = _journal(state, write=True)
             try:
                 steps, seen = _steps(db, iid), _Seen(db, keep=True)
+                if not steps and iid not in world.ids_listed() and not seen.holds(iid):
+                    raise Stop("evidence_unavailable")  # nothing was ever here: leave no mark that stops the others
                 if steps.get("card", {}).get("state") == "done":
                     return _finished(world, iid, steps, seen)
                 try:

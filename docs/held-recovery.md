@@ -39,6 +39,10 @@ next action.
   is held, whatever file ID goes with it and even if that record is later tidied. Another card's receipts and preview
   must also agree with its own export, version and each other, every receipt verified; otherwise both that item and the
   one being evaluated are held.
+- The journal's history counts whether or not its item is still in the records: the file IDs it was seen with or would
+  upload under, and its content hashes. An incomplete observation on any other item, or any durable hold on an item no
+  longer listed, stops new recoveries (`expansion_stopped`), because it can't be looked at again. An ID that was never
+  listed and has no history leaves nothing behind.
 - No active process, pending write, queued card work, downstream receipt, uncertain or duplicate delivery. Drive is
   searched by name and by bytes before anything moves: a second match, other bytes or wider access holds the item.
   Two records with one Drive ID make the records unusable. A preview already on the card must agree in every field,
