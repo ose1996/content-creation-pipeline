@@ -814,6 +814,23 @@ class Overview(Records):
         self.assertEqual(o["unreadable"], ["Posts", "Lives", "Recorded holds"])
 
     @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_collapsed_records_show_unavailable_and_delivery_uncertainty(self):
+        self.records()
+        d = status.data(self.cfg)
+        d["unread"] = ["posts", "voiceovers"]
+        d["posts"] = []
+        d["voiceovers"] = []
+        d["lives"] = []
+        d["overview"]["actions"] = [{"id": "test", "title": "Post", "why": "Held", "who": "Production",
+                                     "note": "DELIVERY CAN'T BE CONFIRMED from the log records"}]
+        result = run_page(self, f"window.showStatus({json.dumps(d)});" +
+                          'console.log(JSON.stringify([els["n-posts"].textContent, els["n-vo"].textContent, '
+                          'els["n-live"].textContent, els["o-actions"].innerHTML]));')
+        self.assertEqual(result[:3], ["Unavailable", "Unavailable", "0"])
+        self.assertIn("Delivery unconfirmed", result[3])
+        self.assertIn("DELIVERY CAN&#39;T BE CONFIRMED", result[3])
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
     def test_the_first_screen_escapes_and_says_unknown(self):
         self.records()
         got = run_page(self, f"window.showStatus({json.dumps(status.data(self.cfg))});" + """

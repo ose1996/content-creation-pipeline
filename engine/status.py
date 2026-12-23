@@ -953,7 +953,7 @@ input{width:100%;padding-left:32px;caret-color:var(--cob)}input::placeholder{col
 .empty{padding:20px 0;color:var(--mute)}
 #rail{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:16px 32px;margin:12px 0 24px;align-items:start}
 #rail h2{font-size:16px;margin-bottom:8px}#diag>summary{font-weight:600;min-height:32px}
-.panel>details>summary>h2{display:inline;margin:0}.panel>details[open]>summary{margin-bottom:12px}.acts details{grid-column:1/-1}.acts details summary{font-size:12px;color:var(--mute)}
+.panel>details>summary>h2{display:inline;margin:0}.panel>details>summary h2 small{display:inline}.panel>details[open]>summary{margin-bottom:12px}.acts details{grid-column:1/-1}.acts details summary{font-size:12px;color:var(--mute)}
 .none thead,.none small,#board.none #shown{display:none}.none h2,#board.none h2{margin:0;font-size:15px}.none td{border:0;padding-bottom:0}
 #board.none .empty{padding:4px 0 0}.nowp .now{display:block}.nowp .dot{display:inline-block;margin-right:8px}
 #models li{margin-top:8px}#s-models{grid-column:1/-1}.tasks{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:4px 24px;align-items:start}
@@ -1351,13 +1351,13 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     const key = keys();
     put("o-actions", unread + (o.actions.map(a => {
       const reason = String(a.why || "").replace("Not rendered after approval: the approval asks for something production can't do", "Unsupported edit request");
-      const warning = a.note && /NOT SENT|NO DELIVERY|NO ROUTE/.test(a.note);
+      const warning = a.note && /NOT SENT|NO DELIVERY|NO ROUTE|DELIVERY CAN'T BE CONFIRMED/i.test(a.note);
       const extra = reason !== a.why || a.note;
       return `<li${key(a.id)}><b>${esc(a.title)}</b><span class=by>Next: ${esc(a.who)}</span>` +
         `<span class=why>${esc(reason)}${warning ? " · Delivery unconfirmed" : ""}</span>` +
         (extra ? `<details><summary>Details</summary><small>${esc(a.why)}${a.note ? " · " + esc(a.note) : ""}</small></details>` : "") + "</li>";
     }).join("") || (unread ? "" : "<li><span class=why>No blocked content.</span></li>")));
-    put("o-more", o.more ? `<p><small>${esc(o.more)} more in Queue.</small></p>` : "");
+    put("o-more", o.more ? `<p><small>${esc(o.more)} more below.</small></p>` : "");
     const b = o.bank;
     put("o-bank", "<b>Live bank</b> " + (!b || !isNum(b.rows) ? "unknown" : (b.rows ? `(history): ` +
       `${n(b.banked_by_production)} banked by Production · ${n(b.banked_explicitly)} banked by ${esc(o.dot)} · ` +
@@ -1428,9 +1428,10 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
         `<td>${c.card ? link(c.card, "card") : link(c.row, "row")}</td></tr>`).join("") +
       (p.banked ? `<tr class=cand${key("b:" + p.id)}><td colspan=4><small>${esc(p.banked)} more moment(s) banked by production, with reasons in Live candidates</small></td></tr>` : "")
     ).join("") || none(lost("lives") ? "Lives can't be read." : "No livestreams recorded."));
-    [["s-posts", "n-posts", d.posts], ["s-vo", "n-vo", d.voiceovers], ["s-live", "n-live", d.lives]].forEach(([i, count, rows]) => {
+    [["s-posts", "n-posts", "posts", d.posts], ["s-vo", "n-vo", "voiceovers", d.voiceovers],
+     ["s-live", "n-live", "lives", d.lives]].forEach(([i, count, source, rows]) => {
       $(i).className = (rows || []).length ? "panel" : "panel none";
-      text(count, String((rows || []).length));
+      text(count, lost(source) || !Array.isArray(rows) ? "Unavailable" : String(rows.length));
     });
     key = keys();
     put("act", (d.activity || []).map(a => `<li${key(a.when + " " + a.text)}><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>No activity recorded.</li>");
