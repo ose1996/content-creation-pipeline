@@ -1507,7 +1507,7 @@ class EighthReviewHold(Base):
 
     def test_unusable_holds_or_an_earlier_version_stop_everything(self):
         for n, statement in enumerate(("drop table holds", "insert into holds values ('%s', 'nonsense')" % IID,
-                                       "pragma user_version = 9")):
+                                       "pragma user_version = 10")):
             with self.subTest(case=n):
                 world = self.build()
                 hr._journal(self.state, write=True).close()
@@ -1905,6 +1905,119 @@ class EleventhReviewHold(Base):
                 e = hr.recover(world, IID, self.state)
                 self.assertIn("observation_incomplete", self.codes(e))
                 self.assertEqual(world.effects, [])
+
+
+class TwelfthReviewHold(Base):
+    """The finding of the independent review of b368e35: one delivery of some bytes proves one item only."""
+
+    pair = EleventhReviewHold.pair
+
+    def theirs(self, world):
+        return world.items[1]["trusted"]["export_sha256"]
+
+    def receipt(self, sha, kind="drive_preview", state="verified", file_id="syn-old"):
+        return {"kind": kind, "state": state, "file_id": file_id, "sha256": sha}
+
+    def preview(self, sha, **kw):
+        return {"status": hr.READY, "file_id": "syn-old", "sha256": sha, "version": 2, "qa": "passed",
+                "link": "synthetic://drive/syn-old", **kw}
+
+    def proofs(self, sha):
+        """Every way another item's records can carry these bytes, under an ID this item knows nothing about."""
+        def add(entry):
+            return lambda i: i["current"]["receipts"].append(entry)
+
+        def show(preview):
+            return lambda i: i["current"]["card"].update(preview=preview)
+        return {"receipt": add(self.receipt(sha)), "downstream receipt": add(self.receipt(sha, "publish")),
+                "preview": show(self.preview(sha)), "upper case": add(self.receipt(sha.upper())),
+                "partial receipt": add({"sha256": sha}), "preview hash alone": show({"sha256": sha}),
+                "failure record": lambda i: i["trusted"]["failure"].update(export_sha256=sha)}
+
+    def later(self):
+        self.n += 1
+        return Faulty(doc(item(), item("b", None, 1, "other media")), self.tmp / f"restart{self.n}")
+
+    def assert_conflict(self, world):
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual(e["state"], "held")
+            self.assertIn("conflicting_records", self.codes(e))
+        self.assertEqual((world.effects, world.drive), ([], {}))
+
+    def test_these_bytes_recorded_on_another_item_hold_before_any_effect_and_after_restart(self):
+        for name, carry in self.proofs(SHA).items():
+            with self.subTest(by=name):
+                world = self.pair()
+                carry(world.items[1])
+                first = hr.recover(world, IID, self.state)
+                self.assertEqual(first["state"], "held")
+                self.assertEqual((world.effects, world.drive), ([], {}))
+                self.assert_conflict(self.later())  # the other item's records are tidy again
+
+    def test_recorded_proof_is_remembered_from_the_other_items_own_run(self):
+        world = self.pair()
+        tidy = copy.deepcopy(world.items[1])
+        world.items[1]["current"]["receipts"].append(self.receipt(SHA))
+        self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "held")
+        world.items[1] = tidy
+        self.assert_conflict(world)
+
+    def test_inconsistent_records_of_another_item_hold_it_and_this_one(self):
+        def add(*entries):
+            return lambda w: w.items[1]["current"]["receipts"].extend(entries)
+
+        def show(**kw):
+            return lambda w: w.items[1]["current"]["card"].update(
+                preview=self.preview(self.theirs(w), **{"version": w.items[1]["key"]["version"], **kw}))
+
+        def shown_and_delivered_apart(w):
+            show()(w)
+            add(self.receipt(self.theirs(w), file_id="syn-new"))(w)
+        cases = {
+            "other bytes": add(self.receipt("0" * 64)),
+            "unverified": lambda w: add(self.receipt(self.theirs(w), state="uncertain"))(w),
+            "two files": lambda w: add(self.receipt(self.theirs(w)), self.receipt(self.theirs(w), file_id="syn-2"))(w),
+            "malformed": add({"kind": "drive_preview"}),
+            "preview version": show(version=9), "preview checks": show(qa="failed"),
+            "preview link": show(link="synthetic://drive/syn-else"),
+            "preview not a record": lambda w: w.items[1]["current"]["card"].update(preview="gone"),
+            "preview against receipt": shown_and_delivered_apart}
+        for name, spoil in cases.items():
+            with self.subTest(case=name):
+                world = self.pair()
+                tidy = copy.deepcopy(world.items[1])
+                spoil(world)
+                self.assert_conflict(world)
+                world.items[1] = tidy
+                self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "held")
+                self.assert_conflict(world)
+
+    def test_proof_arriving_after_any_claim_stops_that_effect(self):
+        for n, step in enumerate(EleventhReviewHold.STEPS):
+            with self.subTest(step=step):
+                world = self.pair()
+                carry = self.proofs(SHA)["receipt"]
+                with FourthReviewHold.at_claim(self, step, lambda world=world, carry=carry: carry(world.items[1])):
+                    e = hr.recover(world, IID, self.state)
+                self.assertIn("conflicting_records", self.codes(e))
+                self.assertEqual(self.kinds(world), ["qa", "transition", "upload"][:max(n - 1, 0)])
+
+    def test_proof_seen_before_the_run_was_interrupted_is_kept(self):
+        world = self.pair()
+        world.items[1]["current"]["receipts"].append(self.receipt(SHA))
+
+        def crash(*_):
+            raise Crash()
+        world.original = crash  # after both cards were read
+        with self.assertRaises(Crash):
+            hr.recover(world, IID, self.state)
+        self.assert_conflict(self.later())
+
+    def test_each_item_still_recovers_on_its_own_proof(self):
+        world = self.pair()
+        for iid in (IID, OTHER, IID):
+            self.assertEqual(hr.recover(world, iid, self.state)["state"], "recovered")
+        self.assertEqual(self.kinds(world).count("upload"), 2)
 
 
 class Command(Base):

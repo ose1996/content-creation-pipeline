@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 10  # 10: file references are kept and checked across items
+JOURNAL_V = 11  # 11: content hashes are kept and checked across items
 DOWNSTREAM = ("metricool", "publish", "release")
 LINK = "synthetic://drive/"
 # seen once, these hold the item for good: a later tidy read can't show what the doubtful one meant
@@ -79,6 +79,7 @@ REASONS = {
     "observation_incomplete": ("engineering", "An observation never completed. Reconcile what it may have shown."),
 }
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+_HASH = re.compile(r"[0-9a-f]{64}")
 CARD_VALUES = {"approval": ("Approved", "Changes requested", "Pending"), "production_status": ("Blocked", "Rendered"),
                "publish_decision": ("", "Hold", "Schedule", "Bank")}  # a near-miss spelling is never "not Schedule"
 
@@ -369,18 +370,25 @@ class _Seen:
 
     def add(self, iid: str, ids: set) -> set:
         """ids together with all that were observed before."""
+        return self._union("seen", "file_id", _ID, iid, ids)
+
+    def content(self, iid: str, hashes: set) -> set:
+        """hashes together with every content hash ever recorded in this item's evidence."""
+        return self._union("content", "sha256", _HASH, iid, hashes)
+
+    def _union(self, table: str, column: str, shape, iid: str, values: set) -> set:
         if self.db is None:
-            return set(ids)
+            return set(values)
         try:
-            known = {r[0] for r in self.db.execute("select file_id from seen where item = ?", (iid,))}
-            if not all(isinstance(v, str) and _ID.match(v) for v in known):
+            known = {r[0] for r in self.db.execute(f"select {column} from {table} where item = ?", (iid,))}
+            if not all(isinstance(v, str) and shape.fullmatch(v) for v in known):
                 raise Stop("store_unavailable")
             if self.keep:
-                for file_id in sorted(set(ids) - known):
-                    self.db.execute("insert into seen (item, file_id) values (?, ?)", (iid, file_id))
+                for value in sorted(set(values) - known):
+                    self.db.execute(f"insert into {table} (item, {column}) values (?, ?)", (iid, value))
         except sqlite3.Error as e:
             raise Stop("store_unavailable") from e
-        return known | ids
+        return known | values
 
     def holds(self, iid: str) -> list:
         if self.db is None:
@@ -451,6 +459,31 @@ def _references(card, downstream: bool = False) -> set:
     return ids
 
 
+def _hashes(raw) -> set:
+    """Every content hash recorded in raw, in any shape."""
+    return {v.lower() for d in _dicts(raw) for name in ("sha256", "export_sha256")
+            if isinstance(v := d.get(name), str) and _HASH.fullmatch(v.lower())}
+
+
+def _inconsistent(card, sha, version) -> bool:
+    """Whether another item's receipts or preview fail to agree with its own record and with each other."""
+    delivered, shown = set(), set()
+    for d in _dicts(card):
+        if "kind" in d:
+            if not sha or d.get("state") != "verified" or d.get("sha256") != sha:
+                return True
+            if d.get("kind") == "drive_preview":
+                delivered.add(str(d.get("file_id")))
+        p = d.get("preview")
+        if p is None:
+            continue
+        if not sha or not isinstance(p, dict) or tuple(p.get(n) for n in ("status", "qa", "version", "sha256", "link")) \
+                != (READY, "passed", version, sha, f"{LINK}{p.get('file_id')}"):
+            return True
+        shown.add(str(p.get("file_id")))
+    return len(delivered) > 1 or bool(delivered and shown - delivered)
+
+
 def _doubts(card, sha) -> set:
     """What the card shows as unsettled, readable on its own even when the rest of the observation isn't."""
     found = set()
@@ -485,6 +518,7 @@ def _observe(world, iid: str, seen: _Seen) -> tuple:
         seen.hold(iid, sorted(doubts | ({"duplicate_delivery"} if len(known) > 1 else set())))
 
     trusted = read("trusted", lambda: world.trusted(iid))
+    seen.content(iid, _hashes(trusted))
     sha = trusted.get("export_sha256") if isinstance(trusted, dict) else None
     sha = sha.lower() if isinstance(sha, str) and re.fullmatch(r"[0-9a-fA-F]{64}", sha) else None
     # from the item's ID, not its key record: that hasn't been validated yet, and may not pass
@@ -509,6 +543,7 @@ def _observe(world, iid: str, seen: _Seen) -> tuple:
     keep(ids, doubts)
 
     card = read("card", lambda: world.observe(iid))
+    seen.content(iid, _hashes(card))
     keep(_references(card), _doubts(card, sha))
 
     if failed:
@@ -562,10 +597,19 @@ def _collect(world, iid: str, seen: _Seen) -> dict:
     c = _read(lambda: c_raw, check_current)
     _read(lambda: world.authorization(iid), check_authorization)
     files = _read(lambda: check_listing(raw))
-    others = _read(world.records, lambda all_: [(check_key(k), check_trusted(x)) for k, x in all_])
+    records = _read(world.records)
+    contents = {}  # what each record names is kept before any of them is validated
+    for entry in records if isinstance(records, list) else []:
+        try:
+            k, x = entry
+            other = item_id(k)
+        except (KeyError, TypeError, ValueError):
+            continue  # it can't be attributed, and won't pass below
+        contents[other] = seen.content(other, _hashes(x))
+    others = _read(lambda: records, lambda all_: [(check_key(k), check_trusted(x)) for k, x in all_])
     # what every other item plans, shows or has ever shown, kept card by card
     mine = known | ({preview_id(iid, t["export_sha256"])} if t["export_sha256"] else set())
-    theirs = set()
+    theirs, their_content, doubtful = set(), set(), False
     for k, x in others:
         other = item_id(k)
         if other == iid:
@@ -574,15 +618,22 @@ def _collect(world, iid: str, seen: _Seen) -> dict:
         named = seen.add(other, _references(card, downstream=True))
         if x["export_sha256"]:
             named.add(preview_id(other, x["export_sha256"]))
-        if named & mine:
+        recorded = contents[other] | seen.content(other, _hashes(card))
+        unsettled = _inconsistent(card, x["export_sha256"], k["version"])
+        if unsettled:
+            seen.hold(other, ["uncertain_delivery"])  # theirs stays unresolved, however it is tidied
+        if named & mine or t["export_sha256"] in recorded or unsettled:
             seen.hold(iid, ["conflicting_records"])
         theirs |= named
+        their_content |= recorded
+        doubtful = doubtful or unsettled
         _read(lambda: card, check_current)
     original = size = None
     if t["export_sha256"]:
         path = _read(lambda: world.original(iid))
         original, size = _read(lambda: file_sha256(path)), _read(lambda: path.stat().st_size)
     return {"key": key, "t": t, "c": c, "files": files, "others": others, "known": known, "theirs": theirs,
+            "their_content": their_content, "doubtful": doubtful,
             "original": original, "size": size}
 
 
@@ -597,6 +648,8 @@ def _judge(world, iid: str, steps: dict, observed: dict, expect=None) -> tuple[d
     planned = {preview_id(iid, sha)} if sha else set()
     saved_id = steps.get("upload", {}).get("evidence", {}).get("file_id")
     if observed["theirs"] & (known | planned | ({saved_id} if saved_id else set())):  # one file, two owners
+        why.append("conflicting_records")
+    if sha in observed["their_content"] or observed["doubtful"]:  # one delivery proves one item only
         why.append("conflicting_records")
     if sha is None:
         why.append("original_hash_missing")
@@ -711,7 +764,8 @@ def _create(path: Path) -> None:
         db.executescript("begin immediate; create table effects (item text, step text, state text not null, "
                          "evidence text not null, primary key (item, step)); create table seen (item text, "
                          "file_id text, primary key (item, file_id)); create table holds (item text, code text, "
-                         f"primary key (item, code)); pragma user_version = {JOURNAL_V}; commit;")
+                         "primary key (item, code)); create table content (item text, sha256 text, "
+                         f"primary key (item, sha256)); pragma user_version = {JOURNAL_V}; commit;")
     os.replace(tmp, path)
 
 
@@ -734,6 +788,7 @@ def _journal(state: Path, write: bool):
             db.execute("select item, step, state, evidence from effects limit 1")
             db.execute("select item, file_id from seen limit 1")
             db.execute("select item, code from holds limit 1")
+            db.execute("select item, sha256 from content limit 1")
             if write:
                 db.execute("pragma synchronous = full")
                 _mark(Path(state))

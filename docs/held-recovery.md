@@ -34,6 +34,11 @@ next action.
   was ever seen with and the ID it would upload under may not include a file this item has been seen with, saved or
   plans to create. Each card's references are written to the journal as it is read. Another card that can't be read or
   isn't valid holds the item being evaluated, for good.
+- No bytes prove two deliveries. Every content hash an item's records carry (trusted export and failure record, receipts
+  of any kind, card preview) is written to the journal as it is read, and an item whose export hash is among another's
+  is held, whatever file ID goes with it and even if that record is later tidied. Another card's receipts and preview
+  must also agree with its own export, version and each other, every receipt verified; otherwise both that item and the
+  one being evaluated are held.
 - No active process, pending write, queued card work, downstream receipt, uncertain or duplicate delivery. Drive is
   searched by name and by bytes before anything moves: a second match, other bytes or wider access holds the item.
   Two records with one Drive ID make the records unusable. A preview already on the card must agree in every field,
