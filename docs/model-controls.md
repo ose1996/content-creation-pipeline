@@ -42,6 +42,25 @@ page use no model.
 of the director, draft or cut planner that isn't listed there with its task. It checks shell and render files for a
 direct CLI launch by text only.
 
+### Complexity and suggested model
+
+Every listed task carries display labels (`model_policy.advice`): a complexity (Low, Medium or High), whether it is
+control-sensitive and fixed (approvals, approved text, release or safety depend on its exact output), a short reason or
+guidance, and for a selectable task one suggested exact model ID. They are fixed guidance, not measured quality, cost or
+savings. They are never saved, hashed or recorded and they route nothing: a saved choice, its revision and what a run
+uses are the same with or without them. A fixed task has guidance only, never a selector. Authorization uses no model,
+and neither do the deterministic steps above. A new task without labels fails `Inventory`.
+
+| Selectable task | Complexity | Suggested |
+| --- | --- | --- |
+| `verified-planner-read` | Low | `claude-sonnet-5-6` (verified baseline; Haiku not validated here) |
+| `pending-edit-direction`, `footage-look`, `cut-plan`, `broll-tag-refine` | Medium | `claude-sonnet-5-6` |
+| `live-scan`, `live-sets`, `live-find` | High | `claude-sonnet-5-6` |
+
+Both pages show the suggestion, the choice (or default) and the **last recorded actual** model separately. The actual
+comes only from usage rows attributed to this profile and task (planner reads also through their receipts). With none it
+reads "not recorded": it is never inferred from the choice or the default.
+
 ### Active and inactive
 
 `model_policy.inactive(cfg, task)` reads only the profile. An inactive task can't be saved (or retried), and a choice
@@ -275,7 +294,9 @@ service's.
 ### What the page shows
 
 Selectable tasks that are active in the profile, each with its chosen model, default or planner baseline, any hold or
-running call, Save, and Retry when something is held. Inactive and fixed tasks are listed without controls. A save is
+running call, Save, and Retry when something is held. Inactive and fixed tasks are listed without controls, each with its
+labels. A suggested model the installed CLI's catalog doesn't list is shown as unavailable; nothing is substituted. The
+status page shows the same labels from static data and local records, with fixed and inactive tasks collapsed. A save is
 refused unless the switch is `true`, the task is active, the model is one of the three and the installed CLI's catalog
 lists it (the planner's baseline too when nothing is chosen, and the choice again on Retry), and the task's revision is
 still the one the page showed. The planner's budget is shown, not editable.

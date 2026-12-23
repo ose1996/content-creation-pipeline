@@ -624,6 +624,19 @@ class Web(Client):
         self.assertIn("name no pipeline", page)
         self.assertIn("Most recent attempts", page)
         self.assertNotIn("act1", page)
+        self.assertEqual({k: v[0] for k, v in h["last"].items()},
+                         {"verified-planner-read": SONNET, "pending-edit-direction": OPUS})
+        for text in (f"Last recorded actual: {OPUS}", f"Last recorded actual: {SONNET}", "Last recorded actual: not recorded",
+                     "Complexity: Low", "Complexity: High", "control-sensitive, fixed", f"Suggested: {SONNET}",
+                     "Haiku isn&#x27;t validated here"):
+            self.assertIn(text, page)
+        self.assertEqual(page.count("Complexity: "), len(mp.TASKS))
+        self.assertEqual(page.count('action="/save"'), sum(t["eligible"] and t["active"]
+                                                           for t in mp.snapshot(self.cfg)["tasks"]))
+        with mock.patch.object(mp, "supported", return_value=False):
+            body = mc.settings_body(self.cfg, mp.snapshot(self.cfg), h, "c", {}, "", "unused", "now")
+        self.assertIn(f"Suggested: {SONNET} (unavailable: not in this Claude Code version&#x27;s catalog)", body)
+        self.assertEqual(mc.last_actual(dict(h, problem="x"), "cut-plan"), "unknown, the usage log can't be read")
 
 
 class Command(Temp):

@@ -91,6 +91,47 @@ def _rows() -> dict:
 TASKS = _rows()
 NO_MODEL = ("transcription", "drive-rclone", "notion-api", "renderer", "status-page")  # deterministic: no model at all
 
+# Display only: how involved each task is and what is suggested, for the owner's page and the status page. Never saved,
+# hashed, recorded or used to choose a model. A suggestion is a judgment, not measured quality or cost.
+_SONNET = MODELS[0]
+_JUDGMENT = ("Keep the existing fixed route. Sonnet 5.6 suits this judgment; Opus 5.6 only for exceptional ambiguity.")
+_SIMPLE = "Keep the existing fixed route. For a simple lookup or text step, Haiku 4.5 is only an untested candidate."
+_EDITING = "Stays on its fixed route. Edit and visual judgment suits Sonnet 5.6."
+_GATE = "Keep the existing fixed route. Code checks authorization; no model approves anything."
+# eligible: key → (complexity, suggested model, short reason)
+_SUGGESTED = {
+    PLANNER: ("Low", _SONNET, "Structured lookup. Sonnet 5.6 is the verified baseline; Haiku isn't validated here."),
+    "pending-edit-direction": ("Medium", _SONNET, "Creative edit judgment."),
+    "footage-look": ("Medium", _SONNET, "Visual classification and edit judgment."),
+    "cut-plan": ("Medium", _SONNET, "Creative edit judgment."),
+    "broll-tag-refine": ("Medium", _SONNET, "Visual classification."),
+    "live-scan": ("High", _SONNET, "A long video: context across many frames."),
+    "live-sets": ("High", _SONNET, "Frame-by-frame visual precision."),
+    "live-find": ("High", _SONNET, "Judgment over a whole livestream."),
+}
+# fixed: (complexity, guidance) → keys
+_FIXED = {
+    ("Low", _SIMPLE): "notion-read-fallback log-write-fallback card-review-read brief-match script-post script-bank",
+    ("Medium", _JUDGMENT): "log-answer card-reconcile video-payoff-check script-edit-plan captions-legacy",
+    ("High", _JUDGMENT): "notes-conflict",
+    ("Low", _EDITING): "broll-corrections",
+    ("Medium", _EDITING): ("edit-direction still-check opener-cleanup voiceover-revision live-rework live-look"),
+    ("High", _EDITING): "live-rep-count live-ending live-verify-lift",
+    ("Low", _GATE): ("legacy-metricool-draft legacy-media-swap legacy-planner-update legacy-notion-link "
+                     "legacy-planner-read legacy-set-schedule strict-release-read strict-release-check "
+                     "strict-release-write strict-release-readback"),
+    ("Medium", _GATE): "compare-topics locker-room-safety",
+}
+_ADVICE = dict(_SUGGESTED, **{k: (c, None, note) for (c, note), keys in _FIXED.items() for k in keys.split()})
+
+
+def advice(task: str) -> dict:
+    """One listed task's display labels. control: fixed because approvals, approved text, release or safety depend on
+    its exact output. recommended: an exact model ID for a selectable task, else None."""
+    complexity, model, note = _ADVICE[task]
+    return {"complexity": complexity, "control": TASKS[task].reason not in (_CHOOSE, _EDIT, _STANDALONE),
+            "recommended": model, "note": note}
+
 REASONS = {
     "policy_flag_malformed": "dashboard isn't an object, or its model_settings_enabled isn't true or false",
     "store_missing": "the model settings store hasn't been set up",
@@ -601,7 +642,8 @@ def snapshot(cfg: dict, executable: str | None = None) -> dict:
             out["problem"] = e.reason
     baseline = (cfg.get("routine_planner") or {}).get("model") if isinstance(cfg.get("routine_planner"), dict) else None
     for t in TASKS.values():
-        row = {"key": t.key, "label": t.label, "title": t.title, "eligible": t.eligible, "reason": t.reason}
+        row = {"key": t.key, "label": t.label, "title": t.title, "eligible": t.eligible, "reason": t.reason,
+               "advice": advice(t.key)}
         if t.eligible:
             off = inactive(cfg, t.key)
             row.update(active=off is None, inactive_reason=off)

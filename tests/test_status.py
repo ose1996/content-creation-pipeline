@@ -316,6 +316,32 @@ class ModelSettings(unittest.TestCase):
         self.assertIn("access to the chosen model was denied", rows["B-roll tag refinement"]["state"])
         self.assertNotIn("Cut plan", rows)
         self.assertIn("unknown", got["broll"])
+        row = rows["B-roll tag refinement"]
+        self.assertEqual((row["complexity"], row["recommended"], row["actual"]),
+                         ("Medium", model_policy.MODELS[0], "not recorded"))  # the choice is never taken as the actual
+        other = {x["title"]: x for x in got["other"]}
+        self.assertEqual((other["Cut plan"]["why"][:5], other["Script post"]["why"]), ("inbox", "fixed"))
+        self.assertEqual(len(got["tasks"]) + len(got["other"]), len(model_policy.TASKS))
+        (self.cfg["data"].parent / "usage.jsonl").write_text(json.dumps({
+            "row": "attempt", "schema": 2, "attempt_id": "a1", "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "pipeline": "t", "policy_task": "broll-tag-refine", "task": "broll-tag-refine",
+            "main_model": model_policy.MODELS[2], "outcome": "ok", "error": False}) + "\n")
+        with mock.patch("subprocess.run", side_effect=AssertionError("a process")), \
+                mock.patch.object(model_policy, "cli_version", side_effect=AssertionError("a version check")), \
+                mock.patch.object(status, "running", return_value=[]):
+            got = status.data(self.cfg)["models"]
+        self.assertIn(model_policy.MODELS[2], {x["title"]: x for x in got["tasks"]}["B-roll tag refinement"]["actual"])
+        if NODE:  # this snapshot, then one from before the labels
+            old = {"generated": "now", "link": "", "problem": None, "broll": "",
+                   "tasks": [{"title": "Cut plan", "model": "Claude Code default", "state": ""}]}
+            shown = run_page(self, "".join(f"window.showStatus({json.dumps(snapshot(models=m))});\n"
+                                           f"const s{i} = els.models.innerHTML;\n" for i, m in enumerate((got, old)))
+                             + "console.log(JSON.stringify([s0, s1]));")
+            for text in ("Complexity: Medium", "Suggested: claude-sonnet-5-6", "Chosen: ", "Last recorded actual",
+                         "control-sensitive, fixed", "No model: transcription"):
+                self.assertIn(text, shown[0])
+            self.assertIn("Chosen: Claude Code default", shown[1])
+            self.assertNotIn("undefined", shown[1])
         log = self.cfg["data"] / "watch.log"
         log.write_text("2020-01-02 03:04:05 scripts wait: 3 B-roll clip(s) still being tagged\n")
         self.assertRegex(status.data(self.cfg)["models"]["broll"], r": 3 \(stale")

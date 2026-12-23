@@ -620,6 +620,50 @@ class Activity(Temp):
         self.assertIsNone(mp.choose({**self.cfg, "dashboard": {}}, "live-scan", self.exe))
 
 
+class Advice(Temp):
+    """Display labels: every listed task has them, and they change nothing that is saved or run."""
+
+    def test_every_listed_task_is_labelled_and_a_new_one_fails(self):
+        self.assertEqual(set(mp._ADVICE), set(mp.TASKS), "a new task needs a complexity and guidance")
+        for key, task in mp.TASKS.items():
+            a = mp.advice(key)
+            self.assertIn(a["complexity"], ("Low", "Medium", "High"), key)
+            self.assertTrue(a["note"], key)
+            if task.eligible:
+                self.assertEqual((a["control"], a["recommended"]), (False, SONNET), key)
+            else:
+                self.assertIsNone(a["recommended"], key)
+        self.assertEqual(mp.advice(mp.PLANNER)["complexity"], "Low")
+        self.assertIn("Haiku isn't validated", mp.advice(mp.PLANNER)["note"])
+        self.assertTrue(mp.advice("strict-release-write")["control"])
+        self.assertFalse(mp.advice("live-look")["control"])
+        with mock.patch.dict(mp.TASKS, {"new-task": mp.TASKS["cut-plan"]}), self.assertRaises(KeyError):
+            mp.advice("new-task")
+
+    def test_saved_choices_load_and_resolve_the_same_whatever_the_labels_say(self):
+        eligible = [k for k, t in mp.TASKS.items() if t.eligible]
+        self.assertEqual(eligible, [mp.PLANNER, "pending-edit-direction", "footage-look", "cut-plan",
+                                    "broll-tag-refine", "live-scan", "live-sets", "live-find"])
+        mp.initialize(self.cfg)
+        six = [k for k in eligible if not mp.inactive(self.cfg, k)][:6]
+        six += [k for k in eligible if k not in six][:6 - len(six)]
+        for key in six:
+            mp.save(self.cfg, key, SONNET, 0)
+
+        def read():
+            rows = {t["key"]: (t.get("selected"), t.get("baseline"), t.get("revision"), t.get("hold"), t.get("marker"))
+                    for t in mp.snapshot(self.cfg)["tasks"]}
+            pins = [mp.resolve(self.cfg, k, self.exe) for k in eligible]
+            return (mp.snapshot(self.cfg)["store_revision"], rows,
+                    [(p.task, p.label, p.model, p.selection_revision, p.source, p.active) for p in pins])
+        before, stored = read(), mp.store_path(self.cfg).read_bytes()
+        self.assertEqual(before[0], 6)
+        other = {k: ("High", "claude-opus-5-6", "different") for k in mp.TASKS}
+        with mock.patch.dict(mp._ADVICE, other):
+            self.assertEqual(read(), before)
+        self.assertEqual(mp.store_path(self.cfg).read_bytes(), stored)
+
+
 class Inventory(unittest.TestCase):
     """Every place the engine can reach a model, by the syntax tree. A new one fails until it is listed here with its
     tasks. CLAUDE and common_claude are the executable itself; strict_call and ask are the other ways to launch."""

@@ -484,7 +484,7 @@ def history(cfg: dict, now: float | None = None) -> dict:
     action that several rows claim is ambiguous and attributes nothing. A row with no pipeline and no join is never
     attributed. Each usage row counts once; nothing is ranked or compared."""
     import learning_metrics as lm
-    out = {"rows": [], "recent": [], "observed": {}, "unattributed": 0, "problem": None, "receipts_problem": False,
+    out = {"rows": [], "recent": [], "observed": {}, "last": {}, "unattributed": 0, "problem": None, "receipts_problem": False,
            "without_usage": {}, "malformed": 0, "ambiguous": 0}
     got = receipts(cfg)
     if got is None:
@@ -539,6 +539,8 @@ def history(cfg: dict, now: float | None = None) -> dict:
         if a["result"] == "ok" and a["key"] and a["main"] and a["day"]:
             key = (a["key"], a["main"])
             out["observed"][key] = max(a["day"], out["observed"].get(key, ""))
+    for a in sorted((a for a in mine if a["at"] and a["key"] and a["main"]), key=lambda a: a["at"]):
+        out["last"][a["key"]] = (a["main"], a["day"])
     groups: dict = {}
     for a in mine:
         if a["day"] and since <= a["day"] <= until:
@@ -635,6 +637,18 @@ history.replaceState(null, "", location.pathname);
 """
 
 
+def last_actual(hist: dict, task: str) -> str:
+    """The model last recorded as answering this task, from attributable usage rows only; never the choice or default."""
+    if hist.get("problem"):
+        return "unknown, the usage log can't be read"
+    model, day = hist["last"].get(task, (None, None))
+    return f"{model} ({day})" if model else "not recorded"
+
+
+def _labels(a: dict) -> str:
+    return f'Complexity: {a["complexity"]}' + (" · control-sensitive, fixed" if a["control"] else "")
+
+
 def settings_body(cfg: dict, snap: dict, hist: dict, csrf: str, draft: dict, message: str, exe: str,
                   generated: str) -> str:
     on = snap["enabled"]
@@ -646,7 +660,8 @@ def settings_body(cfg: dict, snap: dict, hist: dict, csrf: str, draft: dict, mes
     elif snap["problem"]:
         parts.append(f'<p class="alert">Held: {esc(mp.REASONS[snap["problem"]])}. Nothing can be saved.</p>')
     parts.append('<p class="mute">A saved choice applies to the task\'s next ordinary run. Saving starts nothing, '
-                 "schedules nothing and compares nothing.</p>")
+                 "schedules nothing and compares nothing. Complexity and suggestions are fixed guidance, not measured "
+                 "quality or savings, and change nothing.</p>")
     eligible = [t for t in snap["tasks"] if t["eligible"]]
     active = "".join(_task_form(t, snap, hist, csrf, draft, writable, exe) for t in eligible if t["active"])
     parts.append(f'<section class="panel"><h2>Tasks you can choose a model for</h2>'
@@ -657,13 +672,19 @@ def settings_body(cfg: dict, snap: dict, hist: dict, csrf: str, draft: dict, mes
         parts.append(f'<p class="mute">Verified planner read budget: ${cap / 100:.2f} per read, checked against the '
                      "command line tool's estimate (not a bill). A costlier model can exceed it, and that read is then "
                      "not used. Read-only here.</p>")
-    inactive = "".join(f'<li><b>{esc(t["title"])}</b>: inactive, {esc(t["inactive_reason"])}</li>'
-                       for t in eligible if not t["active"])
+    def labelled(t, extra="") -> str:
+        a = t["advice"]
+        said = f' Suggested: {a["recommended"]}.' if a["recommended"] else ""
+        return (f'<li><b>{esc(t["title"])}</b>{extra}<br><small>{esc(_labels(a) + "." + said)} {esc(a["note"])} '
+                f'Last recorded actual: {esc(last_actual(hist, t["key"]))}.</small></li>')
+
+    inactive = "".join(labelled(t, f': inactive, {esc(t["inactive_reason"])}') for t in eligible if not t["active"])
     fixed: dict = {}
     for t in snap["tasks"]:
         if not t["eligible"]:
-            fixed.setdefault(t["reason"], []).append(t["title"])
-    locked = "".join(f"<li><b>{esc(reason)}</b> {esc(', '.join(titles))}</li>" for reason, titles in fixed.items())
+            fixed.setdefault(t["reason"], []).append(t)
+    locked = "".join(f"<li><b>{esc(reason)}</b><ul>{''.join(map(labelled, tasks))}</ul></li>"
+                     for reason, tasks in fixed.items())
     parts.append('<section class="panel"><h2>Not selectable</h2>'
                  + (f"<ul>{inactive}</ul>" if inactive else "")
                  + f"<details><summary>Fixed tasks, including release, safety and Notion decisions</summary>"
@@ -710,8 +731,14 @@ def _task_form(t: dict, snap: dict, hist: dict, csrf: str, draft: dict, writable
         retry = (f'<form method="post" action="/retry" class="pick">{keep}'
                  f"<button>Retry {esc(t['title'])}</button><small>Keeps the choice and lets the next ordinary run try. "
                  "A call still running is not stopped.</small></form>")
+    a = t["advice"]
+    model = a["recommended"]
+    if model and not (model in mp.MODELS and mp.supported(model, exe)):
+        model += " (unavailable: not in this Claude Code version's catalog)"
+    said = (f'<p><b>{esc(_labels(a))}</b> · Suggested: {esc(model or "none")}<br><small>{esc(a["note"])}</small></p>'
+            f'<p><small>Last recorded actual: {esc(last_actual(hist, key))}</small></p>')
     uid = f"m-{key}"
-    return (f'<div class="task" id="{key}"><h3>{esc(t["title"])}</h3><p>{esc(now)}</p>{state}'
+    return (f'<div class="task" id="{key}"><h3>{esc(t["title"])}</h3>{said}<p>{esc(now)}</p>{state}'
             f'<form method="post" action="/save" class="pick">{_hidden(csrf=csrf, task=key, revision=t["revision"])}'
             f'<label for="{uid}">Model for {esc(t["title"])}<select id="{uid}" name="model"{off}>{"".join(options)}'
             f'</select></label><button class="primary"{off}>Save</button></form>{retry}</div>')

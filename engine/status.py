@@ -477,7 +477,7 @@ def model_settings(cfg: dict, now: float) -> dict | None:
     except Exception:  # noqa: BLE001  (never breaks the page)
         return None
     out = {"generated": datetime.now().strftime("%b %-d, %-I:%M %p"), "link": "", "problem": None, "tasks": [],
-           "broll": ""}
+           "broll": "", "other": [], "no_model": list(model_policy.NO_MODEL)}
     if on is None:
         out["problem"] = model_policy.REASONS["policy_flag_malformed"]
         return out
@@ -490,15 +490,25 @@ def model_settings(cfg: dict, now: float) -> dict | None:
         snap = model_policy.snapshot(cfg)
         if snap["problem"]:
             out["problem"] = model_policy.REASONS[snap["problem"]]
+        try:  # the recorded usage rows and planner receipts, read locally: no catalog, process or service
+            hist = model_controls.history(cfg)
+        except Exception:  # noqa: BLE001
+            hist = {"problem": "unreadable", "last": {}}
         for t in snap["tasks"]:
+            a = t["advice"]
+            label = {"title": t["title"], "complexity": a["complexity"], "control": a["control"], "note": a["note"],
+                     "recommended": a["recommended"] or "", "actual": model_controls.last_actual(hist, t["key"])}
+            if a["recommended"] and a["recommended"] not in model_policy.MODELS:
+                label["recommended"] += " (unavailable)"
             if not (t["eligible"] and t["active"]):
+                out["other"].append(dict(label, why=t["inactive_reason"] if t["eligible"] else "fixed"))
                 continue
             model = ("unknown" if snap["problem"] else t["selected"]
                      or (f"profile baseline {t['baseline']}" if t["baseline"] else "Claude Code default"))
             held = (f"Held: {model_policy.REASONS[t['hold']['reason']]}" if t["hold"] else
                     f"{'Uncertain' if t['marker']['reason'] == 'uncertain' else 'Running'}: {t['marker']['message']}"
                     if t["marker"] else "")
-            out["tasks"].append({"title": t["title"], "model": model, "state": held})
+            out["tasks"].append(dict(label, model=model, state=held))
             if t["key"] == "broll-tag-refine" and held:
                 out["broll"] = broll_waiting(cfg["data"] / "watch.log", now)
     except Exception:  # noqa: BLE001
@@ -826,7 +836,7 @@ input{width:100%;padding-left:32px;caret-color:var(--cob)}input::placeholder{col
 #rail h2{font-size:16px;margin-bottom:8px}#diag>summary{font-weight:600;min-height:32px}
 .none thead,.none small,#board.none #shown{display:none}.none h2,#board.none h2{margin:0;font-size:15px}.none td{border:0;padding-bottom:0}
 #board.none .empty{padding:4px 0 0}.nowp .now{display:block}.nowp .dot{display:inline-block;margin-right:8px}
-#models li{margin-top:8px}
+#models li{margin-top:8px}#s-models{grid-column:1/-1}.tasks{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:4px 24px;align-items:start}
 #sources li{display:grid;grid-template-columns:8px minmax(0,1fr) 78px 76px;gap:8px;align-items:center;padding:3px 0;font-size:13px}
 #sources i{width:8px;height:8px;border-radius:50%;background:var(--ok)}#sources .stale i{background:var(--wait);border-radius:1px}#sources .unavailable i{background:var(--bad);border-radius:0;transform:rotate(45deg)}
 #sources .age{text-align:right;color:var(--mute)}#sources .state{color:var(--ok)}#sources .stale .state{color:var(--wait)}#sources .unavailable .state{color:var(--bad)}
@@ -1079,10 +1089,20 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
   const models = m => {
     $("s-models").hidden = !m;
     if (!m) return;
+    const labels = t => t.complexity ? `Complexity: ${t.complexity}${t.control ? " · control-sensitive, fixed" : ""}` : "";
+    const actual = t => t.actual ? "Last recorded actual: " + t.actual : "";
+    const other = m.other || [];
     put("models", (m.link ? `<p>${link(m.link, "Open model settings", settingsPage)} <small>configured</small></p>` : "") +
       (m.problem ? `<p class=bad>Model tasks are held: ${esc(m.problem)}.</p>` : "") +
-      `<ul>${(m.tasks || []).map(t => `<li><b>${esc(t.title)}</b><br><small>${esc(t.model)}</small>` +
+      `<ul class=tasks>${(m.tasks || []).map(t => `<li><b>${esc(t.title)}</b><br><small>${esc(labels(t))}</small><br>` +
+        `<small>${t.recommended ? "Suggested: " + esc(t.recommended) + " · " : ""}Chosen: ${esc(t.model)}</small><br>` +
+        `<small>${esc(actual(t))}</small>${t.note ? `<br><small>${esc(t.note)}</small>` : ""}` +
         `${t.state ? `<br><span class=bad>${esc(t.state)}</span>` : ""}</li>`).join("") || "<li><small>No selectable task runs in this profile.</small></li>"}</ul>` +
+      (other.length ? `<details><summary><small>Fixed and inactive tasks (${other.length})</small></summary><ul class=tasks>` +
+        other.map(t => `<li><b>${esc(t.title)}</b> <small>(${esc(t.why)})</small><br><small>${esc(labels(t))}` +
+          `${t.recommended ? " · Suggested: " + esc(t.recommended) : ""}</small><br><small>${esc(t.note)}</small><br>` +
+          `<small>${esc(actual(t))}</small></li>`).join("") + "</ul></details>" : "") +
+      (m.no_model ? `<p><small>No model: ${esc(m.no_model.join(", "))}.</small></p>` : "") +
       (m.broll ? `<p><small>${esc(m.broll)}</small></p>` : "") + `<p><small>Recorded ${esc(m.generated)}.</small></p>`);
   };
 
