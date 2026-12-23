@@ -1841,6 +1841,7 @@ def hold_conflict(cfg: dict, con: sqlite3.Connection, sid: str, plan: dict, vers
                 ("blocked: conflicting instructions: " + (instr["conflict"] or "")[:300], json.dumps(plan), now(), sid))
     con.commit()
     print(f"{sid}: v{version} held: the card note and a newer Production log answer conflict ({instr['conflict']})")
+    render_incidents.render_blocked(cfg, sid, version, plan, "conflict", con)
     blocked(cfg, sid, f"Two instructions conflict: {plan.get('title')} v{version}",
             f"Production holds only this cut until one instruction is chosen. They disagree on: {instr['conflict']}\n\n"
             f"1) Card, {instr['source']}:\n{instr['note'][:1500]}\n\n2) Production log answer(s):\n"
@@ -2305,15 +2306,17 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     final = {**nxt, "approved": True}
     print(f"{key}: v{version} approved — rendering", flush=True)
     try:
-        res = render_plan(cfg, base, man, final, False, ready_dir)
+        with render_incidents.owned(cfg, key, version, final):
+            res = render_plan(cfg, base, man, final, False, ready_dir)
     except Exception as e:  # noqa: BLE001
         if "QA failed" not in str(e) and render_incidents.qa_code(e) is None:
+            render_incidents.render_blocked(cfg, key, version, final, e, con)
             raise
         con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
                     (qa_note(e), now(), key))
         blocked(cfg, key, f"Render failed playback checks: {cards_title}", str(e)[-900:] + "\nNothing was shared or sent.",
                 card=url, unblock=f"tell {common.creator(cfg)}: the render or its checks need a fix.")
-        render_incidents.render_failed(cfg, key, version, final, e)
+        render_incidents.render_failed(cfg, key, version, final, e, con)
         finished()
         return "held"
     con.execute("update drafts set status = 'ready', title = ?, output = ?, meta = ? where source_id = ?",
@@ -2324,6 +2327,8 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     changed(cfg, f"Rendered and checked: {cards_title} ({Path(res['output']).name})")
     answer(), finished(), unblocked(cfg, key)
     print(f"{key}: rendered {Path(res['output']).name}")
+    con.commit()
+    render_incidents.render_verified(cfg, base, key, version, final, res)
     return "rendered"
 
 
@@ -2488,7 +2493,8 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 final["brief"]["rb_sig"] = fp
             print(f"{sid}: v{version} approved" + (" with corrections" if ch.get("changed") else "") + " — rendering", flush=True)
             try:
-                res = render_plan(cfg, base_sid(sid), man, final, False, ready_dir)
+                with render_incidents.owned(cfg, sid, version, final):
+                    res = render_plan(cfg, base_sid(sid), man, final, False, ready_dir)
             except Exception as e:  # noqa: BLE001
                 print(f"{sid}: FAILED render {str(e)[-300:]}")
                 # a broken video (said by the check's message or its qa_code): hold it rather than re-render every check
@@ -2503,8 +2509,10 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                             str(e)[-900:] + "\nNothing was sent to Drive or Metricool.", card=page.split("?")[0],
                             for_="reviewer", unblock=f"tell {common.creator(cfg)}: production's render or its checks "
                                                      "need a fix.")
-                    render_incidents.render_failed(cfg, sid, version, final, e)
-                elif render_failed_again(cfg, sid, version, str(e)) == RENDER_STUCK_AFTER:  # told once, not every try
+                    render_incidents.render_failed(cfg, sid, version, final, e, con)
+                    continue
+                render_incidents.render_blocked(cfg, sid, version, final, e, con)
+                if render_failed_again(cfg, sid, version, str(e)) == RENDER_STUCK_AFTER:  # told once, not every try
                     blocked(cfg, sid, f"Render failed {RENDER_STUCK_AFTER} times: {plan.get('title')} v{version}",
                             str(e)[-900:] + "\nProduction keeps retrying on every card check, but the same render keeps "
                             "failing. Nothing was sent to Drive or Metricool.", card=page.split("?")[0], for_="reviewer",
@@ -2515,6 +2523,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             con.execute("update scripts set status = 'rendered', plan = ?, updated_at = ? where source_id = ?",
                         (json.dumps(final), now(), sid))
             con.commit()
+            render_incidents.render_verified(cfg, base_sid(sid), sid, version, final, res)
             rendered += 1
             print(f"{sid}: rendered {Path(res['output']).name}")
             link = None

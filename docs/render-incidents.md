@@ -12,22 +12,31 @@ Turning it off stops every write and hides the incidents. Playback holds work th
 
 ## What is recorded
 
-`workspace/<name>/data/render-incidents.db`, owner-only: pipeline, post, version, plan digest, failure class, first and last seen, how often, counts when the check gives them, the handoff and the outcome. No messages, logs, media or prompts.
+`workspace/<name>/data/render-incidents.db`, owner-only: pipeline, post, version, a digest of what the plan renders, failure class, first and last seen, how often, coverage counts and timing, a digest of the post's record and approval, the handoff and the outcome. No messages, logs, media or prompts.
 
 | Class | From | Next actor |
 | --- | --- | --- |
 | coverage | the failure's `qa_code` | Engineering |
 | exclusion | the failure's `qa_code` | the reviewer |
 | unknown | any other playback hold | technical queue |
-| stalled | a frame count unchanged for two 5-minute intervals | technical queue |
+| stalled | an owned render's frame count unchanged for two 5-minute intervals | technical queue |
+| permission | a `PermissionError`, or `hold_code` | the creator |
+| budget | `hold_code` | the creator |
+| conflict | the card check's instruction conflict, or `hold_code` | the reviewer |
 
-The class never comes from an error message. A stall needs the render lock, a live render process, a progress record newer than the lock and a post of this pipeline. Only the frame and encoding stages count progress; starting and checking are unknown, never stalled. Time asleep doesn't count.
+The class never comes from an error message. A coverage failure carries `qa_facts` with `expected_samples`, `decoded_samples`, `expected_s` and `decoded_s`; any that are missing are listed as not supplied.
+
+## When a render counts as stalled
+
+While `script.py` renders, `data/render-owner.json` names the pipeline, post, version, plan, process and its start time, this run, and the render lock. A stall needs all of them to match the progress record of that same run. Anything else is unknown: renders started elsewhere (voiceovers included), a missing or older record, another process or lock. Only the frame and encoding stages count progress. Time asleep doesn't count.
 
 ## What it does
 
-Each incident gets one local read of the post's record. If that read fails for a passing reason (a busy file or database), one retry may run at least 5 minutes later: at most one per cycle, three per pipeline per rolling day, and never twice for the same post, version and plan. It is claimed before it runs, so a run that stops partway has spent it.
+Each incident gets one local read of the post's record. If that read fails for a passing reason (a busy file or database), one retry may run at least 5 minutes later: at most one per cycle, three per pipeline per rolling day, and never twice for the same post, version and plan. A retry counts for a day on both the wall clock and the time since boot. It is claimed before it runs, so a run that stops partway has spent it. It doesn't run if the post's record, its approval or its owner changed. The switch is read again right before each read.
 
-It never renders, restarts, removes a lock, calls a service or model, or sends a message. An incident closes only when that version or a later one is recorded as rendered and its file is there.
+It never renders, restarts, removes a lock, calls a service or model, or sends a message.
+
+An incident closes only when `script.py` reports a render that just passed its checks: the same post, version and rendered plan, with evidence bound to the file's exact bytes and dated after the incident. A rendered status or a file on disk closes nothing, and neither does a later version.
 
 A handoff is the listed row. It stays "not acknowledged" until someone runs:
 
@@ -40,9 +49,10 @@ Acknowledging closes nothing.
 
 ## Not covered
 
-- Voiceover renders are not recorded; their holds show on the voiceover rows as before.
-- Counts appear only if the check attaches `qa_facts`; none does yet.
-- A post removed or replaced without ever rendering stays listed.
+- Voiceover renders are not recorded or called stalled; their holds show on the voiceover rows as before.
+- No check gives a `budget` reason yet.
+- Ordinary render retries and the voiceover's own retry are outside this cap.
+- An incident whose version is replaced by a later one stays listed.
 
 ## Turning back
 

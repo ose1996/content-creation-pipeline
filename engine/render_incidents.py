@@ -18,15 +18,20 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 import time
+import uuid
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 
 CODES = ("coverage", "exclusion", "unknown")  # an exception's qa_code; anything else it says is "unknown"
-STORE, SCHEMA = "render-incidents.db", 1
+HOLDS = ("permission", "budget", "conflict")  # an exception's hold_code, or a hold production itself decided
+STORE, SCHEMA = "render-incidents.db", 2
+OWNER = "render-owner.json"  # data/: which process is running which render of this pipeline, while it runs
 # Seconds a frame count may stand still before one progress interval is missed. A stage that isn't listed counts
 # nothing while it runs ("starting", "checking"): it is unknown, never stalled.
 INTERVALS = {"rendered": 300, "stitched": 300}
@@ -34,7 +39,7 @@ MISSED, DELAY_S, DAY_S, PER_DAY = 2, 300, 86400, 3
 TRANSIENT_ERRNO = frozenset({errno.EAGAIN, errno.EINTR, errno.EBUSY, errno.EDEADLK, errno.ETIMEDOUT})
 TRANSIENT_SQLITE = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
 JOB = re.compile(r"[A-Za-z0-9_.-]{1,80}(#[A-Za-z0-9_-]{1,20})?")
-FACTS = ("expected_samples", "decoded_samples", "expected_s", "decoded_s")  # numbers only, when the check gives them
+FACTS = ("expected_samples", "decoded_samples", "expected_s", "decoded_s")  # a coverage failure's qa_facts
 
 # class → (who acts next, the next step, what it blocks)
 ROUTES = {
@@ -46,9 +51,16 @@ ROUTES = {
                 "held: not delivered, nothing shared or published"),
     "stalled": ("technical", "Check the render process and its last checkpoint; nothing is restarted or unlocked",
                 "the render hasn't advanced, so its video isn't ready"),
+    "permission": ("owner", "Decide whether to restore the access that was refused",
+                   "blocked: access was refused, so this render didn't finish"),
+    "budget": ("owner", "Decide whether to allow more budget; nothing is spent meanwhile",
+               "blocked: a budget limit stopped this render"),
+    "conflict": ("reviewer", "Choose between the two instructions; only {reviewer} changes approved material",
+                 "held: not rendered until one instruction is chosen"),
 }
 WHAT = {"coverage": "incomplete frame coverage", "exclusion": "a footage exclusion", "unknown": "a check without a "
-        "recorded reason", "stalled": "render progress stopped"}
+        "recorded reason", "stalled": "render progress stopped", "permission": "an access refusal",
+        "budget": "a budget limit", "conflict": "conflicting instructions"}
 
 
 class StoreError(Exception):
@@ -72,10 +84,11 @@ def qa_code(error: BaseException) -> str | None:
     return v if isinstance(v, str) and v in CODES else "unknown"
 
 
-def clock() -> tuple[float, float]:
-    """(wall time, seconds the Mac has been awake): a delay or a stall needs both, so neither a clock change nor
-    sleep counts as time passed."""
-    return time.time(), time.clock_gettime(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC))
+def clock() -> tuple[float, float, float]:
+    """(wall time, seconds awake, seconds since boot with sleep). A delay or a stall needs the first two, so neither a
+    clock change nor sleep counts as time passed; the daily limit needs the first and last."""
+    return (time.time(), time.clock_gettime(getattr(time, "CLOCK_UPTIME_RAW", time.CLOCK_MONOTONIC)),
+            time.clock_gettime(getattr(time, "CLOCK_MONOTONIC_RAW", time.CLOCK_MONOTONIC)))
 
 
 def transient(e: BaseException) -> bool:
@@ -102,7 +115,7 @@ def store(cfg: dict):
             raise StoreError("unsupported incident store version")
         if not version:
             con.execute("create table incidents (id text primary key, data text not null)")
-            con.execute("create table claims (effect text primary key, kind text, at real, outcome text)")
+            con.execute("create table claims (effect text primary key, kind text, at real, mono real, outcome text)")
             con.execute("create table progress (one integer primary key check (one = 1), data text not null)")
             con.execute(f"pragma user_version = {SCHEMA}")
         yield con
@@ -127,7 +140,8 @@ def _open(con) -> list[dict]:
     return sorted((r for r in recs if r["state"] == "open"), key=lambda r: (r["first"], r["id"]))
 
 
-def _record(cfg: dict, con, job: str, revision: int, artifact: str, klass: str, evidence: dict, wall: float) -> str:
+def _record(cfg: dict, con, job: str, revision: int, artifact: str, klass: str, evidence: dict, wall: float,
+            inputs: str | None, execution: str | None = None) -> str:
     """Repeats are one incident. New evidence, or seeing it again after it was resolved, needs a new acknowledgement."""
     job = job if JOB.fullmatch(job) else "job-" + digest(job)
     ident = digest(cfg["name"], job, revision, artifact, klass)
@@ -138,38 +152,122 @@ def _record(cfg: dict, con, job: str, revision: int, artifact: str, klass: str, 
                "outcome": ""}
     elif rec["state"] != "open" or rec["evidence"] != evidence:
         rec.update(state="open", evidence=evidence, acknowledged=None, outcome="")
-    rec.update(last=wall, seen=rec["seen"] + 1)
+    rec.update(last=wall, seen=rec["seen"] + 1, inputs=inputs, execution=execution)
     _put(con, rec)
     return ident
 
 
-def render_failed(cfg: dict, job: str, revision: int, plan: dict, error: BaseException, now=None) -> str | None:
-    """Note a render that was just held. The hold is the caller's and stands whatever happens here."""
-    if not enabled(cfg):
+def artifact_of(plan: dict) -> str:
+    """What is rendered: the parts of the approved plan that decide the pictures and sound."""
+    from autoedit import RENDER_KEYS
+    return "plan:" + digest({k: plan.get(k) for k in RENDER_KEYS})
+
+
+def fingerprint(cfg: dict, job: str, con=None) -> str | None:
+    """Everything local that a post's approval and state rest on: its whole record and the approval the card check saw.
+    None: no such post. Raises when it can't be read."""
+    own = con is None
+    if own:
+        con = _studio(cfg)
+    try:
+        row = con.execute("select * from scripts where source_id = ?", (job,)).fetchone()
+    finally:
+        if own:
+            con.close()
+    if row is None:
         return None
     try:
-        klass = qa_code(error) or "unknown"
-        facts = getattr(error, "qa_facts", None)
-        counts = {k: facts[k] for k in FACTS if isinstance(facts, dict) and type(facts.get(k)) in (int, float)
-                  and math.isfinite(facts[k])}
-        with store(cfg) as con:
-            return _record(cfg, con, job, int(revision), "plan:" + digest(plan), klass, counts, (now or clock())[0])
+        queued = json.loads((cfg["data"] / "render-queue.json").read_text()).get(job)
+    except FileNotFoundError:
+        queued = None
+    return digest(list(row), queued)
+
+
+def _note(cfg: dict, job: str, revision: int, plan: dict, klass: str, evidence: dict, con, now) -> str | None:
+    """The hold or block is the caller's and stands whatever happens here."""
+    try:
+        try:
+            inputs = fingerprint(cfg, job, con)
+        except (OSError, ValueError, AttributeError, sqlite3.Error):
+            inputs = None  # nothing to compare with later: never retried
+        with store(cfg) as db:
+            return _record(cfg, db, job, int(revision), artifact_of(plan), klass, evidence, (now or clock())[0], inputs)
     except Exception as e:  # noqa: BLE001  (diagnosis never changes what happens to a render)
         print(f"render diagnosis unavailable ({type(e).__name__})")
         return None
 
 
+def render_failed(cfg: dict, job: str, revision: int, plan: dict, error: BaseException, con=None, now=None) -> str | None:
+    """Note a render that was just held after its checks. con: the caller's own studio.db connection."""
+    if not enabled(cfg):
+        return None
+    facts = getattr(error, "qa_facts", None)
+    counts = {k: facts[k] for k in FACTS if isinstance(facts, dict) and type(facts.get(k)) in (int, float)
+              and math.isfinite(facts[k])}
+    return _note(cfg, job, revision, plan, qa_code(error) or "unknown", counts, con, now)
+
+
+def hold_reason(error: BaseException) -> str | None:
+    """A structured permission, budget or instruction-conflict reason; None when the error says none."""
+    v = getattr(error, "hold_code", None)
+    if isinstance(v, str) and v in HOLDS:
+        return v
+    return "permission" if isinstance(error, PermissionError) else None
+
+
+def render_blocked(cfg: dict, job: str, revision: int, plan: dict, reason: BaseException | str, con=None,
+                   now=None) -> str | None:
+    """Hand a structured block to who decides it. Changes nothing about the hold or the existing retries."""
+    if not enabled(cfg):
+        return None
+    klass = reason if isinstance(reason, str) else hold_reason(reason)
+    return _note(cfg, job, revision, plan, klass, {}, con, now) if klass in HOLDS else None
+
+
+def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict, res: dict, now=None) -> int:
+    """The one way an incident closes: script.py reports a render that just passed its checks. The same post, revision
+    and rendered plan, and QA evidence bound to the very bytes of the file, dated after the incident. Returns how many
+    closed. source: the take the render was made from (where its evidence is)."""
+    if not enabled(cfg):
+        return 0
+    try:
+        cut = f"-c{plan['cut']}" if plan.get("cut") else ""
+        check = json.loads((cfg["data"] / "drafts" / source / f"export-check{cut}-v{plan.get('version')}.json").read_text())
+        out = Path(res["output"])
+        sha = hashlib.sha256()
+        with open(out, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                sha.update(chunk)
+        passed = datetime.fromisoformat(check["qa_passed_at"])
+        if (check.get("problems") != [] or check.get("sha256") != sha.hexdigest() or passed.tzinfo is None
+                or check.get("bytes") != out.stat().st_size or not check["bytes"]):
+            return 0
+        artifact, closed = artifact_of(plan), 0
+        with store(cfg) as con:
+            for rec in _open(con):
+                if (rec["job"], rec["revision"], rec["artifact"]) != (job, revision, artifact) \
+                        or passed.timestamp() < int(rec["last"]):
+                    continue
+                rec.update(state="resolved", retry=None, last=(now or clock())[0],
+                           outcome=f"v{revision} passed its checks as file {check['sha256'][:16]}")
+                _put(con, rec)
+                closed += 1
+        return closed
+    except Exception as e:  # noqa: BLE001  (unproven: the incident stays open)
+        print(f"render diagnosis couldn't verify the render ({type(e).__name__})")
+        return 0
+
+
+def _studio(cfg: dict) -> sqlite3.Connection:
+    return sqlite3.connect((cfg["data"] / "studio.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+
+
 def job_row(cfg: dict, job: str) -> dict | None:
     """Production's own record of one post, read only. None: this pipeline has no such post."""
-    con = sqlite3.connect((cfg["data"] / "studio.db").resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
+    con = _studio(cfg)
     try:
         row = con.execute("select status, version from scripts where source_id = ?", (job,)).fetchone()
-        if not row:
-            return None
-        out = None
-        if con.execute("select 1 from sqlite_master where name = 'drafts'").fetchone():
-            out = con.execute("select output from drafts where source_id = ?", (job,)).fetchone()
-        return {"status": row[0], "version": row[1], "output": out[0] if out else None}
+        return {"status": row[0], "version": row[1]} if row else None
     finally:
         con.close()
 
@@ -184,85 +282,126 @@ def inspect(cfg: dict, rec: dict) -> str:
     return "the record still shows this version held" if row["status"] == "held" else "the record shows this version not held"
 
 
-def resolve(cfg: dict, wall: float) -> None:
-    """Close only on the intended outcome, read back from production's records: a render of this version or a later
-    one, with its file present."""
-    with store(cfg) as con:
-        recs = _open(con)
-    for rec in recs:
-        try:
-            row = job_row(cfg, rec["job"])
-            done = bool(row and row["status"] == "rendered" and row["version"] >= rec["revision"] and row["output"]
-                        and Path(row["output"]).is_file() and Path(row["output"]).stat().st_size)
-        except (OSError, sqlite3.Error):
-            continue
-        if done:
-            with store(cfg) as con:
-                cur = _get(con, rec["id"])
-                cur.update(state="resolved", retry=None, last=wall,
-                           outcome=f"v{row['version']} is recorded as rendered and its file is present")
-                _put(con, cur)
-
-
-def checkpoint(cfg: dict) -> dict | None:
-    """The live render's frame count, only when its lock, record and process all agree. None: unknown."""
-    workspace = cfg["data"].parents[1]
+def process_identity(pid: int) -> str | None:
+    """When a process started, so a reused process number is never taken for the same process."""
     try:
-        lock = (workspace / ".render.lock").stat()
-        p = json.loads((workspace / ".render-progress.json").read_text())
-        pid, stage, done, total, post = p["pid"], p["stage"], p["done"], p["total"], p["post"]
-        if not (type(pid) is int and pid > 0 and float(p["updated"]) >= lock.st_mtime - 1 and stage in INTERVALS
-                and type(done) is int and type(total) is int and 0 <= done <= total and total > 0
-                and isinstance(post, str) and JOB.fullmatch(post)):
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout.strip() or None if r.returncode == 0 else None
+
+
+def lock_identity(cfg: dict) -> list | None:
+    try:
+        st = (cfg["data"].parents[1] / ".render.lock").stat()
+    except OSError:
+        return None
+    return [st.st_dev, st.st_ino, st.st_mtime_ns]
+
+
+def owner(cfg: dict) -> dict | None:
+    try:
+        o = json.loads((cfg["data"] / OWNER).read_text())
+        ok = (o["pipeline"] == cfg["name"] and type(o["pid"]) is int and o["pid"] > 0 and type(o["revision"]) is int
+              and isinstance(o["job"], str) and JOB.fullmatch(o["job"]) and isinstance(o["process"], str)
+              and isinstance(o["execution"], str) and isinstance(o["artifact"], str)
+              and type(o["started"]) in (int, float))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return o if ok else None
+
+
+@contextlib.contextmanager
+def owned(cfg: dict, job: str, revision: int, plan: dict):
+    """script.py holds this around each of its renders: the process, this run of it, the render lock, the pipeline and
+    the exact revision. Without it a render is never called stalled. It never affects the render."""
+    execution = None
+    if enabled(cfg):
+        try:
+            lock, process = lock_identity(cfg), process_identity(os.getpid())
+            if lock and process:
+                rec = {"pipeline": cfg["name"], "job": job, "revision": int(revision), "artifact": artifact_of(plan),
+                       "pid": os.getpid(), "process": process, "execution": uuid.uuid4().hex, "lock": lock,
+                       "started": time.time()}
+                p = cfg["data"] / OWNER
+                with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
+                    json.dump(rec, f)
+                execution = rec["execution"]
+        except Exception as e:  # noqa: BLE001  (unrecorded: unknown, never stalled)
+            print(f"render diagnosis unavailable ({type(e).__name__})")
+    try:
+        yield
+    finally:
+        if execution and (owner(cfg) or {}).get("execution") == execution:
+            with contextlib.suppress(OSError):
+                (cfg["data"] / OWNER).unlink()  # only this run's own record
+
+
+def checkpoint(cfg: dict) -> tuple[dict, dict] | None:
+    """(owner, frame count) of this pipeline's live render, only when the ownership record, progress record, process
+    and lock are all one execution. None: unknown."""
+    o = owner(cfg)
+    if not o or lock_identity(cfg) != o.get("lock"):
+        return None
+    try:
+        p = json.loads((cfg["data"].parents[1] / ".render-progress.json").read_text())
+        pid, stage, done, total = p["pid"], p["stage"], p["done"], p["total"]
+        if not (pid == o["pid"] and p["post"] == o["job"] and stage in INTERVALS and type(done) is int
+                and type(total) is int and 0 <= done <= total and total > 0
+                and float(p["started"]) >= o["started"] and float(p["updated"]) >= float(p["started"])):
             return None
-        os.kill(pid, 0)  # looks only
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
-    return {"pid": pid, "lock": lock.st_ino, "post": post, "stage": stage, "done": done, "total": total}
+    if process_identity(pid) != o["process"]:
+        return None
+    return o, {"execution": o["execution"], "stage": stage, "done": done, "total": total}
 
 
-def observe(cfg: dict, now: tuple[float, float]) -> None:
+def observe(cfg: dict, now: tuple) -> None:
     """A frame count unchanged for two expected intervals is checked once. A heartbeat alone proves no progress."""
-    wall, up = now
-    cp = checkpoint(cfg)
-    try:
-        row = job_row(cfg, cp["post"]) if cp else None
-    except (OSError, sqlite3.Error):
-        row = None
+    wall, up = now[0], now[1]
+    got = checkpoint(cfg)
     with store(cfg) as con:
-        if not row or row["status"] == "rendered":  # not provably this pipeline's unfinished render
+        if not got:
             con.execute("delete from progress")
             return
-        got = con.execute("select data from progress").fetchone()
-        prev = json.loads(got[0]) if got else None
+        o, cp = got
+        row = con.execute("select data from progress").fetchone()
+        prev = json.loads(row[0]) if row else None
         if not prev or prev["checkpoint"] != cp or up < prev["since"]:
-            if prev and prev["checkpoint"]["post"] == cp["post"] and prev["checkpoint"] != cp:
+            if prev and prev["checkpoint"]["execution"] == cp["execution"] and prev["checkpoint"] != cp:
                 for rec in _open(con):
-                    if rec["class"] == "stalled" and rec["job"] == cp["post"]:
+                    if rec["class"] == "stalled" and rec["execution"] == cp["execution"]:
                         rec["note"] = "progress is advancing again; waiting for the finished render"
                         _put(con, rec)
             prev = {"checkpoint": cp, "since": up, "checked": False}
         elif not prev["checked"] and up - prev["since"] >= MISSED * INTERVALS[cp["stage"]]:
-            prev["checked"] = True
-            _record(cfg, con, cp["post"], row["version"], "render-process", "stalled",
-                    {"stage": cp["stage"], "done": cp["done"], "total": cp["total"]}, wall)
+            prev["checked"] = True  # the record is looked at this once
+            try:
+                job, inputs = job_row(cfg, o["job"]), fingerprint(cfg, o["job"])
+            except (OSError, ValueError, AttributeError, sqlite3.Error):
+                job, inputs = {"status": None, "version": o["revision"]}, None
+            if job and job["version"] == o["revision"] and job["status"] != "rendered":
+                _record(cfg, con, o["job"], o["revision"], o["artifact"], "stalled",
+                        {k: cp[k] for k in ("stage", "done", "total")}, wall, inputs, o["execution"])
         con.execute("insert or replace into progress values (1, ?)", (json.dumps(prev),))
 
 
-def _claim(con, effect: str, kind: str, wall: float) -> bool:
+def _claim(con, effect: str, kind: str, now: tuple) -> bool:
     """Committed before the work runs, so a run that stops partway has still spent it."""
-    return con.execute("insert or ignore into claims values (?, ?, ?, null)", (effect, kind, wall)).rowcount == 1
+    return con.execute("insert or ignore into claims values (?, ?, ?, ?, null)",
+                       (effect, kind, now[0], now[2])).rowcount == 1
 
 
-def _run(cfg: dict, rec: dict, effect: str, now: tuple[float, float], reader, again: bool) -> None:
-    retry = None
-    try:
-        note, outcome = reader(cfg, rec), "read"
-    except Exception as e:  # noqa: BLE001  (the failure's words are never kept)
-        outcome = "failed"
-        note = "the local record couldn't be read"
-        if not again and transient(e):
-            retry = {"wall": now[0], "up": now[1]}
+def _used_today(con, now: tuple) -> int:
+    """Retries not proven a day old: both the wall clock and the time since boot must say so. After a restart a claim's
+    boot time starts again, so it counts for up to a day of uptime more."""
+    con.execute("update claims set mono = ? where mono > ?", (now[2], now[2]))
+    return con.execute("select count(*) from claims where kind = 'retry' and not (? - at >= ? and ? - mono >= ?)",
+                       (now[0], DAY_S, now[2], DAY_S)).fetchone()[0]
+
+
+def _finish(cfg: dict, rec: dict, effect: str, outcome: str, note: str, retry: dict | None = None) -> None:
     with store(cfg) as con:
         con.execute("update claims set outcome = ? where effect = ?", (outcome, effect))
         cur = _get(con, rec["id"])
@@ -270,9 +409,27 @@ def _run(cfg: dict, rec: dict, effect: str, now: tuple[float, float], reader, ag
         _put(con, cur)
 
 
-def _retry(cfg: dict, now: tuple[float, float], reader, fresh) -> bool:
-    """At most one due retry. Switch, revision and limits are checked again here, then it is claimed."""
-    wall, up = now
+def _run(cfg: dict, rec: dict, effect: str, now: tuple, reader, again: bool) -> None:
+    retry = None
+    try:
+        note, outcome = reader(cfg, rec), "read"
+    except Exception as e:  # noqa: BLE001  (the failure's words are never kept)
+        note, outcome = "the local record couldn't be read", "failed"
+        if not again and transient(e):
+            retry = {"wall": now[0], "up": now[1]}
+    _finish(cfg, rec, effect, outcome, note, retry)
+
+
+def _owned_elsewhere(cfg: dict, rec: dict) -> bool:
+    o = owner(cfg)
+    return bool(o and o["job"] == rec["job"] and o["execution"] != rec["execution"]
+                and process_identity(o["pid"]) == o["process"])
+
+
+def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
+    """At most one due retry. It is claimed first; then the switch, the owner and the post's whole record (revision and
+    approval) are checked again. Nothing of production's is read for one that isn't due."""
+    wall, up = now[0], now[1]
     with store(cfg) as con:
         waiting = [r for r in _open(con) if r["retry"]]
     for rec in waiting:
@@ -285,51 +442,57 @@ def _retry(cfg: dict, now: tuple[float, float], reader, fresh) -> bool:
             continue
         if wall - since["wall"] < DELAY_S or up - since["up"] < DELAY_S:
             continue
-        try:
-            row = job_row(cfg, rec["job"])
-        except (OSError, sqlite3.Error):
-            continue  # the revision can't be rechecked: nothing runs
         effect = "retry:" + digest(cfg["name"], rec["job"], rec["revision"], rec["artifact"])
         with store(cfg) as con:
             if not retries_enabled(fresh()):
                 return False
-            used = con.execute("select count(*) from claims where kind = 'retry' and at > ?", (wall - DAY_S,)).fetchone()[0]
             why = ""
-            if row is None or row["version"] != rec["revision"]:
-                why = "not retried: the post changed"
-            elif used >= PER_DAY:
+            if not rec["inputs"]:
+                why = "not retried: there is no record of its inputs to compare"
+            elif _used_today(con, now) >= PER_DAY:
                 why = "not retried: the daily limit is used up"
-            elif not _claim(con, effect, "retry", wall):
+            elif not _claim(con, effect, "retry", now):
                 why = "not retried: this one's retry is already spent"
             if why:
                 cur = _get(con, rec["id"])
                 cur.update(note=why, retry=None)
                 _put(con, cur)
                 continue
-        if retries_enabled(fresh()):
+        try:
+            same = not _owned_elsewhere(cfg, rec) and fingerprint(cfg, rec["job"]) == rec["inputs"]
+        except Exception:  # noqa: BLE001  (spent: it isn't tried a third time)
+            _finish(cfg, rec, effect, "failed", "the inputs couldn't be rechecked; the retry is spent")
+            return True
+        if not same:
+            _finish(cfg, rec, effect, "skipped", "not retried: the post, its approval or its owner changed")
+        elif not retries_enabled(fresh()):
+            _finish(cfg, rec, effect, "skipped", "not retried: switched off")
+        else:
             _run(cfg, rec, effect, now, reader, again=True)
         return True
     return False
 
 
-def cycle(cfg: dict, now: tuple[float, float] | None = None, reader=None, fresh=None) -> None:
-    """One pass, run by watch.sh. fresh: the profile as it is now, read again right before a retry."""
+def cycle(cfg: dict, now: tuple | None = None, reader=None, fresh=None) -> None:
+    """One pass, run by watch.sh. fresh: the profile as it is now, read again right before any read is run."""
     if not enabled(cfg):
         return
     now, reader = now or clock(), reader or inspect
     fresh = fresh or (lambda: common.pipeline(cfg["name"], create=False))
-    resolve(cfg, now[0])
     observe(cfg, now)
     if retries_enabled(cfg) and _retry(cfg, now, reader, fresh):
         return
     with store(cfg) as con:
+        if not enabled(fresh()):
+            return
         for rec in _open(con):
             effect = "inspect:" + rec["id"]
-            if _claim(con, effect, "inspect", now[0]):
+            if _claim(con, effect, "inspect", now):
                 break
         else:
             return
-    _run(cfg, rec, effect, now, reader, again=False)
+    if enabled(fresh()):
+        _run(cfg, rec, effect, now, reader, again=False)
 
 
 def view(cfg: dict) -> list[dict]:
@@ -345,12 +508,15 @@ def view(cfg: dict) -> list[dict]:
     finally:
         con.close()
     reviewer = common.reviewer(cfg)
-    owners = {"engineering": "Engineering", "technical": "Technical queue", "reviewer": reviewer}
+    owners = {"engineering": "Engineering", "technical": "Technical queue", "reviewer": reviewer,
+              "owner": common.creator(cfg)}
     out = []
     for r in recs:
         route, step, impact = ROUTES[r["class"]]
         facts = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in r["evidence"].items())
-        said = [impact, "evidence: " + (facts or "the recorded reason only, no counts"), r["note"],
+        missing = [k.replace("_", " ") for k in FACTS if r["class"] == "coverage" and k not in r["evidence"]]
+        said = [impact, "evidence: " + (facts or "the recorded reason only, no counts"),
+                "the check did not supply: " + ", ".join(missing) if missing else "", r["note"],
                 "handoff acknowledged" if r["acknowledged"] else f"handoff to {owners[route]} not acknowledged"]
         out.append({"id": r["id"], "job": r["job"], "revision": r["revision"], "class": r["class"], "route": route,
                     "owner": owners[route], "next": step.format(reviewer=reviewer), "what": WHAT[r["class"]],

@@ -1,5 +1,6 @@
 """OF-036 §3: bounded render diagnosis on temporary records and synthetic clocks. No service, media or model."""
 import errno
+import hashlib
 import json
 import os
 import sqlite3
@@ -7,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -19,11 +22,11 @@ import render_incidents as ri  # noqa: E402
 import script  # noqa: E402
 import test_production_review as tprv  # noqa: E402  (module only: its test classes aren't collected here)
 
-NOW = (1_000_000.0, 5_000.0)
+NOW = (1_000_000.0, 5_000.0, 7_000.0)  # wall, awake, since boot
 
 
-def at(seconds: float) -> tuple:
-    return NOW[0] + seconds, NOW[1] + seconds
+def at(seconds: float, wall: float = 0) -> tuple:
+    return NOW[0] + seconds + wall, NOW[1] + seconds, NOW[2] + seconds
 
 
 class Failed(RuntimeError):
@@ -120,27 +123,6 @@ class Incidents(Records):
         for word in (b"SECRET", b"<img", b"<b>", b"retry now"):
             self.assertNotIn(word, raw)
 
-    def test_only_a_recorded_render_with_its_file_closes_an_incident(self):
-        self.post()
-        self.fail()
-        out = self.root / "out.mp4"
-        for status, version, made in (("held", 1, b"x"), ("rendered", 1, None), ("rendered", 1, b""),
-                                      ("pending", 2, b"x")):
-            out.unlink(missing_ok=True)
-            if made is not None:
-                out.write_bytes(made)
-            self.post(status=status, version=version, output=str(out))
-            self.cycle()
-            self.assertEqual(len(ri.view(self.cfg)), 1, (status, made))
-        out.write_bytes(b"x")
-        self.post(status="rendered", version=2, output=str(out))
-        self.cycle(60)
-        self.assertEqual(ri.view(self.cfg), [])
-        self.fail(after=120)  # seen again: open again, one inspection only
-        self.post(status="held", version=1)
-        self.cycle(180)
-        self.assertEqual((len(ri.view(self.cfg)), self.claims("inspect")), (1, 1))
-
     def test_unavailable_or_foreign_storage_changes_nothing_and_runs_no_read(self):
         reader = mock.Mock()
         con = sqlite3.connect(self.cfg["data"] / ri.STORE)
@@ -158,161 +140,6 @@ class Incidents(Records):
             self.assertIsNone(self.fail())
         self.assertRaises(OSError, self.cycle, 0, reader)
         reader.assert_not_called()
-
-
-class Retry(Records):
-    def setUp(self):
-        super().setUp()
-        self.post()
-        self.fail()
-        self.reader = mock.Mock(return_value="the record still shows this version held")
-
-    def test_one_delayed_read_retry_after_five_minutes_and_never_another(self):
-        self.cycle(0, busy)
-        for early in (1, ri.DELAY_S - 1):
-            self.cycle(early, self.reader)
-        self.reader.assert_not_called()
-        self.cycle(ri.DELAY_S, self.reader)
-        for later in (400, 4000, ri.DAY_S * 2):
-            self.cycle(later, self.reader)
-        self.assertEqual((self.reader.call_count, self.claims()), (1, 1))
-        self.assertEqual(len(ri.view(self.cfg)), 1)  # a read that worked verifies the read, not the render
-
-    def test_a_retry_that_fails_again_is_not_repeated(self):
-        self.cycle(0, busy)
-        self.cycle(300, busy)
-        self.cycle(900, self.reader)
-        self.reader.assert_not_called()
-        self.assertEqual(self.claims(), 1)
-
-    def test_only_allowlisted_structured_read_failures_are_retried(self):
-        def other(*_):
-            raise OSError(errno.ENOENT, "Resource deadlock avoided")
-        self.cycle(0, other)
-        self.cycle(600, self.reader)
-        self.reader.assert_not_called()
-        self.assertEqual(self.claims(), 0)
-        locked = sqlite3.OperationalError("x")
-        locked.sqlite_errorcode = 5
-        self.assertTrue(ri.transient(locked))
-        self.assertFalse(ri.transient(sqlite3.OperationalError("database is locked")))
-        self.assertFalse(ri.transient(RuntimeError("Resource deadlock avoided")))
-
-    def test_a_wall_clock_jump_or_a_restart_waits_the_whole_delay_again(self):
-        self.cycle(0, busy)
-        ri.cycle(self.cfg, now=(NOW[0] + 9999, NOW[1] + 10), reader=self.reader, fresh=lambda: self.cfg)
-        ri.cycle(self.cfg, now=(NOW[0] + 10000, 3.0), reader=self.reader, fresh=lambda: self.cfg)  # restarted
-        ri.cycle(self.cfg, now=(NOW[0] + 10299, 302.0), reader=self.reader, fresh=lambda: self.cfg)
-        self.reader.assert_not_called()
-        ri.cycle(self.cfg, now=(NOW[0] + 10300, 303.0), reader=self.reader, fresh=lambda: self.cfg)
-        self.reader.assert_called_once()
-
-    def test_the_switch_and_revision_are_checked_again_before_running(self):
-        self.cycle(0, busy)
-        off = dict(self.cfg, render_diagnosis={"enabled": True})
-        self.cycle(300, self.reader, fresh=lambda: off)
-        self.assertEqual((self.reader.call_count, self.claims()), (0, 0))
-        self.post(version=2, status="pending")
-        self.cycle(600, self.reader)
-        self.assertEqual((self.reader.call_count, self.claims()), (0, 0))
-        self.assertIn("the post changed", ri.view(self.cfg)[0]["detail"])
-
-    def test_at_most_one_a_cycle_and_three_a_rolling_day(self):
-        for n in range(1, 6):
-            self.post(f"src_{n}")
-            self.fail(f"src_{n}", after=n)
-        for t in range(6):  # one inspection per cycle, each one failing for a passing reason
-            self.cycle(t, busy)
-        for n in range(6):
-            before = self.reader.call_count
-            self.cycle(400 + n, self.reader)
-            self.assertLessEqual(self.reader.call_count - before, 1)
-        self.assertEqual(self.claims(), ri.PER_DAY)
-
-    def test_a_run_that_stops_after_claiming_has_spent_it(self):
-        self.cycle(0, busy)
-
-        def crash(*_):
-            raise KeyboardInterrupt
-        self.assertRaises(KeyboardInterrupt, self.cycle, 300, crash)
-        self.cycle(900, self.reader)
-        self.reader.assert_not_called()
-        self.assertEqual(self.claims(), 1)
-        self.assertIn("already spent", ri.view(self.cfg)[0]["detail"])
-
-    def test_concurrent_cycles_run_the_retry_once(self):
-        self.cycle(0, busy)
-        gate, calls, errors = threading.Barrier(4), [], []
-
-        def slow(*_):
-            calls.append(1)
-            return "read"
-
-        def run():
-            try:
-                gate.wait(timeout=5)
-                self.cycle(300, slow)
-            except Exception as e:  # noqa: BLE001
-                errors.append(e)
-        threads = [threading.Thread(target=run) for _ in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertEqual((errors, len(calls), self.claims()), ([], 1, 1))
-
-
-class Stalled(Records):
-    def setUp(self):
-        super().setUp()
-        self.post(status="pending")
-        self.lock = self.root / "workspace" / ".render.lock"
-        self.lock.mkdir()
-        self.progress()
-
-    def progress(self, **over):
-        p = {"pid": os.getpid(), "updated": self.lock.stat().st_mtime, "stage": "rendered", "done": 10, "total": 100,
-             "post": "src_a", **over}
-        (self.root / "workspace" / ".render-progress.json").write_text(json.dumps(p))
-
-    def test_slow_but_advancing_waits_and_two_missed_intervals_are_one_incident(self):
-        for t in (0, 500, 599):
-            self.cycle(t)
-        self.progress(done=11)
-        self.cycle(600)
-        self.cycle(1100)
-        self.assertEqual(ri.view(self.cfg), [])
-        for t in (1200, 1800, 2400):
-            self.progress(done=11, updated=self.lock.stat().st_mtime + t)  # a heartbeat proves no progress
-            self.cycle(t)
-        [i] = ri.view(self.cfg)
-        self.assertEqual((i["class"], i["seen"]), ("stalled", 1))
-        self.assertIn("done 11, stage rendered, total 100", i["detail"])
-        self.progress(done=12)
-        self.cycle(2500)
-        self.assertIn("advancing again", ri.view(self.cfg)[0]["detail"])  # still open until the render is recorded
-        self.assertTrue(self.lock.is_dir())
-
-    def test_anything_unproven_stays_unknown(self):
-        gone = subprocess.Popen([sys.executable, "-c", ""])
-        gone.wait()
-        for over in ({"stage": "checking"}, {"stage": "starting"}, {"pid": gone.pid}, {"post": "src_elsewhere"},
-                     {"updated": self.lock.stat().st_mtime - 60}, {"done": None}):
-            with self.subTest(over=over):
-                self.progress(**over)
-                for t in (0, 700, 1400):
-                    self.cycle(t)
-                self.assertEqual(ri.view(self.cfg), [])
-        self.progress()
-        self.lock.rmdir()
-        for t in (0, 700):
-            self.cycle(t)
-        self.assertEqual(ri.view(self.cfg), [])
-
-    def test_time_asleep_or_a_changed_clock_is_not_a_stall(self):
-        self.cycle(0)
-        ri.cycle(self.cfg, now=(NOW[0] + 90000, NOW[1] + 30), fresh=lambda: self.cfg)
-        self.assertEqual(ri.view(self.cfg), [])
 
 
 class LiveRenderHold(tprv.Review):
@@ -370,6 +197,445 @@ class CardRenderHold(Records):
     def test_an_ordinary_failure_is_neither_held_nor_recorded(self):
         self.assertEqual(self.run_check(RuntimeError("render failed: x"))[0], "pending")
         self.assertEqual(ri.view(self.cfg), [])
+
+
+class QAError(RuntimeError):
+    """The shape the check raises: a qa_code and, for coverage, qa_facts."""
+
+    def __init__(self, message, qa_code="coverage", qa_facts=None):
+        super().__init__(message)
+        self.qa_code = qa_code
+        if qa_facts is not None:
+            self.qa_facts = qa_facts
+
+
+PLAN = {"cut": 1, "version": 1, "title": "T", "scenes": [[0, 1]]}
+
+
+def passed(cfg: dict, source: str, plan: dict, when: float, body: bytes = b"picture", **over) -> dict:
+    """A file that passed its checks, with the evidence the renderer keeps for it."""
+    out = cfg["data"] / f"{source}.mp4"
+    out.write_bytes(body)
+    d = cfg["data"] / "drafts" / source
+    d.mkdir(parents=True, exist_ok=True)
+    cut = f"-c{plan['cut']}" if plan.get("cut") else ""
+    check = {"problems": [], "sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body),
+             "qa_passed_at": datetime.fromtimestamp(when, timezone.utc).isoformat(timespec="seconds"), **over}
+    (d / f"export-check{cut}-v{plan.get('version')}.json").write_text(json.dumps(check))
+    return {"title": "T", "output": str(out)}
+
+
+class ClosureNeedsProof(Records):
+    def setUp(self):
+        super().setUp()
+        self.post()
+        self.fail(plan=PLAN)
+
+    def verified(self, res, revision=1, plan=PLAN, job="src_a"):
+        return ri.render_verified(self.cfg, "src_a", job, revision, plan, res, now=at(900))
+
+    def test_a_rendered_row_and_a_file_on_disk_close_nothing(self):
+        out = self.root / "stale.mp4"
+        out.write_bytes(b"x")
+        for version in (1, 2):
+            self.post(status="rendered", version=version, output=str(out))
+            self.cycle(version * 60)
+        self.assertEqual(len(ri.view(self.cfg)), 1)
+
+    def test_only_this_revision_plan_and_checked_bytes_close_it(self):
+        later = dict(PLAN, version=2)
+        self.assertEqual(self.verified(passed(self.cfg, "src_a", later, NOW[0] + 60), 2, later), 0)
+        other = dict(PLAN, scenes=[[0, 2]])
+        self.assertEqual(self.verified(passed(self.cfg, "src_a", other, NOW[0] + 60), plan=other), 0)
+        for over in ({"sha256": "0" * 64}, {"problems": ["frozen"]}, {"bytes": 1}, {"qa_passed_at": "yesterday"}):
+            with self.subTest(over=over), mock.patch("builtins.print"):
+                self.assertEqual(self.verified(passed(self.cfg, "src_a", PLAN, NOW[0] + 60, **over)), 0)
+        self.assertEqual(self.verified(passed(self.cfg, "src_a", PLAN, NOW[0] - 60)), 0)  # passed before the hold
+        res = passed(self.cfg, "src_a", PLAN, NOW[0] + 60)
+        Path(res["output"]).write_bytes(b"changed")
+        self.assertEqual(self.verified(res), 0)
+        self.assertEqual(self.verified(passed(self.cfg, "src_a", PLAN, NOW[0] + 60), job="src_other"), 0)
+        self.assertEqual(len(ri.view(self.cfg)), 1)
+        self.assertEqual(self.verified(passed(self.cfg, "src_a", PLAN, NOW[0] + 60)), 1)
+        self.assertEqual(ri.view(self.cfg), [])
+
+
+class BoundedRetry(Records):
+    def setUp(self):
+        super().setUp()
+        con = self.db()
+        con.execute("alter table scripts add column plan text")
+        con.commit()
+        con.close()
+        self.reader = mock.Mock(return_value="read")
+
+    def post(self, job="src_a", status="held", version=1, output=None):
+        con = self.db()
+        con.execute("insert or replace into scripts (source_id, status, version) values (?, ?, ?)", (job, status, version))
+        con.commit()
+        con.close()
+
+    def pending(self, job="src_a", after=0, wall=0):
+        """An incident whose one inspection failed for a passing reason."""
+        self.post(job)
+        ri.render_failed(self.cfg, job, 1, {}, QAError("x"), now=at(after, wall))
+        ri.cycle(self.cfg, now=at(after, wall), reader=busy, fresh=lambda: self.cfg)
+
+    def run_at(self, after, wall=0, fresh=None):
+        ri.cycle(self.cfg, now=at(after, wall), reader=self.reader, fresh=fresh or (lambda: self.cfg))
+
+    def note(self, job="src_a"):
+        return next(i["detail"] for i in ri.view(self.cfg) if i["job"] == job)
+
+    def test_nothing_of_productions_is_read_until_a_retry_is_due_nor_after_it(self):
+        self.pending()
+        with mock.patch.object(ri, "job_row", wraps=ri.job_row) as rows, \
+                mock.patch.object(ri, "fingerprint", wraps=ri.fingerprint) as prints:
+            for t in (60, 120, 299):
+                self.run_at(t)
+            self.assertEqual((rows.call_count, prints.call_count, self.reader.call_count), (0, 0, 0))
+            self.run_at(300)
+            for t in (360, 4000):
+                self.run_at(t)
+        self.assertEqual((prints.call_count, self.reader.call_count, self.claims()), (1, 1, 1))
+
+    def test_a_changed_approval_record_or_owner_spends_the_retry_without_running_it(self):
+        def queue(job):
+            (self.cfg["data"] / "render-queue.json").write_text(json.dumps({job: 1}))
+
+        def plan(job):
+            con = self.db()
+            con.execute("update scripts set plan = 'approved' where source_id = ?", (job,))
+            con.commit()
+            con.close()
+
+        def taken(job):
+            (self.cfg["data"] / ri.OWNER).write_text(json.dumps({
+                "pipeline": "t", "job": job, "revision": 1, "artifact": "a", "pid": os.getpid(),
+                "process": ri.process_identity(os.getpid()), "execution": "another", "started": 1.0, "lock": []}))
+        for n, change in enumerate((queue, plan, taken)):
+            job, start = f"src_{n}", n * 1000
+            with self.subTest(change=change.__name__):
+                self.pending(job, start)
+                change(job)
+                self.run_at(start + 300)
+                self.assertEqual(self.claims(), n + 1)
+                self.assertIn("approval or its owner changed", self.note(job))
+        self.reader.assert_not_called()
+
+    def test_the_switch_is_read_again_right_before_an_inspection_and_a_retry(self):
+        off = dict(self.cfg, render_diagnosis={"enabled": False})
+        self.post()
+        ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
+        self.run_at(0, fresh=lambda: off)
+        self.assertEqual((self.reader.call_count, self.claims("inspect")), (0, 0))
+        self.run_at(10, fresh=mock.Mock(side_effect=[self.cfg, off]))
+        self.assertEqual((self.reader.call_count, self.claims("inspect")), (0, 1))
+        self.pending("src_b", 100)
+        self.run_at(400, fresh=mock.Mock(side_effect=[self.cfg, off]))
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 1))
+        self.assertIn("switched off", self.note("src_b"))
+
+    def test_a_wall_clock_jump_or_a_restart_does_not_free_the_daily_limit(self):
+        for n in range(3):
+            self.pending(f"src_{n}", n * 400)
+            self.run_at(n * 400 + 300)
+        jump = ri.DAY_S * 10
+        self.pending("src_jump", 2000, jump)
+        self.run_at(2300, jump)
+        self.assertIn("daily limit", self.note("src_jump"))
+        self.post("src_boot")
+        ri.render_failed(self.cfg, "src_boot", 1, {}, QAError("x"), now=(NOW[0] + jump + 3000, 10.0, 10.0))
+        for now, reader in (((NOW[0] + jump + 3000, 10.0, 10.0), busy),
+                            ((NOW[0] + jump + 3300, 310.0, 310.0), self.reader)):
+            ri.cycle(self.cfg, now=now, reader=reader, fresh=lambda: self.cfg)
+        self.assertIn("daily limit", self.note("src_boot"))
+        self.assertEqual((self.reader.call_count, self.claims()), (3, 3))
+        self.pending("src_later", ri.DAY_S + 5000, jump)  # a day on both clocks
+        self.run_at(ri.DAY_S + 5300, jump)
+        self.assertEqual((self.reader.call_count, self.claims()), (4, 4))
+
+
+    def test_a_read_that_fails_again_is_not_repeated(self):
+        self.pending()
+        ri.cycle(self.cfg, now=at(300), reader=busy, fresh=lambda: self.cfg)
+        self.run_at(900)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 1))
+
+    def test_an_unlisted_failure_is_never_retried(self):
+        def missing(*_):
+            raise OSError(errno.ENOENT, "Resource deadlock avoided")
+        self.post()
+        ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
+        ri.cycle(self.cfg, now=at(0), reader=missing, fresh=lambda: self.cfg)
+        self.run_at(600)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 0))
+        locked = sqlite3.OperationalError("x")
+        locked.sqlite_errorcode = 5
+        self.assertTrue(ri.transient(locked))
+        self.assertFalse(ri.transient(sqlite3.OperationalError("database is locked")))
+
+    def test_a_retry_that_stops_partway_is_spent(self):
+        self.pending()
+
+        def crash(*_):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            ri.cycle(self.cfg, now=at(300), reader=crash, fresh=lambda: self.cfg)
+        self.run_at(900)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 1))
+        self.assertIn("already spent", self.note())
+
+    def test_cycles_at_the_same_time_run_one_retry(self):
+        self.pending()
+        gate, calls, errors = threading.Barrier(4), [], []
+
+        def read(*_):
+            calls.append(1)
+            return "read"
+
+        def run():
+            try:
+                gate.wait(timeout=5)
+                ri.cycle(self.cfg, now=at(300), reader=read, fresh=lambda: self.cfg)
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+        threads = [threading.Thread(target=run) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual((errors, len(calls), self.claims()), ([], 1, 1))
+
+
+class OwnedStall(Records):
+    def setUp(self):
+        super().setUp()
+        self.post(status="pending")
+        self.lock = self.root / "workspace" / ".render.lock"
+        self.lock.mkdir()
+
+    def own(self, revision=1):
+        run = ri.owned(self.cfg, "src_a", revision, PLAN)
+        run.__enter__()
+        self.addCleanup(run.__exit__, None, None, None)
+
+    def progress(self, **over):
+        t = time.time()
+        p = {"pid": os.getpid(), "started": t, "updated": t, "stage": "rendered", "done": 10, "total": 100,
+             "post": "src_a", **over}
+        (self.root / "workspace" / ".render-progress.json").write_text(json.dumps(p))
+        return p
+
+    def stalled(self, start=0):
+        for t in (0, 700, 1400):
+            self.cycle(start + t)
+        return [i for i in ri.view(self.cfg) if i["class"] == "stalled"]
+
+    def test_an_owned_render_that_stops_is_one_incident_and_receipts_are_read_once(self):
+        self.own()
+        p = self.progress()
+        self.cycle(0)
+        with mock.patch.object(ri, "job_row", wraps=ri.job_row) as rows:
+            self.cycle(599)
+            self.assertEqual(rows.call_count, 0)
+            self.cycle(600)
+            self.assertEqual(rows.call_count, 2)  # the one receipts check, then the incident's one inspection
+        with mock.patch.object(ri, "job_row", wraps=ri.job_row) as rows:
+            for t in (900, 1800):
+                self.cycle(t)
+            self.assertEqual(rows.call_count, 0)
+        [i] = ri.view(self.cfg)
+        self.assertEqual((i["class"], i["revision"], i["seen"]), ("stalled", 1, 1))
+        self.progress(**dict(p, done=11))
+        self.cycle(2000)
+        self.assertIn("advancing again", ri.view(self.cfg)[0]["detail"])
+        self.assertEqual(ri.render_verified(self.cfg, "src_a", "src_a", 1, PLAN,
+                                            passed(self.cfg, "src_a", PLAN, time.time() + 2_000_000)), 1)
+        self.assertEqual(ri.view(self.cfg), [])
+
+    def test_slow_but_advancing_waits_and_a_heartbeat_alone_is_no_progress(self):
+        self.own()
+        p = self.progress()
+        self.cycle(0)
+        self.cycle(500)
+        p = self.progress(**dict(p, done=11))
+        for t in (600, 1100):
+            self.cycle(t)
+        self.assertEqual(ri.view(self.cfg), [])
+        self.progress(**dict(p, updated=time.time() + 60))
+        self.cycle(1200)
+        self.assertEqual([i["class"] for i in ri.view(self.cfg)], ["stalled"])
+
+    def test_time_asleep_is_not_a_stall(self):
+        self.own()
+        self.progress()
+        self.cycle(0)
+        ri.cycle(self.cfg, now=(NOW[0] + 90000, NOW[1] + 30, NOW[2] + 90000), fresh=lambda: self.cfg)
+        self.assertEqual(ri.view(self.cfg), [])
+
+    def test_a_live_process_lock_and_post_without_ownership_stay_unknown(self):
+        self.progress()
+        self.assertEqual(self.stalled(), [])
+
+    def test_ownership_that_does_not_match_stays_unknown(self):
+        self.own()
+        path = self.cfg["data"] / ri.OWNER
+        real = json.loads(path.read_text())
+        cases = {"pipeline": {"pipeline": "other"}, "process": {"process": "Thu Jan  1 00:00:00 1970"},
+                 "lock": {"lock": [0, 0, 0]}}
+        for n, (name, over) in enumerate(cases.items()):
+            with self.subTest(name):
+                path.write_text(json.dumps(dict(real, **over)))
+                self.progress()
+                self.assertEqual(self.stalled(n * 2000), [])
+        path.write_text(json.dumps(real))
+        for n, over in enumerate(({"started": real["started"] - 60}, {"pid": os.getppid()}, {"post": "src_b"},
+                                  {"stage": "checking"})):
+            with self.subTest(over=over):
+                self.progress(**over)
+                self.assertEqual(self.stalled(10000 + n * 2000), [])
+
+    def test_another_revision_is_not_this_render(self):
+        self.own(revision=2)
+        self.progress()
+        self.assertEqual(self.stalled(), [])
+
+    def test_the_record_lasts_only_as_long_as_its_own_run(self):
+        path = self.cfg["data"] / ri.OWNER
+        with self.assertRaises(RuntimeError), ri.owned(self.cfg, "src_a", 1, PLAN):
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            raise RuntimeError("render failed")
+        self.assertFalse(path.exists())
+        with ri.owned(self.cfg, "src_a", 1, PLAN):
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), execution="newer")))
+        self.assertTrue(path.exists())
+        path.unlink()
+        self.cfg["render_diagnosis"] = {"enabled": False}
+        with ri.owned(self.cfg, "src_a", 1, PLAN):
+            self.assertFalse(path.exists())
+
+
+class CoverageFactsAndHandoffs(Records):
+    def test_coverage_reports_counts_and_timing_and_says_what_is_missing(self):
+        facts = {"expected_samples": 13, "decoded_samples": 12, "expected_s": 3.06, "decoded_s": 3.0, "path": "/x"}
+        ri.render_failed(self.cfg, "src_a", 1, PLAN, QAError("QA failed: x", qa_facts=facts), now=NOW)
+        [i] = ri.view(self.cfg)
+        self.assertIn("expected samples 13, decoded samples 12, expected s 3.06, decoded s 3.0", i["detail"])
+        self.assertNotIn("did not supply", i["detail"])
+        self.assertNotIn("/x", i["detail"])
+        bad = {"expected_samples": True, "decoded_samples": "12", "expected_s": float("nan"), "decoded_s": 3.0}
+        ri.render_failed(self.cfg, "src_b", 1, PLAN, QAError("x", qa_facts=bad), now=at(1))
+        self.assertIn("did not supply: expected samples, decoded samples, expected s.", ri.view(self.cfg)[1]["detail"])
+
+    def test_permission_budget_and_conflict_go_to_who_decides(self):
+        def held(code):
+            e = RuntimeError("words")
+            e.hold_code = code
+            return e
+        for n, reason in enumerate((PermissionError("secret path"), held("budget"), held("conflict"))):
+            self.assertTrue(ri.render_blocked(self.cfg, f"src_{n}", 1, PLAN, reason, now=at(n)))
+        for reason in (RuntimeError("permission denied, usage limit, conflict"), held("other"), "stalled"):
+            self.assertIsNone(ri.render_blocked(self.cfg, "src_9", 1, PLAN, reason, now=at(9)))
+        got = ri.view(self.cfg)
+        self.assertEqual([(i["class"], i["route"], i["owner"]) for i in got],
+                         [("permission", "owner", "Ose"), ("budget", "owner", "Ose"), ("conflict", "reviewer", "Dot")])
+        self.assertNotIn("secret", json.dumps(got))
+
+    def test_an_instruction_conflict_the_card_check_holds_is_handed_to_the_reviewer(self):
+        con = sqlite3.connect(self.cfg["data"] / "studio.db")
+        self.addCleanup(con.close)
+        con.execute("drop table scripts")
+        script.table(con)
+        con.execute("insert into scripts (source_id, version, status) values ('a', 1, 'pending')")
+        instr = {"conflict": "the opener", "source": "card", "note": "n", "used": []}
+        with mock.patch.object(script, "record_acted"), mock.patch.object(script, "card_sig", return_value=None), \
+                mock.patch.object(script, "blocked"), mock.patch("builtins.print"):
+            script.hold_conflict(self.cfg, con, "a", dict(PLAN), 1, "https://app.notion.com/p/x", instr)
+        self.assertEqual([(i["class"], i["owner"]) for i in ri.view(self.cfg)], [("conflict", "Dot")])
+
+
+class CardRenderOutcomes(Records):
+    run_check = CardRenderHold.run_check
+
+    def test_a_permission_failure_is_handed_off_and_left_to_the_existing_retry(self):
+        self.assertEqual(self.run_check(PermissionError("x"))[0], "pending")
+        self.assertEqual([(i["class"], i["owner"]) for i in ri.view(self.cfg)], [("permission", "Ose")])
+
+    def test_a_render_that_passes_is_owned_while_it_runs_and_closes_its_incident(self):
+        (self.root / "workspace" / ".render.lock").mkdir()
+        con = self.db()
+        con.execute("drop table drafts")
+        con.execute("create table drafts (source_id text primary key, status text, title text, output text, "
+                    "created_at text, meta text)")
+        con.commit()
+        con.close()
+        plan = {"version": 1, "sid": "a", "title": "T", "mode": "full_take", "brief": {}}
+        self.cfg["render_diagnosis"] = {"enabled": True}
+        ri.render_failed(self.cfg, "a", 1, plan, QAError("x"))
+        seen = []
+
+        def render(cfg, source, man, final, photos, ready_dir):
+            seen.append(ri.owner(cfg))
+            return passed(cfg, source, final, time.time())
+        with mock.patch.object(script, "emit"), mock.patch.object(script, "queue_update"):
+            self.assertEqual(self.run_check(render)[0], "rendered")
+        self.assertEqual((seen[0]["job"], seen[0]["revision"]), ("a", 1))
+        self.assertEqual((ri.view(self.cfg), ri.owner(self.cfg)), ([], None))
+
+
+class LiveRenderCloses(tprv.Review):
+    def test_the_live_path_reports_its_passed_render(self):
+        self.w.cfg["render_diagnosis"] = {"enabled": True}
+        self.carded("L2")
+        self.w.approve(self.w.card(tprv.LIFT), prop=False)
+        seen = []
+
+        def render(cfg, source, man, final, photos, ready_dir):
+            ri.render_failed(cfg, f"{source}#c{final['cut']}", 1, final, QAError("x"))  # the post's key, as recorded
+            seen.append(len(ri.view(cfg)))
+            return passed(cfg, source, final, time.time())
+        with mock.patch.object(script, "render_plan", side_effect=render):
+            self.turn()
+        self.assertEqual((seen, self.plan(tprv.LIFT)["status"], ri.view(self.w.cfg)), ([1], "rendered", []))
+
+
+class EnabledWatcher(unittest.TestCase):
+    """The real watch.sh, common.py and module in a throwaway checkout with nothing else due: no service is reachable."""
+
+    def watch(self, section):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        root, engine = Path(t.name).resolve(), Path(__file__).resolve().parents[1] / "engine"
+        for d in ("engine", ".venv/bin", "workspace/.deploy-guard", "workspace/t/data", "pipelines/t"):
+            (root / d).mkdir(parents=True)
+        for name in ("watch.sh", "common.py", "render_incidents.py"):
+            (root / "engine" / name).write_bytes((engine / name).read_bytes())
+        (root / "engine/deployment_guard.py").write_text("")
+        (root / "workspace/.deploy-guard/lock").touch()
+        (root / ".venv/bin/python3").symlink_to(os.path.realpath(sys.executable))
+        (root / "pipelines/t/pipeline.json").write_text(json.dumps({"render_diagnosis": section}))
+        cfg = {"name": "t", "data": root / "workspace/t/data", "render_diagnosis": {"enabled": True}}
+        con = sqlite3.connect(cfg["data"] / "studio.db")
+        con.execute("create table scripts (source_id text primary key, status text, version int)")
+        con.execute("insert into scripts values ('a', 'held', 1)")
+        con.commit()
+        con.close()
+        if section.get("enabled"):
+            ri.render_failed(cfg, "a", 1, {}, QAError("x"))
+        with open(root / "err", "w") as err:  # not piped: the heartbeat loop outlives the run for one sleep
+            r = subprocess.run(["/bin/bash", str(root / "engine/watch.sh"), "t"], env={"HOME": str(root)},
+                               stdout=subprocess.DEVNULL, stderr=err, timeout=60)
+        self.assertEqual(r.returncode, 0, (root / "err").read_text())
+        return cfg
+
+    def test_an_enabled_profile_runs_one_cycle_and_a_disabled_one_writes_nothing(self):
+        cfg = self.watch({"enabled": True})
+        con = sqlite3.connect(cfg["data"] / ri.STORE)
+        self.assertEqual(con.execute("select kind, outcome from claims").fetchall(), [("inspect", "read")])
+        con.close()
+        self.assertIn("still shows this version held", ri.view(cfg)[0]["detail"])
+        self.assertFalse((self.watch({"enabled": False})["data"] / ri.STORE).exists())
 
 
 if __name__ == "__main__":

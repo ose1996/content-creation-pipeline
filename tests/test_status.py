@@ -943,5 +943,19 @@ class RenderIncidents(unittest.TestCase):
                       [(x["what"], x["state"]) for x in self.board()["sources"]])
 
 
+class RenderHandoffs(unittest.TestCase):
+    """OF-036: an owner's decision is listed under what needs them, the reviewer's under waiting."""
+
+    def test_buckets_follow_who_decides(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        cfg = config(Path(t.name).resolve())
+        cfg["render_diagnosis"] = {"enabled": True}
+        for job, reason in (("src_a", PermissionError("x")), ("src_b", "conflict")):
+            render_incidents.render_blocked(cfg, job, 1, {}, reason)
+        rows = [x for x in status.board(cfg, [], [], time.time())["items"] if x["id"].startswith("render-")]
+        self.assertEqual(sorted((x["bucket"], x["owner"]) for x in rows), [("needs", "Ose"), ("waiting", "Dot")])
+
+
 if __name__ == "__main__":
     unittest.main()

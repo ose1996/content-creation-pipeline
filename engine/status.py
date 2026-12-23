@@ -422,7 +422,7 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
         unreadable.append("Render incidents")
     titles = {p["id"]: p["title"] for p in posts}
     for r in renders:
-        plain_item("render-" + r["id"], "waiting" if r["route"] == "reviewer" else "trouble",
+        plain_item("render-" + r["id"], {"reviewer": "waiting", "owner": "needs"}.get(r["route"], "trouble"),
                    f"{titles.get(r['job'], r['job'])} v{r['revision']}: {r['what']}", r["owner"], r["next"], r["first"],
                    result=r["detail"], alert=True, system=True)
 
