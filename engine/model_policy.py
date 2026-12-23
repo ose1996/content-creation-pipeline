@@ -101,7 +101,7 @@ _EDITING = "Stays on its fixed route. Edit and visual judgment suits Sonnet 5.6.
 _GATE = "Keep the existing fixed route. Code checks authorization; no model approves anything."
 # eligible: key → (complexity, suggested model, short reason)
 _SUGGESTED = {
-    PLANNER: ("Low", _SONNET, "Structured lookup. Sonnet 5.6 is the verified baseline; Haiku isn't validated here."),
+    PLANNER: ("Low", _SONNET, "Structured lookup. Sonnet 5.6 and Haiku 4.5 have verified planner reads."),
     "pending-edit-direction": ("Medium", _SONNET, "Creative edit judgment."),
     "footage-look": ("Medium", _SONNET, "Visual classification and edit judgment."),
     "cut-plan": ("Medium", _SONNET, "Creative edit judgment."),
@@ -617,11 +617,11 @@ def settle(pin: Pin, token: str | None, hold: str | None = None) -> bool:
 
 def access(task: str, model: str) -> str:
     """What is known about using this model for this task: a label for the owner, not a permission or a ranking."""
-    if task == PLANNER and model == "claude-sonnet-5-6":
+    if task == PLANNER and model in ("claude-sonnet-5-6", "claude-haiku-4-5-20251001"):
         return "observed on this task, 2026-12-22"
     return {"claude-sonnet-5-6": "not yet observed on this task",
             "claude-opus-5-6": "seen in engineering sessions only, not on this task",
-            "claude-haiku-4-5-20251001": "listed by the installed Claude Code, never observed"}[model]
+            "claude-haiku-4-5-20251001": "listed by the installed Claude Code, not yet observed on this task"}[model]
 
 
 def snapshot(cfg: dict, executable: str | None = None) -> dict:

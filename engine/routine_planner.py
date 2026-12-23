@@ -42,6 +42,7 @@ STATES = ("PENDING", "PUBLISHED", "AWAITING_CONFIRMATION")  # the provider statu
 
 FAILURE_MESSAGES = {**supervised.REASONS, **model_policy.REASONS,
                     "not_scoped": "The planner session was outside its permitted read-only tool or permission scope",
+                    "cli_unavailable": "Claude Code launch or communication failed; outcome unknown",
                     "ordinary_read_failed": "The ordinary planner read returned no answer",
                     "invalid_limits": "The verified planner read's limits are invalid",
                     "invalid_model": "The configured planner model is invalid",

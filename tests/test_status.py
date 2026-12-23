@@ -312,6 +312,7 @@ class Board(Records):
         path = self.cfg["data"] / "trouble.json"
         for reason, heading, detail in (("not_scoped", "read-only scope verification", "permitted read-only tool"),
                                         ("cli_unsupported", "model catalog verification", "isn't in the model catalog"),
+                                        ("cli_unavailable", "could not be verified", "outcome unknown"),
                                         ("secret-value", "could not be verified", "")):
             path.write_text(json.dumps({"metricool|reading the Metricool planner": {
                 "first": "2026-12-01T00:00:00+00:00", "tries": 1,

@@ -634,7 +634,9 @@ class Advice(Temp):
             else:
                 self.assertIsNone(a["recommended"], key)
         self.assertEqual(mp.advice(mp.PLANNER)["complexity"], "Low")
-        self.assertIn("Haiku isn't validated", mp.advice(mp.PLANNER)["note"])
+        self.assertIn("Haiku 4.5 have verified planner reads", mp.advice(mp.PLANNER)["note"])
+        self.assertIn("observed on this task", mp.access(mp.PLANNER, HAIKU))
+        self.assertIn("not yet observed on this task", mp.access("cut-plan", HAIKU))
         self.assertTrue(mp.advice("strict-release-write")["control"])
         self.assertFalse(mp.advice("live-look")["control"])
         with mock.patch.dict(mp.TASKS, {"new-task": mp.TASKS["cut-plan"]}), self.assertRaises(KeyError):

@@ -695,7 +695,7 @@ class Web(Client):
                          {"verified-planner-read": SONNET, "pending-edit-direction": OPUS})
         for text in (f"Last recorded actual: {OPUS}", f"Last recorded actual: {SONNET}", "Last recorded actual: not recorded",
                      "Complexity: Low", "Complexity: High", "control-sensitive, fixed", f"Suggested: {SONNET}",
-                     "Haiku isn&#x27;t validated here"):
+                     "Haiku 4.5 have verified planner reads"):
             self.assertIn(text, page)
         self.assertEqual(page.count("Complexity: "), len(mp.TASKS))
         self.assertEqual(page.count('action="/save"'), sum(t["eligible"] and t["active"]
