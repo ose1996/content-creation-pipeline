@@ -22,10 +22,12 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 3  # 3: withdrawn steps; a journal that existed is never made again
+JOURNAL_V = 4  # 4: staging is the first recorded step
 MARKER = ".held-recovery.initialized"
 RECOVERABLE = ("incomplete_frame_coverage",)  # every other failure needs its own evidence and scope
-ACTIONS = ("qa", "transition", "upload", "card")
+ACTIONS = ("qa", "transition", "upload", "card")  # what an authorization names
+STEPS = ("stage", *ACTIONS)  # the journal's only order
+STAGE_CODES = ("original_changed", "evidence_unavailable")
 KEPT_HOLDS = ("editorial_hold", "scheduling_hold")  # left as they are; they don't stop a private preview
 DOT_HOLDS = ("exclusion", "editorial_conflict")
 CARD_KEPT = ("publish_decision", "publish_time", "holds", "plan_hash", "copy_hash", "approval")
@@ -45,6 +47,7 @@ REASONS = {
     "card_drift": ("Dot", "Confirm the card's source, cut and version."),
     "editorial_hold_blocks": ("Dot", "Decide the exclusion or editorial conflict; the hold stays."),
     "unknown_hold": ("engineering", "Identify the hold before anything changes."),
+    "post_banked": ("Dot", "The post is banked. Leave it held; no preview is delivered for a banked post."),
     "active_process": ("production", "Wait for the process to finish. Don't remove its lock."),
     "pending_write": ("production", "Let the pending writes settle, then inspect again."),
     "conflicting_queue": ("production", "Reconcile the queued work for this card."),
@@ -421,6 +424,8 @@ def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict, dict]:
     qa = steps.get("qa", {})
     if qa.get("state") == "done" and not _qa_bound(qa["evidence"], t):  # other requirements now: never reused
         why.append("qa_evidence_mismatch")
+    if card["publish_decision"] == "Bank":  # preview_delivery holds these too
+        why.append("post_banked")
     if c["automation_can_release"] or card["publish_decision"] == "Schedule":
         why.append("release_not_isolated")
     if not all(c["permissions"].values()):
@@ -494,7 +499,8 @@ def _check_row(step: str, state: str, ev) -> None:
     if state == "failed":
         codes = {"qa": ("qa_failed", "qa_excluded", "qa_uncertain", "qa_evidence_mismatch", "staged_changed"),
                  "upload": ("staged_changed",)}.get(step, ())
-        _need(isinstance(ev, dict) and ev.get("code") in (*codes, "not_sent"))
+        codes = STAGE_CODES if step == "stage" else (*codes, "not_sent")
+        _need(isinstance(ev, dict) and ev.get("code") in codes)
     if step == "qa":
         _keys(ev, "baseline" + {"claimed": "", "done": " result", "failed": " code"}[state])
         base = _keys(ev["baseline"], " ".join(CARD_KEPT))
@@ -508,7 +514,7 @@ def _check_row(step: str, state: str, ev) -> None:
     elif step == "upload":
         _keys(ev, "file_id code" if state == "failed" else "file_id")
         _ident(ev["file_id"])
-    elif step == "transition":
+    elif step in ("stage", "transition"):
         _keys(ev, "code" if state == "failed" else "")
     else:  # card: the preview as it was written
         _keys(ev, "status file_id sha256 version qa link" + (" code" if state == "failed" else ""))
@@ -523,7 +529,7 @@ def _steps(db, iid: str) -> dict:
     try:
         rows = db.execute("select step, state, evidence from effects where item = ?", (iid,)).fetchall()
         steps = {s: {"state": st, "evidence": _json(ev)} for s, st, ev in rows}
-        order = ACTIONS[:len(steps)]  # no step without every earlier one, each of them done
+        order = STEPS[:len(steps)]  # no step without every earlier one, each of them done
         if len(rows) != len(steps) or set(steps) != set(order) \
                 or any(steps[s]["state"] != "done" for s in order[:-1]):
             raise ValueError("impossible journal")
@@ -674,7 +680,7 @@ def report(world, state: Path | None = None) -> list[dict]:
                 continue
             _, t, _, _ = _evaluate(world, iid, steps)
             _spent(steps)
-            if any(v["state"] != "done" for v in steps.values()):
+            if any(v["state"] != "done" for name, v in steps.items() if name != "stage"):  # staging may be redone
                 raise Stop("effect_uncertain")
             out.append(_entry(iid, "eligible", qa=_qa_current(world, iid, steps),
                               authorized=_authorized(world, iid, t["export_sha256"])))
@@ -686,7 +692,7 @@ def report(world, state: Path | None = None) -> list[dict]:
 # ---------- the rehearsal ----------
 
 def _staged(world, iid: str, state: Path, sha: str) -> Path:
-    """A verified copy to check and deliver; the original is only ever read."""
+    """A verified copy to check and deliver; the original is only ever read. Every failure is a Stop."""
     folder = Path(state) / "staging"
     path = folder / f"{sha}.mp4"
     try:
@@ -697,7 +703,9 @@ def _staged(world, iid: str, state: Path, sha: str) -> Path:
             os.replace(tmp, path)
         if file_sha256(path) != sha:
             raise Stop("original_changed")
-    except OSError as e:
+    except Stop:
+        raise
+    except Exception as e:  # noqa: BLE001  (whatever went wrong, the recovery has failed and is recorded)
         raise Stop("evidence_unavailable") from e
     return path
 
@@ -773,7 +781,20 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
     key, t, c, _ = gate()
     _spent(steps)
     sha = t["export_sha256"]
-    staged = _staged(world, iid, state, sha)
+
+    # 0. the staging copy. Recorded first, so a failure or a crash here also stops any other item. A crash leaves
+    # nothing outside this folder, so the same item may stage again.
+    if "stage" not in steps:
+        claim("stage", {})
+    try:
+        staged = _staged(world, iid, state, sha)
+    except Stop as e:
+        if steps["stage"]["state"] == "claimed":
+            code = e.codes[0] if e.codes[0] in STAGE_CODES else "evidence_unavailable"
+            settle("stage", "failed", {"code": code})
+        raise
+    if steps["stage"]["state"] == "claimed":
+        settle("stage", "done", {})
 
     # 1. every playback and visual check, on the staging copy
     if "qa" not in steps:

@@ -461,7 +461,7 @@ class ReviewHold(Base):
         for name, rows in journals.items():
             with self.subTest(journal=name):
                 world = self.build()
-                self.stored(*rows)
+                self.stored((IID, "stage", "done", {}), *rows)
                 for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
                     self.assertEqual((e["state"], e["qa_passed"], self.codes(e)),
                                      ("held", False, ["store_unavailable"]))
@@ -897,6 +897,133 @@ class FourthReviewHold(Base):
         world.items[0]["current"]["permissions"]["drive_write"] = True
         self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
         self.assertEqual(self.kinds(world), ["qa", "transition", "upload", "card"])
+
+
+class FifthReviewHold(Base):
+    """The findings of the independent review of 0719acf."""
+
+    STEPS = ("qa", "transition", "upload", "card")
+    at_claim = ThirdReviewHold.at_claim
+
+    def pair(self):
+        return self.build(item(), item("b", None, 1, "other media"))
+
+    def bank(self, world):
+        world.items[0]["current"]["card"]["publish_decision"] = "Bank"
+
+    def test_banked_post_is_held_before_any_effect(self):
+        world = self.pair()
+        self.bank(world)
+        for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
+            self.assertEqual((e["state"], self.codes(e)), ("held", ["post_banked"]))
+            self.assertTrue(e["reasons"][0]["owner"] and e["reasons"][0]["next_action"])
+        self.assertEqual((world.effects, world.drive), ([], {}))
+        self.assertEqual(world.items[0]["current"]["card"]["production_status"], "Blocked")
+        self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "recovered")  # nothing had started
+
+    def test_banking_after_any_claim_withdraws_that_effect(self):
+        for n, step in enumerate(self.STEPS):
+            with self.subTest(step=step):
+                world = self.build()
+                with self.at_claim(step, lambda world=world: self.bank(world)):
+                    e = hr.recover(world, IID, self.state)
+                self.assertEqual(e["state"], "held")
+                self.assertIn("post_banked", self.codes(e))
+                self.assertEqual(self.kinds(world), list(self.STEPS[:n]))
+
+    def test_banking_after_completion_holds_and_stops_expansion(self):
+        world = self.pair()
+        hr.recover(world, IID, self.state)
+        self.bank(world)
+        e = hr.recover(world, IID, self.state)
+        self.assertEqual(e["state"], "held")
+        self.assertIn("post_banked", self.codes(e))
+        self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
+
+    def assert_staging_failure_recorded(self, world, first, code, repair):
+        self.assertEqual((first["state"], first["qa_passed"], self.codes(first)), ("held", False, [code]))
+        repair()
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual((e["state"], self.codes(e)), ("held", [code]))
+        for e in (hr.recover(world, OTHER, self.state), hr.report(world, self.state)[1]):
+            self.assertEqual((e["state"], self.codes(e)), ("held", ["expansion_stopped"]))
+        self.assertEqual(world.effects, [])
+
+    def test_original_failing_during_staging_stops_expansion(self):
+        def unreadable(world):
+            def original(iid):
+                raise RuntimeError("synthetic")
+            world.original = original
+        for name, spoil, code in (
+                ("removed", lambda w: w.original(IID).unlink(), "evidence_unavailable"),
+                ("changed", lambda w: w.original(IID).write_bytes(b"changed"), "original_changed"),
+                ("unreadable", unreadable, "evidence_unavailable")):
+            with self.subTest(original=name):
+                world = self.pair()
+                path = world.original(IID)
+
+                def repair(world=world, path=path):
+                    world.__dict__.pop("original", None)
+                    path.write_bytes(MEDIA.encode())
+                with self.at_claim("stage", lambda world=world, spoil=spoil: spoil(world)):
+                    first = hr.recover(world, IID, self.state)
+                self.assert_staging_failure_recorded(world, first, code, repair)
+
+    def test_staging_folder_or_copy_that_cannot_be_written_stops_expansion(self):
+        with self.subTest("folder"):
+            world = self.pair()
+            blocker = self.state / "staging"
+            blocker.write_text("in the way")
+            first = hr.recover(world, IID, self.state)
+            self.assert_staging_failure_recorded(world, first, "evidence_unavailable", blocker.unlink)
+        with self.subTest("copy"):
+            world = self.pair()
+            hr._journal(self.state, write=True).close()  # its own first rename is not what fails here
+            with mock.patch.object(hr.os, "replace", side_effect=OSError("synthetic")):
+                first = hr.recover(world, IID, self.state)
+            self.assert_staging_failure_recorded(world, first, "evidence_unavailable", lambda: None)
+
+    def test_crash_during_staging_stops_others_until_the_same_item_finishes(self):
+        world = self.pair()
+        with mock.patch.object(hr, "_staged", side_effect=Crash), self.assertRaises(Crash):
+            hr.recover(world, IID, self.state)
+        self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
+        self.assertEqual(world.effects, [])
+        self.assertEqual(hr.report(world, self.state)[0]["state"], "eligible")
+        for iid in (IID, OTHER):
+            self.assertEqual(hr.recover(world, iid, self.state)["state"], "recovered")
+
+    def test_journal_order_is_strict_from_staging_on(self):
+        card = item()["current"]["card"]
+        base = {k: card[k] for k in hr.CARD_KEPT}
+        qa = (IID, "qa", "done", {"baseline": base, "result": {**item()["qa_result"], "sha256": SHA}})
+        journals = {
+            "no staging row": [qa],
+            "staging unfinished": [(IID, "stage", "claimed", {}), qa],
+            "staging failed": [(IID, "stage", "failed", {"code": "original_changed"}), qa],
+            "staging withdrawn": [(IID, "stage", "failed", {"code": "not_sent"})],
+            "extra evidence": [(IID, "stage", "done", {"x": 1})],
+            "no code": [(IID, "stage", "failed", {})],
+        }
+        for name, rows in journals.items():
+            with self.subTest(journal=name):
+                world = self.build()
+                with contextlib.closing(hr._journal(self.state, write=True)) as db:
+                    for iid, step, state, evidence in rows:
+                        db.execute("insert into effects values (?, ?, ?, ?)", (iid, step, state, json.dumps(evidence)))
+                for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                    self.assertEqual((e["state"], self.codes(e)), ("held", ["store_unavailable"]))
+                self.assertEqual(world.effects, [])
+
+    def test_version_3_journal_is_refused(self):
+        world = self.build()
+        hr.recover(world, IID, self.state)
+        path = self.state / "held-recovery.db"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("pragma user_version = 3")
+        before = path.read_bytes()
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["store_unavailable"])
+        self.assertEqual((path.read_bytes(), len(world.effects)), (before, 4))
 
 
 class Command(Base):

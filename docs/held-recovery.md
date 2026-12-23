@@ -28,6 +28,7 @@ next action.
 - The trusted record has the original export's hash, an approval of this plan and copy, and an
   `incomplete_frame_coverage` failure for those exact bytes. The original still has that hash.
 - The card is this source, cut and version, with that plan and copy, Approved, not archived and still Blocked.
+- The post isn't banked (preview delivery holds banked posts too).
 - No other record claims the same card or export.
 - No active process, pending write, queued card work, downstream receipt, uncertain or duplicate delivery. Drive is
   searched by name and by bytes before anything moves: a second match, other bytes or wider access holds the item.
@@ -48,7 +49,9 @@ hashed bytes are sent. The file's ID is derived from the item and hash. Creation
 overwritten, a matching file found there is adopted without an upload, and any other file there holds the item. Publish decision, publish time,
 holds, plan, copy and approval must not change. The original is only read.
 
-Each step is claimed in `held-recovery.db` before it runs. The first journal is built aside and renamed into place, and
+Each step is claimed in `held-recovery.db` before it runs, in one order: staging, checks, status, file, card. A staging
+failure is recorded and stops every item. A crash during staging stops other items until the same item, which may stage
+again, finishes. The first journal is built aside and renamed into place, and
 a marker records that it existed: an empty, damaged or missing journal after that is `store_unavailable` and is never
 made again. A claim found unfinished is adopted only when the world
 shows exactly its result (the status, the file under its saved ID, the card fields); otherwise the item is held and the
