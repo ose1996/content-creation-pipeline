@@ -24,7 +24,6 @@ FRAME_BYTES = W * H * 3
 TAIL_S = Fraction(1, 4)
 LENGTH_S = Fraction(1, 2)
 ROUNDING_S = Fraction(1, 50)     # container durations are printed and probed in hundredths
-AUDIO_END_S = Fraction(1, 20)    # how close decoded sound must reach to explain an audio-only tail
 
 MAX_PACKETS = 2_000_000
 MAX_TABLE_BYTES = 128 << 20     # either output stream of a listing run
@@ -170,16 +169,37 @@ class Timeline:
         if any(b <= a for a, b in zip(self.starts, self.starts[1:])):
             raise QAError("frame coverage: two frames share a timestamp")
         self.video_end = self.ends[-1]
-        self._audio_end = None
+        self._audio = None
 
-    def audio_end(self) -> Fraction | None:
-        """Where decoded sound ends, or None without a sound track."""
-        if self.has_audio and self._audio_end is None:
+    def audio_spans(self) -> list[tuple[Fraction, Fraction]]:
+        """The stretches of unbroken decoded sound, in order; none without a sound track. One tick without a decoded
+        sample starts another stretch."""
+        if self._audio is not None:
+            return self._audio
+        if not self.has_audio:
+            self._audio = []
+        else:
             base, rows = _table(_clean(_run([self.ffmpeg, "-v", "error", "-nostdin", "-xerror", "-copyts", "-i",
                                              self.path, "-map", "0:a:0", "-f", "framecrc", "-"], TABLE_TIMEOUT_S),
                                        "decoding the sound"))
-            self._audio_end = max(pts + dur for _, pts, dur, _ in rows) * base - self.origin
-        return self._audio_end
+            spans: list = []
+            for pts, dur in sorted((pts, dur) for _, pts, dur, _ in rows):
+                a, b = pts * base - self.origin, (pts + dur) * base - self.origin
+                if spans and a <= spans[-1][1]:
+                    spans[-1] = (spans[-1][0], max(spans[-1][1], b))
+                else:
+                    spans.append((a, b))
+            self._audio = spans
+        return self._audio
+
+    def audio_end(self) -> Fraction | None:
+        """Where decoded sound ends, or None without a sound track."""
+        spans = self.audio_spans()
+        return spans[-1][1] if spans else None
+
+    def heard(self, start: Fraction, end: Fraction) -> bool:
+        """Whether decoded sound runs without a break from `start` through `end`."""
+        return any(a <= start and b >= end for a, b in self.audio_spans())
 
     def on_screen(self, t: Fraction) -> int:
         """The frame showing at time t (first picture <= t < video_end; plan() holds anything else)."""
@@ -242,6 +262,9 @@ def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole:
     if line.container_end - streams > TAIL_S:
         raise QAError(f"frame coverage: the file says {float(line.container_end):.2f} s but its streams end sooner",
                       qa_facts=facts(expected_s=line.container_end, decoded_s=streams))
+    if line.container_end - video_end > TAIL_S and not line.heard(video_end, line.container_end - TAIL_S):
+        raise QAError(f"frame coverage: the sound after the picture ends at {float(video_end):.2f} s has a break, so it "
+                      "can't explain the file's length", qa_facts=facts(expected_s=line.container_end, decoded_s=video_end))
     if whole and sound is not None and sound - video_end > TAIL_S:
         raise QAError(f"frame coverage: the picture ends at {float(video_end):.2f} s, the sound at "
                       f"{float(sound):.2f} s", qa_facts=facts(expected_s=sound, decoded_s=video_end))
@@ -252,7 +275,7 @@ def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole:
     visible = video_end if whole else min(end, video_end)
     asked, shown = math.ceil((end - start) * RATE), max(0, math.ceil((visible - start) * RATE))
     excess = end - video_end
-    if excess > ROUNDING_S and (excess > TAIL_S or sound is None or sound < end - AUDIO_END_S):
+    if excess > ROUNDING_S and (excess > TAIL_S or not line.heard(video_end, end)):
         raise QAError(f"frame coverage: incomplete frame coverage: the picture ends at {float(video_end):.2f} s, "
                       f"before {float(end):.2f} s", qa_facts=facts(expected_samples=asked, decoded_samples=shown,
                                                                    expected_s=end, decoded_s=video_end))
@@ -261,11 +284,9 @@ def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole:
                       qa_facts=facts(expected_samples=asked, decoded_samples=0, decoded_s=video_end))
     # A target past the picture is left only to a verified audio-only tail: a rounded length alone proves nothing there.
     beyond = start + Fraction(shown, RATE)  # the first target with no picture, if it lies in the range at all
-    if beyond < end:
-        heard = sound if sound is not None else line.audio_end()
-        if heard is None or heard <= beyond or heard < end - AUDIO_END_S:
-            raise QAError(f"frame coverage: no picture is shown to be on screen at {float(beyond):.3f} s",
-                          qa_facts=facts(expected_samples=asked, decoded_samples=shown, decoded_s=video_end))
+    if beyond < end and not line.heard(video_end, end):  # unbroken to the exact end: every missed target is inside it
+        raise QAError(f"frame coverage: no picture is shown to be on screen at {float(beyond):.3f} s",
+                      qa_facts=facts(expected_samples=asked, decoded_samples=shown, decoded_s=video_end))
     # the last picture that comes on screen before the end
     final = len(line.starts) - 1 if whole else bisect.bisect_left(line.starts, visible) - 1
     horizon = video_end if whole else visible

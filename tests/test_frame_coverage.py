@@ -443,6 +443,7 @@ class EveryTick(unittest.TestCase):
             tick, on_screen = self.TICK, fc.Timeline.on_screen
             audio_end = staticmethod(lambda: sound)
         line = Line()
+        line.heard = lambda a, b: sound is not None and sound >= b
         line.starts, line.ends = starts, ends
         line.video_end = video_end or ends[-1]
         line.container_end = line.video_end
@@ -553,6 +554,42 @@ class BaselineCap(Case):
     def test_a_larger_cap_adds_no_sheet(self):
         line = fc.Timeline(FF, self.file("a.mp4", 90))
         self.assertEqual(len(fc.plan(line, Fraction(0), Fraction(3), cap=5)), 1)
+
+
+class AudioTail(Case):
+    """3.00 s of picture and 3.20 s of sound: only unbroken sound explains the time after the picture."""
+
+    def made(self, name, keep=None) -> Path:
+        path = self.dir / name
+        ffmpeg("-i", self.file("picture.mp4", 90), "-f", "lavfi", "-i", "sine=r=48000:d=3.2",
+               *(["-af", f"aselect='{keep}'"] if keep else []), "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+               "-c:a", "aac", path)
+        return path
+
+    def inspect(self, path, reply, *span):
+        cfg = {"data": self.dir, "broll": {"locker_room_exclusion": True}}
+        with patch("ingest.FFMPEG", FF), patch("publish.run_claude", side_effect=reply) as ask:
+            return room.inspect(cfg, path, *span), ask.call_count
+
+    def test_a_break_in_the_tail_holds_without_a_call(self):
+        path = self.made("broken.mp4", "lt(t,2.95)+gte(t,3.15)")
+        line = fc.Timeline(FF, path)
+        self.assertEqual(len(line.audio_spans()), 2)
+        self.assertFalse(line.heard(Fraction(3), Fraction(3)))  # nothing at the 3.00 s target
+        self.assertGreater(line.audio_end(), Fraction("3.15"))
+        for span in ((0.0, 3.2), ()):
+            (ok, why, code), calls = self.inspect(path, AssertionError("a visual call"), *span)
+            self.assertEqual((ok, code, calls), (None, "coverage", 0), why)
+
+    def test_unbroken_sound_reaches_exactly_as_far_as_it_is_decoded(self):
+        path = self.made("whole.mp4")
+        line = fc.Timeline(FF, path)
+        end = line.audio_end()
+        self.assertTrue(line.heard(line.video_end, end))
+        self.assertFalse(line.heard(line.video_end, end + Fraction(1, 48000)))
+        self.assertTrue(fc.plan(line, Fraction(0), Fraction("3.2")))
+        (ok, why, _), calls = self.inspect(path, lambda *a, **k: json.dumps(ALLOW), 0.0, 3.2)
+        self.assertEqual((ok, calls), (True, 1), why)
 
 
 if __name__ == "__main__":
