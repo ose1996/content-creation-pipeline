@@ -98,6 +98,7 @@ class Book(NamedTuple):
     read: Callable  # (connection, proposal) → what is true now; the slow part of a decision
     state: Callable  # (proposal, lead, now, what read said) → (state, why)
     fields: Callable  # (profile, proposal) → the fixed fields of its receipt
+    lead: Callable | None = None  # (connection, profile, now) → the lead a decision is checked against; None: current
 
 
 def enabled(cfg: dict) -> bool:
@@ -206,8 +207,9 @@ def _record_lead(con, name: str, lead: dict, now: float) -> None:
     con.execute("insert into leads (record) values (?)", (_json(record),))
 
 
-def _recorded_lead(con, name: str, now: float) -> dict | None:
-    """The last recorded lead, if every field is good and it hasn't run out. Only the store is read."""
+def _recorded_lead(con, name: str, now: float, lapsed: bool = False) -> dict | None:
+    """The last recorded lead, if every field is good and it hasn't run out. Only the store is read. lapsed: also one
+    past its 24 hours, for automatic deployments only, whose own 7-day binding still limits it."""
     row = con.execute("select record from leads order by seq desc limit 1").fetchone()
     try:
         got = json.loads(row[0])
@@ -215,15 +217,16 @@ def _recorded_lead(con, name: str, now: float) -> dict | None:
               and got["profile"] == name and got["role"] in SESSION_VARIABLE
               and all(type(got[k]) is str and IDENT.fullmatch(got[k]) for k in ("session", "handoff"))
               and type(got["written"]) is int and type(got["expires"]) is int
-              and got["expires"] - got["written"] == LEAD_TTL and got["written"] - 60 <= now < got["expires"])
+              and got["expires"] - got["written"] == LEAD_TTL and got["written"] - 60 <= now
+              and (lapsed or now < got["expires"]))
     except (ValueError, TypeError, KeyError):
         return None
     return {k: got[k] for k in ("role", "session", "handoff")} if ok else None
 
 
-def _current_lead(con, name: str, now: float) -> dict | None:
+def _current_lead(con, name: str, now: float, lapsed: bool = False) -> dict | None:
     """The recorded lead, if it also agrees with the selector. No vault is read here."""
-    lead = _recorded_lead(con, name, now)
+    lead = _recorded_lead(con, name, now, lapsed)
     try:
         return lead if lead and lead["role"] == read_selector() else None
     except mc.Unavailable:
@@ -820,6 +823,7 @@ def decide(name: str, pid: str, choice: str, matches, clock, on, book: Book | No
     on: whether the profile's switch is still on."""
     book = book or SKILLS
     off = f"{book.label} are off. Nothing was recorded."
+    current = book.lead or _current_lead
     if choice not in CHOICES or method not in METHODS:
         raise Conflict("That isn't a choice.")
     if not on():
@@ -837,17 +841,17 @@ def decide(name: str, pid: str, choice: str, matches, clock, on, book: Book | No
             raise Conflict("The other choice was already recorded. Nothing was changed.")
         if not matches(item):
             raise Conflict(stale)
-        lead = _current_lead(con, name, clock())
+        lead = current(con, name, clock())
         live = book.read(con, item)
         # those took time: everything that can run out or change is asked again, now
         if not on():
             raise Conflict(off)
         _bound(con, name)
         now = clock()
-        state, why = book.state(item, _current_lead(con, name, now), now, live)
+        state, why = book.state(item, current(con, name, now), now, live)
         if state != "pending":
             raise Conflict(why + " Nothing was recorded.")
-        if _current_lead(con, name, now) != lead:
+        if current(con, name, now) != lead:
             raise Conflict("The lead changed. Nothing was recorded.")
         if not matches(item):  # the signed form may have expired meanwhile
             raise Conflict(stale)

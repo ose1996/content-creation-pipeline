@@ -95,11 +95,12 @@
   }
  },
  "dashboard": {
-  "note": "Off. Adds the Needs, Working, Waiting and Technical trouble board to workspace/<name>/status.html. model_settings_enabled: the owner's manual model choices (docs/model-controls.md), a separate switch. owner_approvals_enabled: the owner's approval of discovered skills for private offline evaluation (docs/owner-decisions.md), another separate switch. owner_auth_mode: how you sign in to that local page: password (default) or local-link, a one-time link in a private local file and no password; any program running as your macOS user can then sign in too (docs/model-controls.md). engineering_approvals_enabled: the owner's approval of a reviewed plan's start or of one local deployment (docs/owner-decisions.md), its own switch. owner_approvals_checkpoint: for either approvals switch, the absolute path of the one checkpoint file naming the lead session (no default).",
+  "note": "Off. Adds the Needs, Working, Waiting and Technical trouble board to workspace/<name>/status.html. model_settings_enabled: the owner's manual model choices (docs/model-controls.md), a separate switch. owner_approvals_enabled: the owner's approval of discovered skills for private offline evaluation (docs/owner-decisions.md), another separate switch. owner_auth_mode: how you sign in to that local page: password (default) or local-link, a one-time link in a private local file and no password; any program running as your macOS user can then sign in too (docs/model-controls.md). engineering_approvals_enabled: the owner's approval of a reviewed plan's start or of one local deployment (docs/owner-decisions.md), its own switch. owner_approvals_checkpoint: for either approvals switch, the absolute path of the one checkpoint file naming the lead session (no default). automatic_deploy_enabled: with engineering approvals on, a local job may apply a separately approved automatic deployment once, with no chat open (docs/owner-decisions.md); exactly true, installed separately.",
   "enabled": false,
   "model_settings_enabled": false,
   "owner_approvals_enabled": false,
   "engineering_approvals_enabled": false,
+  "automatic_deploy_enabled": false,
   "owner_auth_mode": "password",
   "owner_approvals_checkpoint": ""
  },
