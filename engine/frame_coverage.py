@@ -125,6 +125,18 @@ def _table(text: str) -> tuple[Fraction, list]:
     return base, rows
 
 
+def baseline_windows(start, end) -> int:
+    """The visual calls the earlier sampler authorized for these supplied values: its own loop, on the values as given
+    and in their own arithmetic (ints, floats or fractions). A window that doesn't move on is held, never looped on."""
+    at, windows = start, 0
+    while at < end:
+        until = min(at + WINDOW_S, end)
+        if not until > at or windows > 3600 // WINDOW_S:
+            raise QAError("frame coverage: resource limit: the range's windows don't advance")
+        at, windows = until, windows + 1
+    return windows
+
+
 class Timeline:
     """Every picture of the first video stream, from the container's sample table. Decoding is verified per window."""
 
@@ -211,10 +223,12 @@ class Timeline:
         return b"".join(at[i] for i in wanted)
 
 
-def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole: bool = False) -> list[list[tuple]]:
+def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole: bool = False,
+         cap: int | None = None) -> list[list[tuple]]:
     """The sheets of the half-open range [start, end): one list per 12 s window, each sample (label, frame index).
-    Never more sheets than the range's windows, so never more visual calls than one per 12 s. whole: the complete
-    file, whose very last picture is shown even where the container's rounded length stops short of it."""
+    Never more sheets than the range's windows, so never more visual calls than one per 12 s, nor than `cap`
+    (baseline_windows); samples that don't fit are held, never moved or dropped. whole: the complete file, whose very
+    last picture is shown even where the container's rounded length stops short of it."""
     video_end = line.video_end
     if expected_s and abs(video_end - exact(expected_s)) > LENGTH_S:
         raise QAError(f"frame coverage: the picture is {float(video_end):.2f} s, the approved cut "
@@ -259,7 +273,8 @@ def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole:
         if line.starts[i + 1] > line.ends[i] and line.ends[i] < horizon:  # not one tick is assumed
             raise QAError(f"frame coverage: nothing is shown to be on screen from {float(line.ends[i]):.3f} s "
                           f"to {float(line.starts[i + 1]):.3f} s")
-    sheets = [[] for _ in range(math.ceil((end - start) / WINDOW_S))]
+    windows = math.ceil((end - start) / WINDOW_S)
+    sheets = [[] for _ in range(windows if cap is None else min(cap, windows))]
     for k in range(shown):
         t = start + Fraction(k, RATE)
         if k // SHEET >= len(sheets):  # no target is ever dropped, not even one showing the same picture again
@@ -300,12 +315,13 @@ class Coverage:
     def __init__(self, ffmpeg, path: Path, start: float, end: float, expected_s=None, whole: bool = False):
         self.ffmpeg, self.path = ffmpeg, Path(path)
         self.start, self.end, self.expected_s, self.whole = exact(start), exact(end), expected_s, whole
+        self.cap = baseline_windows(start, end)  # from the values as supplied, before any conversion
         self.line = self.sheets = self.cards = self.folder = None
 
     def _planned(self) -> None:
         if self.sheets is None:
             self.line = Timeline(self.ffmpeg, self.path)
-            sheets = plan(self.line, self.start, self.end, self.expected_s, self.whole)
+            sheets = plan(self.line, self.start, self.end, self.expected_s, self.whole, self.cap)
             # Every picture from the first shown to the last, in one run: what lies between two sheets is verified too.
             shown = [i for samples in sheets for _, i in samples]
             if shown:

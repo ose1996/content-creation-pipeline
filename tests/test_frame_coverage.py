@@ -517,5 +517,43 @@ class SuppliedBoundaries(Case):
         self.assertIn("one more sheet", why)
 
 
+class BaselineCap(Case):
+    """Never more calls than the earlier sampler's float loop made for the same supplied values."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = {"data": self.dir, "broll": {"locker_room_exclusion": True}}
+
+    def held_without_a_call(self, path, start, end, words):
+        with patch("ingest.FFMPEG", FF), patch("publish.run_claude", side_effect=AssertionError("a visual call")) as ask:
+            ok, why, code = room.inspect(self.cfg, path, start, end)
+        self.assertEqual((ok, code, ask.call_count), (None, "coverage", 0), why)
+        self.assertIn(words, why)
+
+    def test_the_cap_is_the_old_loop_on_the_values_as_given(self):
+        for start, end, windows in ((0.3 - 0.2, 12.1, 1), (0.1, 12.1, 1), (0, 1, 1), (0, 24, 2), (0.0, 24.5, 3),
+                                    (Fraction(1, 15), Fraction(181, 15), 1), (0, Fraction(121, 10), 2),
+                                    (0.0, math.nextafter(12.0, 13), 2), (0, 3600, 300)):
+            self.assertEqual(fc.baseline_windows(start, end), windows, (start, end))
+
+    def test_exact_coverage_past_the_cap_is_held_before_any_call(self):
+        path = self.file("long.mp4", 750)
+        start = 0.3 - 0.2  # just under 0.1: start + 12 is 12.1 in floats, a little short of it exactly
+        self.assertEqual((start + 12, math.ceil((fc.exact(12.1) - fc.exact(start)) / 12)), (12.1, 2))
+        self.held_without_a_call(path, start, 12.1, "one more sheet")
+        with self.assertRaisesRegex(fc.QAError, "one more sheet"):
+            fc.Coverage(FF, path, start, 12.1).prepare()
+
+    def test_windows_that_do_not_advance_are_held(self):
+        start = float(2 ** 57)  # adding 12 changes nothing here
+        with self.assertRaisesRegex(fc.QAError, "don't advance"):
+            fc.baseline_windows(start, start + 64)
+        self.held_without_a_call(self.file("a.mp4", 30), start, start + 64, "advance")
+
+    def test_a_larger_cap_adds_no_sheet(self):
+        line = fc.Timeline(FF, self.file("a.mp4", 90))
+        self.assertEqual(len(fc.plan(line, Fraction(0), Fraction(3), cap=5)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

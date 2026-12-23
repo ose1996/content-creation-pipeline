@@ -154,10 +154,12 @@ def inspect(cfg, path, start=0.0, end=None, expected_s=None, known=None):
             result, picture = saved["ok"], saved.get("picture_s")
         if result is None:
             _may_ask(store)
-            coverage = None if still else frame_coverage.Coverage(FFMPEG, path, start, end, expected_s, whole)
-            # the windows the sheets are planned on, counted from the same exact times: never more calls than sheets
+            # never more calls than the sheets planned from the exact times, nor than the earlier sampler's own loop made
             first, last = frame_coverage.exact(start), frame_coverage.exact(end)
-            for n in range(math.ceil((last - first) / frame_coverage.WINDOW_S)):
+            windows = min(frame_coverage.baseline_windows(start, end),
+                          math.ceil((last - first) / frame_coverage.WINDOW_S))
+            coverage = None if still else frame_coverage.Coverage(FFMPEG, path, start, end, expected_s, whole)
+            for n in range(windows):
                 at = first + n * frame_coverage.WINDOW_S
                 until = min(at + frame_coverage.WINDOW_S, last)
                 _may_ask(store)
