@@ -15,7 +15,10 @@ matter what the Publish decision or Publish time is. It approves nothing and sch
 
 ## What a pass does
 Every watcher run, and right after a render, for each rendered script and rendered voiceover take not yet released:
-1. The card must be in the calendar, not archived or banked, on this version and Approved.
+1. The card must be in the calendar, not archived or banked, and name this source and version ("Script version"). A live
+   highlight needs the reviewer's exact approval line (not "Changes requested"); anything else needs Approved, and a
+   voiceover the same plan on the card. This, the file's bytes and production's record are checked again before each
+   Drive request and before the card is written.
 2. The exact file must match a passed check saved with its SHA-256. Older renders without one are held and said so;
    nothing is rendered or checked again for them.
 3. One private copy: an identical file of the same name in the folder is used, otherwise one is uploaded under an ID
@@ -32,8 +35,10 @@ with no Publish time. A post without a Publish time gets no release package and 
 
 ## Release
 The private file is never shared. A live highlight goes out through its release package as before. A talking head or
-voiceover is sent to Metricool, or swapped there, only when the card says Schedule with a valid time, is Approved on
-this version, has the exact final sign-off line, the file passed its check and the copy is approved. Then a separate
+voiceover is sent to Metricool, or swapped there, only when the card says Schedule with a valid time, still authorizes
+this version, has the exact final sign-off line, `approval.render_signoff` is on, the file passed its check, the size
+label or voiceover record passes and the copy is approved. These are asked again right before the share and before each
+Metricool change. Then a separate
 copy in "Production automatic release/preview-…" is shared and used. Until then it is recorded as held and read again
 after `release.copy_recheck_min`.
 

@@ -26,7 +26,41 @@ from brief import page_key, post_brief  # noqa: E402
 import common  # noqa: E402
 import preview_delivery  # noqa: E402
 from common import pipeline  # noqa: E402
-from publish import build_info, drive_link, share_anyone_with_link, swap_media  # noqa: E402
+from publish import (build_info, card_copy_of, copy_problems, drive_link, share_anyone_with_link,  # noqa: E402
+                     swap_media)
+
+
+def _copy_problem(cfg: dict, con: sqlite3.Connection, sid: str, card: str | None, nets: list[str],
+                  new_copy: dict | None) -> str | None:
+    """Why there is no approved post copy for these drafts, or None: the new or script copy, else the card's."""
+    if nets == ["all"]:
+        nets = (cfg.get("metricool") or {}).get("networks", ["tiktok"])
+    try:
+        plan = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
+        caps = new_copy or (json.loads((plan or ["{}"])[0] or "{}").get("copy")) or {}
+        if not all(caps.get(n) for n in nets):
+            caps, gaps = card_copy_of(cfg, card, nets)
+            if gaps:
+                return "; ".join(gaps)
+        return "; ".join(copy_problems(cfg, caps)) or None
+    except Exception as e:  # noqa: BLE001
+        return f"the approved post copy couldn't be read ({str(e)[-200:]})"
+
+
+def _hold_swap(cfg: dict, con: sqlite3.Connection, sid: str, p: dict, res: dict, card: str | None, why: str,
+               scheduled: bool) -> None:
+    from logbook import emit  # noqa: E402
+    pend = p.get("swap_pending") or {}
+    if pend.get("held") != why:
+        print(f"{sid}: Metricool swap held: {why[:200]}")
+        if scheduled:
+            emit(cfg, sid, "Held", f"New render held for release: {res.get('title') or Path(res['output']).stem}",
+                 f"Nothing more in Metricool is changed. Before it can be swapped in: {why}", card=card,
+                 status="Open", for_="reviewer")
+    p["swap_pending"] = {"output": res["output"], "title": res.get("title"), "tries": pend.get("tries", 0),
+                         "held": why}
+    con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
+    con.commit()
 
 
 def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict, ready_dir: Path,
@@ -59,18 +93,10 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
             why, scheduled, private = preview_delivery.release_gate(cfg, sid, card, Path(res["output"]))
         except Exception as e:  # noqa: BLE001
             why, scheduled, private = f"the release checks couldn't be read ({str(e)[-200:]})", False, None
+        if not why:  # the copy that would go with it is approved and within the rules
+            why = _copy_problem(cfg, con, sid, card, list(entries), new_copy)
         if why:  # not a failed swap: no try is used, and it is said once per reason
-            pend = p.get("swap_pending") or {}
-            if pend.get("held") != why:
-                print(f"{sid}: Metricool swap held: {why[:200]}")
-                if scheduled:
-                    emit(cfg, sid, "Held", f"New render held for release: {res.get('title') or copy.stem}",
-                         f"Nothing in Metricool changed. Before it can be swapped in: {why}", card=card,
-                         status="Open", for_="reviewer")
-            p["swap_pending"] = {"output": res["output"], "title": res.get("title"), "tries": pend.get("tries", 0),
-                                 "held": why}
-            con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
-            con.commit()
+            _hold_swap(cfg, con, sid, p, res, card, why, scheduled)
             return
     try:
         link = drive_link(copy, 900)
@@ -79,16 +105,20 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         if gated:
             if drive_id_of(private) != drive_id_of(link):
                 raise RuntimeError("the synced Ready file isn't the verified private preview")
-            media = preview_delivery.release_copy(cfg, sid, Path(res["output"]), link)
         else:
             share_anyone_with_link(cfg, copy)
-            media = link
         import release
         from logbook import render_record
         want = render_record(cfg, con, sid, link)  # the exact bytes Metricool must end up with
         dp = release.drive_check(cfg, want)
         if dp:  # Drive can still serve an earlier upload under this name: Metricool would copy that
             raise RuntimeError("Drive isn't serving the new render yet: " + dp)
+        media, gate = link, lambda: None
+        if gated:  # only now, with every check passed, is the separate copy made
+            gate = preview_delivery.release_boundary(
+                cfg, sid, card, Path(res["output"]), private,
+                lambda: not _copy_problem(cfg, con, sid, card, list(entries), new_copy))
+            media = preview_delivery.release_copy(cfg, sid, Path(res["output"]), link, gate)
         plan_row = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
         approved = new_copy or (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
         for net, m in entries.items():
@@ -98,6 +128,7 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
                 info = build_info(cfg, {net: approved[net]}, media, datetime.now(), common.tz_name(cfg))
                 net_copy = {"text": info.get("text") or "", "tiktok_title": (info.get("tiktokData") or {}).get("title"),
                             "youtube_title": (info.get("youtubeData") or {}).get("title")}
+            gate()
             sw = swap_media(str(mc["brand_id"]), common.tz_name(cfg), media,
                             uuid=m.get("uuid"), old_media=old_media, copy=net_copy)
             if sw["status"] != "not_found":
@@ -130,6 +161,9 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
                       "render": link_preview(cfg, con, sid, link),  # a changed render needs the creator's sign-off again
                       "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
+    except preview_delivery.ReleaseHeld as e:
+        _hold_swap(cfg, con, sid, p, res, card, str(e), True)  # entries already swapped are swapped again, unchanged
+        return
     except Exception as e:  # noqa: BLE001
         problem = str(e)[-300:]
         print(f"{sid}: FAILED Metricool swap {problem}")

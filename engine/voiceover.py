@@ -2164,6 +2164,7 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
         raise RuntimeError("QA failed: " + "; ".join(short))
     out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{ae.slug(plan['title'])}-vo-v{take['version']}_{take['id'][3:9]}.mp4"
     ae.render(cfg, job, props, out, post=take["id"], title=plan["title"])
+    tested = ae.file_sha256(out) if out.is_file() else ""
     still_until = plan["timeline"][0]["to"] if plan["timeline"][0].get("still_of") else 0.0
     probs = ae.qa_video(out, D, still_until=still_until) or locker_room.problem(cfg, out)
     if not probs:
@@ -2173,7 +2174,7 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
         probs = check["problems"]
         if not probs:
             check_p = Path(take["local"]).parent / f"export-check-v{take['version']}.json"
-            check_p.write_text(json.dumps(ae.qa_evidence(check_p, check, out), indent=1))
+            check_p.write_text(json.dumps(ae.qa_evidence(check_p, check, out, tested), indent=1))
     ae.clear_progress()  # the export checks are done: nothing is rendering now
     if probs:
         bad = out.with_name(out.stem + " (FAILED QA).mp4")

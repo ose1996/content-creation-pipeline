@@ -2103,6 +2103,8 @@ def check_live(cfg: dict, con: sqlite3.Connection, rows: list, ready_dir: Path |
                 seen[r[0]] = st
                 common.write_json(store, seen)
                 con.commit()
+                if did == "rendered" and not no_render:
+                    preview_delivery.reconcile(cfg, only=r[0])  # now, not after the other cards
             batch_done(cfg)
     return n
 

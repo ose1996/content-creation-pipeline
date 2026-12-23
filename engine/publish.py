@@ -380,8 +380,9 @@ def hold_release(cfg: dict, con: sqlite3.Connection, sid: str, title: str, card:
         if scheduled:
             emit(cfg, sid, "Held", f"Release held: {title or sid}", f"The private preview is separate and stays. Before "
                  f"this can go to Metricool: {why}", card=card, status="Open", for_="reviewer")
+    applied = {k: meta[k] for k in ("decision_applied",) if k in meta}
     con.execute("insert or replace into publish values (?, 'preview_hold', ?, ?)",
-                (sid, now, json.dumps({"preview_hold": why, "at": now})))
+                (sid, now, json.dumps({**applied, "preview_hold": why, "at": now})))
     con.commit()
 
 
@@ -404,7 +405,8 @@ def pending(con: sqlite3.Connection, cfg: dict | None = None) -> int:
         if not isinstance(m, dict):
             continue  # a record that can't be read isn't sent from here
         try:
-            n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st in WAITING and copy_due(m, cfg=cfg))
+            waiting = (*WAITING, "pending") if cfg and preview_delivery.active(cfg) else WAITING  # "pending": sync's record
+            n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st in waiting and copy_due(m, cfg=cfg))
         except (ValueError, TypeError, AttributeError):
             continue  # a field that can't be read (a malformed time) isn't sent from here
     return n
@@ -753,11 +755,18 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
             probs = qa_video(copy, dmeta.get("expected_s"), still_until=dmeta.get("still_until") or 0.0)
             if probs:
                 raise RuntimeError("QA failed before Metricool: " + "; ".join(probs))
-            media = preview_delivery.release_copy(cfg, sid, out, link) if gated else link
+            media, gate = link, lambda: None
+            if gated:
+                from_card = not gaps and card_copy_of(cfg, card, networks)[0] == caps
+                gate = preview_delivery.release_boundary(
+                    cfg, sid, gate_card, out, private,
+                    lambda: not from_card or card_copy_of(cfg, card, networks)[0] == caps)
+                media = preview_delivery.release_copy(cfg, sid, out, link, gate)
             entries = {}  # one unpublished entry per network, each with its own copy
             try:
                 for n in networks:
                     info = build_info(cfg, {n: caps[n]}, media, when, tz)
+                    gate()
                     entries[n] = metricool_draft(str(mc["brand_id"]), info, when.astimezone().isoformat(timespec="seconds"))
             except Exception:
                 if entries:  # keep what was created so nothing is duplicated on a retry
@@ -789,6 +798,10 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                  card=card_for(con, sid) or (brief.get("page_url") or "").split("?")[0] or None,
                  for_="creator", prod_status="In Metricool")
         except Exception as e:  # noqa: BLE001
+            row = con.execute("select meta from publish where source_id = ?", (sid,)).fetchone()
+            if isinstance(e, preview_delivery.ReleaseHeld) and not (json.loads((row or ["{}"])[0] or "{}")).get("metricool"):
+                hold_release(cfg, con, sid, title or "", gate_card, str(e), True, now)
+                continue
             prev = failed.get(sid) or {}
             fm = {"error": str(e)[-800:], "at": now, "tries": prev.get("tries", 1) + 1 if sid in failed else 1}
             row = con.execute("select meta from publish where source_id = ?", (sid,)).fetchone()

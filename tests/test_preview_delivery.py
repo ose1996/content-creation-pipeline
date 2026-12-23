@@ -2,6 +2,7 @@
 render or Metricool call."""
 import argparse
 import copy
+import fcntl
 import hashlib
 import json
 import sqlite3
@@ -22,6 +23,8 @@ import notion_api  # noqa: E402
 import preview_delivery as pd  # noqa: E402
 import publish  # noqa: E402
 import release  # noqa: E402
+import revise  # noqa: E402
+import script  # noqa: E402
 import sync  # noqa: E402
 from test_dot_drive import FOLDER, OWNER, FakeDrive  # noqa: E402
 
@@ -95,17 +98,17 @@ class Base(unittest.TestCase):
         self.out.write_bytes(BYTES)
         self.cfg = {"name": "t", "data": data, "speaker": "Ose", "drive": {"ready": "Ready"},
                     "env": {"RCLONE_REMOTE": "gdrive", "NOTION_TOKEN": "x", "DRIVE_ROOT": str(self.root / "drive")},
-                    "notion": {"calendar_db": CAL}, "metricool": {"brand_id": 1, "timezone": "America/New_York"},
+                    "notion": {"calendar_db": CAL}, "metricool": {"brand_id": 1, "timezone": "America/New_York"}, "approval": {"render_signoff": True},
                     "preview_delivery": {"enabled": True, "folder_id": FOLDER, "folder_name": "OF-015 test",
                                          "owner": OWNER}}
         con = sqlite3.connect(data / "studio.db")
         con.execute("create table scripts (source_id text, version int, status text, plan text, page_url text, "
-                    "updated_at text, note text)")
+                    "updated_at text, note text, markdown text)")
         con.execute("create table drafts (source_id text primary key, status text, title text, output text, "
                     "created_at text, meta text)")
         con.execute("create table sources (id text primary key, manifest text)")
         con.execute("create table publish (source_id text primary key, status text, created_at text, meta text)")
-        con.execute("insert into scripts values (?, 1, 'rendered', '{}', ?, '2026-12-20T10:00:07+00:00', null)",
+        con.execute("insert into scripts values (?, 1, 'rendered', '{}', ?, '2026-12-20T10:00:07+00:00', null, '')",
                     (REF, CARD))
         con.execute("insert into drafts values (?, 'ready', 'Split Squats', ?, 'x', '{}')", (REF, str(self.out)))
         con.commit()
@@ -140,7 +143,7 @@ class Base(unittest.TestCase):
 
 class Delivery(Base):
     def test_hold_without_time_is_playable_in_one_pass_and_a_repeat_does_nothing(self):
-        logbook._save(self.cfg, "blocked.json", {REF: {"key": hashlib.sha1(
+        logbook._save(self.cfg, "blocked.json", {REF: {"card": CARD, "key": hashlib.sha1(
             f"{REF}\npackage the card has no Publish time".encode()).hexdigest()[:10]}})
         self.assertEqual(pd.pending(self.cfg), 1)
         pd.reconcile(self.cfg)
@@ -233,7 +236,10 @@ class Delivery(Base):
         pd.reconcile(self.cfg)
         self.con.execute("update scripts set version = 2, status = 'pending'")
         self.con.commit()
-        self.notion.props["Script version"]["rich_text"] = text("v2 · x")
+        self.notion.props["Script version"]["rich_text"] = text("v2 · src_other")
+        pd.reconcile(self.cfg)
+        self.assertEqual(self.status(), "Ready for review")  # another source's later version isn't ours to mark
+        self.notion.props["Script version"]["rich_text"] = text(f"v2 · {REF}")
         self.notion.props["Publish decision"]["select"] = {"name": "Schedule"}
         pd.reconcile(self.cfg)
         self.assertEqual((self.status(), self.notion.value("Publish decision")), ("Superseded", "Schedule"))
@@ -263,10 +269,13 @@ class Delivery(Base):
 
     def test_qa_evidence_binds_bytes_and_keeps_the_first_time(self):
         p = self.root / "check.json"
-        first = autoedit.qa_evidence(p, {"problems": []}, self.out)
+        first = autoedit.qa_evidence(p, {"problems": []}, self.out, SHA)
         self.assertEqual((first["sha256"], first["bytes"]), (SHA, len(BYTES)))
         p.write_text(json.dumps(dict(first, qa_passed_at="2026-01-01T00:00:00+00:00")))
-        self.assertEqual(autoedit.qa_evidence(p, {"problems": []}, self.out)["qa_passed_at"], "2026-01-01T00:00:00+00:00")
+        self.assertEqual(autoedit.qa_evidence(p, {"problems": []}, self.out, SHA)["qa_passed_at"], "2026-01-01T00:00:00+00:00")
+        for check, tested in (({"problems": []}, "0" * 64), ({"problems": [], "sha256": "0" * 64}, SHA)):
+            with self.assertRaisesRegex(RuntimeError, "QA failed"):
+                autoedit.qa_evidence(p, check, self.out, tested)
 
 
 class Release(Base):
@@ -305,35 +314,276 @@ class Release(Base):
         self.assertEqual((why, scheduled), (None, True))
         self.assertIn(self.private, link)
 
-    def test_release_copy_is_separate_and_a_retry_reuses_it(self):
-        files, calls = {}, []
-
+    def fake_rclone(self, files, calls, fail_link=1, names=1):
         def rclone(args):
             calls.append(args)
             done = lambda out="", code=0: subprocess.CompletedProcess(args, code, out, "")  # noqa: E731
             dst = args[-1]
             if args[0] == "copyto":
-                files.setdefault(dst, "release-copy-id-000000001")
+                files[dst] = "release-copy-id-000000001"
                 return done()
-            if dst not in files:
-                return done(code=3)
+            if args[0] == "lsjson":
+                found = [{"ID": v, "Name": self.out.name} for k, v in files.items() if k.startswith(dst + "/")]
+                return done(json.dumps(found * names)) if found else done(code=3)
             if args[0] == "md5sum":
                 return done(hashlib.md5(BYTES).hexdigest() + "  x")
-            if args[0] == "lsjson":
-                return done(json.dumps({"ID": files[dst], "Name": self.out.name, "IsDir": False}))
-            if len([c for c in calls if c[0] == "link"]) == 1:
+            if sum(c[0] == "link" for c in calls) <= fail_link:
                 return done(code=1)
             return done(f"https://drive.google.com/open?id={files[dst]}")
+        return rclone
 
+    def test_release_copy_is_made_once_and_only_the_failed_share_is_finished(self):
+        files, calls, seen = {}, [], []
         private = f"https://drive.google.com/file/d/{self.private}/view"
-        with mock.patch.object(metricool_auto, "rclone", rclone):
+        db = sqlite3.connect(self.cfg["data"] / "preview.db")
+        self.addCleanup(db.close)
+
+        def gate():
+            seen.append(db.execute("select file_id from release_copies").fetchone()[0])
+        with mock.patch.object(metricool_auto, "rclone", self.fake_rclone(files, calls)):
             with self.assertRaisesRegex(RuntimeError, "^release copy:"):
-                pd.release_copy(self.cfg, REF, self.synced, private)
+                pd.release_copy(self.cfg, REF, self.synced, private, gate)
+            self.assertEqual(seen, [None, "release-copy-id-000000001"])  # the ID is saved before it is shared
             link = pd.release_copy(self.cfg, REF, self.synced, private)
+            pd.release_copy(self.cfg, REF, self.synced, private)
         self.assertIn("release-copy-id-000000001", link)
-        self.assertEqual(len(files), 1)
-        shared = [c[-1] for c in calls if c[0] == "link"]
-        self.assertTrue(all("Production automatic release/preview-" in x for x in shared))
+        self.assertEqual([sum(c[0] == k for c in calls) for k in ("copyto", "link")], [1, 2])
+        self.assertTrue(all("Production automatic release/preview-" in c[-1] for c in calls if c[0] == "link"))
+
+    def test_release_copy_refuses_duplicates_a_concurrent_run_and_a_closed_gate(self):
+        private = f"https://drive.google.com/file/d/{self.private}/view"
+        files, calls = {}, []
+
+        def closed():
+            raise pd.ReleaseHeld("no")
+        with mock.patch.object(metricool_auto, "rclone", self.fake_rclone(files, calls, 0, 2)):
+            with self.assertRaises(pd.ReleaseHeld):
+                pd.release_copy(self.cfg, REF, self.synced, private, closed)
+            self.assertEqual(files, {})
+            with self.assertRaisesRegex(RuntimeError, "exactly one"):
+                pd.release_copy(self.cfg, REF, self.synced, private)
+            with open(self.cfg["data"] / ".preview-release.lock", "a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(RuntimeError, "another run"):
+                    pd.release_copy(self.cfg, REF, self.synced, private)
+        self.assertNotIn("link", [c[0] for c in calls])
+
+    def decide(self, decision, when=None):
+        self.notion.props["Publish decision"]["select"] = {"name": decision}
+        self.notion.props["Publish time"]["date"] = {"start": when} if when else None
+        sync.apply_decision(self.cfg, self.con, {"url": CARD, "Publish decision": decision,
+                                                 "date:Publish time:start": when, "Name": "Split Squats"}, {})
+        return self.con.execute("select status from publish").fetchone()[0]
+
+    def test_hold_then_schedule_stays_due_and_is_never_marked_a_draft(self):
+        self.publish()
+        self.assertEqual(self.decide("Hold"), "preview_hold")
+        self.assertEqual(publish.pending(self.con, self.cfg), 0)
+        self.assertEqual(self.decide("Schedule", "2099-01-02T18:00:00.000-05:00"), "preview_hold")
+        self.assertEqual(publish.pending(self.con, self.cfg), 1)
+        self.con.execute("delete from publish")  # the decision was read before any publish pass
+        self.assertEqual(self.decide("Hold"), "pending")
+        self.assertEqual(self.decide("Schedule", "2099-01-02T18:00:00.000-05:00"), "pending")
+        self.assertEqual(publish.pending(self.con, self.cfg), 1)
+
+    def eligible(self):
+        self.notion.props["Publish decision"]["select"] = {"name": "Schedule"}
+        self.notion.props["Publish time"]["date"] = {"start": "2099-01-02T18:00:00.000-05:00"}
+        self.patch(release, "signoff_problem", lambda *a: None)
+        self.patch(release, "drive_check", lambda *a: None)
+        self.copy = {"tiktok": {"title": "Split squats", "text": "Legs."}}
+        self.made = mock.Mock(return_value="https://drive.google.com/file/d/release-copy-id-000000001/view")
+        self.patch(pd, "release_copy", self.made)
+
+    def swap(self):
+        sent = mock.Mock(return_value={"status": "not_found"})
+        with mock.patch.object(revise, "drive_link", lambda *a: f"https://drive.google.com/file/d/{self.private}/view"), \
+                mock.patch.object(revise, "swap_media", sent), \
+                mock.patch.object(revise, "share_anyone_with_link", publish.share_anyone_with_link):
+            meta = {"per_network": True, "metricool": {"tiktok": {"uuid": "u"}}}
+            self.con.execute("insert or replace into publish values (?, 'draft', 'x', ?)", (REF, json.dumps(meta)))
+            self.con.commit()
+            revise.swap_into_metricool(self.cfg, self.con, REF, {"output": str(self.out)}, self.synced.parent)
+        return sent
+
+    def test_a_swap_makes_the_copy_only_after_copy_and_drive_checks(self):
+        self.eligible()
+        self.swap().assert_not_called()  # no approved copy anywhere
+        self.made.assert_not_called()
+        self.con.execute("update scripts set plan = ?", (json.dumps({"copy": self.copy}),))
+        self.con.commit()
+        with mock.patch.object(release, "drive_check", lambda *a: "different bytes"):
+            self.swap().assert_not_called()
+        self.made.assert_not_called()
+        sent = self.swap()
+        self.made.assert_called_once()
+        self.assertIn("release-copy-id", sent.call_args.args[2])
+
+    def test_a_decision_changed_after_the_copy_stops_the_swap(self):
+        self.eligible()
+        self.con.execute("update scripts set plan = ?", (json.dumps({"copy": self.copy}),))
+        self.con.commit()
+
+        def made(*a):
+            self.notion.props["Publish decision"]["select"] = {"name": "Hold"}
+            return "https://drive.google.com/file/d/release-copy-id-000000001/view"
+        self.made.side_effect = made
+        self.swap().assert_not_called()
+
+    def test_a_qualified_post_is_sent_with_the_separate_copy(self):
+        self.eligible()
+        plan = self.cfg["data"] / "drafts" / REF / "plan.json"
+        plan.write_text(json.dumps({"approved": True, "copy": self.copy}))
+        self.cfg["metricool"]["networks"] = ["tiktok"]
+        sent = mock.Mock(return_value={"plannerUrl": "p"})
+        a = argparse.Namespace(only=None, ready_dir=self.synced.parent, wait=0)
+        with mock.patch.object(publish, "drive_link", lambda *a: f"https://drive.google.com/file/d/{self.private}/view"), \
+                mock.patch.object(publish, "metricool_draft", sent), \
+                mock.patch.object(publish, "drive_copy_problem", lambda *a: None), \
+                mock.patch.object(publish, "link_in_notion", lambda *a: "no brief"), \
+                mock.patch.object(autoedit, "qa_video", lambda *a, **k: []):
+            publish.run(self.cfg, a)
+        self.assertIn("release-copy-id", sent.call_args.args[1]["media"][0])
+        self.assertEqual(self.con.execute("select status from publish").fetchone()[0], "draft")
+
+
+class Authority(Base):
+    def test_another_source_on_the_same_version_writes_nothing(self):
+        self.notion.props["Script version"]["rich_text"] = text("v1 · src_other")
+        pd.reconcile(self.cfg)
+        self.assertEqual((self.notion.writes, self.drive.calls), ([], []))
+
+    def test_a_live_highlight_needs_its_exact_line_not_the_property(self):
+        import common
+        self.patch(common, "one_pass", lambda *a: True)
+        self.patch(script, "approval_problem", lambda *a: "no line")
+        pd.reconcile(self.cfg)
+        self.assertEqual(self.drive.calls, [])
+        self.notion.props["Pre-edit review"]["select"] = {"name": "Pending"}
+        with mock.patch.object(script, "approval_problem", lambda *a: None):
+            pd.reconcile(self.cfg)
+        self.assertEqual(self.status(), "Ready for review")
+
+    def test_drift_between_the_two_upload_requests_stops_the_second(self):
+        def card():
+            self.notion.props["Script version"]["rich_text"] = text("v1 · src_other")
+
+        def source():
+            self.con.execute("update scripts set version = 2")
+            self.con.commit()
+
+        def file():
+            self.out.write_bytes(b"changed")
+        for drift in (card, source, file):
+            with self.subTest(drift.__name__):
+                real = self.drive.http
+
+                def http(method, url, *a, **k):
+                    got = real(method, url, *a, **k)
+                    if method == "POST":
+                        drift()
+                    return got
+                with mock.patch.object(dot_drive, "http", http):
+                    pd.reconcile(self.cfg)
+                self.assertEqual((self.drive.uploads, self.notion.value("Footage or edit")), (0, None))
+                self.notion.props["Script version"]["rich_text"] = text(f"v1 · {REF}")
+                self.con.execute("update scripts set version = 1")
+                self.con.commit()
+                self.out.write_bytes(BYTES)
+                (self.cfg["data"] / "preview.db").unlink()
+
+    def test_a_concurrent_pass_uploads_nothing_more(self):
+        self.drive.after_upload = lambda fid: pd.reconcile(self.cfg)
+        pd.reconcile(self.cfg)
+        self.assertEqual((self.drive.uploads, self.drive.ids, self.status()), (1, 1, "Ready for review"))
+
+    def test_a_failed_card_write_is_retried_without_drive(self):
+        self.notion.lose = ["refused", "refused"]
+        pd.reconcile(self.cfg)
+        self.assertEqual(self.drive.uploads, 1)
+        calls = len(self.drive.calls)
+        self.later()
+        pd.reconcile(self.cfg)
+        self.assertEqual((self.status(), len(self.drive.calls)), ("Ready for review", calls))
+        self.notion.props["Footage or edit"]["url"] = "stale"
+        pd.reconcile(self.cfg)  # a delivered preview that went stale is verified again
+        self.assertGreater(len(self.drive.calls), calls)
+        self.assertEqual(self.drive.uploads, 1)
+
+    def test_a_later_reason_keeps_the_card_blocked(self):
+        self.cfg["notion"]["blocked"] = {"reason_property": "Why"}
+        self.notion.schema["Why"] = {"type": "rich_text"}
+        said = ("No release package yet: x. The render is finished. Before it can be signed off:\n- the card has no "
+                "Publish time To unblock: put all of it on the card; production reads it again every 10 minutes.")
+        logbook._save(self.cfg, "blocked.json", {REF: {"card": CARD, "entry": "No release package yet: x",
+                      "key": hashlib.sha1(f"{REF}\npackage the card has no Publish time".encode()).hexdigest()[:10]}})
+        self.notion.props["Why"] = {"type": "rich_text", "rich_text": text("A later safety hold")}
+        pd.reconcile(self.cfg)
+        self.assertEqual(self.notion.value("Production status"), "Blocked")
+        self.notion.props["Why"] = {"type": "rich_text", "rich_text": text(said)}
+        pd.reconcile(self.cfg)
+        self.assertEqual((self.notion.value("Production status"), self.notion.value("Why")), ("Rendered", ""))
+
+    def test_an_unreadable_ledger_or_record_is_kept_as_trouble(self):
+        (self.cfg["data"] / "voiceover.json").write_text("{broken")
+        self.assertEqual(pd.pending(self.cfg), 2)
+        with mock.patch.object(pd, "_receipt", mock.Mock(side_effect=OSError("unreadable"))):
+            pd.reconcile(self.cfg)
+        keys = " ".join(logbook._state(self.cfg, "trouble.json"))
+        self.assertIn("preview:inventory:voiceover.json", keys)
+        self.assertIn(f"preview:{REF}", keys)
+
+    def test_each_live_render_is_delivered_right_after_its_commit(self):
+        seen = []
+        rows = [(k, 1, CARD, "{}", "", "", "pending") for k in ("src_a#c1", "src_b#c1")]
+        self.patch(notion_api, "query", lambda *a: [])
+        self.patch(script, "live_post", lambda cfg, con, r, *a: seen.append("post " + r[0]) or "rendered")
+        self.patch(pd, "reconcile", lambda cfg, only=None: seen.append("deliver " + only))
+        script.check_live(self.cfg, self.con, rows, None, True)
+        self.assertEqual(seen, ["post src_a#c1", "post src_b#c1"])
+        seen.clear()
+        script.check_live(self.cfg, self.con, rows, None, False)
+        self.assertEqual(seen, ["post src_a#c1", "deliver src_a#c1", "post src_b#c1", "deliver src_b#c1"])
+
+
+FAKE_PYTHON = """#!/bin/bash
+case "$*" in
+  *"common.py shell"*) cat <<X
+P_NAME=t; P_DISPLAY=t; P_INBOX=$T/in; P_DATA=$T/data; DRIVE_ROOT=$T/drive; DRIVE_IN=''; DRIVE_OUT=$T/drive/Ready
+DRIVE_LIVES=''; PHOTOS_ALBUM=''; NOTIFY_CMD=''; P_CREATOR=c; P_REVIEWER=r; P_PREVIEW=1
+X
+  ;;
+  *"preview_delivery.py t pending"*) echo 1 ;;
+  *"preview_delivery.py t run"*) echo preview >> "$T/order" ;;
+  *"publish.py t "*"--pending"*) echo 1 ;;
+  *"publish.py t "*) echo publish >> "$T/order" ;;
+  *"script.py t due"*) echo 1 ;;
+  *"script.py t check"*) echo check >> "$T/order"; echo RENDERED=1 ;;
+esac
+exit 0
+"""
+
+
+class WatcherOrder(unittest.TestCase):
+    def test_an_idle_pass_delivers_before_each_publish(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            for d in ("engine", ".venv/bin", "workspace/.deploy-guard", "data", "drive/Ready"):
+                (root / d).mkdir(parents=True)
+            (root / "workspace/.deploy-guard/lock").touch()
+            (root / "data/studio.db").touch()
+            (root / "engine/watch.sh").write_text(
+                (Path(__file__).resolve().parents[1] / "engine/watch.sh").read_text())
+            for name, body in (("python3", FAKE_PYTHON), ("osascript", "#!/bin/bash\n"), ("sqlite3", "#!/bin/bash\n")):
+                (root / ".venv/bin" / name).write_text(body)
+                (root / ".venv/bin" / name).chmod(0o755)
+            # its heartbeat loop outlives the run for one sleep: nothing is piped, so the test doesn't wait for it
+            with open(root / "err", "w") as err:
+                r = subprocess.run(["/bin/bash", str(root / "engine/watch.sh"), "t"], env={"T": t, "HOME": t},
+                                   stdout=subprocess.DEVNULL, stderr=err, timeout=60)
+            self.assertEqual(r.returncode, 0, (root / "err").read_text())
+            order = (root / "order").read_text().split()
+        self.assertEqual(order, ["preview", "publish", "check", "preview", "publish"])
 
 
 if __name__ == "__main__":

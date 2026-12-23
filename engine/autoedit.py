@@ -377,9 +377,13 @@ def checked_export(cfg: dict, out: Path, plan: dict, man: dict, caption_words: l
             "file": out.name, "sha256": sha}
 
 
-def qa_evidence(path: Path, check: dict, out: Path) -> dict:
-    """A passed check bound to the exact bytes it passed, with when it did. The same bytes keep their first time."""
+def qa_evidence(path: Path, check: dict, out: Path, tested: str) -> dict:
+    """A passed check bound to the exact bytes it passed, with when it did. tested: the file's SHA-256 before the
+    picture, playback and privacy checks; a file that changed since, or a check of other bytes, is never bound. The same
+    bytes keep their first time."""
     sha = file_sha256(out)
+    if sha != tested or check.get("sha256") not in (None, sha):
+        raise RuntimeError("QA failed: the file changed while it was checked")
     old = common.read_json(path, {})
     at = (old.get("qa_passed_at") if old.get("sha256") == sha else None) or check.get("qa_passed_at") \
         or datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -824,6 +828,7 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     still = opener_end if any((c.get("clip") or "").split("#")[0].lower().endswith((".jpg", ".jpeg", ".png", ".heic"))
                               for c in ((plan.get("opener") or {}).get("clips") or [])) else 0.0
     # the picture, then by ear, on the actual export: the ending, the captions, and for a full take the untouched audio
+    tested = file_sha256(out) if out.is_file() else ""
     check = checked_export(cfg, out, plan, man, props["words"], props.get("durationInSeconds"), still or 0.0)
     probs = check["problems"]
     if not probs:
@@ -833,7 +838,7 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         check_p = (cfg["data"] / "drafts" / sid / f"export-check{('-c' + str(plan['cut'])) if plan.get('cut') else ''}"
                                                   f"-v{plan.get('version')}.json")
         if not probs:
-            check = qa_evidence(check_p, check, out)
+            check = qa_evidence(check_p, check, out, tested)
         check_p.write_text(json.dumps(check, indent=1))
     clear_progress()  # the export checks are done: nothing is rendering now
     if probs:  # never let a broken video reach Drive or Metricool
@@ -883,6 +888,8 @@ def reuse_render(cfg: dict, sid: str, plan: dict, made: dict, ready_dir: Path | 
     recording it, or a version that only changed words on the card): that file stands, nothing is rendered or played."""
     if problems := locker_room.problem(cfg, Path(made["output"])):
         raise RuntimeError("Cannot reuse this edit. " + "; ".join(problems))
+    if file_sha256(Path(made["output"])) != made["sha256"]:
+        raise RuntimeError("QA failed: the file changed while it was checked")
     common.tally("renders reused")
     out, d, ctag = Path(made["output"]), cfg["data"] / "drafts" / sid, f"-c{plan['cut']}" if plan.get("cut") else ""
     d.mkdir(parents=True, exist_ok=True)

@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import preview_delivery  # noqa: E402
 import routine_planner  # noqa: E402
 from common import creator, pipeline, reviewer  # noqa: E402
 from logbook import (beat, bind_route, blocked, blocking, card_for, contact, contact_for, emit,  # noqa: E402,F401
@@ -889,6 +890,22 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
                         (ref, now(), json.dumps({"decision_applied": key})))
             continue
         ents, record = entries(meta), None
+        if preview_delivery.active(cfg) and not ents and (row[0] or "") != "draft":
+            # nothing is in Metricool yet (a release waiting on its checks): the record keeps its state, so publish.py
+            # reads it again; "draft" would mark it sent
+            if decision == "Schedule" and not when_s:
+                emit(cfg, ref, "Question", f"Need a Publish time: {d.get('Name')}", "Publish decision is Schedule but "
+                     f"Publish time is empty. Set a date and time ({common.tz_name(cfg)}).", card=card, status="Open",
+                     for_="reviewer")
+            elif decision == "Schedule":
+                meta.pop("at", None)  # due now
+            elif decision == "Bank":
+                emit(cfg, ref, "Banked", f"Banked: {d.get('Name')}", "Nothing was sent to Metricool.", card=card,
+                     prod_status="Banked")
+            meta["decision_applied"] = key
+            con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), ref))
+            con.commit()
+            continue
         if decision == "Schedule" and not when_s:
             emit(cfg, ref, "Question", f"Need a Publish time: {d.get('Name')}", "Publish decision is Schedule but "
                  f"Publish time is empty. Set a date and time ({common.tz_name(cfg)}).", card=card, status="Open", for_="reviewer")
