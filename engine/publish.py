@@ -249,7 +249,7 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     import notion_api
     from logbook import blocking, changed, export_check, fingerprint, is_blocked, playback, queue_update, unblocked
     from logbook import evidence_detail, evidence_problem, same_file_bytes, sha_problem
-    from release import make_package, package_blocks, slot_problem, local_time
+    from release import make_package, package_blocks, slot_problem, local_time, heading_places, posting_heading
     from script import approval_problem, plan_code
     row = con.execute("select version, status, plan, page_url, markdown from scripts where source_id = ?", (sid,)).fetchone()
     if not row or row[1] != "rendered":
@@ -292,8 +292,8 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     elif why := evidence_problem(cfg, sid, out, version):  # an unchanged file still needs a current pass
         probs.append(why + evidence_detail(cfg, sid, version, out))
     if probs:
-        if blocked(cfg, sid, f"No release package yet: {title or sid}", "The render is finished. Before it can be signed "
-                   "off:\n- " + "\n- ".join(probs), card=card, key="package " + "|".join(probs),
+        if blocked(cfg, sid, f"No release package yet: {title or sid}", "The render is finished. Before it can be "
+                   f"{'posted' if common.post_mode(cfg) else 'signed off'}:\n- " + "\n- ".join(probs), card=card, key="package " + "|".join(probs),
                    unblock="put all of it on the card; production reads it again every "
                            f"{release_rules(cfg)['copy_recheck_min']:g} minutes."):
             print(f"{sid}: no package yet: {'; '.join(probs)[:300]}")
@@ -332,8 +332,11 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         if why := bad or sha_problem(cfg, sid, version, render["sha256"]):
             print(f"{sid}: no package yet: {why[:300]}")
             return False
-    notion_api.put_blocks(cfg, f"package:{sid}:{pk['digest'][:24]}", card, package_blocks(cfg, pk, view["checks"],
-                                                                                         view["replaces"]))
+    blocks = package_blocks(cfg, pk, view["checks"], view["replaces"])
+    if pk.get("post") and not heading_places(notion_api.children(cfg, notion_api.page_id(card)), posting_heading(pk)):
+        # the empty section the instruction is typed in, once: not part of the package, and nothing is written in it
+        blocks.append({"object": "block", "type": "heading_1", "heading_1": {"rich_text": notion_api.rt(posting_heading(pk))}})
+    notion_api.put_blocks(cfg, f"package:{sid}:{pk['digest'][:24]}", card, blocks)
     for k in ("decision_applied", "release_reported"):
         meta.pop(k, None)
     keep(package=pk, package_view=view, render=render, networks=nets, per_network=True, video=render["link"], captions=caps, brief=card)
@@ -927,7 +930,10 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                         unblock=f"tell {creator(cfg)}: the render or its checks need a fix.")
         con.commit()
     if common.one_pass(cfg):
-        batch_done(cfg, for_="creator", what="{n} release package(s) ready for your sign-off")
+        if common.post_mode(cfg):  # one instruction: nothing is asked of the creator
+            batch_done(cfg, for_="reviewer", what="{n} release package(s) ready for posting instructions")
+        else:
+            batch_done(cfg, for_="creator", what="{n} release package(s) ready for your sign-off")
         print(f"PACKAGED={packages}")
     print(f"PUBLISHED={done}")
 

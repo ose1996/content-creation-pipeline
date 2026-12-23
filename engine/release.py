@@ -922,6 +922,17 @@ def post_line(cfg: dict, pk: dict) -> str:
     return f"{pk['signoff']['final']} post {pk['digest']}"
 
 
+def posting_heading(pk: dict) -> str:
+    """The card section a single-instruction package is posted from, named for who gives the instruction."""
+    return f"{pk['signoff']['final']} posting"
+
+
+def heading_places(top: list[dict], name: str) -> list[int]:
+    """Where the page's own blocks hold a heading of this name, at any level (case, spacing and a colon ignored)."""
+    return [i for i, b in enumerate(top) if b.get("type") in notion_api.HEADINGS
+            and norm(notion_api.block_text(b)).lower().rstrip(":") == name.lower()]
+
+
 def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> list[dict]:
     """The package as it stands on the card. The copy and the sign-off line are quotes under a top-level heading, so
     nothing production writes here is ever read as approved copy or as a sign-off."""
@@ -949,9 +960,10 @@ def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> li
         out += [b("quote", f"{k.capitalize()}: {', '.join(v) if isinstance(v, list) else v}")
                 for k in ("title", "text", "description", "tags") if (v := c.get(k))]
     if one:
-        how = (f"To post this exact package, {pol['final']} gives this one instruction: type the line below, alone, as "
-               "ordinary text under the heading \"Founder sign-off\" on this card, from the Notion account shared with "
-               f"{pol['for']} (Notion shows only that shared account, never who typed it). Type it at least a minute "
+        how = (f"To post this exact package, {pol['final']} gives this one instruction: type the line below as one "
+               f"ordinary paragraph, alone under the heading \"{posting_heading(pk)}\" on this card, replacing any earlier "
+               f"instruction there, from the Notion account shared with {pol['for']} (Notion shows only that shared "
+               "account, never who typed it). Type it at least a minute "
                "after this package appears. No other approval or release line is needed. Publish decision Schedule picks "
                "the slot and platforms above; Hold, Bank or a change request still stops it.")
         return out + [b("heading_2", "To post"), b("paragraph", how), b("quote", post_line(cfg, pk))]
@@ -1060,49 +1072,57 @@ def package_display_problem(cfg: dict, top: list[dict], pk: dict, view: dict | N
 
 
 def post_instruction(cfg: dict, pk: dict, top: list[dict], heading: dict, uid: str, seen: dict | None) -> str | None:
-    """None if the one posting instruction for this very package stands in the sign-off section: the whole text of one
-    ordinary top-level block, plain, written and last edited by the shared account, and created in a later minute than
-    the package's heading. Toggles and anything nested aren't looked into; comments are never read. Raises NotionError
-    when production's own account can't be read, since its words could then pass for an instruction."""
+    """None if the one posting instruction for this very package is all there is in the posting section: one plain
+    paragraph, nothing nested, written and last edited by the shared account, in a later UTC minute than the package's
+    heading. The section is one ordinary top-level Heading 1 (posting_heading) and ends at the next Heading 1 or at a
+    heading production wrote; anything else in it but blank lines (a hold, a cancellation, an older instruction)
+    refuses it. Comments are never read. Raises NotionError when production's own account can't be read, since its
+    words could then pass for an instruction."""
     bot = notion_api.bot_id(cfg)
     if not bot:
         raise notion_api.NotionError("production's own Notion account couldn't be read")
     if common.notion_uuid(bot) == common.notion_uuid(uid) or bot == uid:
         return ("the configured account is production's own integration account, so its writing can't be told from an "
                 "instruction: set production_review.identities to the shared account")
-    cmd, d12 = post_line(cfg, pk), pk["digest"][:12]
-    fix = f"Type exactly this, alone, as ordinary text under \"Founder sign-off\": {cmd}"
-    heads = [i for i, b in enumerate(top) if b.get("type") in notion_api.HEADINGS
-             and norm(notion_api.block_text(b)).lower().rstrip(":") == "founder sign-off"]
+    cmd, name = post_line(cfg, pk), posting_heading(pk)
+    fix = f"Type exactly this, alone, as an ordinary paragraph under \"{name}\": {cmd}"
+    add = f"Add one ordinary Heading 1 reading exactly \"{name}\". {fix}"
+    heads = heading_places(top, name)
     if not heads:
-        return f"no posting instruction for this package yet (the card has no \"Founder sign-off\" heading). {fix}"
+        return f"no posting instruction for this package yet (the card has no \"{name}\" heading). {add}"
     if len(heads) > 1:
-        return f"the card needs exactly one \"Founder sign-off\" heading (it has {len(heads)}). {fix}"
+        return f"the card needs exactly one \"{name}\" heading (it has {len(heads)}): delete the others. {fix}"
     head = top[heads[0]]
-    if head.get("has_children") or (head.get(head["type"]) or {}).get("is_toggleable"):
-        return f"\"Founder sign-off\" is a toggle, where no instruction counts: make it an ordinary heading. {fix}"
+    if (head.get("type") != "heading_1" or notion_api.block_text(head) != name or head.get("has_children")
+            or head["heading_1"].get("is_toggleable")):
+        return f"the \"{name}\" heading isn't an ordinary Heading 1 with exactly that name: replace it. {add}"
     body = []
     for b in top[heads[0] + 1:]:
-        if b.get("type") in notion_api.HEADINGS and notion_api.HEADINGS[b["type"]] <= notion_api.HEADINGS[head["type"]]:
+        if b.get("type") == "heading_1" or (b.get("type") in notion_api.HEADINGS and notion_api.ours(b, bot)):
             break
-        body.append(b)
-    named = [b for b in body if d12 in _raw(b)]
-    if not named:
+        if b.get("type") != "paragraph" or b.get("has_children") or _raw(b).strip():
+            body.append(b)
+    if not body:
         return f"no posting instruction for this package yet. {fix}"
-    if len(named) > 1:
-        return (f"{len(named)} lines under \"Founder sign-off\" name package {d12}: delete all of them and type the "
-                f"instruction once. {fix}")
-    b = named[0]
+    if len(body) > 1:
+        return (f"{len(body)} blocks stand under \"{name}\", which must hold only the one instruction: delete any earlier "
+                "instruction, hold or cancellation there (to stop posting, use the Publish decision Hold) and move other "
+                f"sections above the heading. {fix}")
+    b = body[0]
     rich = (b.get(b.get("type")) or {}).get("rich_text") or []
     styled = any(x.get("type") not in (None, "text") or x.get("href") or (x.get("text") or {}).get("link")
                  or any((x.get("annotations") or {}).get(k) for k in ("strikethrough", "code")) for x in rich)
-    if b.get("type") not in notion_api.TEXT_BLOCKS or b.get("has_children") or styled or _raw(b).strip() != cmd:
-        return (f"the line naming package {d12} isn't exactly the instruction as plain ordinary text (no quote, code, "
-                f"strikethrough, link, toggle, extra or nested words): delete it. {fix}")
+    if b.get("type") != "paragraph" or b.get("has_children") or styled or _raw(b).strip() != cmd:
+        return (f"what stands under \"{name}\" isn't exactly this package's instruction as one plain paragraph (no "
+                f"to-do, list, quote, code, strikethrough, link, toggle or extra words): replace it. {fix}")
     if not notion_api.by_person(b, uid):
         return ("the posting instruction wasn't written and last edited by the shared Notion account (another or an "
                 f"unknown author): delete it. {fix}")
-    made, posted = _when(b.get("created_time")), _when(heading.get("created_time"))
+
+    def minute(t):
+        d = _when(t)
+        return d.astimezone(timezone.utc).replace(second=0, microsecond=0) if d and d.tzinfo else None
+    made, posted = minute(b.get("created_time")), minute(heading.get("created_time"))
     if made is None or posted is None:
         return f"Notion doesn't say when the instruction or this package was written. Delete the line. {fix}"
     if made < posted:
@@ -1132,7 +1152,8 @@ def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None
                     "instruction can be verified")
         shown, heading = package_display_problem(cfg, top, pk, view)
         if shown:
-            return shown + ". No instruction counts while the card shows anything other than the package production posted"
+            return (shown + ". No instruction counts while the card shows anything other than the package production posted: "
+                    f"delete what was added and type the instruction only under \"{posting_heading(pk)}\"")
         return post_instruction(cfg, pk, top, heading, uid, seen)
     blocks = notion_api.section_blocks(cfg, card_url, "Founder sign-off", top)
     if blocks is None:

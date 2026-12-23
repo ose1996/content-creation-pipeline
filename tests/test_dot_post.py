@@ -19,6 +19,7 @@ import sync  # noqa: E402
 
 tpr, tpc = tm.tpr, tm.tpr.tpc
 ONE = "single_post_instruction"
+HEAD = "Dot posting"  # derived from the package's final reviewer
 
 
 def down(method, path):
@@ -44,11 +45,17 @@ class Base(tm.Auto):
     def url(self) -> str:
         return self.w.notion.pages[self.pid]["url"]
 
+    def posting(self) -> list:
+        """The card's headings of the posting section's name."""
+        return [b for b in self.w.notion.blocks[self.pid]
+                if b["type"].startswith("heading") and self.w.notion.text(b) == HEAD]
+
     def say(self, text, user=tpc.DOT, minutes=1) -> dict:
-        """A line typed under Founder sign-off, this many minutes after what's there."""
+        """A line typed under the posting heading production made, this many minutes after what's there."""
+        self.assertEqual([b["type"] for b in self.posting()], ["heading_1"])  # there before the fake could make one
         self.w.notion.tick(minutes)
         had = {b["id"] for b in self.w.notion.blocks[self.pid]}
-        self.w.notion.write_under(self.pid, "Founder sign-off", [text], user)
+        self.w.notion.write_under(self.pid, HEAD, [text], user)
         return next(b for b in self.w.notion.blocks[self.pid] if b["id"] not in had and self.w.notion.text(b) == text)
 
     def cmd(self) -> str:
@@ -93,8 +100,8 @@ class Instruction(Base):
         self.assertNotIn(release.package_line(self.w.cfg, pk), lines)
         self.assertNotIn(release.release_line(self.w.cfg, pk), lines)
         self.assertEqual(self.cmd(), f"Dot post {pk['digest']}")
-        section = notion_api.section_lines(self.w.cfg, self.pid, "Founder sign-off")
-        self.assertEqual(section, [self.cmd()])  # only what was typed: production writes nothing there
+        self.assertEqual(notion_api.section_lines(self.w.cfg, self.pid, HEAD), [self.cmd()])  # only what was typed
+        self.assertIsNone(notion_api.section_lines(self.w.cfg, self.pid, "Founder sign-off"))
         self.turn(self.sync)
         self.assertEqual((self.row()[0], len(self.copies()), len(self.cli.posts)), ("scheduled", 1, 2))
         self.assertEqual(self.w.model.calls, [])
@@ -126,8 +133,9 @@ class Instruction(Base):
         b = self.say(cmd)
         b["created_time"] = "2020-01-01T00:00:00.000Z"
         self.assertIn("before this package", self.why())
-        b["created_time"] = head["created_time"]
-        self.assertIn("same minute", self.why())
+        for stamp in (head["created_time"], head["created_time"].replace(":00.000Z", ":59.000Z")):
+            b["created_time"] = stamp
+            self.assertIn("same minute", self.why())
         self.remove(b)
         b = self.say(cmd)
         with mock.patch.object(notion_api, "bot_id", return_value=tpr.DOT_ID):
@@ -135,10 +143,10 @@ class Instruction(Base):
         with mock.patch.object(notion_api, "bot_id", return_value=None), self.assertRaises(notion_api.NotionError):
             self.why()
         again = self.say(cmd)
-        self.assertIn("2 lines", self.why())
+        self.assertIn("2 blocks", self.why())
         self.remove(again)
         extra = self.say(f"hold off on package {d[:12]}")
-        self.assertIn("2 lines", self.why())
+        self.assertIn("2 blocks", self.why())
         self.remove(extra)
         for mark in ("strikethrough", "code"):
             b["paragraph"]["rich_text"][0]["annotations"] = {mark: True}
@@ -147,14 +155,17 @@ class Instruction(Base):
         b["has_children"] = True
         self.assertIn("isn't exactly", self.why())
         b["has_children"] = False
-        b["type"], b["quote"] = "quote", b.pop("paragraph")
-        self.assertIsNotNone(self.why())  # a quote of the command never counts
+        body = b.pop("paragraph")
+        for kind in ("to_do", "bulleted_list_item", "numbered_list_item", "quote"):
+            b.pop(b["type"], None)
+            b["type"], b[kind] = kind, body
+            self.assertIn("isn't exactly", self.why(), kind)
         self.remove(b)
         for t in ("toggle", "synced_block"):
             self.w.notion.tick(1)
             made = self.w.notion.append(self.pid, [{"type": t, t: {"rich_text": [], "children": [
                 {"type": "paragraph", "paragraph": {"rich_text": notion_api.rt(cmd)}}]}}], tpc.DOT)
-            self.assertIn("no posting instruction", self.why())
+            self.assertIn("isn't exactly", self.why())
             self.remove(made[0])
         self.w.notion.comment(self.pid, cmd)
         self.assertIn("no posting instruction", self.why())
@@ -168,7 +179,9 @@ class Instruction(Base):
         self.nothing_sent()
         rows = [r for r in self.log("Held") if "release checks failed" in r["entry"]]
         self.assertEqual(len(rows), 1)
-        self.assertIn("isn't exactly the instruction", rows[0]["details"])
+        self.assertIn("isn't exactly this package's instruction", rows[0]["details"])
+        self.assertIn(HEAD, rows[0]["details"])
+        self.assertNotIn("Founder sign-off", rows[0]["details"])
         self.assertIn(self.cmd(), rows[0]["details"])
         self.remove(bad)
         self.say(self.cmd())
@@ -197,9 +210,60 @@ class Instruction(Base):
         new = self.row()[1]["package"]
         self.assertNotEqual(new["digest"], self.pk["digest"])
         self.pk = new
-        self.assertIn("no posting instruction", self.why())
+        self.assertIn("isn't exactly", self.why())  # the earlier package's instruction still stands there
         self.turn(self.sync)
         self.nothing_sent()
+        self.assertEqual(len(self.posting()), 1)  # no second heading for the new package
+        self.remove(self.block)
+        self.say(self.cmd())
+        self.turn(self.sync)
+        self.assertEqual((self.row()[0], len(self.cli.posts)), ("scheduled", 2))
+        self.nothing_more()
+
+    def test_the_empty_heading_is_made_once_and_is_not_recreated_by_a_reading(self):
+        self.order(say=False)
+        top = self.w.notion.blocks[self.pid]
+        head = self.posting()
+        self.assertEqual(([b["type"] for b in head], top.index(head[0])), (["heading_1"], len(top) - 1))
+        self.assertEqual(self.w.notion.blocks[head[0]["id"]], [])
+        self.assertEqual(self.w.notion.lines(self.pid).count(HEAD), 1)
+        self.remove(head[0])
+        self.assertIn("Add one ordinary Heading 1", self.why())
+        self.turn(self.sync)
+        self.nothing_sent()
+        self.assertEqual(self.posting(), [])
+
+    def test_a_heading_already_there_is_used(self):
+        self.fill()
+        self.w.notion.append(self.pid, [{"type": "heading_1", "heading_1": {"rich_text": notion_api.rt(HEAD)}}], tpc.DOT)
+        self.turn(self.publish)
+        self.pk = self.row()[1]["package"]
+        self.assertEqual(len(self.posting()), 1)
+        self.w.notion.set(self.pid, "Publish decision", "Schedule")
+        self.say(self.cmd())
+        self.turn(self.sync)
+        self.assertEqual((self.row()[0], len(self.cli.posts)), ("scheduled", 2))
+        self.nothing_more()
+
+    def test_a_hold_or_other_line_beside_the_instruction_conflicts(self):
+        self.order()
+        for text in ("hold", "cancel this post", "Dot post it tomorrow instead"):
+            with self.subTest(text):
+                b = self.say(text)
+                self.assertIn("2 blocks", self.why())
+                self.remove(b)
+        sub = self.w.notion.append(self.pid, [{"type": "heading_2", "heading_2": {"rich_text": notion_api.rt("Hold")}}],
+                                   tpc.DOT)[0]
+        self.assertIn("2 blocks", self.why())  # a person's lower heading doesn't end the section
+        self.turn(self.sync)
+        self.nothing_sent()
+        self.remove(sub)
+        self.say("")  # a blank line is nothing
+        self.w.notion.append(self.pid, [{"type": "heading_3", "heading_3": {"rich_text": notion_api.rt("Production note")}},
+                                        {"type": "paragraph", "paragraph": {"rich_text": notion_api.rt("x")}}], tpc.BOT)
+        self.assertIsNone(self.why())  # production's own later section is outside it
+        self.turn(self.sync)
+        self.assertEqual(len(self.cli.posts), 2)
 
     def test_delete_or_hold_between_claim_and_send_stops_it(self):
         for name, act in (("delete", lambda: self.remove(self.block)),
@@ -247,6 +311,7 @@ class Profile(Base):
         self.turn(self.publish)
         self.assertEqual((self.row()[1]["package"], len(self.heads())), (self.pk, 1))
         self.assertNotIn("post", self.pk)
+        self.assertEqual(self.posting(), [])
         self.turn(self.sync)
         self.assertEqual((self.row()[0], len(self.cli.posts)), ("scheduled", 2))
 

@@ -115,7 +115,7 @@ publish() {
   p=$(echo "$pub_out" | sed -nE 's/^PUBLISHED=([0-9]+).*/\1/p')
   [ "${p:-0}" -gt 0 ] && notify "$p post(s) sent to Metricool as unpublished drafts, one per platform. Check copy and times, then approve to schedule." Glass
   pk=$(echo "$pub_out" | sed -nE 's/^PACKAGED=([0-9]+).*/\1/p')  # live highlights with the production review
-  [ "${pk:-0}" -gt 0 ] && notify "$pk release package(s) on their cards, ready for $P_CREATOR's sign-off." Glass keep && sync_due=1
+  [ "${pk:-0}" -gt 0 ] && notify "$pk release package(s) on their cards, ready for posting instructions." Glass keep && sync_due=1
   echo "$pub_out" | grep "FAILED" | grep -qv "FAILED package" && notify "Sending a draft to Metricool failed — see workspace/$NAME/data/watch.log" Basso
   return 0
 }

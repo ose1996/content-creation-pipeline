@@ -23,15 +23,20 @@ Anything other than `true`, `false` or absent blocks release, and keeps the publ
 
 A new package shows the exact line, `<reviewer> post <full package ID>`. Type it:
 
-- alone, as ordinary text, directly in a normal (not toggle) "Founder sign-off" section;
+- as one ordinary paragraph (not a to-do or list item), alone under the Heading 1 `<reviewer> posting`;
 - from the shared Notion account;
 - at least a minute after the package appears (Notion keeps times to the minute);
-- once. Any other line in the section that names the package blocks it.
+- once, replacing any earlier instruction there. Any other line in the section (a hold or cancellation too) blocks it;
+  blank lines don't count.
+
+Production adds the empty `<reviewer> posting` heading below the first such package, if the card has none, and writes
+nothing under it. The section ends at the next Heading 1, or at a heading production wrote. "Founder sign-off" is not
+used by these packages, and no sign-off from the creator is asked for.
 
 Publish decision `Schedule` still picks the slot and platforms. Quotes, code, strikethrough, links, comments, toggles
 and nested or synced content never count. A refused instruction shows one reason and the fix in the Production log.
 
-Notion shows only the shared account, not which person typed. Production never writes the line into "Founder sign-off",
+Notion shows only the shared account, not which person typed. Production never writes the line into the posting section,
 and refuses the instruction if the configured account is its own integration account.
 
 ## Before turning it on
