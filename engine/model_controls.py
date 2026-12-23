@@ -237,6 +237,12 @@ def engineering():
     return engineering_approvals
 
 
+def automatic_deploy():
+    """The opted-in deployment job records; importing this module starts nothing."""
+    import approved_deploy
+    return approved_deploy
+
+
 def _sidecars(path: Path) -> None:
     """A database's journal files, when present, are this user's own private regular files."""
     for extra in ("-journal", "-wal", "-shm"):
@@ -650,7 +656,8 @@ ICON = ('<svg width="34" height="30" viewBox="0 0 34 30" fill="none" stroke="cur
 TABS = (("overview", "/", "Overview"), ("engineering", "/engineering", "Engineering approvals"),
         ("skills", "/approvals", "Skill approvals"), ("models", "/models", "Models"))
 BACK = {"/save": "/models", "/retry": "/models", "/models": "/models", "/decide": "/approvals",
-        "/approvals": "/approvals", "/decide-engineering": "/engineering", "/engineering": "/engineering"}
+        "/approvals": "/approvals", "/decide-engineering": "/engineering", "/decide-auto-deploy": "/engineering",
+    "/engineering": "/engineering"}
 SHORTCUT = "Open the Watcher Dashboard shortcut on your Desktop again."
 
 esc = html.escape
@@ -667,6 +674,17 @@ def waiting(cfg: dict, now: float) -> dict:
             except Exception:  # noqa: BLE001
                 out[key] = None
             out[key] = out[key] or {"pending": None, "problem": "unavailable"}
+            if key == "engineering" and module().auto_enabled(cfg):
+                try:
+                    auto = automatic_deploy().summary(cfg, now)
+                except Exception:  # noqa: BLE001
+                    auto = None
+                counts = (out[key], auto)
+                if all(isinstance(c, dict) and not c.get("problem") and type(c.get("pending")) is int
+                       and c["pending"] >= 0 for c in counts):
+                    out[key] = {"pending": sum(c["pending"] for c in counts), "problem": None}
+                else:
+                    out[key] = {"pending": None, "problem": "unavailable"}
     return out
 
 
@@ -1001,6 +1019,8 @@ def approvals_body(items: list, forms: dict, message: str, password: bool = True
 def _engineering_item(item: dict, form: dict | None, password: bool) -> str:
     ea, r, bound = engineering(), item["evidence"]["bound"]["review"], item["evidence"]["bound"]
     said, deploy = item["evidence"]["said"], item["action"] == "deploy"
+    auto = item.get("store") == ea.AUTO_MODE
+    job = item.get("job") if auto else None
     expires = datetime.fromtimestamp(item["binding"]["expires"]).strftime("%b %-d %Y, %-I:%M %p")
 
     def rows(pairs):
@@ -1008,7 +1028,7 @@ def _engineering_item(item: dict, form: dict | None, password: bool) -> str:
 
     if deploy:
         checkout, branch = json.loads(item["target"])
-        title = f"Deploy {item['revision'][:12]} to {branch}"
+        title = f"{'Automatic deployment' if auto else 'Deploy'} {item['revision'][:12]} to {branch}"
         target = [("Running checkout", checkout), ("Branch", branch), ("Expected base", bound["base"]),
                   ("Exact commit", item["revision"])]
         review = [("Commit review engine", r["reviewer_engine"]), ("Commit review model", r["reviewer_model"]),
@@ -1032,39 +1052,53 @@ def _engineering_item(item: dict, form: dict | None, password: bool) -> str:
     decided = item["receipt"]
     body = (f'<h2>{esc(title)} <small>{esc(item["action"])} · {esc(item["state"])}</small></h2>'
             f'<p>{esc(item["why"])}</p>'
-            f'<p><b>{esc(ea.ALLOWS[item["action"]])}</b></p>'
+            f'<p><b>{esc(_visible(said["synopsis"])[0])}</b></p>'
+            f'<p>{esc(_visible(said["limits"])[0])}</p>'
+            f'<p class="note">{esc(ea.AUTO_ALLOWS if auto else ea.ALLOWS[item["action"]])}</p>'
             + (f'<p class="alert">{esc(ea.EFFECT)}</p>' if deploy else "")
-            + rows(target) + f'<p class="mute">Request {esc(item["id"])}'
-            + (f' replaces {esc(item["supersedes"])}' if item["supersedes"] else "")
-            + f". Queued {esc(item['created'])}. Expires {esc(expires)} unless the lead renews it.</p>"
-            + '<p class="mute">Reported by the lead, not checked here:</p>'
-            + rows([("Synopsis", said["synopsis"]), ("Limits", said["limits"]), *review]) + shown
-            + (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {_recorded(decided)}. This says nothing about whether '
-               "it was done.</p>" if decided else ""))
+            + (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {_recorded(decided)}.</p>' if decided else ""))
+    details = (rows(target) + f'<p class="mute">Request {esc(item["id"])}'
+               + (f' replaces {esc(item["supersedes"])}' if item["supersedes"] else "")
+               + f". Queued {esc(item['created'])}. Expires {esc(expires)} unless the lead renews it.</p>"
+               + '<p class="mute">Reported by the lead, not checked here:</p>'
+               + rows(review) + shown)
+    if job:
+        body += f'<p><b>Worker: {esc(str(job.get("state", "unavailable")))}</b> · {esc(str(job.get("at") or ""))}</p>'
+        body += f'<p>{esc(str(job.get("reason") or ""))} {esc(str(job.get("next") or ""))}</p>'
+        if job.get("head"):
+            body += f'<p>Recorded checkout: <code>{esc(str(job["head"]))}</code></p>'
+        if job.get("refresh"):
+            body += '<p class="wait">Owner service refresh needed (separate approval).</p>'
+    elif auto and item["state"] == "approved":
+        body += '<p>Waiting for the deployment worker.</p>'
     if form:
-        what = "Approve deployment" if deploy else "Approve start"
+        what = "Approve automatic deployment" if auto else "Approve deployment" if deploy else "Approve start"
+        action = "/decide-auto-deploy" if auto else "/decide-engineering"
         # a disabled first button: Enter in the password field submits nothing, so a choice is always clicked
-        body += (f'<form method="post" action="/decide-engineering">{_hidden(**form)}<button disabled hidden></button>'
+        body += (f'<form method="post" action="{action}">{_hidden(**form)}<button disabled hidden></button>'
                  f'{_again(item, password)}'
                  f'<p><button class="primary" name="choice" value="approved">{what}</button> '
                  '<button name="choice" value="declined">Decline</button></p></form>')
+    body += '<details><summary>Exact request and independent review evidence</summary>' + details + '</details>'
     return f'<section class="panel">{body}</section>'
 
 
-def engineering_body(items: list, forms: dict, message: str, password: bool = True) -> str:
+def engineering_body(items: list, forms: dict, message: str, password: bool = True, auto_problem: bool = False) -> str:
     parts = [f'<p class="note" role="status">{esc(message)}</p>' if message else "",
-             '<p class="note">These are decisions only: nothing here starts, merges or restarts anything, and a later '
-             "direct instruction from you overrides a recorded one. What was checked on this Mac now is the state line "
-             "of each request.</p>",
+             '<p class="note">Plan and manual deployment decisions are recorded for the lead. An automatic deployment '
+             'approval authorizes the worker to apply the displayed exact commit once. What was checked on this Mac '
+             'now is the state line of each request.</p>',
+             '<p class="alert">Automatic deployment records are unavailable.</p>' if auto_problem else "",
              "" if password else f'<p class="note">{esc(LINK_NOTE)}</p>']
-    for heading, states in (("Waiting for your decision", ("pending",)), ("Approved", ("approved",)),
-                            ("Held or expired", ("held", "expired")), ("History", ("declined", "superseded"))):
+    for heading, states in (("Waiting for your decision", ("pending",)), ("Worker active", ("intent", "waiting", "applying")),
+                            ("Approved", ("approved",)), ("Applied deployments", ("applied", "present")),
+                            ("Held or expired", ("held", "expired", "blocked")), ("History", ("declined", "superseded"))):
         found = [_engineering_item(i, forms.get(i["id"]), password) for i in items if i["state"] in states]
         if not found:
             continue
         parts.append(f"<details><summary>{heading} ({len(found)})</summary>{''.join(found)}</details>"
                      if heading == "History" else f"<h2>{heading}</h2>{''.join(found)}")
-    if not items:
+    if not items and not auto_problem:
         parts.append("<p>Nothing has been queued.</p>")
     return "".join(parts)
 
@@ -1224,7 +1258,7 @@ class Service(ThreadingHTTPServer):
             if state == "initialized" and not link:
                 self.tokens.clear()
                 boot.unlink(missing_ok=True)
-                page = _local_page("Open model settings", f"{self.origin}/login", True)
+                page = _local_page("Open Watcher Dashboard", f"{self.origin}/login", True)
             else:
                 now = self.clock()
                 if self.distrust_unsafe_boot():
@@ -1234,7 +1268,7 @@ class Service(ThreadingHTTPServer):
                     token = secrets.token_urlsafe(32)
                     url = f"{self.origin}/{'pair' if link else 'setup'}#{token}"
                     try:
-                        _write(boot, _redirect_page("Open model settings", url) if link else
+                        _write(boot, _redirect_page("Open Watcher Dashboard", url) if link else
                                _local_page("Set up model settings", url, False))
                     except OSError:  # no usable file: no token works
                         self.tokens.clear()
@@ -1245,7 +1279,7 @@ class Service(ThreadingHTTPServer):
                     while len(self.tokens) > TOKEN_KEPT:
                         del self.tokens[next(iter(self.tokens))]
                     self.issued = now
-                page = (_redirect_page("Open model settings", "bootstrap.html") if link else
+                page = (_redirect_page("Open Watcher Dashboard", "bootstrap.html") if link else
                         _local_page("Set up model settings", "bootstrap.html", True))
             try:
                 same = opener.read_text(encoding="utf-8") == page and not opener.is_symlink()
@@ -1587,11 +1621,13 @@ class Handler(BaseHTTPRequestHandler):
         entry = ("/pair",) if self.server.mode == LINK_MODE else ("/login", "/setup")
         if self.path not in (*entry, "/save", "/retry", "/logout") \
                 and not (self.path == "/decide" and self.approvals_on()) \
-                and not (self.path == "/decide-engineering" and self.engineering_on()):
+                and not (self.path == "/decide-engineering" and self.engineering_on()) \
+                and not (self.path == "/decide-auto-deploy" and self.auto_on()):
             raise Refused(404, "Not found.")
         fields = self.form()
         {"/pair": self.pair, "/login": self.login, "/setup": self.setup_password, "/save": self.save, "/retry": self.save,
-         "/logout": self.logout, "/decide": self.decide, "/decide-engineering": self.decide_engineering
+         "/logout": self.logout, "/decide": self.decide, "/decide-engineering": self.decide_engineering,
+         "/decide-auto-deploy": self.decide_engineering
          }[self.path](fields)
 
     def only(self, fields: dict, *names: str) -> None:
@@ -1720,6 +1756,9 @@ class Handler(BaseHTTPRequestHandler):
     def engineering_on(self) -> bool:
         return engineering().enabled(load_profile(self.server.name))
 
+    def auto_on(self) -> bool:
+        return engineering().auto_enabled(load_profile(self.server.name))
+
     def shell(self, session: dict, here: str, title: str, sub: str = "") -> str:
         s = self.server
         sub = sub or f"<p>Profile {esc(s.name)}</p>"
@@ -1763,6 +1802,9 @@ class Handler(BaseHTTPRequestHandler):
             found.pop(field, None)
             if key in counts:
                 found[field] = {**counts[key], "link": BACK["/engineering" if key == "engineering" else "/approvals"]}
+        found.pop("auto_deploy", None)
+        if jobs := automatic_deploy().summary(cfg, s.clock()):
+            found["auto_deploy"] = jobs
         models = found.pop("models", None)
         if isinstance(models, dict) and mp.enabled(cfg) is not False:
             found["models"] = {**models, "link": "/models"}
@@ -1771,12 +1813,26 @@ class Handler(BaseHTTPRequestHandler):
     def engineering_page(self, session: dict) -> None:
         s, sid = self.server, self.sid()
         epoch = auth_state(s.name)[1]
-        items = engineering().listing(s.name, s.clock())
+        ea, ad, cfg, now = engineering(), automatic_deploy(), load_profile(s.name), s.clock()
+        items = ea.listing(s.name, now)
+        auto_problem = False
+        try:
+            summary = ad.summary(cfg, now)
+            if summary is not None:
+                auto_problem = bool(summary.get("problem"))
+                for item in ad.decisions(s.name, now):
+                    if job := item.get("job"):
+                        item = {**item, "state": job["state"], "why": job.get("reason") or ""}
+                    elif not ea.auto_enabled(cfg) and item["state"] == "pending":
+                        item = {**item, "state": "held", "why": "Automatic deployment is off."}
+                    items.append(item)
+        except Unavailable:
+            auto_problem = True
         password = s.mode == PASSWORD_MODE
         forms = {i["id"]: {"csrf": session["csrf"], "id": i["id"], "action": i["action"],
                            "challenge": s.challenge(sid, epoch, i)} for i in items if i["state"] == "pending"}
         top, message = self.shown(session, "engineering", "Engineering approvals")
-        self.page(200, "Engineering approvals", engineering_body(items, forms, message, password), top=top)
+        self.page(200, "Engineering approvals", engineering_body(items, forms, message, password, auto_problem), top=top)
 
     def approvals_page(self, session: dict) -> None:
         s, sid = self.server, self.sid()
@@ -1840,14 +1896,17 @@ class Handler(BaseHTTPRequestHandler):
     def decide_engineering(self, f: dict) -> None:
         s = self.server
         self.decision_fields(f, "action")
-        epoch, cred = self.confirmed(f, self.engineering_on)
+        auto = self.path == "/decide-auto-deploy"
+        on = self.auto_on if auto else self.engineering_on
+        epoch, cred = self.confirmed(f, on)
         oa, ea, sid = approvals(), engineering(), self.sid()
+        book = ea.AUTO_BOOK if auto else ea.BOOK
         with s.authorized(sid, f["csrf"], (epoch, cred)) as session:
             try:
                 receipt = oa.decide(s.name, f["id"], f["choice"],
                                     lambda item: (f["action"] == item["action"]
                                                   and self.signed_form(f, sid, epoch, item)),
-                                    s.clock, self.engineering_on, ea.BOOK, s.mode)
+                                    s.clock, on, book, s.mode)
             except oa.Conflict as e:
                 raise Refused(409, str(e)) from None
             session["flash"] = f"{receipt['action']}: {receipt['choice']}, recorded for the exact revision shown."

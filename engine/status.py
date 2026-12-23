@@ -48,65 +48,54 @@ def local(iso: str | None) -> str:
 
 
 def running(root: Path) -> list[dict]:
-    r = subprocess.run(["ps", "-axo", "lstart=,command="], capture_output=True, text=True)
+    """Only real Python engine invocations from the running checkout are current Watcher work."""
+    result = subprocess.run(["ps", "-axo", "lstart=,command="], capture_output=True, text=True)
     out = []
-    for line in r.stdout.splitlines():
-        m = re.search(r"engine/(\w+\.py)\s+\S+\s*(\w+)?", line)
-        if not m or m[1] in ("status.py", "model_controls.py", "owner_approvals.py",
-                              "engineering_approvals.py") or str(root) not in line:
+    engine = re.escape(str(root / "engine"))
+    for line in result.stdout.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) != 6:
             continue
-        step = STEPS.get(m[1], m[1])
+        executable, _, args = fields[5].partition(" ")
+        if not re.fullmatch(r"[Pp]ython(?:\d+(?:\.\d+)*)?", Path(executable).name):
+            continue
+        match = re.match(r"(?:-[A-Za-z]+\s+)*" + engine + r"/(\w+\.py)\s+\S+(?:\s+(\w+))?", args)
+        if not match or match[1] in ("status.py", "model_controls.py", "owner_approvals.py",
+                                     "engineering_approvals.py", "approved_deploy.py", "deployment_guard.py"):
+            continue
+        step = STEPS.get(match[1], match[1])
         if isinstance(step, dict):
-            step = step.get(m[2] or "", m[1])
-        out.append({"what": step, "since": " ".join(line.split()[1:4])[:-3]})
+            step = step.get(match[2] or "", match[1])
+        out.append({"what": step, "since": " ".join(fields[1:4])[:-3]})
     return out
 
 
-RENDER_RATE = 18.0  # seconds of rendering per second of video on this Mac (past renders, Dec 2026: 15-19)
-
-
 def progress(root: Path) -> dict | None:
-    """The render in progress, for the bar under its row: {"post", "pct", "label"}. From Remotion's own frame count
-    (autoedit.PROGRESS) while it renders; for a render started before that record existed, an estimate from the video's
-    length and past render speed. None when nothing is rendering."""
+    """Current render progress only from the live renderer's record. The shared lock also covers other work."""
     lock = root / "workspace" / ".render.lock"
     if not lock.exists():
         return None
-    f, now, p = root / "workspace" / ".render-progress.json", time.time(), None
     try:
-        p = json.loads(f.read_text()) if f.exists() else None
-        if p:
-            os.kill(int(p["pid"]), 0)  # the render's process is still there
-    except (OSError, ValueError, KeyError, TypeError):
-        p = None
-    if not p:
-        jobs = [j for j in (root / "render" / "public" / "jobs").glob("*/*/job.json")
-                if j.stat().st_mtime >= lock.stat().st_mtime]
-        if not jobs:
+        p = json.loads((root / "workspace" / ".render-progress.json").read_text())
+        if type(p["pid"]) is not int or p["pid"] <= 0 or float(p["updated"]) < lock.stat().st_mtime - 1:
             return None
-        j = max(jobs, key=lambda x: x.stat().st_mtime)
-        try:
-            p = {"post": j.parent.name, "video_s": json.loads(j.read_text()).get("durationInSeconds"),
-                 "started": j.stat().st_mtime, "stage": "estimate"}
-        except (OSError, ValueError):
-            return None
-    est = float(p.get("video_s") or 0) * RENDER_RATE
-    took = now - float(p.get("started") or now)
-    stage, done, total = p.get("stage"), int(p.get("done") or 0), int(p.get("total") or 0)
-    left = lambda s: f"about {max(1, round(s / 60))} min left" if s > 0 else "taking longer than usual"  # noqa: E731
-    if stage == "rendered" and total:
+        os.kill(p["pid"], 0)
+        stage = p.get("stage")
+        done, total = int(p.get("done") or 0), int(p.get("total") or 0)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    if stage == "rendered" and total > 0:
         pct = 0.9 * done / total
         label = f"Rendering frame {done} of {total}" + (f" · {p['eta']} left" if p.get("eta") else "")
-    elif stage == "stitched" and total:
+    elif stage == "stitched" and total > 0:
         pct = 0.9 + 0.08 * done / total
         label = f"Encoding the video · {done} of {total}"
     elif stage == "checking":
-        pct, label = 0.98, "Rendered · checking the export by ear"
+        pct, label = 0.98, "Rendered · checking playback"
     elif stage == "starting":
         pct, label = 0.01, "Starting the render"
-    else:  # estimated
-        pct = min(took / est, 0.99) if est else 0.5
-        label = f"Rendering · estimated from past renders · {left(est - took)}"
+    else:
+        return None
     return {"post": p.get("post") or "", "pct": max(1, min(99, round(pct * 100))), "label": label}
 
 
@@ -555,6 +544,15 @@ def engineering_approvals(cfg: dict, now: float) -> dict | None:
         if not ea.enabled(cfg):
             return None
         out = ea.summary(cfg, now)
+        if ea.auto_enabled(cfg):
+            from approved_deploy import summary
+            auto = summary(cfg, now)
+            counts = (out, auto)
+            if all(isinstance(c, dict) and not c.get("problem") and type(c.get("pending")) is int
+                   and c["pending"] >= 0 for c in counts):
+                out = {"pending": sum(c["pending"] for c in counts), "problem": None}
+            else:
+                out = {"pending": None, "problem": "unavailable"}
     except Exception:  # noqa: BLE001  (never breaks the page)
         out = {"pending": None, "problem": "unavailable"}
     try:
@@ -839,6 +837,9 @@ def data(cfg: dict) -> dict:
     waiting = engineering_approvals(cfg, now)
     if waiting:
         out["engineering"] = waiting
+    from approved_deploy import summary as deployments
+    if deployment_jobs := deployments(cfg, now):
+        out["auto_deploy"] = deployment_jobs
     for row in rows:
         if pr and pr.get("post") and (row["id"] == pr["post"] or str(row["id"]).startswith(pr["post"] + "#")):
             row.update(status="Rendering" + (f" v{row['v']}" if row.get("v") else ""), tone="wait")  # rendering now
@@ -987,6 +988,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <div id=alarm role=alert hidden></div>
 <main>
 <div class=apps id=apps role=status hidden></div>
+<div class=apps id=deployguard role=alert hidden></div>
 <div class="over solo" id=over>
 <section class=card id=o-c1 hidden><h2 id=o-needsh tabindex=-1>Needs you</h2><div id=o-needs></div></section>
 <section class=card id=o-c2 hidden><h2 id=o-waith tabindex=-1>Waiting on the reviewer</h2><div id=o-wait></div></section>
@@ -995,6 +997,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 </div>
 <section class=panel id=s-why hidden><h2 tabindex=-1>What’s waiting, and why</h2><ul class=acts id=o-actions></ul><div id=o-more></div></section>
 <p class=panel id=o-bank hidden></p>
+<section class=panel id=s-deploy hidden><h2 tabindex=-1>Approved deployments</h2><ul class=acts id=deployjobs></ul><div id=deploymore></div></section>
 <div id=work>
 <section class=panel id=board hidden aria-labelledby=qh><h2 id=qh tabindex=-1>Queue</h2>
 <div id=alerts hidden></div>
@@ -1212,8 +1215,36 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 
   // the owner's signed-in service serves this view too: it sets each link to one of its own tabs
   const served = !!(document.body && document.body.dataset && document.body.dataset.snapshot);
+  let guardSeen = false;
+  const guardBanner = g => {
+    const box = $("deployguard");
+    box.hidden = !(g && g.paused === true);
+    box.textContent = box.hidden ? "" : String(g.reason || "Production recovery needed: the Watcher is paused.");
+  };
+  window.showGuard = g => {
+    if (g && typeof g.paused === "boolean" && typeof g.reason === "string") {
+      guardSeen = true;
+      guardBanner(g);
+    }
+  };
   const settingsPage = u => typeof u === "string"
     && (served ? /^\/[a-z]+$/ : /^file:\/\/\/[^\s"'<>]+\/open\.html$/).test(u);
+  const deploymentJobs = d => {
+    const a = d.auto_deploy;
+    if (served || !guardSeen) guardBanner({paused: !!(a && a.paused), reason: a && a.paused});
+    const jobs = a && Array.isArray(a.jobs) ? a.jobs : [];
+    $("s-deploy").hidden = !(a && (a.problem || jobs.length));
+    if ($("s-deploy").hidden) return;
+    const active = jobs.filter(j => !["applied", "present"].includes(j.state));
+    const recent = jobs.filter(j => ["applied", "present"].includes(j.state)).slice(-1);
+    const rows = [...active, ...recent].slice(0, 4);
+    put("deployjobs", (a.problem ? '<li class="bad">Deployment job records unavailable.</li>' : "") +
+      rows.map(j => '<li><b>' + esc(j.state || "unavailable") +
+        (j.candidate ? " · " + esc(String(j.candidate).slice(0,12)) : "") + '</b>' +
+        '<span class=by>' + esc(j.at || "") + '</span><span class=why>' + esc(j.reason || "") + '</span>' +
+        '<small>' + esc(j.next || "") + (j.refresh ? " Owner service refresh needed." : "") + '</small></li>').join(""));
+    put("deploymore", d.engineering && d.engineering.link ? link(d.engineering.link, "Engineering approvals", settingsPage) : "");
+  };
   const models = m => {
     $("s-models").hidden = !m;
     if (!m) return;
@@ -1353,7 +1384,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     if (served) badges(d);
     showBoard(d.board);
     overview(d);
-    models(d.models);
+    models(d.models); deploymentJobs(d);
     approvals(d.approvals);
     engineering(d.engineering);
     usage(d.usage);
@@ -1446,8 +1477,18 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     document.body.appendChild(s);
     stale();
   };
+  const loadGuard = () => {
+    if (served) return;
+    const s = document.createElement("script");
+    s.src = "../.deploy-guard/guard-status.js?t=" + Date.now();
+    s.onload = s.onerror = () => s.remove();
+    document.body.appendChild(s);
+  };
   load();
+  // Existing file-only fallback; the signed-in Overview uses authenticated JSON instead.
+  if (!served) loadGuard();
   setInterval(load, 30000);
+  if (!served) setInterval(loadGuard, 30000);
   setInterval(paint, 10000);
 }
 </script>

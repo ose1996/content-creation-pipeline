@@ -114,6 +114,24 @@ class Page(unittest.TestCase):
         for raw in ("<img", "<b>t", "<x", "<script"):
             self.assertNotIn(raw, html)
 
+    def test_deployment_jobs_and_guard_status_show_without_creating_approval(self):
+        d = snapshot(auto_deploy={"paused": "Paused for recovery.", "problem": None,
+                                 "jobs": [{"state": "blocked", "candidate": "abcdef1234567890",
+                                           "reason": "A check failed <unsafe>", "next": "Production checks",
+                                           "at": "now", "refresh": False}]},
+                     engineering={"pending": 0, "problem": None, "link": "file:///x/open.html"})
+        found = run_page(self, f"""
+window.showStatus({json.dumps(d)});
+const blocked = [els.deployguard.hidden, els.deployguard.textContent, els.deployjobs.innerHTML, els.apps.hidden];
+window.showGuard({{paused:false, reason:""}});
+console.log(JSON.stringify([blocked, els.deployguard.hidden]));
+""")
+        row, cleared = found
+        self.assertEqual((row[0], row[1], row[3], cleared), (False, "Paused for recovery.", True, True))
+        self.assertIn("abcdef123456", row[2])
+        self.assertIn("&lt;unsafe&gt;", row[2])
+        self.assertNotIn("<unsafe>", row[2])
+
     def test_untrusted_or_missing_time_and_failed_loads_are_said(self):
         out = run_page(self, f"""
 const seen = [], say = () => seen.push(els.alarm.textContent), good = {json.dumps(snapshot())};
@@ -137,7 +155,7 @@ console.log(JSON.stringify(seen));
               "globalThis.setInterval = f => timers.push(f);\n" + script
               + "\nmade[0].onerror(); const a = els.alarm.textContent;\n"
               + f"window.showStatus({json.dumps(snapshot())}); const b = els.alarm.textContent;\n"
-              + "timers[0](); made[1].onload(); console.log(JSON.stringify([a, b, els.alarm.textContent]));\n")
+              + "timers[0](); made.filter(x => x.src.includes('status-data.js')).at(-1).onload(); console.log(JSON.stringify([a, b, els.alarm.textContent]));\n")
         r = subprocess.run([NODE, "-"], input=js, capture_output=True, text=True, timeout=30, cwd=self.root)
         self.assertEqual(r.returncode, 0, r.stderr)
         first, then, again = json.loads(r.stdout)
@@ -203,6 +221,39 @@ class Records(unittest.TestCase):
             p = mock.patch(target, value)
             p.start()
             self.addCleanup(p.stop)
+
+
+class ActiveWork(unittest.TestCase):
+    def test_only_actual_canonical_python_invocations_are_work(self):
+        root = Path("/repo/content-studio")
+        start = "Tue Dec 22 21:10:00 2026 "
+        commands = [
+            "/usr/bin/python3 /repo/content-studio/engine/live.py t run",
+            "/usr/bin/python3 -B /repo/content-studio/engine/ingest.py t",
+            "claude -p review /repo/content-studio/engine/approved_deploy.py t",
+            "/usr/bin/python3 /private/tmp/worktree/engine/live.py t run /repo/content-studio",
+            "/usr/bin/python3 /repo/content-studio/engine/approved_deploy.py t",
+        ]
+        with mock.patch("status.subprocess.run", return_value=mock.Mock(
+                stdout="\n".join(start + command for command in commands))):
+            self.assertEqual([x["what"] for x in status.running(root)],
+                             ["Working on a livestream (see Lives)", "Transcribing a video"])
+
+    def test_lock_held_for_other_work_does_not_invent_render_progress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lock = root / "workspace" / ".render.lock"
+            lock.mkdir(parents=True)
+            job = root / "render" / "public" / "jobs" / "t" / "old" / "job.json"
+            job.parent.mkdir(parents=True)
+            job.write_text('{"durationInSeconds": 60}')
+            self.assertIsNone(status.progress(root))
+            record = lock.parent / ".render-progress.json"
+            record.write_text(json.dumps({"pid": os.getpid(), "updated": time.time(),
+                                          "stage": "checking", "post": "t"}))
+            self.assertEqual(status.progress(root)["label"], "Rendered · checking playback")
+            record.unlink()
+            self.assertIsNone(status.progress(root))
 
 
 class Board(Records):

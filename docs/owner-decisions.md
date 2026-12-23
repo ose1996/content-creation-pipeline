@@ -255,6 +255,92 @@ guarantee for newer records.
 
 Tests: `python -m unittest tests.test_engineering_approvals` (temporary stores, a throwaway checkout, synthetic plans).
 
+## Automatic deployment
+
+Off unless `dashboard.automatic_deploy_enabled` is exactly `true` with engineering approvals on. An approval of this
+kind lets a short local job apply one exact, independently reviewed fast-forward once, with no chat open. The receipt
+carries these words: "Approval authorizes the local deployment worker to apply this exact independently reviewed
+fast-forward once, even when no chat is open. It changes the running checkout, pushes nothing, restarts nothing, and
+permits no repeat after application or rollback." It uses no model and no network.
+
+It is a separate kind: its own store (`engineering-auto-deploy-v1.sqlite3`), mode `real-engineering-auto-deploy-v1`,
+proposal IDs and receipts. Manual deployment, plan and skill approvals are unchanged, and none of their receipts can
+start it.
+
+    python3 engine/engineering_approvals.py init-auto <pipeline>
+    python3 engine/engineering_approvals.py lead-auto <pipeline>
+    python3 engine/engineering_approvals.py queue-auto-deploy <pipeline> <the queue-deploy arguments>
+    python3 engine/engineering_approvals.py revalidate-auto <pipeline> <id>      undecided requests only
+
+**What it may change.** Only modified engine `.py` and `.html` files, `docs/*.md`, `README.md`, `tests/*.py` and
+`render/src` sources. Everything else is refused at queueing and again before the merge: `AGENTS.md`, `CLAUDE.md`,
+dot files and folders (`.gitattributes`, `.claude`), pipeline profiles, shell scripts and launchd files (the Watcher's
+startup guard included), new or removed engine files, links, submodules, and the approval, sign-in, profile, model,
+guard and worker modules with the two documents describing that authority. Those stay with the lead's release.
+
+**Authority.** The request is bound to the checkout, branch, base, commit, paths, review and the lead's handoff, for 7
+days. The lead record's 24-hour expiry doesn't apply to these decisions alone; nothing is renewed or forged. The worker
+reads the switch, receipt, recorded lead, trusted checkpoint and selector after it takes the lock and again immediately
+before the merge. A decided request is never renewed.
+
+**Jobs.** One per receipt: `waiting` (a Watcher run, render or Git operation; tried again until expiry), `applying`,
+`applied`, `blocked` or `present` (the checkout already had the commit; the worker didn't apply it). `blocked` is final
+for that receipt: queue the manual deployment instead. The guard record is written first, then `applying`, both before
+Git starts; `applying` is never retried. The checkout and then the authority are checked once more in between. A guard
+record left without an `applying` job is cleared by the worker only when its paths match `HEAD`, else it becomes
+`mixed`. After
+an interruption the worker reads the checkout back: at the commit with matching files it records `applied` (recovered),
+otherwise `blocked`. An applied job stays applied after a rollback.
+
+**The lock.** `workspace/.deploy-guard/` holds one lock for the canonical checkout, shared by every pipeline.
+`watch.sh` takes it shared before loading any other repository code and holds it until the run and its children end; the
+worker takes it exclusively, waits at most 90 s, and Git inherits it. A waiting worker makes new runs stand aside. It
+never touches the render lock. It does not serialize the owner's page, the health monitor, interactive Git or manual
+commands: don't use Git in the checkout while a job is applying. A long-lived process started by `NOTIFY_CMD` would
+keep the lock and leave jobs waiting.
+
+**Recovery.** If the Watcher log or `launchd.log` says "Production recovery needed", the lead compares the paths in
+`workspace/.deploy-guard/state.json` with `HEAD` and restores them (index and files) to whatever `HEAD` is, with the
+owner's authorization. The next run resumes by itself once they match. An `applying` record is settled by the worker's
+next run; if the job was removed, run `approved_deploy.py run <pipeline>` or reinstall it first. The worker never rolls
+back.
+
+**The job store** is created only while the automatic store holds no approval, so install (step 3) before the first
+request is queued. If it is lost after any approval it is not recreated: automatic deployment stays unavailable for that
+pipeline, and the manual route still works.
+
+**Declines** are final across both kinds: a commit declined on a checkout and branch can't then be queued as the other
+kind. Approvals never carry across.
+A later decline counts too, when both kinds were already queued: the other request reads as held and can't be decided,
+`show` refuses it and the worker records `blocked`. An existing but unreadable other store does the same. Each store is
+read briefly and alone. A decline recorded after the last check, with Git already starting, undoes nothing, and an
+`applied` record stays. The status page's pending count may still include a held request.
+
+**Activation**, each step separately authorized by the owner:
+
+1. Release this code by hand while the Watcher is idle.
+2. `engine/install-approved-deploy.sh <pipeline> --probe`: one launchd run that only reads the checkpoint and selector.
+   If it is refused (macOS privacy protection, for instance), leave the switch off and ask the owner. No copy of the
+   checkpoint and no permission workaround.
+3. `engine/install-approved-deploy.sh <pipeline>` installs the job (at load, then every 60 s).
+4. Set `automatic_deploy_enabled`, run `init-auto`, and refresh the owner's page service.
+
+**Turning it off.** Set the switch to `false`: nothing new is applied and waiting jobs become `blocked`. An interrupted
+job is still read back. `engine/install-approved-deploy.sh <pipeline> --remove` uninstalls the job. Stores, receipts and
+job records stay. Disabling rolls nothing back and permits no redeploy.
+
+**Limits.** As above: a record under one macOS user, not tamper protection. The review is what the lead reports; the
+receipt binds it and doesn't prove it. Any process of this user could technically use local credentials; agents must
+never pair with the page or submit a decision.
+
+**For the pages.** `approved_deploy.decisions(name, now)` returns each automatic request with `state`, `why` and `job`;
+`oa.decide(..., book=ea.AUTO_BOOK)` records a choice (`on` must ask `ea.auto_enabled`); `approved_deploy.summary(cfg,
+now)` gives `pending`, `paused`, `jobs` and `problem` from the records alone; `workspace/.deploy-guard/guard-status.js`
+holds `showGuard({"paused": …, "reason": …})` while or after runs were refused.
+
+Tests: `python -m unittest tests.test_approved_deploy tests.test_deployment_guard` (temporary stores and checkouts;
+launchd is never called).
+
 ## Offline core
 
 **Fictional records only. Not an approval channel.** `engine/owner_decisions.py` and `engine/decision_evidence.py`
