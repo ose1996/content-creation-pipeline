@@ -223,5 +223,37 @@ class Eligibility(Base):
         self.assertNotIn("no passed playback check", why)
 
 
+class Upgrade(Base):
+    def test_a_verdict_for_other_bytes_is_not_bound(self):
+        def inspect(cfg, path, expected_s=None, known=None, **kw):
+            known.update(sha256="0" * 64, end=3.0, picture_s=3.0)
+            return True, "", None
+        with patch("locker_room.inspect", inspect):
+            problems, binding = room.finished(self.cfg, self.file, 3.0)
+        self.assertEqual((problems[0].qa_code, binding), ("coverage", None))
+
+    def test_an_earlier_verdict_holds_the_export_without_a_call(self):
+        s = self.file.stat()
+        old = "locker:" + room.common.digest([str(self.file.resolve()), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns,
+                                             s.st_ctime_ns, 0.0, 3, room.VERSION], 48)
+        (self.cfg["data"] / "locker-room-checks.json").write_text(json.dumps({old: True}))
+        with patch("ingest.probe", return_value={"duration_s": 3}), \
+                patch("locker_room._sample", side_effect=AssertionError("a visual call")):
+            problems, binding = room.finished(self.cfg, self.file, 3.0)
+        self.assertEqual((problems[0].qa_code, binding), ("coverage", None))
+        self.assertIn(room.EARLIER, problems[0])
+
+    def test_a_render_recorded_before_the_upgrade_is_reused_not_made_again(self):
+        plan = {"scenes": [], "version": 1, "mode": "full_take"}
+        man = {"path": str(self.file), "source_id": "s", "transcript": {}}
+        with patch("autoedit.pins", return_value={}), patch("common.one_pass", return_value=True), \
+                patch("autoedit.reuse_render", return_value="reused") as reuse:
+            key = autoedit.render_key(self.cfg, plan, man, sampled=False)
+            (self.cfg["data"] / autoedit.RENDERS).write_text(json.dumps(
+                {key: {"output": str(self.file), "sha256": self.sha}}))
+            self.assertEqual(autoedit.render_plan(self.cfg, "s", man, plan, False, None), "reused")
+        reuse.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

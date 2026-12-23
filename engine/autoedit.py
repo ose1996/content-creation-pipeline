@@ -411,12 +411,13 @@ def pins(cfg: dict) -> dict:
 RENDERS = "live-renders.json"  # data/: what went into a live highlight's render → the checked file
 
 
-def render_key(cfg: dict, plan: dict, man: dict) -> str:
+def render_key(cfg: dict, plan: dict, man: dict, sampled: bool = True) -> str:
     s = Path(man["path"]).stat()
     return common.digest([EXPORT_V, {k: plan.get(k) for k in RENDER_KEYS}, man.get("source_id"), s.st_size, s.st_mtime_ns,
                           common.digest(man.get("transcript")), pins(cfg),
                           # a render checked under other sampling rules is never reused as checked
-                          *([locker_room.SAMPLER, locker_room.VERSION] if locker_room.enabled(cfg) else [])], 32)
+                          *([locker_room.SAMPLER, locker_room.VERSION] if sampled and locker_room.enabled(cfg) else [])],
+                         32)
 
 
 def clips_cover(props: dict) -> list[str]:
@@ -742,7 +743,10 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     """Render exactly what the (approved) plan says: its scenes, on-screen text and caption fixes. Nothing else."""
     one = common.one_pass(cfg, plan)
     done_p, same = cfg["data"] / RENDERS, render_key(cfg, plan, man) if one else None
-    made = common.read_json(done_p, {}).get(same) if one else None
+    done = common.read_json(done_p, {}) if one else {}
+    # a render recorded before the sampler was named is still this edit: reuse_render() checks or holds it, so the
+    # upgrade never renders (and asks the model about) a second copy
+    made = done.get(same) or (done.get(render_key(cfg, plan, man, sampled=False)) if one else None)
     if made and Path(made["output"]).is_file() and file_sha256(Path(made["output"])) == made["sha256"]:
         return reuse_render(cfg, sid, plan, made, ready_dir)
     words = [dict(w, i=i) for i, w in enumerate((man.get("transcript") or {}).get("words") or [])]

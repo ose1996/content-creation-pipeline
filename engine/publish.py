@@ -248,7 +248,7 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     link and nothing goes to Metricool here. Returns whether a package was posted."""
     import notion_api
     from logbook import blocking, changed, export_check, fingerprint, is_blocked, playback, queue_update, unblocked
-    from logbook import evidence_problem
+    from logbook import evidence_problem, sha_problem
     from release import make_package, package_blocks, slot_problem, local_time
     from script import approval_problem, plan_code
     row = con.execute("select version, status, plan, page_url, markdown from scripts where source_id = ?", (sid,)).fetchone()
@@ -276,7 +276,10 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         keep()  # the card's own state says to wait (or the reviewer's approval line is gone); the script check deals with it
         return False
     prev = meta.get("package") or {}
+    import locker_room
     same_file = (prev.get("version"), prev.get("file"), prev.get("link")) == (version, out.name, link)
+    if same_file and locker_room.enabled(cfg) and out.is_file() and fingerprint(out)["sha256"] != prev.get("sha256"):
+        same_file = False  # other bytes under the same name: their own check, and another package
     probs += [] if nets else ["the plan names no platform"]
     if not same_file or not out.is_file():
         bad = drive_copy_problem(copy, out) if out.is_file() else f"the finished file {out.name} isn't on this Mac"
@@ -311,6 +314,15 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         return False
     # how the package is shown on the card, kept so the release compares the card with exactly these blocks
     view = {"checks": playback(export_check(cfg, sid, version)), "replaces": (prev.get("digest") or "")[:12] or None}
+    if locker_room.enabled(cfg):  # immediately before posting: the package's bytes are here now, and they passed
+        bad = drive_copy_problem(copy, out)
+        if bad and bad.startswith(DRIVE_UNREADABLE):
+            raise RuntimeError(bad)
+        if not bad and (not out.is_file() or fingerprint(out)["sha256"] != render["sha256"]):
+            bad = "the finished file isn't the bytes this package names"
+        if why := bad or sha_problem(cfg, sid, version, render["sha256"]):
+            print(f"{sid}: no package yet: {why[:300]}")
+            return False
     notion_api.put_blocks(cfg, f"package:{sid}:{pk['digest'][:24]}", card, package_blocks(cfg, pk, view["checks"],
                                                                                          view["replaces"]))
     for k in ("decision_applied", "release_reported"):
@@ -726,6 +738,22 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
             gated = preview_delivery.active(cfg)  # the private Ready original is then never shared
             gate_card = card_for(con, sid) or dmeta.get("card")
 
+            began: list = []  # the SHA-256 this send's checks first saw
+
+            def same_bytes(path: Path) -> None:
+                import locker_room
+                from logbook import fingerprint
+                if not locker_room.enabled(cfg):
+                    return
+                try:
+                    sha = fingerprint(path)["sha256"]
+                except OSError as e:
+                    raise RuntimeError(f"{DRIVE_UNREADABLE}: {path.name} ({e})") from None
+                if not began:
+                    began.append(sha)
+                elif sha != began[0]:
+                    raise preview_delivery.ReleaseHeld("the file changed since this send's checks began")
+
             def cleared(path: Path = copy) -> None:  # the locker-room evidence, read fresh at every boundary
                 from logbook import evidence_problem
                 why = evidence_problem(cfg, sid, path)
@@ -733,6 +761,7 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                     raise RuntimeError(bad)  # an unreadable copy is retried, not reported as unchecked
                 if why:
                     raise preview_delivery.ReleaseHeld(why)
+                same_bytes(path)
             if gated:
                 try:
                     why, scheduled, private = preview_delivery.release_gate(cfg, sid, gate_card, out)
@@ -744,6 +773,7 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                 if why:
                     hold_release(cfg, con, sid, title or "", gate_card, why, scheduled, now)
                     continue
+                same_bytes(out)
             else:
                 cleared()
                 share_anyone_with_link(cfg, copy)
@@ -785,8 +815,12 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                 raise RuntimeError("QA failed before Metricool: " + "; ".join(probs))
             media, gate = link, cleared
             if gated:
-                gate = preview_delivery.release_boundary(cfg, sid, gate_card, out, private,
-                                                         lambda: approved_now()[:4] == picked[:4])
+                boundary = preview_delivery.release_boundary(cfg, sid, gate_card, out, private,
+                                                             lambda: approved_now()[:4] == picked[:4])
+
+                def gate() -> None:
+                    boundary()
+                    same_bytes(out)
                 media = preview_delivery.release_copy(cfg, sid, out, link, gate)
             entries = {}  # one unpublished entry per network, each with its own copy
             try:

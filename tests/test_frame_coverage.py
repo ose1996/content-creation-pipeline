@@ -210,11 +210,16 @@ class Verdicts(Case):
         self.assertEqual((ok, why, code), (None, room.UNKNOWN, "unknown"))
         ok, why, code = self.ask(path, start=0.0, end=3.5)
         self.assertEqual((ok, code, self.sheets_seen), (None, "coverage", 0))
-        # a verdict cached by the earlier sampler is never read
+        # a range the earlier sampler answered is held: not reused, and not asked again
         s = path.stat()
         old = "locker:" + room.common.digest([str(path.resolve()), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns,
                                              s.st_ctime_ns, 0.0, 3.0, room.VERSION], 48)
         (self.dir / "locker-room-checks.json").write_text(json.dumps({old: False}))
+        for end in (3.0, 2.0):  # nor is another stretch of that file tried in its place
+            ok, why, code = self.ask(path, start=0.0, end=end)
+            self.assertEqual((ok, code, self.sheets_seen), (None, "coverage", 0))
+            self.assertIn(room.EARLIER, why)
+        numbered(path, 90)  # a new file has no earlier verdict
         self.assertIs(self.ask(path, start=0.0, end=3.0)[0], True)
         self.assertIs(self.ask(path, start=0.0, end=3.0)[0], True)
         self.assertEqual(self.sheets_seen, 1)
@@ -352,6 +357,25 @@ class BoundEndpoint(Case):
                 cov.prepare()
         self.assertFalse(made[0].parent.exists())
         self.assertIsNone(cov.folder)
+
+
+class RoundedDuration(Case):
+    def test_a_quarter_target_past_the_rounded_length_is_still_sampled(self):
+        path = self.file("a.mp4", 313, rate=250)  # 1.252 s of picture, printed as 1.25
+        cov = fc.Coverage(FF, path, 0.0, 1.25, expected_s=1.25, whole=True)
+        cov._planned()
+        self.assertEqual([t for t, _ in cov.sheets[0]], [Fraction(k, 4) for k in range(6)])
+        self.assertEqual(len(cov.sheets), 1)
+
+    def test_it_never_takes_another_sheet(self):
+        class Line:
+            tick, video_end, container_end = Fraction(1, 1000), Fraction(12004, 1000), Fraction(12)
+            starts = [Fraction(k, 4) for k in range(49)]
+            ends = starts[1:] + [Fraction(12004, 1000)]
+            audio_end = staticmethod(lambda: None)
+            on_screen = fc.Timeline.on_screen
+        with self.assertRaisesRegex(fc.QAError, "one more sheet"):
+            fc.plan(Line(), Fraction(0), Fraction(12), whole=True)
 
 
 if __name__ == "__main__":

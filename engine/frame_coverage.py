@@ -209,7 +209,8 @@ def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole:
     if whole and video_end - end > ROUNDING_S:
         raise QAError(f"frame coverage: the picture outlasts the container's length of {float(end):.2f} s",
                       qa_facts=facts(expected_s=end, decoded_s=video_end))
-    visible = min(end, video_end)
+    # a whole export is covered to where its picture really ends, past a container length rounded down
+    visible = video_end if whole else min(end, video_end)
     asked, shown = math.ceil((end - start) * RATE), max(0, math.ceil((visible - start) * RATE))
     excess = end - video_end
     if excess > ROUNDING_S and (excess > TAIL_S or sound is None or sound < end - AUDIO_END_S):
@@ -229,7 +230,13 @@ def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole:
     sheets = [[] for _ in range(math.ceil((end - start) / WINDOW_S))]
     for k in range(shown):
         t = start + Fraction(k, RATE)
-        sheets[k // SHEET].append((t, line.on_screen(t)))
+        frame = line.on_screen(t)
+        if k // SHEET >= len(sheets):
+            if sheets[-1] and sheets[-1][-1][1] == frame:
+                continue  # already on the last sheet: nothing unseen is left out
+            raise QAError("frame coverage: the last quarter second needs one more sheet than the authorized visual calls",
+                          qa_facts=facts(expected_samples=shown, decoded_samples=k))
+        sheets[k // SHEET].append((t, frame))
     used = max(i for i, s in enumerate(sheets) if s)
     if final > sheets[used][-1][1]:
         if len(sheets[used]) >= SHEET:

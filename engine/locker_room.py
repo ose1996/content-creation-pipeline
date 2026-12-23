@@ -24,6 +24,8 @@ VERSION = common.digest(PROMPT, 24)
 STILLS = {".jpg", ".jpeg", ".png", ".heic"}
 UNKNOWN = "Could not verify the locker-room shot"
 EXCLUDE = "Another person is visible in shirtless locker-room footage"
+EARLIER = "this file has a verdict from the earlier sampler; checking it again takes new visual calls, not authorized"
+_earlier: set = set()  # files (path and identity) that hit such a verdict in this process
 
 
 def enabled(cfg):
@@ -121,10 +123,20 @@ def inspect(cfg, path, start=0.0, end=None, expected_s=None, known=None):
         identity = [str(path.resolve()), *before, sha, start, end, expected_s, whole, VERSION, SAMPLER]
         key = f"locker-{SAMPLER}:" + common.digest(identity, 48)
         store = cfg["data"] / "locker-room-checks.json"
-        saved = common.read_json(store, {}).get(key)
+        known["sha256"] = sha
+        cache = common.read_json(store, {})
+        saved = cache.get(key)
         result = saved.get("ok") if isinstance(saved, dict) else None
         picture = saved.get("picture_s") if isinstance(saved, dict) else None
         if type(result) is not bool:
+            # A range the earlier sampler answered is held, never asked again: that would add visual calls. Nor is any
+            # other stretch of that file in this run, so a caller looking for a substitute spends none either.
+            old = "locker:" + common.digest([str(path.resolve()), *before, start, end, VERSION], 48)
+            file = (str(path.resolve()), *before)
+            if key in cache or old in cache:
+                _earlier.add(file)
+            if file in _earlier:
+                return None, f"{UNKNOWN} ({EARLIER})", COVERAGE
             coverage = None if still else frame_coverage.Coverage(FFMPEG, path, start, end, expected_s, whole)
             at = start
             while at < end:
@@ -185,6 +197,8 @@ def finished(cfg, path, expected_s=None):
     ok, why, code = inspect(cfg, path, expected_s=expected_s, known=known)
     if ok is not True:
         return held(why, code, known.get("qa_facts"))
+    if known.get("sha256") != sha:  # the verdict is for other bytes than the ones this pass would name
+        return held(f"{UNKNOWN} (the file changed during the check)", COVERAGE)
     binding = {"sampler": SAMPLER, "policy": VERSION, "sha256": sha, "expected_s": float(expected_s),
                "interval": [0.0, known.get("end")], "picture_s": known.get("picture_s")}
     if not bound({"sha256": sha, "locker": binding}, float(expected_s)):

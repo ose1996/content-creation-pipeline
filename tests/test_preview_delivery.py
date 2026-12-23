@@ -911,6 +911,55 @@ class ReleaseBoundaries(LockerEvidence):
         with self.assertRaises(Built):
             package()
 
+        # the same name and version, other bytes, with their own pass: never packaged under the earlier SHA-256
+        other = b"a replacement render" * 20
+        sha = hashlib.sha256(other).hexdigest()
+        self.out.write_bytes(other)
+        self.synced.write_bytes(other)
+        self.new_p.write_text(json.dumps(dict(current_pass(sha256=sha), sha256=sha)))
+        with self.assertRaises(Built):
+            package()
+        self.assertEqual(release.make_package.call_args.args[2]["sha256"], sha)
+
+        # changed again while the package was being made: nothing is posted
+        put = mock.Mock()
+        self.patch(notion_api, "put_blocks", put)
+        made = []
+
+        def build(*a):
+            made.append(1)
+            if len(made) == 2:
+                self.out.write_bytes(BYTES)
+                self.synced.write_bytes(BYTES)
+            return {"digest": "d" * 64}
+        self.patch(release, "make_package", build)
+        self.patch(release, "package_blocks", lambda *a: [])
+        self.assertFalse(package())
+        put.assert_not_called()
+
+    def test_a_file_replaced_during_a_direct_send_is_not_sent(self):
+        self.eligible()
+        self.cfg["preview_delivery"]["enabled"] = False
+        self.cfg["metricool"]["networks"] = ["tiktok"]
+        (self.cfg["data"] / "drafts" / REF / "plan.json").write_text(json.dumps({"approved": True, "copy": self.copy}))
+        other = b"a replacement render" * 20
+        sha = hashlib.sha256(other).hexdigest()
+
+        def replace(*a):  # with a pass of its own, so only the earlier bytes can tell
+            self.synced.write_bytes(other)
+            self.new_p.write_text(json.dumps(dict(current_pass(sha256=sha), sha256=sha)))
+        sent = mock.Mock(return_value={"plannerUrl": "p"})
+        self.patch(publish, "metricool_draft", sent)
+        self.patch(publish, "share_anyone_with_link", replace)
+        self.patch(publish, "drive_copy_problem", lambda *a: None)
+        self.patch(publish, "link_in_notion", lambda *a: "no brief")
+        self.patch(publish, "drive_link", lambda *a: f"https://drive.google.com/file/d/{self.private}/view")
+        self.patch(autoedit, "qa_video", lambda *a, **k: [])
+        self.current()
+        publish.run(self.cfg, argparse.Namespace(only=None, ready_dir=self.synced.parent, wait=0))
+        self.assertEqual((self.con.execute("select status from publish").fetchone()[0], sent.call_count),
+                         ("preview_hold", 0))
+
 
 if __name__ == "__main__":
     unittest.main()

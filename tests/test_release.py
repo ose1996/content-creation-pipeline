@@ -84,6 +84,7 @@ class ReleaseTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         self.con = sqlite3.connect(":memory:")
+        self.addCleanup(self.con.close)
         self.con.execute("create table scripts (source_id text, version int, status text, plan text)")
         self.con.execute("insert into scripts values ('ref', 2, 'rendered', ?)", (json.dumps({"copy": COPY}),))
         self.meta = {"per_network": True, "video": f"https://drive.google.com/file/d/{DID}/view",
@@ -244,6 +245,15 @@ class ReleaseEvidence(unittest.TestCase):
         res = self.go(once)
         self.assertEqual((res["state"], self.f.writes), ("partial", ["u-tt"]))
         self.assertIn("right before scheduling it", " ".join(res["problems"]))
+
+    def test_a_local_file_that_changed_holds_the_drafts(self):
+        evidence(self.data, "ref", 2, SHA)
+        (self.data / FILE).write_bytes(b"replaced")
+        self.con.execute("create table drafts (source_id text, output text)")
+        self.con.execute("insert into drafts values ('ref', ?)", (str(self.data / FILE),))
+        res = self.go()
+        self.assertEqual((res["state"], self.f.writes), ("blocked", []))
+        self.assertIn("has changed", " ".join(res["problems"]))
 
     def test_entries_already_queued_are_only_confirmed(self):
         for p in self.f.posts.values():

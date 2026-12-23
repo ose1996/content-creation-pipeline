@@ -11,6 +11,7 @@ The old sampler asked FFmpeg for `ceil(seconds × 4)` pictures from the containe
 - Times are exact fractions from the container's start. The frame table comes from the container's samples; every frame in a window is then decoded and its time compared with the table.
 - Every window of a range is decoded and drawn before the first visual call, so a fault late in the range costs no call.
 - Four targets a second over the half-open range, in windows of 12 s, at most 48 pictures a sheet. Each target gets the picture on screen at that moment. A long-held picture covers several targets only as far as its own stated duration reaches; where the next picture starts later than that, or no picture has started yet, the range is held. Some variable-rate files with reordered (B) pictures state durations that fall short and are held for this.
+- For a whole export the targets run to where the picture ends, even when the container's length is rounded down below it. If that needs one more sheet than the calls allow, and shows an unseen picture, the export is held.
 - The last picture that comes on screen before the end is always shown. It is added only if no target already shows it. For a whole export this is the file's last picture, even where the container's rounded length stops just short of it.
 - The range's end may pass the picture's end by 0.02 s (container rounding), or by up to 0.25 s when decoded sound reaches the end. Nothing is padded.
 - A finished export's picture must be within 0.5 s of its approved length, and its sound may outlast the picture by at most 0.25 s. These are the tolerances `autoedit.qa_video` already uses.
@@ -23,7 +24,9 @@ Limits, enforced while FFmpeg runs: 128 MB for each output stream of a listing (
 
 A range of L seconds never takes more than `ceil(L / 12)` calls, the same ceiling as before. One case needs a decision: if every available sheet is full and the last picture isn't on it (a range whose final window is longer than 11.75 s and at most 12 s, with a new picture in its last quarter second), the range is held instead of spending another call. Allowing it would mean one more call for such a range.
 
-Verdicts cached by the earlier sampler are not read. Each range that is asked about again costs its calls once more.
+A range with a verdict cached by the earlier sampler is held: the verdict isn't reused, and the range isn't asked about again. No other stretch of that file is asked about in the same run, so a search for a substitute opener spends none on it either. That second guard lasts one process and one file: a search that moves on to a different clip, or a later run that asks about an unanswered stretch first, makes calls as for any new range. Releasing held ranges needs an authorized decision (it costs one set of calls per range, up to 300 per hour of footage).
+
+A render recorded before the upgrade is still recognized as the same edit, so it is checked or held, not rendered again.
 
 ## Interfaces
 

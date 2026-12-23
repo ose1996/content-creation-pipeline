@@ -345,6 +345,26 @@ def voiceover_problems(cfg: dict, ref: str, render: dict, vd: dict) -> list[str]
     return out
 
 
+def local_change(cfg: dict, con: sqlite3.Connection, ref: str, render: dict) -> str | None:
+    """With the locker-room rule on: why this Mac's copy of the render no longer matches what is being released. None
+    when it matches, or isn't here (what goes out is the planner's copy, compared by SHA-256)."""
+    import locker_room
+    from logbook import fingerprint
+    if not locker_room.enabled(cfg):
+        return None
+    try:
+        row = con.execute("select output from drafts where source_id = ?", (ref,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    local = Path((row or [""])[0] or "")
+    try:
+        if local.name != render.get("file") or not local.is_file() or fingerprint(local)["sha256"] == render.get("sha256"):
+            return None
+    except OSError as e:
+        return f"{local.name} couldn't be read, so it can't be matched to the release ({e.strerror or e})"
+    return f"the local file {local.name} has changed since its playback check"
+
+
 # ---------- size label ----------
 WEIGHT = re.compile(r"^\s*(\d{2,3}(?:\.\d)?)\s*(lbs?|kg)\s*·\s*([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2})\b", re.I)
 SIZE_CONFLICT = "SIZE CONFLICT"
@@ -629,8 +649,9 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
         problems += [f"{n}: {why}" for n, why in bad.items()]
         return res
 
-    def unproven() -> str | None:  # the playback evidence for exactly the released bytes, read fresh
-        return sha_problem(cfg, ref, render.get("version"), render.get("sha256"))
+    def unproven() -> str | None:  # the evidence for exactly the released bytes, and the file here, read fresh
+        return (sha_problem(cfg, ref, render.get("version"), render.get("sha256"))
+                or local_change(cfg, con, ref, render))
     todo = [n for n, (state, _) in plan.items() if state == "todo"]
     if todo and (why := unproven()):  # entries already queued are only confirmed; nothing new goes out
         problems.append(why)
