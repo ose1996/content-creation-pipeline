@@ -328,9 +328,11 @@ def render_blocked(cfg: dict, job: str, revision: int, plan: dict, reason: BaseE
 
 
 def _evidence(cfg: dict, source: str, plan: dict) -> Path:
-    """Where the renderer keeps the evidence of this plan's check (autoedit.render_plan)."""
+    """Where the renderer keeps the evidence of this plan's check (autoedit.render_plan), named as it names it: with
+    the locker-room rule on, for the current sampler."""
+    from logbook import check_name
     cut = f"-c{plan['cut']}" if plan.get("cut") else ""
-    return cfg["data"] / "drafts" / source / f"export-check{cut}-v{plan.get('version')}.json"
+    return cfg["data"] / "drafts" / source / check_name(cfg, cut, plan.get("version"))
 
 
 def _prior(path: Path):
@@ -344,6 +346,26 @@ def _prior(path: Path):
         return False
 
 
+def _current_check(cfg: dict, path: Path, job: str, revision: int, allowed) -> dict | None:
+    """The saved check as it stands now. With the locker-room rule on it counts only as a release would take it: this
+    sampler and policy, the whole checked interval, these bytes and production's own record of the approved length."""
+    import locker_room
+    from logbook import approved_length
+    _allow(allowed)
+    check = json.loads(path.read_text())
+    if locker_room.enabled(cfg):
+        _allow(allowed)
+        approved = approved_length(cfg, job, revision)
+        if approved is None or not locker_room.bound(check, approved):
+            return None
+    return check
+
+
+def _file_identity(path: Path) -> tuple:
+    s = path.stat()
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
 def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict, res: dict, now=None,
                     proof: dict | None = None) -> int:
     """The one way an incident closes: script.py reports a render that just passed its checks. proof: what owned() gave
@@ -351,7 +373,9 @@ def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict,
     - the incident is this run's own, or was recorded before this run started (by order, not by clock),
     - the pass was stamped during this run: it isn't the one already on file, and is strictly later than both the
       run's start and the incident (an earlier or equal second proves nothing), and
-    - it is bound to the very bytes of the file.
+    - it is bound to the very bytes of the file, and with the locker-room rule on to the current sampler, policy,
+      interval and approved length, and
+    - the profile, the evidence's name, the evidence and the file are the same from the render's start to the close.
     Returns how many closed. source: the take the render was made from (where its evidence is)."""
     if not enabled(cfg) or not proof or proof["prior"] is False:
         return 0
@@ -359,8 +383,15 @@ def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict,
         return enabled(switch(cfg))
     try:
         _allow(on)
-        check = json.loads(_evidence(cfg, source, plan).read_text())
+        path = _evidence(cfg, source, plan)
+        if path != proof["evidence"] or _profile(cfg) != proof["profile"]:
+            return 0  # the rule or the profile changed while it rendered
+        check = _current_check(cfg, path, job, revision, on)
+        if check is None:
+            return 0
         out = Path(res["output"])
+        _allow(on)
+        identity = _file_identity(out)
         sha = hashlib.sha256()
         _allow(on)
         with open(out, "rb") as f:
@@ -374,6 +405,10 @@ def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict,
             return 0
         artifact, closed = artifact_of(plan), 0
         with store(cfg) as con:
+            # again, after the hashing and any wait for the store
+            if (_profile(cfg) != proof["profile"] or _current_check(cfg, path, job, revision, on) != check
+                    or _file_identity(out) != identity):
+                return 0
             for rec in _open(con):
                 if (rec["job"], rec["revision"], rec["artifact"]) != (job, revision, artifact) \
                         or not (rec["execution"] == proof["execution"] or rec["seq"] < proof["seq"]) \
@@ -528,8 +563,9 @@ def owned(cfg: dict, job: str, revision: int, plan: dict):
         try:
             with store(cfg) as con:
                 seq = _next(con)
-            run = {"execution": uuid.uuid4().hex, "seq": seq, "started": time.time(),
-                   "prior": _prior(_evidence(cfg, job.split("#")[0], plan)) if enabled(switch(cfg)) else False}
+            evidence = _evidence(cfg, job.split("#")[0], plan)
+            run = {"execution": uuid.uuid4().hex, "seq": seq, "started": time.time(), "evidence": evidence,
+                   "profile": _profile(cfg), "prior": _prior(evidence) if enabled(switch(cfg)) else False}
         except Disabled:
             run = None
         except Exception as e:  # noqa: BLE001  (unrecorded: nothing closes and nothing is called stalled)

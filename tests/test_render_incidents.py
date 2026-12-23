@@ -19,6 +19,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import frame_coverage  # noqa: E402
+import locker_room  # noqa: E402
 import logbook  # noqa: E402
 import notion_api  # noqa: E402
 import render_incidents as ri  # noqa: E402
@@ -328,7 +330,7 @@ def passed(cfg: dict, source: str, plan: dict, when: float, body: bytes = b"pict
     cut = f"-c{plan['cut']}" if plan.get("cut") else ""
     check = {"problems": [], "sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body),
              "qa_passed_at": datetime.fromtimestamp(when, timezone.utc).isoformat(timespec="seconds"), **over}
-    (d / f"export-check{cut}-v{plan.get('version')}.json").write_text(json.dumps(check))
+    (d / logbook.check_name(cfg, cut, plan.get("version"))).write_text(json.dumps(check))
     return {"title": "T", "output": str(out)}
 
 
@@ -1617,6 +1619,125 @@ class OnePassAtATime(Records):
         self.set(enabled=False)
         self.run_at(0)
         self.assertFalse((self.cfg["data"] / ri.PASS_LOCK).exists())
+
+
+class SamplerClosure(Records):
+    """With the locker-room rule on, a pass is read from the sampler's own file and counts only fully bound."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg["broll"] = {"locker_room_exclusion": True}
+        con = self.db()
+        con.execute("drop table drafts")
+        con.execute("create table drafts (source_id text primary key, output text, meta text)")
+        con.commit()
+        con.close()
+        self.approve(3.0)
+        self.held = ri.render_failed(self.cfg, "src_a", 1, PLAN, QAError("x"), now=NOW)
+        self.t = time.time() + 5
+
+    def approve(self, seconds, version=1):
+        con = self.db()
+        con.execute("insert or replace into drafts values ('src_a', null, ?)",
+                    (json.dumps({"expected_s": seconds, "meta": {"script_version": version}}),))
+        con.commit()
+        con.close()
+
+    def locker(self, body=b"picture", **over):
+        return {"sampler": frame_coverage.SAMPLER, "policy": locker_room.VERSION,
+                "sha256": hashlib.sha256(body).hexdigest(), "expected_s": 3.0, "interval": [0.0, 3.0],
+                "picture_s": 3.0, **over}
+
+    def render(self, during=None, locker=None, body=b"picture", **over):
+        with ri.owned(self.cfg, "src_a", 1, PLAN) as proof:
+            res = passed(self.cfg, "src_a", PLAN, self.t, body,
+                         **{"locker": self.locker(body) if locker is None else locker, **over})
+            if during:
+                during()
+        return ri.render_verified(self.cfg, "src_a", "src_a", 1, PLAN, res, proof=proof)
+
+    def open_incidents(self):
+        return [i["id"] for i in ri.view(self.cfg)]
+
+    def evidence(self):
+        return self.cfg["data"] / "drafts" / "src_a" / logbook.check_name(self.cfg, "-c1", 1)
+
+    def test_a_fully_bound_pass_in_the_samplers_file_closes(self):
+        self.assertIn(frame_coverage.SAMPLER, self.evidence().name)
+        self.assertEqual(ri._evidence(self.cfg, "src_a", PLAN), self.evidence())
+        self.assertEqual((self.render(), self.open_incidents()), (1, []))
+
+    def test_a_pass_in_the_old_file_name_closes_nothing(self):
+        def move():
+            self.evidence().rename(self.evidence().with_name("export-check-c1-v1.json"))
+        self.assertEqual((self.render(during=move), self.open_incidents()), (0, [self.held]))
+
+    def test_anything_short_of_the_current_binding_closes_nothing(self):
+        cases = {"no binding": {}, "sampler": self.locker(sampler="earlier"), "policy": self.locker(policy="earlier"),
+                 "other bytes": self.locker(sha256="0" * 64), "other length": self.locker(expected_s=2.0),
+                 "part of it": self.locker(interval=[1.0, 3.0]), "cut short": self.locker(interval=[0.0, 1.0]),
+                 "no picture end": self.locker(picture_s=None), "malformed": "yes"}
+        for name, locker in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.render(locker=locker), 0)
+                self.evidence().unlink()
+        self.assertEqual(self.open_incidents(), [self.held])
+
+    def test_without_productions_record_of_the_approved_length_nothing_closes(self):
+        for seconds, version in ((2.0, 1), (3.0, 2), (None, 1)):
+            with self.subTest(seconds=seconds, version=version):
+                self.approve(seconds, version)
+                self.assertEqual(self.render(), 0)
+                self.evidence().unlink()
+        self.assertEqual(self.open_incidents(), [self.held])
+
+    def test_the_rule_switched_while_rendering_closes_nothing(self):
+        def rule_off():
+            self.cfg["broll"] = {}
+        self.assertEqual(self.render(during=rule_off), 0)
+        self.assertEqual(self.open_incidents(), [self.held])
+
+    def test_what_changes_while_the_file_is_hashed_closes_nothing(self):
+        out = self.cfg["data"] / "src_a.mp4"
+
+        def other_policy():
+            check = json.loads(self.evidence().read_text())
+            self.evidence().write_text(json.dumps(dict(check, locker=self.locker(policy="earlier"))))
+        for name, change in (("evidence", other_policy), ("approval", lambda: self.approve(9.0)),
+                             ("file", lambda: os.utime(out, ns=(1, 1)))):
+            with self.subTest(name):
+                self.approve(3.0)
+                real, done = hashlib.sha256, []
+
+                def sha256(*a):
+                    got = real(*a)
+                    if not a and not done:
+                        done.append(change())
+                    return got
+                with ri.owned(self.cfg, "src_a", 1, PLAN) as proof:
+                    res = passed(self.cfg, "src_a", PLAN, self.t, locker=self.locker())
+                with mock.patch.object(ri.hashlib, "sha256", sha256):
+                    self.assertEqual(ri.render_verified(self.cfg, "src_a", "src_a", 1, PLAN, res, proof=proof), 0)
+                self.assertEqual(len(done), 1)
+                self.evidence().unlink()
+        self.assertEqual(self.open_incidents(), [self.held])
+
+    def test_the_profile_rewritten_while_rendering_closes_nothing(self):
+        profile = self.root / "profile"
+        profile.mkdir()
+        self.cfg["dir"] = profile
+        text = json.dumps({"render_diagnosis": {"enabled": True}})
+        (profile / "pipeline.json").write_text(text)
+        os.utime(profile / "pipeline.json", ns=(1, 1))
+        self.assertEqual(self.render(during=lambda: (profile / "pipeline.json").write_text(text + " ")), 0)
+        self.assertEqual(self.open_incidents(), [self.held])
+
+    def test_the_rule_off_keeps_the_plain_name_and_needs_no_binding(self):
+        self.cfg["broll"] = {}
+        self.assertEqual(self.evidence().name, "export-check-c1-v1.json")
+        with ri.owned(self.cfg, "src_a", 1, PLAN) as proof:
+            res = passed(self.cfg, "src_a", PLAN, self.t)
+        self.assertEqual(ri.render_verified(self.cfg, "src_a", "src_a", 1, PLAN, res, proof=proof), 1)
 
 
 class EnabledWatcher(unittest.TestCase):
