@@ -215,19 +215,28 @@ def artifact_of(plan: dict) -> str:
     return "plan:" + digest({k: plan.get(k) for k in RENDER_KEYS})
 
 
-def fingerprint(cfg: dict, job: str, con=None) -> str | None:
+def _allow(check) -> None:
+    if not check():
+        raise Disabled
+
+
+def fingerprint(cfg: dict, job: str, con=None, allowed=None) -> str | None:
     """Everything local that a post's approval and state rest on: its whole record and the approval the card check saw.
-    None: no such post. Raises when it can't be read."""
+    None: no such post. Raises when it can't be read, and Disabled when allowed() says no before either read."""
+    allowed = allowed or (lambda: enabled(switch(cfg)))
+    _allow(allowed)
     own = con is None
     if own:
         con = _studio(cfg)
     try:
+        _allow(allowed)
         row = con.execute("select * from scripts where source_id = ?", (job,)).fetchone()
     finally:
         if own:
             con.close()
     if row is None:
         return None
+    _allow(allowed)
     try:
         queued = json.loads((cfg["data"] / "render-queue.json").read_text()).get(job)
     except FileNotFoundError:
@@ -306,10 +315,14 @@ def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict,
     Returns how many closed. source: the take the render was made from (where its evidence is)."""
     if not enabled(cfg) or not proof or proof["prior"] is False:
         return 0
+    def on() -> bool:
+        return enabled(switch(cfg))
     try:
+        _allow(on)
         check = json.loads(_evidence(cfg, source, plan).read_text())
         out = Path(res["output"])
         sha = hashlib.sha256()
+        _allow(on)
         with open(out, "rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 sha.update(chunk)
@@ -456,11 +469,17 @@ def _held(cfg: dict) -> tuple:
     return raw, _unlocked(cfg), lock_identity(cfg)
 
 
+def _bound(lock: list) -> bool:
+    """Whether the watcher that started this process made this very lock itself (watch.sh bind_lock)."""
+    return os.environ.get("RENDER_LOCK_BINDING") == ":".join(map(str, lock))
+
+
 @contextlib.contextmanager
 def owned(cfg: dict, job: str, revision: int, plan: dict):
     """script.py holds this around each of its renders. It gives that run's proof for render_verified (None when the
     store can't say where the run sits), and records who renders the exact revision: process, run, lock and pipeline.
-    Without that record a render is never called stalled. It never affects the render. The record carries a digest of
+    Without that record a render is never called stalled, and none is made unless the watcher that started this process
+    made the lock itself: one found held, or taken over as stale, is nobody's here. It never affects the render. The record carries a digest of
     the post's record as the render started: what a retry of its stall would rest on."""
     run = None
     if enabled(cfg):
@@ -468,7 +487,7 @@ def owned(cfg: dict, job: str, revision: int, plan: dict):
             with store(cfg) as con:
                 seq = _next(con)
             run = {"execution": uuid.uuid4().hex, "seq": seq, "started": time.time(),
-                   "prior": _prior(_evidence(cfg, job.split("#")[0], plan))}
+                   "prior": _prior(_evidence(cfg, job.split("#")[0], plan)) if enabled(switch(cfg)) else False}
         except Disabled:
             run = None
         except Exception as e:  # noqa: BLE001  (unrecorded: nothing closes and nothing is called stalled)
@@ -476,7 +495,7 @@ def owned(cfg: dict, job: str, revision: int, plan: dict):
     if run:
         try:
             lock = lock_identity(cfg)
-            process = lock and process_identity(os.getpid())
+            process = lock and _bound(lock) and process_identity(os.getpid())
             if process and enabled(switch(cfg)):
                 try:
                     inputs = fingerprint(cfg, job)
@@ -488,6 +507,8 @@ def owned(cfg: dict, job: str, revision: int, plan: dict):
                 p = cfg["data"] / OWNER
                 with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
                     json.dump(rec, f)
+        except Disabled:
+            pass
         except Exception as e:  # noqa: BLE001
             print(f"render diagnosis unavailable ({type(e).__name__})")
     try:
@@ -520,7 +541,8 @@ def checkpoint(cfg: dict) -> tuple[dict, dict] | None:
 
 def observe(cfg: dict, timer, fresh=None) -> None:
     """A frame count unchanged for two expected intervals is checked once. A heartbeat alone proves no progress."""
-    got = checkpoint(cfg)
+    on = fresh or (lambda: switch(cfg))
+    got = checkpoint(cfg) if enabled(on()) else None
     with store(cfg, fresh) as con:
         wall, up = timer()[:2]  # after the count was read, and after any wait for the store
         if not got:
@@ -537,7 +559,7 @@ def observe(cfg: dict, timer, fresh=None) -> None:
                         _put(con, rec)
             prev = {"checkpoint": cp, "since": up, "checked": False}
         elif (not prev["checked"] and up - prev["since"] >= MISSED * INTERVALS[cp["stage"]]
-              and checkpoint(cfg) == got):  # still the same run at the same count
+              and enabled(on()) and checkpoint(cfg) == got):  # still the same run at the same count
             prev["checked"] = True  # recorded once, from the run's own record: production is read by the inspection
             inputs = o.get("inputs")
             _record(cfg, con, o["job"], o["revision"], o["artifact"], "stalled",
@@ -640,18 +662,25 @@ def _retry(cfg: dict, timer, reader, fresh) -> bool:
                 cur.update(note=why, retry=None)
                 _put(con, cur)
                 continue
+        def allowed() -> bool:
+            return retries_enabled(fresh()) and _profile(cfg) == profile
         try:
             with store(cfg, fresh) as con:
                 rec = _get(con, rec["id"])
+            _allow(allowed)
             held = _held(cfg)
-            same = ownership_clear(cfg, rec) and fingerprint(cfg, rec["job"]) == rec["authority"]["inputs"]
+            same = (ownership_clear(cfg, rec)
+                    and fingerprint(cfg, rec["job"], allowed=allowed) == rec["authority"]["inputs"])
             with store(cfg, fresh) as con:  # the incident itself, after the slower checks
                 rec = _get(con, rec["id"])
             # last, after any wait for the store: the record and lock haven't moved since they were judged
             same = (same and rec["state"] == "open" and not rec["drifted"] and bool(rec["retry"])
                     and _held(cfg) == held)
         except Disabled:
-            raise
+            if not enabled(fresh()):
+                raise  # all of diagnosis is off: not even this is written
+            _finish(cfg, fresh, rec, effect, timer, "skipped", "not read: switched off or the profile changed")
+            return True
         except Exception:  # noqa: BLE001  (spent: it isn't tried a third time)
             _finish(cfg, fresh, rec, effect, timer, "failed", "the inputs couldn't be rechecked; the retry is spent")
             return True

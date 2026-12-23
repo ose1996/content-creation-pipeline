@@ -1,4 +1,5 @@
 """OF-036 §3: bounded render diagnosis on temporary records and synthetic clocks. No service, media or model."""
+import contextlib
 import errno
 import hashlib
 import json
@@ -25,6 +26,7 @@ import test_production_review as tprv  # noqa: E402  (module only: its test clas
 
 NOW = (1_000_000.0, 5_000.0, 7_000.0)  # wall, awake, since boot
 REAL_IDENTITY = ri.process_identity
+REAL_BOUND = ri._bound
 
 
 def at(seconds: float, wall: float = 0) -> tuple:
@@ -61,6 +63,9 @@ class Records(unittest.TestCase):
         identity = mock.patch.object(ri, "process_identity", lambda pid: f"started {pid}")
         identity.start()
         self.addCleanup(identity.stop)
+        bound = mock.patch.object(ri, "_bound", lambda lock: True)  # as if the watcher made the test's lock
+        bound.start()
+        self.addCleanup(bound.stop)
         self.cfg = {"name": "t", "data": data, "env": {}, "people": {"creator": "Ose", "reviewer": "Dot"},
                     "render_diagnosis": {"enabled": True, "retries": True}}
         con = self.db()
@@ -747,6 +752,16 @@ class LiveClosureAfterRetry(tprv.Review):
             self.turn()
         self.assertEqual((len(runs), self.plan(tprv.LIFT)["status"], ri.view(self.w.cfg)), (2, "rendered", []))
 
+    def test_with_diagnosis_off_a_live_render_is_left_exactly_to_production(self):
+        self.carded("L2")
+        self.w.approve(self.w.card(tprv.LIFT), prop=False)
+        with mock.patch.object(script, "render_plan",
+                               side_effect=lambda cfg, source, man, final, *_: passed(cfg, source, final, time.time())), \
+                mock.patch.object(ri, "render_verified") as verified:
+            self.turn()
+        self.assertEqual((self.plan(tprv.LIFT)["status"], verified.call_count), ("rendered", 0))
+        self.assertFalse((self.w.cfg["data"] / ri.STORE).exists())
+
 
 class VerifiedOwnershipForRetry(Records):
     """The incident's own run is checked like any other: its process and its lock, or nothing is read."""
@@ -1127,6 +1142,68 @@ class CheckedRightBeforeTheRead(Records):
             self.run_at(t)
         self.assertEqual((self.reader.call_count, self.claims()), (0, 1))
 
+    @contextlib.contextmanager
+    def production_reads(self, after_studio=None):
+        """Every read of studio.db and of the approval queue, listed. after_studio: run right after the record's."""
+        seen, studio, text = [], ri._studio, Path.read_text
+
+        class Studio:
+            def __init__(self, con):
+                self.con = con
+
+            def execute(self, *a):
+                seen.append("studio.db")
+                rows = self.con.execute(*a).fetchall()
+                if after_studio:
+                    after_studio()
+                return mock.Mock(fetchone=lambda: rows[0] if rows else None)
+
+            def close(self):
+                self.con.close()
+
+        def read_text(path, *a, **k):
+            if path.name == "render-queue.json":
+                seen.append(path.name)
+            return text(path, *a, **k)
+        with mock.patch.object(ri, "_studio", lambda cfg: Studio(studio(cfg))), \
+                mock.patch.object(Path, "read_text", read_text):
+            yield seen
+
+    def test_off_during_the_ownership_check_reads_neither_the_record_nor_the_queue(self):
+        for off in ({"retries": False}, {"enabled": False}):
+            with self.subTest(off=off):
+                (self.cfg["data"] / ri.STORE).unlink()
+                self.set(retries=True)
+                ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
+                self.waiting()
+                with self.production_reads() as seen, self.during("ownership_clear", lambda: self.set(**off)):
+                    self.run_at(300)
+                self.assertEqual((seen, self.reader.call_count), ([], 0))
+
+    def test_off_after_the_record_is_read_leaves_the_queue_unread(self):
+        self.waiting()
+        with self.production_reads(lambda: self.set(retries=False)) as seen:
+            self.run_at(300)
+        self.assertEqual((seen, self.reader.call_count), (["studio.db"], 0))
+        self.assertIn("switched off", self.note())
+
+    def test_left_on_the_record_and_queue_are_both_checked(self):
+        self.waiting()
+        with self.production_reads() as seen:
+            self.run_at(300)
+        self.assertEqual((seen, self.reader.call_count), (["studio.db", "render-queue.json"], 1))
+
+    def test_off_on_disk_a_hold_a_render_start_and_a_pass_read_nothing(self):
+        (self.cfg["dir"] / "pipeline.json").write_text(json.dumps({"render_diagnosis": {"enabled": False}}))
+        (self.root / "workspace" / ".render.lock").mkdir()
+        with self.production_reads() as seen, mock.patch.object(ri, "_prior") as prior:
+            ri.render_failed(self.cfg, "src_a", 1, PLAN, QAError("x"))  # loaded as on, off since
+            with ri.owned(self.cfg, "src_a", 1, PLAN) as proof:
+                self.assertIsNone(proof)
+            ri.render_verified(self.cfg, "src_a", "src_a", 1, PLAN, {"output": "x"},
+                               proof={"prior": None, "started": 0, "execution": "e", "seq": 1})
+        self.assertEqual((seen, prior.call_count), ([], 0))
+
     def test_off_and_on_during_the_ownership_or_record_check_reads_nothing(self):
         for name in ("ownership_clear", "fingerprint"):
             with self.subTest(name):
@@ -1235,6 +1312,95 @@ class StallSeenAgain(Records):
             self.assertEqual(REAL_IDENTITY(1), "x")
         env = run.call_args.kwargs["env"]
         self.assertEqual((env["LC_ALL"], env["TZ"]), ("C", "UTC0"))
+
+
+class LockBinding(Records):
+    progress = OwnedStall.progress
+
+    def setUp(self):
+        super().setUp()
+        self.post(status="pending")
+        self.lock = self.root / "workspace" / ".render.lock"
+        self.lock.mkdir()
+        self.record = self.cfg["data"] / ri.OWNER
+        real = mock.patch.object(ri, "_bound", REAL_BOUND)
+        real.start()
+        self.addCleanup(real.stop)
+
+    def run_with(self, binding):
+        env = {} if binding is None else {"RENDER_LOCK_BINDING": binding}
+        with mock.patch.dict(os.environ, env):
+            if binding is None:
+                os.environ.pop("RENDER_LOCK_BINDING", None)
+            with ri.owned(self.cfg, "src_a", 1, PLAN):
+                self.progress()
+                for t in (0, 700, 1400):
+                    self.cycle(t)
+                return self.record.exists(), [i["class"] for i in ri.view(self.cfg)]
+
+    def test_a_lock_the_watcher_did_not_say_it_made_is_nobodys(self):
+        dev, ino, mtime = ri.lock_identity(self.cfg)
+        for binding in (None, "", "1", f"{dev}:{ino + 1}:{mtime}", f"{dev}:{ino}:{mtime - 1}"):
+            with self.subTest(binding=binding):
+                self.assertEqual(self.run_with(binding), (False, []))
+
+    def test_the_lock_the_watcher_made_is_owned(self):
+        self.assertEqual(self.run_with(":".join(map(str, ri.lock_identity(self.cfg)))), (True, ["stalled"]))
+
+
+class WatcherBinding(unittest.TestCase):
+    """The real watch.sh taking the real lock; every command that could reach this Mac or a service is a stand-in."""
+
+    def watch(self, section, stale=False, inherited=None):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        root, engine = Path(t.name).resolve(), Path(__file__).resolve().parents[1] / "engine"
+        for d in ("engine", ".venv/bin", "workspace/.deploy-guard", "workspace/t/data", "pipelines/t", "drive/in"):
+            (root / d).mkdir(parents=True)
+        for name in ("watch.sh", "common.py"):
+            (root / "engine" / name).write_bytes((engine / name).read_bytes())
+        (root / "engine/deployment_guard.py").write_text("")
+        (root / "engine/render_incidents.py").write_text("")
+        (root / "engine/intake.py").write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "root = Path(__file__).resolve().parents[1]\n"
+            "if sys.argv[2] == 'receive':\n"
+            "    s = (root / 'workspace/.render.lock').stat()\n"
+            "    (root / 'seen').write_text(json.dumps([os.environ.get('RENDER_LOCK_BINDING'),\n"
+            "                                           f'{s.st_dev}:{s.st_ino}:{s.st_mtime_ns}']))\n"
+            "print(0)\n")
+        (root / "workspace/.deploy-guard/lock").touch()
+        (root / ".venv/bin/python3").symlink_to(os.path.realpath(sys.executable))
+        for name in ("osascript", "open", "pgrep"):
+            (root / ".venv/bin" / name).write_text("#!/bin/sh\nexit 0\n")
+            (root / ".venv/bin" / name).chmod(0o700)
+        profile = {"drive": {"inbox": "in", "ready": "out"}}
+        if section:
+            profile["render_diagnosis"] = section
+        (root / "pipelines/t/pipeline.json").write_text(json.dumps(profile))
+        (root / "pipelines/t/local.env").write_text(f"DRIVE_ROOT={root / 'drive'}\n")
+        (root / "drive/in/a.mov").touch()
+        if stale:
+            (root / "workspace/.render.lock").mkdir()
+            os.utime(root / "workspace/.render.lock", (time.time() - 30000,) * 2)
+        env = {"HOME": str(root), **({"RENDER_LOCK_BINDING": inherited} if inherited else {})}
+        with open(root / "err", "w") as err:
+            r = subprocess.run(["/bin/bash", str(root / "engine/watch.sh"), "t"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=err, timeout=60)
+        self.assertEqual(r.returncode, 0, (root / "err").read_text())
+        self.assertFalse((root / "workspace/.render.lock").exists())
+        return json.loads((root / "seen").read_text())
+
+    def test_only_a_lock_the_run_has_just_made_is_passed_on(self):
+        said, lock = self.watch({"enabled": True})
+        self.assertEqual(said, lock)
+        self.assertIsNone(self.watch({"enabled": True}, stale=True)[0])
+        self.assertIsNone(self.watch({"enabled": True}, stale=True, inherited="1:2:3")[0])
+
+    def test_without_diagnosis_nothing_is_passed_on(self):
+        self.assertIsNone(self.watch(None)[0])
+        self.assertIsNone(self.watch(None, inherited="1:2:3")[0])
 
 
 class EnabledWatcher(unittest.TestCase):

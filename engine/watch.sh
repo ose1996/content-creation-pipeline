@@ -42,6 +42,12 @@ python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1
 # a long run (a render, B-roll tagging) blocks the next minute's run, so keep the data fresh while this one lasts
 ( while sleep 30 && kill -0 $$ 2>/dev/null; do touch "$P_DATA/.beat-watch"; diagnose; python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1; done ) &
 LOCK="$ROOT/workspace/.render.lock"   # one edit at a time across all pipelines (rendering is heavy)
+# Stall diagnosis owns a render only when the run that started it has just made the lock itself: never a lock it found,
+# took over or inherited word of. Said to the scripts this run starts; nothing unless the profile has diagnosis.
+unset RENDER_LOCK_BINDING
+bind_lock() {
+  [ "$DIAGNOSE" != 1 ] || export RENDER_LOCK_BINDING="$(python3 -I -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}:{s.st_mtime_ns}")' "$LOCK")"
+}
 PHOTOS_EVERY_MIN=${PHOTOS_EVERY_MIN:-30}
 SYNC_WAIT=${SYNC_WAIT:-120}
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
@@ -293,6 +299,7 @@ if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
     || [ "$inv_due" -eq 1 ] || [ "$live_due" -eq 1 ] || [ "$preview_due" -gt 0 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
+  bind_lock
   transcribe_and_script
   preview
   publish
@@ -307,6 +314,8 @@ fi
 
 if ! mkdir "$LOCK" 2>/dev/null; then
   if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +360)" ]; then rm -rf "$LOCK"; mkdir "$LOCK"; else exit 0; fi
+else
+  bind_lock
 fi
 trap 'rm -rf "$LOCK"' EXIT
 

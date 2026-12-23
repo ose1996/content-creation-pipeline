@@ -2327,8 +2327,9 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     changed(cfg, f"Rendered and checked: {cards_title} ({Path(res['output']).name})")
     answer(), finished(), unblocked(cfg, key)
     print(f"{key}: rendered {Path(res['output']).name}")
-    con.commit()
-    render_incidents.render_verified(cfg, base, key, version, final, res, proof=proof)
+    if proof:  # only with diagnosis on: the close rests on the saved record
+        con.commit()
+        render_incidents.render_verified(cfg, base, key, version, final, res, proof=proof)
     return "rendered"
 
 
