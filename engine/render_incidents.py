@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import math
@@ -31,7 +32,8 @@ import common  # noqa: E402
 CODES = ("coverage", "exclusion", "unknown")  # an exception's qa_code; anything else it says is "unknown"
 HOLDS = ("permission", "budget", "conflict")  # an exception's hold_code, or a hold production itself decided
 STORE, SCHEMA = "render-incidents.db", 3
-OWNER = "render-owner.json"  # data/: which process is running which render of this pipeline, while it runs
+OWNER = "render-owner.json"
+PASS_LOCK = "render-incidents.lock"  # this mechanism's own: held by one pass, never removed  # data/: which process is running which render of this pipeline, while it runs
 # Seconds a frame count may stand still before one progress interval is missed. A stage that isn't listed counts
 # nothing while it runs ("starting", "checking"): it is unknown, never stalled.
 INTERVALS = {"rendered": 300, "stitched": 300}
@@ -220,9 +222,10 @@ def _allow(check) -> None:
         raise Disabled
 
 
-def fingerprint(cfg: dict, job: str, con=None, allowed=None) -> str | None:
+def fingerprint(cfg: dict, job: str, con=None, allowed=None, found: dict | None = None) -> str | None:
     """Everything local that a post's approval and state rest on: its whole record and the approval the card check saw.
-    None: no such post. Raises when it can't be read, and Disabled when allowed() says no before either read."""
+    None: no such post. Raises when it can't be read, and Disabled when allowed() says no before either read.
+    found: given the record's version, from that same read."""
     allowed = allowed or (lambda: enabled(switch(cfg)))
     _allow(allowed)
     own = con is None
@@ -230,7 +233,10 @@ def fingerprint(cfg: dict, job: str, con=None, allowed=None) -> str | None:
         con = _studio(cfg)
     try:
         _allow(allowed)
-        row = con.execute("select * from scripts where source_id = ?", (job,)).fetchone()
+        cursor = con.execute("select * from scripts where source_id = ?", (job,))
+        row = cursor.fetchone()
+        if found is not None and row is not None:
+            found["version"] = row[[c[0] for c in cursor.description].index("version")]
     finally:
         if own:
             con.close()
@@ -466,6 +472,8 @@ def _held(cfg: dict) -> tuple:
         raw = (cfg["data"] / OWNER).read_text()
     except FileNotFoundError:
         raw = None
+    except (OSError, ValueError) as e:
+        raw = type(e)  # unreadable: ownership_clear says it isn't clear
     return raw, _unlocked(cfg), lock_identity(cfg)
 
 
@@ -497,16 +505,19 @@ def owned(cfg: dict, job: str, revision: int, plan: dict):
             lock = lock_identity(cfg)
             process = lock and _bound(lock) and process_identity(os.getpid())
             if process and enabled(switch(cfg)):
+                found = {}
                 try:
-                    inputs = fingerprint(cfg, job)
+                    inputs = fingerprint(cfg, job, found=found)
                 except (OSError, ValueError, AttributeError, sqlite3.Error):
                     inputs = None  # nothing to compare with later: never retried
                 rec = {"pipeline": cfg["name"], "job": job, "revision": int(revision), "artifact": artifact_of(plan),
                        "pid": os.getpid(), "process": process, "execution": run["execution"], "lock": lock,
                        "started": run["started"], "inputs": inputs}
                 p = cfg["data"] / OWNER
-                with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
-                    json.dump(rec, f)
+                _allow(lambda: enabled(switch(cfg)))  # reading the record took time: nothing is written once off
+                if found.get("version", int(revision)) == int(revision):  # another revision than the post's: unknown
+                    with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
+                        json.dump(rec, f)
         except Disabled:
             pass
         except Exception as e:  # noqa: BLE001
@@ -514,7 +525,9 @@ def owned(cfg: dict, job: str, revision: int, plan: dict):
     try:
         yield run
     finally:
-        if run and (owner(cfg) or {}).get("execution") == run["execution"]:
+        # the render took a long time: once off, even this run's own record is left where it is (it names a process
+        # and lock that will be gone, so it proves nothing)
+        if run and enabled(switch(cfg)) and (owner(cfg) or {}).get("execution") == run["execution"]:
             with contextlib.suppress(OSError):
                 (cfg["data"] / OWNER).unlink()  # only this run's own record
 
@@ -692,6 +705,23 @@ def _retry(cfg: dict, timer, reader, fresh) -> bool:
     return False
 
 
+@contextlib.contextmanager
+def _alone(cfg: dict, fresh):
+    """Whether this is the only pass over this pipeline; another one just leaves. So no pass judges a claim or a retry
+    that a live one is working on. The system drops the lock with the process: a dead pass leaves nothing to remove."""
+    _allow(lambda: enabled(fresh()))
+    fd = os.open(cfg["data"] / PASS_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+    finally:
+        os.close(fd)
+
+
 def cycle(cfg: dict, now=None, reader=None, fresh=None) -> None:
     """One pass, run by watch.sh. fresh: the switches as they are now, read again before every read and write. now: a
     fixed clock() triple or a function giving one; the time is taken again at each event, never once per pass."""
@@ -700,7 +730,9 @@ def cycle(cfg: dict, now=None, reader=None, fresh=None) -> None:
     fresh = fresh or (lambda: switch(cfg))
     try:
         timer = now if callable(now) else (lambda: now) if now else clock
-        _pass(cfg, timer, reader or inspect, fresh)
+        with _alone(cfg, fresh) as alone:
+            if alone:
+                _pass(cfg, timer, reader or inspect, fresh)
     except Disabled:
         return
 

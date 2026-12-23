@@ -36,6 +36,8 @@ Each incident gets one local read of the post's record, claimed before it runs: 
 
 A retry rests on what was recorded when the incident was first seen: the post's record and approval, and the run. For a stall the record and approval are those from when its render started. A repeat that finds any of it changed ends the retry, even if it later changes back. It also doesn't run when ownership can't be verified: an unreadable ownership record, a process that can't be identified (`ps` refused included), a lock that isn't the recorded run's own, or a lock that no record explains.
 
+One pass runs at a time per pipeline (`data/render-incidents.lock`, held with `flock`, never removed); a second one does nothing. A render's own ownership record is neither written nor removed once diagnosis is off.
+
 It never renders, restarts, removes a lock, calls a service or model, or sends a message.
 
 An incident closes only when `script.py` reports a render that just passed its checks: the same post, version and rendered plan, from the incident's own run or one started after it was recorded, with evidence bound to the file's exact bytes. The pass must have been stamped during that run, strictly after both its start and the incident. A pass carried over for identical bytes, or a reused render, keeps its old stamp and closes nothing. Neither does a rendered status, a file on disk or a later version.

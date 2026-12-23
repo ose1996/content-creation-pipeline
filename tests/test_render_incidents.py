@@ -1,6 +1,7 @@
 """OF-036 §3: bounded render diagnosis on temporary records and synthetic clocks. No service, media or model."""
 import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -52,6 +53,17 @@ def enable(cfg: dict) -> None:
     (Path(cfg["dir"]) / "pipeline.json").write_text(json.dumps({"render_diagnosis": {"enabled": True}}))
 
 
+class AssertionsCanFail(unittest.TestCase):
+    """A helper named like one of unittest's own methods silently disarms assertions (`fail` once did here)."""
+
+    def test_no_test_class_replaces_a_method_of_unittests(self):
+        own = {n for n in dir(unittest.TestCase) if not n.startswith("__")} - {"setUp", "tearDown", "setUpClass",
+                                                                               "tearDownClass"}
+        classes = [c for c in globals().values() if isinstance(c, type) and issubclass(c, unittest.TestCase)
+                   and c.__module__ == __name__]
+        self.assertEqual([(c.__name__, n) for c in classes for n in own & set(vars(c))], [])
+
+
 class Records(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
@@ -84,7 +96,7 @@ class Records(unittest.TestCase):
         con.commit()
         con.close()
 
-    def fail(self, job="src_a", version=1, code="coverage", after=0, plan=None, **facts):
+    def hold_failed(self, job="src_a", version=1, code="coverage", after=0, plan=None, **facts):
         return ri.render_failed(self.cfg, job, version, plan or {"cut": 1}, Failed(code=code, **facts), now=at(after))
 
     def cycle(self, after=0, reader=None, fresh=None):
@@ -101,7 +113,7 @@ class Incidents(Records):
     def test_disabled_writes_nothing_and_both_switches_must_be_exactly_true(self):
         for section in (None, {}, {"enabled": "true"}, {"retries": True}):
             self.cfg["render_diagnosis"] = section
-            self.assertIsNone(self.fail())
+            self.assertIsNone(self.hold_failed())
             self.cycle()
             self.assertFalse(ri.acknowledge(self.cfg, "x"))
             self.assertEqual(ri.view(self.cfg), [])
@@ -110,20 +122,20 @@ class Incidents(Records):
         self.assertFalse(ri.retries_enabled(self.cfg))
 
     def test_repeats_are_one_private_incident_and_new_evidence_needs_a_new_acknowledgement(self):
-        first = self.fail(expected_samples=13, decoded_samples=12, note="secret")
-        self.assertEqual(self.fail(after=60, expected_samples=13, decoded_samples=12), first)
+        first = self.hold_failed(expected_samples=13, decoded_samples=12, note="secret")
+        self.assertEqual(self.hold_failed(after=60, expected_samples=13, decoded_samples=12), first)
         [i] = ri.view(self.cfg)
         self.assertEqual((i["seen"], i["owner"], i["route"]), (2, "Engineering", "engineering"))
         self.assertIn("expected samples 13, decoded samples 12", i["detail"])
         self.assertNotIn("secret", i["detail"])
         self.assertIn("handoff to Engineering not acknowledged", i["detail"])
         self.assertTrue(ri.acknowledge(self.cfg, first, now=NOW[0]))
-        self.fail(after=90, expected_samples=13, decoded_samples=12)
+        self.hold_failed(after=90, expected_samples=13, decoded_samples=12)
         self.assertIn("handoff acknowledged", ri.view(self.cfg)[0]["detail"])
-        self.fail(after=120, expected_samples=14, decoded_samples=12)
+        self.hold_failed(after=120, expected_samples=14, decoded_samples=12)
         self.assertIn("not acknowledged", ri.view(self.cfg)[0]["detail"])
         self.assertEqual(os.stat(self.cfg["data"] / ri.STORE).st_mode & 0o777, 0o600)
-        self.fail(version=2, after=130)
+        self.hold_failed(version=2, after=130)
         self.assertEqual(len(ri.view(self.cfg)), 2)
 
     def test_only_the_structured_code_classifies_and_no_message_is_kept(self):
@@ -147,14 +159,14 @@ class Incidents(Records):
         con.close()
         before = (self.cfg["data"] / ri.STORE).read_bytes()
         with mock.patch("builtins.print"):
-            self.assertIsNone(self.fail())
+            self.assertIsNone(self.hold_failed())
         for call in (lambda: self.cycle(reader=reader), lambda: ri.view(self.cfg)):
             self.assertRaises(ri.StoreError, call)
         self.assertEqual((self.cfg["data"] / ri.STORE).read_bytes(), before)
         (self.cfg["data"] / ri.STORE).unlink()
         (self.cfg["data"] / ri.STORE).mkdir()
         with mock.patch("builtins.print"):
-            self.assertIsNone(self.fail())
+            self.assertIsNone(self.hold_failed())
         self.assertRaises(OSError, self.cycle, 0, reader)
         reader.assert_not_called()
 
@@ -752,6 +764,19 @@ class LiveClosureAfterRetry(tprv.Review):
             self.turn()
         self.assertEqual((len(runs), self.plan(tprv.LIFT)["status"], ri.view(self.w.cfg)), (2, "rendered", []))
 
+    def test_diagnosis_switched_off_during_a_live_render_adds_nothing_after_it(self):
+        enable(self.w.cfg)
+        self.carded("L2")
+        self.w.approve(self.w.card(tprv.LIFT), prop=False)
+
+        def render(cfg, source, man, final, *_):
+            (Path(cfg["dir"]) / "pipeline.json").write_text(json.dumps({"render_diagnosis": {"enabled": False}}))
+            return passed(cfg, source, final, time.time())
+        with mock.patch.object(script, "render_plan", side_effect=render), \
+                mock.patch.object(ri, "render_verified") as verified:
+            self.turn()
+        self.assertEqual((self.plan(tprv.LIFT)["status"], verified.call_count), ("rendered", 0))
+
     def test_with_diagnosis_off_a_live_render_is_left_exactly_to_production(self):
         self.carded("L2")
         self.w.approve(self.w.card(tprv.LIFT), prop=False)
@@ -890,14 +915,14 @@ class DisabledWritesNothing(Records):
 
     def test_off_while_a_stall_is_being_recorded_rolls_it_back(self):
         self.stall_setup()
-        before, real = self.db_file.read_bytes(), ri.job_row
+        before, real, recorded = self.db_file.read_bytes(), ri._record, []
 
-        def turn_off(cfg, job):
+        def turn_off(*a):
+            recorded.append(real(*a))
             self.on = False
-            return real(cfg, job)
-        with mock.patch.object(ri, "job_row", turn_off):
+        with mock.patch.object(ri, "_record", turn_off):
             self.cycle(700, fresh=self.fresh)
-        self.assertEqual((self.db_file.read_bytes(), ri.view(self.cfg)), (before, []))
+        self.assertEqual((len(recorded), self.db_file.read_bytes(), ri.view(self.cfg)), (1, before, []))
 
     def test_off_while_the_read_runs_leaves_its_result_unwritten(self):
         ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
@@ -1401,6 +1426,92 @@ class WatcherBinding(unittest.TestCase):
     def test_without_diagnosis_nothing_is_passed_on(self):
         self.assertIsNone(self.watch(None)[0])
         self.assertIsNone(self.watch(None, inherited="1:2:3")[0])
+
+
+class OwnerRecordOnceOff(Records):
+    post, set = BoundedRetry.post, NoRetryCarriedOver.set
+    during = CheckedRightBeforeTheRead.during
+
+    def setUp(self):
+        super().setUp()
+        with_profile(self)
+        (self.root / "workspace" / ".render.lock").mkdir()
+        self.record = self.cfg["data"] / ri.OWNER
+
+    def test_off_during_the_record_or_queue_read_writes_no_ownership(self):
+        def fails():
+            self.set(enabled=False)
+            raise OSError(errno.EIO, "read failed")
+        for name, act in (("fingerprint", lambda: self.set(enabled=False)), ("fingerprint", fails)):
+            for before in (None, "another run's record"):
+                with self.subTest(act=act.__name__, before=before):
+                    self.set()
+                    self.record.unlink(missing_ok=True)
+                    if before:
+                        self.record.write_text(before)
+                    with self.during(name, act), ri.owned(self.cfg, "src_a", 1, PLAN):
+                        pass
+                    self.assertEqual(self.record.read_text() if self.record.exists() else None, before)
+
+    def test_off_during_the_render_leaves_the_record_alone(self):
+        with ri.owned(self.cfg, "src_a", 1, PLAN):
+            written = self.record.read_bytes()
+            self.set(enabled=False)
+        self.assertEqual(self.record.read_bytes(), written)
+
+
+class OnePassAtATime(Records):
+    post, set, run_at = BoundedRetry.post, NoRetryCarriedOver.set, NoRetryCarriedOver.run_at
+    during, note = CheckedRightBeforeTheRead.during, BoundedRetry.note
+
+    def setUp(self):
+        super().setUp()
+        with_profile(self)
+
+    def rows(self):
+        con = sqlite3.connect(self.cfg["data"] / ri.STORE)
+        rows = (con.execute("select * from claims order by effect").fetchall(),
+                con.execute("select data from incidents").fetchall())
+        con.close()
+        return rows
+
+    def compete(self, seen):
+        """A second pass, run while the first is paused: it must change nothing."""
+        before, other = self.rows(), mock.Mock(return_value="read")
+        self.run_at(900, other)
+        seen.append((self.rows() == before, other.call_count))
+
+    def test_a_pass_arriving_after_the_retry_is_claimed_leaves_the_winner_to_run_it(self):
+        self.run_at(0, busy)
+        seen = []
+        with self.during("ownership_clear", lambda: self.compete(seen)):
+            self.run_at(300)
+        self.assertEqual((seen, self.reader.call_count, self.claims()), ([(True, 0)], 1, 1))
+        self.assertIn(". read.", self.note())
+
+    def test_a_pass_arriving_during_an_inspection_changes_nothing(self):
+        seen = []
+
+        def read(*_):
+            self.compete(seen)
+            return "read once"
+        self.run_at(0, read)
+        self.assertEqual((seen, self.claims("inspect")), ([(True, 0)], 1))
+        self.assertIn("read once", self.note())
+
+    def test_a_held_pass_lock_stops_a_pass_and_is_never_removed(self):
+        path = self.cfg["data"] / ri.PASS_LOCK
+        with open(path, "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.run_at(0)
+            self.assertEqual((self.reader.call_count, self.claims("inspect")), (0, 0))
+        self.run_at(0)
+        self.assertEqual((self.reader.call_count, path.exists()), (1, True))
+
+    def test_off_makes_no_pass_lock(self):
+        self.set(enabled=False)
+        self.run_at(0)
+        self.assertFalse((self.cfg["data"] / ri.PASS_LOCK).exists())
 
 
 class EnabledWatcher(unittest.TestCase):
