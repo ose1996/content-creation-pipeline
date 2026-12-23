@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -152,9 +153,10 @@ def held_summary(cfg: dict, text: str) -> bool:
 
 def holds(cfg: dict) -> list[dict] | None:
     """What production has recorded as blocked (data/blocked.json). Each has the log row of this very block (the same
-    post, headline, card and time, so an earlier block's row never counts): who it was addressed to and whether it went
-    out ("sent", "queued", None: no record of it, or "unknown": the log records can't all be read). None: the block
-    record itself can't be read."""
+    post, headline, card and a readable time, so an earlier block's row never counts): who it was addressed to and
+    whether it went out ("sent", "queued", None: no record of it, or "unknown": the log records can't all be read, or
+    they differ). None: the block record itself can't be read. The two records are stamped separately, so a block
+    logged across a second boundary has no matching row."""
     try:
         st = json.loads((cfg["data"] / "blocked.json").read_text())
     except FileNotFoundError:
@@ -163,6 +165,11 @@ def holds(cfg: dict) -> list[dict] | None:
         return None
     if not isinstance(st, dict) or not all(isinstance(b, dict) and isinstance(b.get("entry"), str) for b in st.values()):
         return None
+    def stamped(at) -> bool:
+        try:  # some Pythons read %z as optional, so the offset is asked for by itself
+            return datetime.strptime(at, "%Y-%m-%dT%H:%M:%S%z").tzinfo is not None
+        except (TypeError, ValueError):
+            return False
     rows, damaged = {}, set()
     for name, state_ in (("outbox-sent.jsonl", "sent"), ("outbox.jsonl", "queued")):  # still queued wins
         try:
@@ -175,14 +182,19 @@ def holds(cfg: dict) -> list[dict] | None:
         for line in lines:
             try:
                 r = json.loads(line)
-                if r.get("type") == "Blocked":
-                    rows[tuple(str(r.get(k)) for k in ("ref", "entry", "card", "at"))] = (r, state_)
+                if r.get("type") == "Blocked" and stamped(r.get("at")):
+                    # the row as logged; what sending adds to it doesn't make a different receipt
+                    said = json.dumps([r.get(k) for k in ("status", "for", "details", "op")], sort_keys=True)
+                    found = rows.setdefault(tuple(str(r.get(k)) for k in ("ref", "entry", "card", "at")), {})
+                    found[said] = (r, state_)  # the outbox is read last: still queued wins
             except (ValueError, AttributeError):
                 if line.strip():
                     damaged.add(state_)
     out = []
     for ref, b in st.items():
-        row, state_ = rows.get((ref, b["entry"], str(b.get("card")), str(b.get("at"))), ({}, None))
+        key = (ref, b["entry"], str(b.get("card")), str(b.get("at")))
+        found = rows.get(key, {}) if stamped(b.get("at")) else {}
+        row, state_ = next(iter(found.values())) if len(found) == 1 else ({}, "unknown" if found else None)
         if "queued" in damaged or (state_ is None and damaged):
             state_ = "unknown"
         to = row.get("for")

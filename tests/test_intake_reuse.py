@@ -374,6 +374,24 @@ class FullTakeView(unittest.TestCase):
         self.assertNotIn("audio", v, "a setting the plan doesn't state isn't invented")
         self.assertEqual(script.full_take_view(PLAN), {}, "other plans' prompts and cache keys are unchanged")
 
+    def test_a_reading_is_whole_only_with_fields_of_their_own_kind(self):
+        ok = {"changed": False, "unsupported": []}
+        fix = {"scene": 1, "from": "a", "to": "b"}
+        self.assertTrue(script.full_take_answer(dict(ok, drop=[], caption_fixes=[], full_take=True)))
+        self.assertEqual(script.needs_scenes(dict(ok, drop=[], caption_fixes=[], full_take=True,
+                                                  scene_times=[{"scene": 1, "start_at": None, "end_at": None}])), [])
+        for bad in ({"drop": [True]}, {"drop": ["1"]}, {"drop": [1.0]}, {"drop": 1}, {"caption_fixes": ["a"]},
+                    {"caption_fixes": [dict(fix, scene=True)]}, {"caption_fixes": [dict(fix, to=None)]},
+                    {"caption_fixes": [{"scene": 1, "to": "b"}]}, {"cut_words": [{"scene": "1", "text": "a"}]},
+                    {"scene_times": [{"scene": 1, "start_at": "2"}]}, {"full_take": "false"}):
+            with self.subTest(bad=bad):
+                self.assertFalse(script.full_take_answer(dict(ok, **bad)))
+        for asked in ({"drop": [9]}, {"caption_fixes": [fix]}, {"cut_words": [{"scene": 1, "text": "a"}]},
+                      {"scene_times": [{"scene": 1, "end_at": 2}]}, {"full_take": False}):
+            with self.subTest(asked=asked):
+                self.assertTrue(script.full_take_answer(dict(ok, **asked)))
+                self.assertEqual(len(script.needs_scenes(dict(ok, **asked))), 1)
+
     def test_lengths_agree_to_a_frame_from_the_start_trim(self):
         plan = dict(LIFT_ONLY, start_at=5.0, duration_s=58.0)
         self.assertIsNone(script.full_take_mismatch(plan, {"duration_s": 63.0}))

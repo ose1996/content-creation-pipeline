@@ -804,7 +804,27 @@ def full_take_answer(v) -> bool:
     and with a change the values the change is made from. Anything less (a cut-off reply) is no answer."""
     def texts(x) -> bool:
         return isinstance(x, list) and all(isinstance(i, str) for i in x)
+
+    def scene(i) -> bool:
+        return type(i) is int  # never a bool
+
+    def at(t) -> bool:
+        return t is None or type(t) in (int, float)
+
+    def each(key: str, ok) -> bool:  # a list the answer needn't give; what it gives is of its own kind
+        x = v.get(key)
+        return x is None or (isinstance(x, list) and all(ok(i) for i in x))
     if not (isinstance(v, dict) and isinstance(v.get("changed"), bool) and texts(v.get("unsupported"))):
+        return False
+    if not (each("drop", scene)
+            and each("caption_fixes", lambda f: isinstance(f, dict) and scene(f.get("scene"))
+                     and isinstance(f.get("from"), str) and isinstance(f.get("to"), str))
+            and each("cut_words", lambda c: isinstance(c, dict) and scene(c.get("scene"))
+                     and isinstance(c.get("text"), str))
+            and each("scene_times", lambda t: isinstance(t, dict) and scene(t.get("scene"))
+                     and at(t.get("start_at")) and at(t.get("end_at")))
+            and isinstance(v.get("full_take"), (bool, type(None)))
+            and isinstance(v.get("start_words"), (str, type(None)))):
         return False
     if not v["changed"]:
         return True
@@ -813,6 +833,17 @@ def full_take_answer(v) -> bool:
                 and isinstance(v["subtitle"], (str, type(None))) and (lines is None or texts(lines))
                 and isinstance(v.get("drop"), list) and isinstance(v.get("caption_fixes", []), list)
                 and isinstance(v.get("copy"), (dict, type(None))))
+
+
+def needs_scenes(v: dict) -> list[str]:
+    """What a whole reading of a bare full take asks of scenes it doesn't have. Each is something the render can't do,
+    whatever the answer's own verdict says."""
+    asked = (("leaving out scenes", v.get("drop")), ("fixing caption words", v.get("caption_fixes")),
+             ("cutting words", v.get("cut_words")),
+             ("changing scene in or out points", [t for t in v.get("scene_times") or []
+                                                  if t.get("start_at") is not None or t.get("end_at") is not None]),
+             ("cutting the take into scenes", v.get("full_take") is False))
+    return [f"{what}: this full take has no scenes" for what, wanted in asked if wanted]
 
 
 def full_take_mismatch(plan: dict, man: dict) -> str | None:
@@ -2216,8 +2247,9 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
                     raise RuntimeError("the reading of the approval note gave no usable answer")
                 st["full_take_read"] = reading_of(now_["sig"])
             nxt = apply_changes(plan, got, words, cfg=cfg) if got.get("changed") else nxt
-            if bare and not got.get("changed") and got.get("unsupported"):  # never dropped because nothing "changed"
-                nxt["unsupported"] = [str(x) for x in as_list(got["unsupported"]) if str(x).strip()]
+            if bare:  # what can't be done is never dropped because nothing "changed", or ignored for want of a scene
+                said = nxt["unsupported"] if got["changed"] else got["unsupported"]
+                nxt["unsupported"] = [x for x in [*said, *needs_scenes(got)] if x.strip()]
         else:
             got = common.cached(cfg, "revision", "1", [common.digest([key, version, asked, plan["title"]])],
                                 lambda: revise_call(plan, asked, version_history(cfg, key), {}, cfg=cfg), keep=bool)

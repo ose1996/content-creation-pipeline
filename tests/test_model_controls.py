@@ -634,7 +634,7 @@ class Web(Client):
         self.assertEqual(last(rows, "cut-plan"), f"{OPUS} (2026-12-20)")
         self.assertEqual(last([*rows, cut(3, later)], "cut-plan"),
                          f"latest unavailable; last trustworthy: {OPUS} (2026-12-20)")
-        for at in (None, "2026-13-45T10:00:00+0000", "2026-12-21 10:00"):
+        for at in (None, "2026-13-45T10:00:00+0000", "2026-12-21 10:00", "2026-12-21T10:00:00"):
             with self.subTest(at=at):
                 alone = last([cut(1, at, main_model=OPUS)], "cut-plan")
                 self.assertTrue(alone.startswith("unavailable"), alone)

@@ -181,6 +181,30 @@ class HeldSummary(Records):
         (data / "blocked.json").write_text(json.dumps({"a": "damaged"}))
         self.assertIsNone(health.holds(self.cfg))
 
+    def test_no_time_or_differing_receipts_prove_nothing(self):
+        self.record(("a", "outbox-sent.jsonl"))
+        data = self.cfg["data"]
+        sent = json.loads((data / "outbox-sent.jsonl").read_text())
+        block = json.loads((data / "blocked.json").read_text())["a"]
+
+        def got(blocked, sent_rows, queued=()):
+            (data / "blocked.json").write_text(json.dumps({"a": blocked}))
+            for name, rows in (("outbox-sent.jsonl", sent_rows), ("outbox.jsonl", queued)):
+                (data / name).write_text("".join(json.dumps(r) + "\n" for r in rows))
+            return health.holds(self.cfg)[0]["delivery"]
+        for at in (None, "", "yesterday", "2026-12-22T10:00:00", 5):  # the same unusable value on both proves nothing
+            with self.subTest(at=at):
+                self.assertIsNone(got(dict(block, at=at), [dict(sent, at=at)]))
+        bare = {k: v for k, v in block.items() if k != "at"}
+        self.assertIsNone(got(bare, [{k: v for k, v in sent.items() if k != "at"}]))
+        self.assertEqual(got(block, [dict(sent, sent="later", by="api"), sent]), "sent")
+        self.assertEqual(got(block, [dict(sent, sent="later")], [dict(sent, tried=True)]), "queued")  # a retry
+        for other in ({"for": "Ose"}, {"details": "another reason"}, {"op": "abc"}):
+            with self.subTest(other=other):
+                self.assertEqual(got(block, [sent, dict(sent, **other)]), "unknown")
+                self.assertEqual(got(block, [sent], [dict(sent, **other)]), "unknown")
+                self.assertEqual(health.held_route(self.cfg)[0], "Production")
+
     def test_a_sentence_too_long_to_be_recorded_whole_is_an_ordinary_failure(self):
         name = "R" * 86
         self.cfg["people"]["reviewer"] = name

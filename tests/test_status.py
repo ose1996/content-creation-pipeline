@@ -634,6 +634,30 @@ class Overview(Records):
         self.assertIsNone(o["waiting"]["holds"])
         self.assertIn("Log delivery records", o["unreadable"])
 
+    def test_a_torn_or_wrong_typed_render_queue_is_unknown_beside_readable_posts(self):
+        self.records()
+        queue = self.cfg["data"] / "render-queue.json"
+        self.assertEqual(status.data(self.cfg)["overview"]["ready"]["queued"], 0)  # no file yet: an empty queue
+        for text in ('{"review": 1', "[1]", '{"review": "1"}', '{"review": true}'):
+            with self.subTest(text=text):
+                queue.write_text(text)
+                out = status.data(self.cfg)
+                o = out["overview"]
+                self.assertEqual((o["ready"]["queued"], o["waiting"]["reviews"], o["ready"]["published"]),
+                                 (None, None, 1))
+                self.assertIn("Render queue", o["unreadable"])
+                self.assertIn("approval state unknown", next(p["status"] for p in out["posts"] if p["id"] == "review"))
+
+    def test_a_hold_with_no_recorded_post_gets_a_fixed_title(self):
+        self.records()
+        (self.cfg["data"] / "blocked.json").write_text(json.dumps({"stray": {
+            "entry": "Post copy incomplete: token=sk-SECRET /Users/me/private.mp4", "card": None,
+            "at": "2026-12-21T11:00:00+00:00"}}))
+        o = status.data(self.cfg)["overview"]
+        row = next(a for a in o["actions"] if a["id"] == "stray")
+        self.assertEqual((row["title"], row["why"]), ("Item without a recorded title", "Post copy incomplete"))
+        self.assertNotIn("SECRET", json.dumps(o))
+
     def test_damaged_database_and_queue_are_unknown_and_the_page_is_still_written(self):
         self.records()
         (self.cfg["data"] / "studio.db").write_text("not a database")

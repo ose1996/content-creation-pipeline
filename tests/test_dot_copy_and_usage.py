@@ -236,7 +236,9 @@ class HeldFullTake(tpr.Review):
         self.assertEqual(self.calls(), 0)
 
     def test_still_unsupported_keeps_the_hold_and_costs_no_later_read(self):
-        for answer in (reading(unsupported=["a slow motion ending"]),
+        for answer in (reading(unsupported=["a slow motion ending"]), reading(drop=[9]),  # no scene to leave out
+                       reading(caption_fixes=[{"scene": 1, "from": "a", "to": "b"}]), reading(full_take=False),
+                       reading(changes=True, drop=[1]),
                        reading(changes=True, scene_times=[{"scene": 1, "start_at": 2.0}])):  # another range
             with self.subTest(answer=answer):
                 self.held_by_the_old_engine()
@@ -262,7 +264,8 @@ class HeldFullTake(tpr.Review):
         self.held_by_the_old_engine()
         for answer in (RuntimeError("the model is away"), {"note": "no verdict"}, {"changed": False},
                        {"changed": False, "unsupported": None}, {"changed": "no", "unsupported": []},
-                       {"changed": True, "unsupported": []}, reading(changes=True, drop=None)):
+                       {"changed": True, "unsupported": []}, reading(changes=True, drop=None), reading(drop=[True]),
+                       reading(caption_fixes=[{"scene": "1", "from": "a", "to": "b"}])):
             with self.subTest(answer=answer):
                 self.answer(answer)
                 self.turn()

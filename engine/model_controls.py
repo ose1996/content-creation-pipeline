@@ -456,7 +456,8 @@ _REPORTED = (("models", common.clean_models), ("requested_model", common.model_n
 def _instant(at) -> datetime | None:
     """A usage row's time as written by the engine, offset included, in UTC; None for anything else."""
     try:
-        return datetime.strptime(at, "%Y-%m-%dT%H:%M:%S%z").astimezone(timezone.utc)
+        t = datetime.strptime(at, "%Y-%m-%dT%H:%M:%S%z")
+        return t.astimezone(timezone.utc) if t.tzinfo else None  # some Pythons read %z as optional
     except (TypeError, ValueError, OverflowError):
         return None
 

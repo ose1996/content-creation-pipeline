@@ -110,11 +110,15 @@ def progress(root: Path) -> dict | None:
 def approved(d: Path, rows: list[dict]) -> set[str]:
     """Ids of rows still waiting on review that the watcher's own card check already saw Approved for that version
     (data/render-queue.json for talking heads, the take's "approved" for voiceovers). No Notion reads here: an
-    approval shows once the watcher has checked the card."""
+    approval shows once the watcher has checked the card.
+
+    A missing file is an empty queue; raises when the file can't be read or isn't a queue, which is unknown."""
     try:
-        q = json.loads((d / "render-queue.json").read_text()) if (d / "render-queue.json").exists() else {}
-    except ValueError:
+        q = json.loads((d / "render-queue.json").read_text())
+    except FileNotFoundError:
         q = {}
+    if not (isinstance(q, dict) and all(type(v) is int for v in q.values())):
+        raise ValueError("not a render queue")
     return {r["id"] for r in rows if r.get("_waiting") and r.get("v") is not None
             and (q.get(r["id"]) == r["v"] or r.get("_approved") == r["v"])}
 
@@ -674,14 +678,13 @@ def overview(cfg: dict, scripts: list | None, records: dict, vos: list | None, l
         proven += to == dot
         intended = f", for {h['for']}" if h["for"] else ""
         note = f"sent in the Production log to {to}" if to else {
-            "queued": f"NOT SENT yet (queued{intended})", "unknown": "DELIVERY CAN'T BE CONFIRMED: log records unreadable"
+            "queued": f"NOT SENT yet (queued{intended})", "unknown": "DELIVERY CAN'T BE CONFIRMED from the log records"
         }.get(h["delivery"], "NO DELIVERY RECORD")
         pub, meta = records.get(ref, ("", {}))
         if pub == "package" and package_state(cfg, ref, posts.get(ref, {}).get("v"), meta)[0] not in ("current",
                                                                                                       "passed"):
             note += " · publish time unknown"
-        title = posts.get(ref, {}).get("title") or (
-            h["entry"].split(":", 1)[-1].strip() if headline(h["entry"]) else "") or "Item without a recorded title"
+        title = posts.get(ref, {}).get("title") or "Item without a recorded title"  # never the block's own text
         act(ref, title, to or "Production", recorded_reason(h), note)
     counts = dict.fromkeys(("reviews", "queued", "rendered", "copy", "package", "scheduled", "published"), 0)
     latest = None
@@ -835,6 +838,8 @@ def data(cfg: dict) -> dict:
     for row in rows:
         if pr and pr.get("post") and (row["id"] == pr["post"] or str(row["id"]).startswith(pr["post"] + "#")):
             row.update(status="Rendering" + (f" v{row['v']}" if row.get("v") else ""), tone="wait")  # rendering now
+        elif not queue_read and row["_waiting"] and row["tone"] != "bad":
+            row.update(status="Waiting; approval state unknown (render queue can't be read)", tone="wait")
         elif row["id"] in queued:  # approved, not rendering yet
             row.update(status="Waiting in Render Queue" + (f" (v{row['v']})" if row.get("v") else ""), tone="wait")
         for private in ("_waiting", "_approved", "_state", "_rendered"):
