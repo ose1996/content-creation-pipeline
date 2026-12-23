@@ -31,12 +31,23 @@ python3 -I "$GUARD" shared 9 || exit 0
 eval "$(python3 "$ROOT/engine/common.py" shell "$NAME")" || exit 2
 LOG="$P_DATA/watch.log"
 touch "$P_DATA/.beat-watch"  # alive: the status page and the health monitor read its age
+# Held and stalled renders (engine/render_incidents.py, off unless the profile's pipeline.json has "render_diagnosis"):
+# local records only. Also in the loop below, since a render keeps this run busy.
+DIAGNOSE=0; grep -q '"render_diagnosis"' "$ROOT/pipelines/$NAME/pipeline.json" 2>/dev/null && DIAGNOSE=1
+diagnose() { [ "$DIAGNOSE" != 1 ] || python3 "$ROOT/engine/render_incidents.py" "$NAME" cycle >> "$LOG" 2>&1; }
+diagnose
 # status page data (workspace/<name>/status-data.js): read-only, a fraction of a second, every minute. Not in the
 # background: launchd ends a run's leftover background jobs when the run exits.
 python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1
 # a long run (a render, B-roll tagging) blocks the next minute's run, so keep the data fresh while this one lasts
-( while sleep 30 && kill -0 $$ 2>/dev/null; do touch "$P_DATA/.beat-watch"; python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1; done ) &
+( while sleep 30 && kill -0 $$ 2>/dev/null; do touch "$P_DATA/.beat-watch"; diagnose; python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1; done ) &
 LOCK="$ROOT/workspace/.render.lock"   # one edit at a time across all pipelines (rendering is heavy)
+# Stall diagnosis owns a render only when the run that started it has just made the lock itself: never a lock it found,
+# took over or inherited word of. Said to the scripts this run starts; nothing unless the profile has diagnosis.
+unset RENDER_LOCK_BINDING
+bind_lock() {
+  [ "$DIAGNOSE" != 1 ] || export RENDER_LOCK_BINDING="$(python3 -I -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}:{s.st_mtime_ns}")' "$LOCK")"
+}
 PHOTOS_EVERY_MIN=${PHOTOS_EVERY_MIN:-30}
 SYNC_WAIT=${SYNC_WAIT:-120}
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
@@ -288,6 +299,7 @@ if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
     || [ "$inv_due" -eq 1 ] || [ "$live_due" -eq 1 ] || [ "$preview_due" -gt 0 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
+  bind_lock
   transcribe_and_script
   preview
   publish
@@ -302,6 +314,8 @@ fi
 
 if ! mkdir "$LOCK" 2>/dev/null; then
   if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +360)" ]; then rm -rf "$LOCK"; mkdir "$LOCK"; else exit 0; fi
+else
+  bind_lock
 fi
 trap 'rm -rf "$LOCK"' EXIT
 

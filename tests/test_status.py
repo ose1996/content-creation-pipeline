@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import logbook  # noqa: E402
 import notion_api  # noqa: E402
+import render_incidents  # noqa: E402
 import status  # noqa: E402
 import watcher_health  # noqa: E402
 from test_dot_requests import ROW, config  # noqa: E402
@@ -904,6 +905,56 @@ console.log(JSON.stringify(Object.fromEntries(["o-needs", "o-wait", "o-ready", "
         self.assertIn("publish time unknown", got["o-actions"])
         self.assertIn("max 3/live", got["o-bank"])
         self.assertIn("Heartbeat current", got["o-work"])
+
+
+class RenderIncidents(unittest.TestCase):
+    """OF-036: held renders on the board, from their own records, without writing any."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.cfg = config(Path(t.name).resolve())
+        self.cfg["render_diagnosis"] = {"enabled": True}
+        error = RuntimeError("QA failed: <secret>")
+        error.qa_code = "coverage"
+        render_incidents.render_failed(self.cfg, "src_a", 1, {}, error)
+
+    def board(self):
+        return status.board(self.cfg, [{"id": "src_a", "title": "Smith squat"}], [], time.time())
+
+    def test_impact_evidence_next_step_and_owner_are_listed_and_nothing_is_written(self):
+        before = (self.cfg["data"] / render_incidents.STORE).read_bytes()
+        [row] = [x for x in self.board()["items"] if x["id"].startswith("render-")]
+        self.assertEqual((row["bucket"], row["owner"], row["alert"]), ("trouble", "Engineering", True))
+        self.assertEqual(row["title"], "Smith squat v1: incomplete frame coverage")
+        self.assertIn("isn't delivered", row["result"])
+        self.assertIn("evidence:", row["result"])
+        self.assertIn("not acknowledged", row["result"])
+        self.assertTrue(row["next"])
+        self.assertNotIn("secret", json.dumps(row))
+        self.assertEqual((self.cfg["data"] / render_incidents.STORE).read_bytes(), before)
+
+    def test_off_hides_them_and_an_unreadable_store_is_said(self):
+        self.cfg["render_diagnosis"] = {"enabled": False}
+        self.assertEqual([x for x in self.board()["items"] if x["id"].startswith("render-")], [])
+        self.cfg["render_diagnosis"] = {"enabled": True}
+        (self.cfg["data"] / render_incidents.STORE).write_bytes(b"not a database" * 100)
+        self.assertIn(("Render incidents", "unavailable"),
+                      [(x["what"], x["state"]) for x in self.board()["sources"]])
+
+
+class RenderHandoffs(unittest.TestCase):
+    """OF-036: an owner's decision is listed under what needs them, the reviewer's under waiting."""
+
+    def test_buckets_follow_who_decides(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        cfg = config(Path(t.name).resolve())
+        cfg["render_diagnosis"] = {"enabled": True}
+        for job, reason in (("src_a", PermissionError("x")), ("src_b", "conflict")):
+            render_incidents.render_blocked(cfg, job, 1, {}, reason)
+        rows = [x for x in status.board(cfg, [], [], time.time())["items"] if x["id"].startswith("render-")]
+        self.assertEqual(sorted((x["bucket"], x["owner"]) for x in rows), [("needs", "Ose"), ("waiting", "Dot")])
 
 
 if __name__ == "__main__":
