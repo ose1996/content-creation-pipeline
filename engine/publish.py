@@ -550,6 +550,7 @@ def swap_media(brand_id: str, tz: str, new_link: str, uuid: str | None = None, o
               + (f"Also set text to exactly {json.dumps(copy['text'])}"
                  + (f", tiktokData.title to exactly {json.dumps(copy['tiktok_title'])}" if copy.get("tiktok_title") else "")
                  + (f", youtubeData.title to exactly {json.dumps(copy['youtube_title'])}" if copy.get("youtube_title") else "")
+                 + (f", youtubeData.tags to exactly {json.dumps(copy['youtube_tags'])}" if "youtube_tags" in copy else "")
                  + " (the approved copy for this version). " if copy else "")
               +
               "Do not ask for confirmation; this update is pre-approved. "

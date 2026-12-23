@@ -548,6 +548,46 @@ class Release(Base):
         self.swap().assert_not_called()
         self.assertIn("approved post copy changed", self.con.execute("select meta from publish").fetchone()[0])
 
+    def test_align_copy_swap_stops_when_the_card_copy_changes_after_it_was_read(self):
+        self.eligible()
+        later = {"tiktok": {"title": "Split squats", "text": "New."}}
+        self.patch(publish, "card_copy_of", lambda *a: (self.copy, []))  # what align_copy read
+        self.patch(revise, "card_copy_of", mock.Mock(side_effect=[(self.copy, [])] + [(later, [])] * 9))
+        self.patch(revise, "drive_link", lambda *a: f"https://drive.google.com/file/d/{self.private}/view")
+        sent = mock.Mock()
+        self.patch(revise, "swap_media", sent)
+        meta = {"per_network": True, "networks": ["tiktok"], "metricool": {"tiktok": {"uuid": "u"}}}
+        self.con.execute("insert into publish values (?, 'draft', 'x', ?)", (REF, json.dumps(meta)))
+        self.con.commit()
+        sync.align_copy(self.cfg, self.con, REF, CARD, meta)
+        self.made.assert_called_once()
+        sent.assert_not_called()
+        self.assertIn("approved post copy changed", self.con.execute("select meta from publish").fetchone()[0])
+
+    def test_a_card_sourced_swap_writes_the_complete_checked_copy(self):
+        self.eligible()
+        card = {"tiktok": {"title": "Split squats", "text": "Legs."},
+                "youtube": {"title": "Split squat form", "description": "How to.", "tags": ["legs"]}}
+        self.patch(revise, "card_copy_of", lambda *a: (card, []))
+        self.patch(revise, "drive_link", lambda *a: f"https://drive.google.com/file/d/{self.private}/view")
+        self.patch(release, "read_planner", lambda cfg: {})
+        sent = mock.Mock(return_value={"status": "updated"})
+        self.patch(revise, "swap_media", sent)
+        self.con.execute("update scripts set plan = ?", (json.dumps({"copy": {"tiktok": card["tiktok"]}}),))
+        for per_network, entries in ((True, {n: {"uuid": n} for n in card}), (False, {"uuid": "shared"})):
+            sent.reset_mock()
+            self.cfg["metricool"]["networks"] = list(card)
+            meta = {"per_network": per_network, "metricool": entries}
+            self.con.execute("insert or replace into publish values (?, 'draft', 'x', ?)", (REF, json.dumps(meta)))
+            self.con.commit()
+            revise.swap_into_metricool(self.cfg, self.con, REF, {"output": str(self.out)}, self.synced.parent)
+            written = [c.kwargs["copy"] for c in sent.call_args_list]
+            self.assertEqual(len(written), 2 if per_network else 1)
+            self.assertEqual(written[-1]["youtube_title"], "Split squat form")
+            self.assertEqual(written[-1]["youtube_tags"], ["legs"])
+            self.assertEqual(written[-1]["text"], "How to." if per_network else "Legs.")
+            self.assertEqual((written[0]["text"], written[0]["tiktok_title"]), ("Legs.", "Split squats"))
+
     def test_an_existing_blank_draft_goes_from_hold_to_schedule_and_is_sent_once(self):
         self.eligible()
         self.cfg["metricool"]["networks"] = ["tiktok"]

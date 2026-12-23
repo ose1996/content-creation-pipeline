@@ -30,15 +30,21 @@ from publish import (build_info, card_copy_of, copy_problems, drive_link, share_
                      swap_media)
 
 
+class FromCard(dict):
+    """new_copy that was read off the card, not approved on a script: the card stays its authority."""
+
+
 def _copy_state(cfg: dict, con: sqlite3.Connection, sid: str, card: str | None, nets: list[str],
                 new_copy: dict | None) -> tuple[str | None, tuple | None]:
-    """(why there is no approved post copy for these drafts, or None; (source, the approved copy, what would be
-    written)). The source is the new or script copy, else the card's."""
+    """(why there is no approved post copy for these drafts, or None; (source, the approved copy, what was
+    supplied)). The source is the new or script copy, else the card's. A FromCard new_copy is checked against a
+    fresh read of the card, which must still say exactly that."""
     if nets == ["all"]:
         nets = (cfg.get("metricool") or {}).get("networks", ["tiktok"])
     try:
         plan = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
-        given = new_copy or (json.loads((plan or ["{}"])[0] or "{}").get("copy")) or {}
+        from_card = isinstance(new_copy, FromCard)
+        given = {} if from_card else new_copy or (json.loads((plan or ["{}"])[0] or "{}").get("copy")) or {}
         source, caps, differ = "new" if new_copy else "plan", given, []
         if not all(caps.get(n) for n in nets):
             source = "card"
@@ -46,6 +52,8 @@ def _copy_state(cfg: dict, con: sqlite3.Connection, sid: str, card: str | None, 
             if gaps:
                 return "; ".join(gaps), None
             differ = [n for n in nets if given.get(n) and given[n] != caps[n]]
+            if from_card and any(caps[n] != new_copy.get(n) for n in nets):
+                return "the approved post copy changed", None
         why = "; ".join(copy_problems(cfg, caps))
         if differ:
             why = f"the card's copy for {', '.join(differ)} differs from the copy that would be written"
@@ -74,6 +82,7 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
                         new_copy: dict | None = None) -> None:
     """Put a re-rendered draft's video into its existing Metricool draft, and tell the reviewer what happened.
     new_copy: approved per-platform copy to write in the same update (else the script's approved copy, if any).
+    A FromCard new_copy is the card's copy, not the script's.
 
     "Not found" is only believed when the last Metricool snapshot (engine/sync.py) agrees the draft is gone; if the
     snapshot still lists it as an unpublished draft, the lookup is wrong, so nothing is marked gone and it's reported.
@@ -129,15 +138,18 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
             media = preview_delivery.release_copy(cfg, sid, Path(res["output"]), link, gate)
         plan_row = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
         approved = new_copy or (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
-        if gated:  # exactly what was checked, never a later read
-            approved = copy_now[2]
+        if gated:  # exactly what was checked, complete for every platform, never a later read
+            approved = copy_now[1]
         for net, m in entries.items():
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
             net_copy = None
-            if net != "all" and approved.get(net):  # the new version's approved copy goes in with its video
-                info = build_info(cfg, {net: approved[net]}, media, datetime.now(), common.tz_name(cfg))
+            caps = approved if gated and net == "all" else {net: approved[net]} if net != "all" and approved.get(net) else {}
+            if caps:  # the new version's approved copy goes in with its video
+                info = build_info(cfg, caps, media, datetime.now(), common.tz_name(cfg))
                 net_copy = {"text": info.get("text") or "", "tiktok_title": (info.get("tiktokData") or {}).get("title"),
                             "youtube_title": (info.get("youtubeData") or {}).get("title")}
+                if gated and "youtubeData" in info:
+                    net_copy["youtube_tags"] = info["youtubeData"]["tags"]
             gate()
             sw = swap_media(str(mc["brand_id"]), common.tz_name(cfg), media,
                             uuid=m.get("uuid"), old_media=old_media, copy=net_copy)
@@ -165,8 +177,9 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
             con.execute("update publish set status = 'gone' where source_id = ?", (sid,))
         if swapped:
             from logbook import link_preview  # noqa: E402
-            if new_copy:  # the copy now in those drafts
-                p["captions"] = {**(p.get("captions") or {}), **{n: new_copy[n] for n in swapped if n in new_copy}}
+            if gated or new_copy:  # the copy now in those drafts
+                nets = list(approved) if gated and "all" in swapped else swapped
+                p["captions"] = {**(p.get("captions") or {}), **{n: approved[n] for n in nets if n in approved}}
             p.update({"metricool": allm if p.get("per_network") else entries["all"], "video": media,
                       "render": link_preview(cfg, con, sid, link),  # a changed render needs the creator's sign-off again
                       "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})

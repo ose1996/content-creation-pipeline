@@ -439,9 +439,9 @@ def align_copy(cfg: dict, con: sqlite3.Connection, ref: str, card: str, meta: di
     rdir = ready_dir(cfg)
     if not out[0] or not rdir:
         return
-    from revise import swap_into_metricool
+    from revise import FromCard, swap_into_metricool
     print(f"{ref}: putting the card's approved copy into its Metricool drafts before release")
-    swap_into_metricool(cfg, con, ref, {"output": out[0], "title": out[1]}, rdir, new_copy=cc)
+    swap_into_metricool(cfg, con, ref, {"output": out[0], "title": out[1]}, rdir, new_copy=FromCard(cc))
     fresh = con.execute("select meta from publish where source_id = ?", (ref,)).fetchone()
     if fresh:
         meta.clear()
