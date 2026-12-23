@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import locker_room
+from frame_coverage import QAError
 
 
 # ---------- reviewer contact (pipeline.json "production_contact", off by default; docs/production-contact.md) ----------
@@ -565,8 +566,12 @@ def render_record(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None
     return r
 
 
-def playback(check: dict | None) -> str:
-    """The playback check's result in one phrase, from the saved export check (autoedit.verify_export)."""
+def playback(check: dict | None, cfg: dict | None = None) -> str:
+    """The playback check's result in one phrase, from the saved export check (autoedit.verify_export). With the
+    profile (cfg), it also says when privacy is the creator's own check (common.manual_privacy)."""
+    import common
+    if note := common.privacy_note(cfg):
+        return f"{playback(check)} · {note}"
     if not check:
         return "playback check: no record"
     if check.get("problems"):
@@ -583,14 +588,81 @@ def check_name(cfg: dict, tag: str, version) -> str:
     return f"export-check{tag}-v{version}{('.' + locker_room.SAMPLER) if locker_room.enabled(cfg) else ''}.json"
 
 
+def save_export_check(cfg: dict, path: Path, check: dict, out: Path, expected_s=None) -> None:
+    """Save one export check whole or not at all: written beside `path`, read back, checked, then moved into place. A
+    failed check is saved as it is. A pass must name the bytes `out` has now (when it names any; under
+    common.exact_export it must) and, with the locker-room rule on, be bound to them and to the approved length. Any
+    failure raises and leaves what was there."""
+    import common
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w") as f:
+            f.write(json.dumps(check, indent=1))
+            f.flush()
+            os.fsync(f.fileno())
+        got = json.loads(tmp.read_text())
+        problems = got.get("problems")
+        ok = isinstance(problems, list)
+        if ok and not problems:
+            strict = common.exact_export(cfg)
+            sha = fingerprint(out)["sha256"] if "sha256" in got or strict else None
+            ok = got.get("sha256") == sha if strict else got.get("sha256") in (None, sha)
+            if locker_room.enabled(cfg):
+                ok = ok and locker_room._length(expected_s) and locker_room.bound(got, float(expected_s))
+        if not ok:
+            raise QAError("QA failed: the export check doesn't match this file and its approved length, so it wasn't "
+                          "saved", "unknown")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def evidence_detail(cfg: dict, ref: str, version, path: Path) -> str:
+    """What to add to "no passed playback check" for a script render, when the saved records say more: the bytes changed
+    since they were checked, or (locker-room rule on) the only pass is from before the current sampler. "" otherwise.
+    Informational only: it never makes anything pass."""
+    import common
+    if not common.exact_export(cfg):
+        return ""
+    sid, _, cut = ref.partition("#")
+    folder, tag = cfg["data"] / "drafts" / sid, f"-{cut}" if cut else ""
+    now_, old = folder / check_name(cfg, tag, version), folder / f"export-check{tag}-v{version}.json"
+    try:
+        saved = now_ if now_.exists() else old
+        if not saved.exists() and common.manual_privacy(cfg):
+            saved = _sampled(old)
+        check = json.loads(saved.read_text())
+        sha = fingerprint(path)["sha256"]
+        if check.get("sha256") and check["sha256"] != sha:
+            return ": the file has changed since it was checked"
+        if locker_room.enabled(cfg) and saved == old and check.get("problems") == [] and check.get("sha256") == sha:
+            return (f": the file matches an earlier pass ({old.name}), but that pass is from before the current sampler "
+                    "and is never accepted; this export needs a current check (docs/playback-coverage.md)")
+    except (OSError, ValueError, AttributeError):
+        pass
+    return ""
+
+
+def _sampled(path: Path) -> Path:
+    """The name the same check has when saved with the locker-room rule on."""
+    return path.with_name(f"{path.stem}.{locker_room.SAMPLER}.json")
+
+
 def export_check(cfg: dict, ref: str, version) -> dict | None:
     sid, _, cut = ref.partition("#")
     f = cfg["data"] / "drafts" / sid / check_name(cfg, ('-' + cut) if cut else '', version)
     if not f.exists():  # a voiceover take keeps its export check with the take
         f = cfg["data"].parent / "voiceover" / sid / check_name(cfg, "", version)
+    import common
+    if common.manual_privacy(cfg):  # a render checked while the rule was on keeps its evidence under that name
+        plain = [cfg["data"] / "drafts" / sid / check_name(cfg, ('-' + cut) if cut else '', version),
+                 cfg["data"].parent / "voiceover" / sid / check_name(cfg, "", version)]
+        f = next((p for p in plain + [_sampled(p) for p in plain] if p.exists()), f)
     try:
         check = json.loads(f.read_text())
     except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(check, dict):
         return None
     # a failed check stays readable; a pass counts only for a whole export of the approved length, under this sampler
     if locker_room.enabled(cfg) and not check.get("problems"):
@@ -623,9 +695,10 @@ def approved_length(cfg: dict, ref: str, version) -> float | None:
 
 
 def sha_problem(cfg: dict, ref: str, version, sha: str | None) -> str | None:
-    """Asked at a release boundary, fresh each time: why the bytes with this SHA-256 may not go on. None when the
-    locker-room rule is off or a current pass names exactly them."""
-    if not locker_room.enabled(cfg):
+    """Asked at a release boundary, fresh each time: why the bytes with this SHA-256 may not go on. None when exact
+    exports aren't required (common.exact_export) or a current pass names exactly them."""
+    import common
+    if not common.exact_export(cfg):
         return None
     try:
         check = export_check(cfg, ref, version)
@@ -633,13 +706,14 @@ def sha_problem(cfg: dict, ref: str, version, sha: str | None) -> str | None:
             return None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         pass
-    return (f"there is no passed playback check for exactly this file and its approved length "
-            f"(render v{version})")
+    length = " and its approved length" if locker_room.enabled(cfg) else ""
+    return f"there is no passed playback check for exactly this file{length} (render v{version})"
 
 
 def evidence_problem(cfg: dict, ref: str, path: Path, version=None) -> str | None:
     """sha_problem() for a file on disk (version: by default the one production's records name)."""
-    if not locker_room.enabled(cfg):
+    import common
+    if not common.exact_export(cfg):
         return None
     try:
         sha = fingerprint(path)["sha256"]
@@ -660,7 +734,8 @@ def evidence_problem(cfg: dict, ref: str, path: Path, version=None) -> str | Non
 def file_problem(cfg: dict, path: Path) -> str | None:
     """evidence_problem() for a step that only has the Ready copy: it must hold the bytes of the one local render that
     goes by this name, and they must have a current pass."""
-    if not locker_room.enabled(cfg):
+    import common
+    if not common.exact_export(cfg):
         return None
     try:
         con = sqlite3.connect(cfg["data"] / "studio.db")
@@ -691,7 +766,7 @@ def link_preview(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None)
     if card and (cfg.get("notion") or {}).get("log") and not preview_delivery.active(cfg):
         queue_update(cfg, card, {"Footage or edit": f"Render v{r['version']} · {r['file']} · Drive file ID "
                                  f"{r.get('drive_id') or 'unknown'} · {link or 'Drive ready folder'} · "
-                                 f"{playback(export_check(cfg, ref, r['version']))}"
+                                 f"{playback(export_check(cfg, ref, r['version']), cfg)}"
                                  " · awaiting the creator's sign-off before any schedule"})
     return r
 

@@ -475,7 +475,7 @@ def _evidence(cfg: dict, db: sqlite3.Connection, rec: dict, row):
         raise Failed("the finished file isn't on this Mac")
     if not check or check.get("problems") != [] or check.get("sha256") != row["sha"]:
         raise Failed(f"there is no passed playback check bound to these exact bytes (render v{rec['version']})")
-    _set(db, row, completed_at=_utc(check.get("qa_passed_at") or rec.get("rendered_at")), qa=logbook.playback(check))
+    _set(db, row, completed_at=_utc(check.get("qa_passed_at") or rec.get("rendered_at")), qa=logbook.playback(check, cfg))
     return _row(db, row["ref"], row["version"], row["sha"])
 
 

@@ -349,6 +349,10 @@ def pipeline(name: str, create: bool = True) -> dict:
         cfg = {**pre, **cfg, "theme": theme}
     cfg["name"] = name
     cfg["dir"] = pdir
+    try:
+        exact_export(cfg)
+    except ValueError as e:
+        sys.exit(f"pipeline '{name}': {e}")
     cfg["env"] = {**load_env(ROOT / "local.env"), **load_env(pdir / "local.env")}
     ws = ROOT / "workspace" / name
     cfg["inbox"], cfg["data"], cfg["out"] = ws / "inbox", ws / "data", ws / "out"
@@ -1160,6 +1164,25 @@ def people(cfg: dict) -> dict:
 
 def creator(cfg: dict) -> str:
     return people(cfg)["creator"]
+
+
+def exact_export(cfg: dict) -> bool:
+    """Whether release steps hold a post to the exact bytes of a passed export check: the profile's
+    "require_exact_export" (true or false; anything else is an error, never "off"), or its locker-room rule."""
+    got = cfg.get("require_exact_export", False)
+    if type(got) is not bool:
+        raise ValueError('pipeline.json "require_exact_export" must be true or false')
+    return got or (cfg.get("broll") or {}).get("locker_room_exclusion") is True
+
+
+def manual_privacy(cfg: dict | None) -> bool:
+    """Exact exports are required and the visual privacy rule is off: the creator checks privacy themselves."""
+    return bool(cfg) and exact_export(cfg) and (cfg.get("broll") or {}).get("locker_room_exclusion") is not True
+
+
+def privacy_note(cfg: dict | None) -> str:
+    """What summaries of a technical check must say under manual_privacy(); "" otherwise."""
+    return f"privacy not inspected by production: {creator(cfg)} checks it manually" if manual_privacy(cfg) else ""
 
 
 def reviewer(cfg: dict) -> str:

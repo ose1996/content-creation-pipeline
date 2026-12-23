@@ -248,7 +248,7 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     link and nothing goes to Metricool here. Returns whether a package was posted."""
     import notion_api
     from logbook import blocking, changed, export_check, fingerprint, is_blocked, playback, queue_update, unblocked
-    from logbook import evidence_problem, same_file_bytes, sha_problem
+    from logbook import evidence_detail, evidence_problem, same_file_bytes, sha_problem
     from release import make_package, package_blocks, slot_problem, local_time
     from script import approval_problem, plan_code
     row = con.execute("select version, status, plan, page_url, markdown from scripts where source_id = ?", (sid,)).fetchone()
@@ -276,9 +276,8 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         keep()  # the card's own state says to wait (or the reviewer's approval line is gone); the script check deals with it
         return False
     prev = meta.get("package") or {}
-    import locker_room
     same_file = (prev.get("version"), prev.get("file"), prev.get("link")) == (version, out.name, link)
-    if same_file and locker_room.enabled(cfg) and out.is_file() and fingerprint(out)["sha256"] != prev.get("sha256"):
+    if same_file and common.exact_export(cfg) and out.is_file() and fingerprint(out)["sha256"] != prev.get("sha256"):
         same_file = False  # other bytes under the same name: their own check, and another package
     probs += [] if nets else ["the plan names no platform"]
     if not same_file or not out.is_file():
@@ -287,10 +286,11 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
             raise RuntimeError(bad)
         chk = export_check(cfg, sid, version) or {}
         if not bad and (chk.get("problems") or chk.get("sha256") != fingerprint(out)["sha256"]):
-            bad = f"there is no passed playback check for exactly this file (render v{version})"
+            bad = (f"there is no passed playback check for exactly this file (render v{version})"
+                   + evidence_detail(cfg, sid, version, out))
         probs += [bad] if bad else []
     elif why := evidence_problem(cfg, sid, out, version):  # an unchanged file still needs a current pass
-        probs.append(why)
+        probs.append(why + evidence_detail(cfg, sid, version, out))
     if probs:
         if blocked(cfg, sid, f"No release package yet: {title or sid}", "The render is finished. Before it can be signed "
                    "off:\n- " + "\n- ".join(probs), card=card, key="package " + "|".join(probs),
@@ -313,8 +313,8 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         print(f"{sid}: the card changed while its package was being made; read again on the next check")
         return False
     # how the package is shown on the card, kept so the release compares the card with exactly these blocks
-    view = {"checks": playback(export_check(cfg, sid, version)), "replaces": (prev.get("digest") or "")[:12] or None}
-    if locker_room.enabled(cfg):  # immediately before posting: the package's bytes are here now, and they passed
+    view = {"checks": playback(export_check(cfg, sid, version), cfg), "replaces": (prev.get("digest") or "")[:12] or None}
+    if common.exact_export(cfg):  # immediately before posting: the package's bytes are here now, and they passed
         bad = drive_copy_problem(copy, out)
         if bad and bad.startswith(DRIVE_UNREADABLE):
             raise RuntimeError(bad)
@@ -453,12 +453,11 @@ def drive_link(path: Path, wait_s: int) -> str | None:
 def share_anyone_with_link(cfg: dict, copy: Path, wait_s: int = 600) -> None:
     """Metricool only fetches Drive videos shared as "anyone with the link" (view only). rclone turns that on for
     just this file. Needs RCLONE_REMOTE (an rclone Google Drive remote for the same account) in local.env."""
-    import locker_room
     from logbook import file_problem, fingerprint
     began: list = []  # the fingerprint first proven here
 
     def recheck() -> dict | None:  # the Ready and local render bytes and their current pass, before every attempt
-        if not locker_room.enabled(cfg):
+        if not common.exact_export(cfg):
             return None
         try:
             got = fingerprint(copy)
@@ -773,9 +772,8 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
             began: list = []  # the SHA-256 this send's checks first saw
 
             def same_bytes(path: Path) -> None:  # the Ready copy against the local render, on every ask
-                import locker_room
                 from logbook import same_file_bytes
-                if not locker_room.enabled(cfg):
+                if not common.exact_export(cfg):
                     return
                 if not out.is_file():
                     raise preview_delivery.ReleaseHeld(f"the local render {out.name} isn't here to compare")
@@ -790,7 +788,7 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                 elif got["sha256"] != began[0]:
                     raise preview_delivery.ReleaseHeld("the file changed since this send's checks began")
 
-            def cleared(path: Path = copy) -> None:  # the locker-room evidence, read fresh at every boundary
+            def cleared(path: Path = copy) -> None:  # the export evidence, read fresh at every boundary
                 from logbook import evidence_problem
                 why = evidence_problem(cfg, sid, path)
                 if why and (bad := drive_copy_problem(path, out)) and bad.startswith(DRIVE_UNREADABLE):

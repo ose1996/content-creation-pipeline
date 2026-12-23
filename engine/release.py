@@ -346,11 +346,10 @@ def voiceover_problems(cfg: dict, ref: str, render: dict, vd: dict) -> list[str]
 
 
 def local_change(cfg: dict, con: sqlite3.Connection, ref: str, render: dict) -> str | None:
-    """With the locker-room rule on: why this Mac's copy of the render no longer matches what is being released. None
+    """Where exact exports are required (common.exact_export): why this Mac's copy of the render no longer matches what is being released. None
     when it matches, or isn't here (what goes out is the planner's copy, compared by SHA-256)."""
-    import locker_room
     from logbook import same_file_bytes
-    if not locker_room.enabled(cfg):
+    if not common.exact_export(cfg):
         return None
     try:
         row = con.execute("select output from drafts where source_id = ?", (ref,)).fetchone()

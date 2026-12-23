@@ -851,7 +851,7 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
             cfg, f"-c{plan['cut']}" if plan.get("cut") else "", plan.get("version"))
         if not probs:
             check = qa_evidence(check_p, check, out, tested, locker)
-        check_p.write_text(json.dumps(check, indent=1))
+        logbook.save_export_check(cfg, check_p, check, out, props.get("durationInSeconds"))
     clear_progress()  # the export checks are done: nothing is rendering now
     if probs:  # never let a broken video reach Drive or Metricool
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
@@ -908,7 +908,10 @@ def reuse_render(cfg: dict, sid: str, plan: dict, made: dict, ready_dir: Path | 
     out, d, ctag = Path(made["output"]), cfg["data"] / "drafts" / sid, f"-c{plan['cut']}" if plan.get("cut") else ""
     d.mkdir(parents=True, exist_ok=True)
     check = {**made["check"], "sha256": made["sha256"], "locker": locker} if locker else made["check"]
-    (d / logbook.check_name(cfg, ctag, plan.get("version"))).write_text(json.dumps(check, indent=1))
+    if check.get("problems") != []:
+        raise QAError("QA failed: the stored check of this edit isn't a pass", "unknown")
+    logbook.save_export_check(cfg, d / logbook.check_name(cfg, ctag, plan.get("version")), check, out,
+                              made["res"].get("expected_s"))
     (d / f"plan{ctag}.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
     own = preview_delivery.uploads_itself(cfg) and plan.get("approved")
     if ready_dir and not own and not (ready_dir / out.name).exists():

@@ -792,6 +792,8 @@ def data(cfg: dict) -> dict:
            "now": running(root), "busy": (root / "workspace" / ".render.lock").exists(), "progress": progress(root),
            "beat": [{"what": k, "min": int((now - p.stat().st_mtime) // 60)} for k, p in stamps if p.exists()],
            "posts": [], "ready": [], "broll": [], "activity": []}
+    if note := common.privacy_note(cfg):
+        out["privacy"] = f"Export checks are technical only; {note}."
     db = d / "studio.db"
     scripts, records = None, {}  # scripts None: the posts can't be read, which is never "none waiting"
     if db.exists():
@@ -1014,7 +1016,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <main>
 <div class=apps id=apps role=status hidden></div>
 <div class=apps id=deployguard role=alert hidden></div>
-<section class="panel nowp" aria-labelledby=nowh><div class=now-head><h2 id=nowh tabindex=-1>Right now</h2><div id=o-work></div></div><ul id=now></ul><details class=now-checks><summary>Watcher checks</summary><ul class=beat id=beat aria-label="Age of each check"></ul></details></section>
+<section class="panel nowp" aria-labelledby=nowh><div class=now-head><h2 id=nowh tabindex=-1>Right now</h2><div id=o-work></div></div><p class=mute id=privacy hidden></p><ul id=now></ul><details class=now-checks><summary>Watcher checks</summary><ul class=beat id=beat aria-label="Age of each check"></ul></details></section>
 <section class=panel id=s-deploy hidden><h2 tabindex=-1>Approved deployments</h2><ul class=acts id=deployjobs></ul><div id=deploymore></div></section>
 <div class="over solo" id=over>
 <section class=card id=o-c1 hidden><h2 id=o-needsh tabindex=-1>Needs you</h2><div id=o-needs></div></section>
@@ -1421,6 +1423,8 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     usage(d.usage);
     text("title", (d.name || "Unnamed") + " watcher");
     document.title = (d.name || "Unnamed") + " watcher";
+    $("privacy").hidden = !d.privacy;
+    text("privacy", d.privacy || "");
     const pr = d.progress;
     const prog = p => pr && pr.post && (p.id === pr.post || String(p.id).startsWith(pr.post + "#"));
     const rendering = [...(d.posts || []), ...(d.voiceovers || [])].find(prog);

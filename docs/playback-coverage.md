@@ -52,6 +52,10 @@ Asked fresh at each release step, for exactly the released bytes (`logbook.sha_p
 - Previews already delivered and posts already released are not rewritten.
 - Rolling back does not remove an old check saved before the upgrade for the same render; earlier code reads it as it did before.
 
+## How a script render's pass is saved
+
+Fresh and reused script renders save through `logbook.save_export_check`: written beside the file, read back, checked, then moved into place. A failed save raises, leaves what was there and the render isn't reported as done. When the package step finds no pass, it says if the file changed since it was checked, or if the only matching pass is from before the current sampler; either way the post stays blocked. Byte checks with the rule off: `docs/locker-room.md`.
+
 ## Limits
 
 - Sampling is still four a second; a shorter appearance can be missed.

@@ -505,8 +505,7 @@ def run(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
     folder = f"{FOLDER}/{secrets.token_hex(16)}"
     if not write("open", "copying"):
         return stop(["production's record of this release couldn't be moved on before the Drive copy"])
-    import locker_room
-    fid, why = drive_copy(cfg, pk, folder, gate if locker_room.enabled(cfg) else None)
+    fid, why = drive_copy(cfg, pk, folder, gate if common.exact_export(cfg) else None)
     if not fid:
         return stop([why])
     if not write("open", "shared"):

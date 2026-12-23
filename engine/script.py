@@ -692,14 +692,14 @@ def broll_insert(r: dict, by_n: dict, dropped: set, lib: dict, room: bool = Fals
                  cfg: dict | None = None) -> tuple[dict | None, str]:
     """A requested B-roll insert, checked against the tagged library: a known clip, inside one usable set, over
     consecutive kept scenes after the opening one (the video opens on his face). Physique clips need their own people
-    check, so a revision can't add one."""
+    check, so a revision can't add one, except where privacy is the creator's own check (common.manual_privacy)."""
     name = str(r.get("clip") or "").strip()
     if room:
         return None, f"B-roll {name}: " + common.speak(cfg, "a room take stays on his face after any opener (no filler B-roll)")
     c = lib.get(name) or next((v for k, v in lib.items() if k.lower().startswith(name.lower().split(".")[0]) and name), None)
     if not c:
         return None, f"B-roll {name or '(no clip named)'}: not in the tagged B-roll library"
-    if c.get("shirtless"):
+    if c.get("shirtless") and not common.manual_privacy(cfg):
         return None, f"B-roll {c['file']}: physique footage needs its own people check, so a revision can't add it"
     try:
         run = [int(n) for n in r.get("scenes") or []]
@@ -716,7 +716,7 @@ def broll_insert(r: dict, by_n: dict, dropped: set, lib: dict, room: bool = Fals
         return None, (f"B-roll {c['file']} {a:.2f}–{b:.2f} s: not inside one tagged usable set ("
                       + ", ".join(f"{g['in']:.2f}–{g['out']:.2f}" for g in c.get("segments") or []) + ")")
     return {"scenes": run, "clip": c["file"], "seg_in": max(a, seg["in"]), "seg_out": min(b, seg["out"]),
-            "exercise": c.get("exercise"), "shirtless": False, "why": r.get("why")}, ""
+            "exercise": c.get("exercise"), "shirtless": bool(c.get("shirtless")), "why": r.get("why")}, ""
 
 
 NOTE_STOP = set("""a an and are as at be but by do does for from get got has have he his i if in into is it its just

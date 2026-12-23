@@ -114,7 +114,10 @@ def configure(cfg: dict) -> dict:
     SLOW_MIN = float(f.get("slow_min", 1.0))
     LEAD_MAX = float(f.get("lead_max_s", 0.0))
     TAIL_MAX = float(f.get("tail_max_s", 0.0))
-    UNUSABLE = re.compile(f.get("unusable") or UNUSABLE_DEFAULT, re.I)
+    default = UNUSABLE_DEFAULT  # bystanders are the creator's own check under manual privacy
+    if common.manual_privacy(cfg):
+        default = default.replace("|bystander|person", "")
+    UNUSABLE = re.compile(f.get("unusable") or default, re.I)
     TEMPLATES = {k: {"name": t.get("name"), "beats": [tuple(x) for x in t.get("beats") or []],
                      "footage": t.get("footage") or "workout",  # physique: covered by physique footage, not lifts
                      "labels": [str(x) for x in t.get("labels") or []], "subtitle": t.get("subtitle") or None,
@@ -2044,12 +2047,13 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
             check = None
         if not preview_delivery.active(cfg):  # delivery is then the only writer of the card's link
             queue_update(cfg, plan["card"]["url"], {"Footage or edit": f"Render v{ver} · {out.name} · "
-                         f"{link or 'Drive ready folder'} · {playback(check)} · awaiting "
+                         f"{link or 'Drive ready folder'} · {playback(check, cfg)} · awaiting "
                          f"{common.creator(cfg)}'s sign-off on this exact file before any schedule"})
         t.update(status="rendered", output=str(out), link=link, rendered=now())
         log(cfg, tid, "Rendered", f"Voiceover v{ver} rendered: {out.name}",
             "Passed playback checks and the by-ear export check (captions match what's heard, ending heard in full, "
-            f"voice untouched). Awaiting {common.creator(cfg)}'s sign-off on this exact file; the Publish decision is separate. "
+            f"voice untouched). " + (f"{note[0].upper()}{note[1:]}. " if (note := common.privacy_note(cfg)) else "")
+            + f"Awaiting {common.creator(cfg)}'s sign-off on this exact file; the Publish decision is separate. "
             "Metricool drafts follow.", card=plan["card"]["url"], for_="creator", prod_status="Rendered")
         if preview_delivery.active(cfg):
             save(cfg, st)  # the render is on record before anything is delivered
