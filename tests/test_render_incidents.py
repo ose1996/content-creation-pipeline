@@ -962,23 +962,28 @@ class OneClaimedStallRead(Records):
         self.assertEqual(self.read_count(1400, 2100), (1, 0))
 
 
+def with_profile(case) -> None:
+    """A held post in a pipeline whose switches are on disk, with retries on."""
+    con = case.db()
+    con.execute("alter table scripts add column plan text")
+    con.commit()
+    con.close()
+    profile = case.root / "profile"
+    profile.mkdir()
+    case.cfg["dir"] = profile
+    case.writes = 0
+    case.set(retries=True)
+    case.post()
+    ri.render_failed(case.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
+    case.reader = mock.Mock(return_value="read")
+
+
 class NoRetryCarriedOver(Records):
     post, note = BoundedRetry.post, BoundedRetry.note
 
     def setUp(self):
         super().setUp()
-        con = self.db()
-        con.execute("alter table scripts add column plan text")
-        con.commit()
-        con.close()
-        profile = self.root / "profile"
-        profile.mkdir()
-        self.cfg["dir"] = profile
-        self.writes = 0
-        self.set(retries=True)
-        self.post()
-        ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
-        self.reader = mock.Mock(return_value="read")
+        with_profile(self)
 
     def set(self, enabled=True, retries=False):
         p = self.cfg["dir"] / "pipeline.json"
@@ -1033,6 +1038,203 @@ class NoRetryCarriedOver(Records):
                 self.set(retries=True)
                 self.assert_never_retried()
                 self.assertIn("profile changed", self.note())
+
+
+class TimedFromTheEvent(Records):
+    post = BoundedRetry.post
+
+    def setUp(self):
+        super().setUp()
+        con = self.db()
+        con.execute("alter table scripts add column plan text")
+        con.commit()
+        con.close()
+        self.t = 0
+        self.reader = mock.Mock(return_value="read")
+
+    def run_at(self, t, reader=None):
+        self.t = t
+        ri.cycle(self.cfg, now=lambda: at(self.t), reader=reader or self.reader, fresh=lambda: self.cfg)
+
+    def slow(self, seconds, then=busy):
+        def read(*_):
+            self.t += seconds
+            return then()
+        return read
+
+    def hold(self, job):
+        self.post(job)
+        ri.render_failed(self.cfg, job, 1, {}, QAError("x"), now=at(self.t))
+
+    def test_the_delay_starts_when_a_slow_read_fails(self):
+        self.hold("src_a")
+        self.run_at(0, self.slow(1000))
+        for t in (1000, 1299):
+            self.run_at(t)
+        self.assertEqual(self.reader.call_count, 0)
+        self.run_at(1300)
+        self.assertEqual(self.reader.call_count, 1)
+
+    def test_the_daily_limit_counts_from_when_a_retry_ended(self):
+        for n, job in enumerate(("a", "b", "c", "d")):
+            self.t = n * 10
+            self.hold(job)
+            self.run_at(n * 10, busy)
+        self.run_at(400, self.slow(5000, lambda: "read"))  # claimed at 400, ended at 5400
+        self.run_at(5400)
+        self.run_at(5401)
+        self.assertEqual(self.claims(), 3)
+        self.run_at(ri.DAY_S + 401)  # a day after the claim, not after its end
+        self.assertEqual((self.claims(), self.reader.call_count), (3, 2))
+
+    def test_an_unfinished_retry_counts_from_when_it_is_next_seen(self):
+        self.hold("src_a")
+        self.run_at(0, busy)
+        self.assertRaises(KeyboardInterrupt, self.run_at, 300, mock.Mock(side_effect=KeyboardInterrupt))
+        self.run_at(9000)
+        con = sqlite3.connect(self.cfg["data"] / ri.STORE)
+        row = con.execute("select at, outcome from claims where kind = 'retry'").fetchone()
+        con.close()
+        self.assertEqual((row, self.reader.call_count), ((at(9000)[0], "unfinished"), 0))
+
+
+class CheckedRightBeforeTheRead(Records):
+    post, note = BoundedRetry.post, BoundedRetry.note
+    set, run_at = NoRetryCarriedOver.set, NoRetryCarriedOver.run_at
+
+    def setUp(self):
+        super().setUp()
+        with_profile(self)
+
+    def toggle(self):
+        self.set(retries=False)
+        self.set(retries=True)
+
+    def during(self, name, act):
+        real = getattr(ri, name)
+
+        def wrapped(*a, **k):
+            result = real(*a, **k)
+            act()
+            return result
+        return mock.patch.object(ri, name, wrapped)
+
+    def waiting(self):
+        self.run_at(0, busy)
+
+    def assert_spent_unread(self):
+        for t in (900, 2000):
+            self.run_at(t)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 1))
+
+    def test_off_and_on_during_the_ownership_or_record_check_reads_nothing(self):
+        for name in ("ownership_clear", "fingerprint"):
+            with self.subTest(name):
+                (self.cfg["data"] / ri.STORE).unlink()
+                self.set(retries=True)
+                ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
+                self.waiting()
+                with self.during(name, self.toggle):
+                    self.run_at(300)
+                self.assert_spent_unread()
+
+    def test_a_lock_appearing_during_the_record_check_reads_nothing(self):
+        self.waiting()
+        lock = self.root / "workspace" / ".render.lock"
+        with self.during("fingerprint", lambda: lock.mkdir(exist_ok=True)):
+            self.run_at(300)
+        self.assert_spent_unread()
+
+    def test_a_changed_repeat_during_the_record_check_reads_nothing(self):
+        self.waiting()
+
+        def repeat():
+            with ri.store(self.cfg) as con:
+                [rec] = ri._open(con)
+                ri._put(con, dict(rec, drifted=True, retry=None))
+        with self.during("fingerprint", repeat):
+            self.run_at(300)
+        self.assert_spent_unread()
+
+    def test_off_and_on_between_the_first_claim_and_its_read_reads_nothing(self):
+        with self.during("_claim", self.toggle):
+            self.run_at(0)
+        self.assert_spent_unread_inspection()
+
+    def assert_spent_unread_inspection(self):
+        self.run_at(900)
+        self.assertEqual((self.reader.call_count, self.claims("inspect"), self.claims()), (0, 1, 0))
+
+    def test_an_incident_closed_during_its_read_keeps_no_retry(self):
+        def read(*_):
+            with ri.store(self.cfg) as con:
+                [rec] = ri._open(con)
+                ri._put(con, dict(rec, state="resolved"))
+            busy()
+        self.run_at(0, read)
+        con = sqlite3.connect(self.cfg["data"] / ri.STORE)
+        [data] = con.execute("select data from incidents").fetchone()
+        con.close()
+        self.assertIsNone(json.loads(data)["retry"])
+
+
+class StallSeenAgain(Records):
+    progress = OwnedStall.progress
+
+    def setUp(self):
+        super().setUp()
+        self.post(status="pending")
+        self.lock = self.root / "workspace" / ".render.lock"
+        self.lock.mkdir()
+        run = ri.owned(self.cfg, "src_a", 1, PLAN)
+        run.__enter__()
+        self.addCleanup(run.__exit__, None, None, None)
+        self.first = self.progress()
+        self.cycle(0)
+
+    def detail(self):
+        [i] = ri.view(self.cfg)
+        return i["detail"]
+
+    def test_a_second_stall_drops_the_advancing_note(self):
+        self.cycle(700)
+        self.progress(**dict(self.first, done=11))
+        self.cycle(800)
+        self.assertIn("advancing again", self.detail())
+        self.cycle(1500)
+        self.assertNotIn("advancing again", self.detail())
+        self.assertIn("done 11", self.detail())
+
+    def test_a_count_that_moves_before_it_is_recorded_is_no_stall(self):
+        real, calls = ri.checkpoint, []
+
+        def moved(cfg):
+            calls.append(1)
+            if len(calls) == 2:
+                self.progress(**dict(self.first, done=11))
+            return real(cfg)
+        with mock.patch.object(ri, "checkpoint", moved):
+            self.cycle(700)
+        self.assertEqual((len(calls), ri.view(self.cfg)), (2, []))
+
+    def test_a_record_without_a_lock_or_a_lock_replaced_while_asking_is_unknown(self):
+        self.assertTrue(ri.checkpoint(self.cfg))
+        path = self.cfg["data"] / ri.OWNER
+        real = json.loads(path.read_text())
+
+        def replaced(pid):
+            self.lock.rmdir()
+            return real["process"]
+        with mock.patch.object(ri, "process_identity", replaced):
+            self.assertIsNone(ri.checkpoint(self.cfg))
+        path.write_text(json.dumps({k: v for k, v in real.items() if k != "lock"}))
+        self.assertIsNone(ri.checkpoint(self.cfg))
+
+    def test_the_start_time_is_asked_in_one_locale_and_zone(self):
+        with mock.patch.object(ri.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="x\n")) as run:
+            self.assertEqual(REAL_IDENTITY(1), "x")
+        env = run.call_args.kwargs["env"]
+        self.assertEqual((env["LC_ALL"], env["TZ"]), ("C", "UTC0"))
 
 
 class EnabledWatcher(unittest.TestCase):

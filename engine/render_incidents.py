@@ -40,6 +40,7 @@ TRANSIENT_ERRNO = frozenset({errno.EAGAIN, errno.EINTR, errno.EBUSY, errno.EDEAD
 TRANSIENT_SQLITE = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
 JOB = re.compile(r"[A-Za-z0-9_.-]{1,80}(#[A-Za-z0-9_-]{1,20})?")
 FACTS = ("expected_samples", "decoded_samples", "expected_s", "decoded_s")  # a coverage failure's qa_facts
+ADVANCING = "progress is advancing again; waiting for the finished render"
 DRIFTED = "not retried: the post, its approval or its owner changed"
 
 # class → (who acts next, the next step, what it blocks)
@@ -201,6 +202,8 @@ def _record(cfg: dict, con, job: str, revision: int, artifact: str, klass: str, 
             rec["drifted"] = True
             if rec["retry"]:
                 rec.update(retry=None, note=DRIFTED)
+    if rec["note"] == ADVANCING:
+        rec["note"] = ""  # what was true before this was seen again
     rec.update(last=wall, seen=rec["seen"] + 1, execution=execution, seq=_next(con))
     _put(con, rec)
     return ident
@@ -362,7 +365,9 @@ def inspect(cfg: dict, rec: dict) -> str:
 def process_identity(pid: int) -> str | None:
     """When a process started, so a reused process number is never taken for the same process."""
     try:
-        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        # fixed locale and zone: the renderer and the watcher must print one start time the same way
+        r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                           env=dict(os.environ, LC_ALL="C", TZ="UTC0"))
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.strip() or None if r.returncode == 0 else None
@@ -442,6 +447,15 @@ def ownership_clear(cfg: dict, rec: dict) -> bool:
     return o["job"] != rec["job"] and (same_lock or _unlocked(cfg))
 
 
+def _held(cfg: dict) -> tuple:
+    """The ownership record and lock as they are this instant, to see that neither moved during a slower check."""
+    try:
+        raw = (cfg["data"] / OWNER).read_text()
+    except FileNotFoundError:
+        raw = None
+    return raw, _unlocked(cfg), lock_identity(cfg)
+
+
 @contextlib.contextmanager
 def owned(cfg: dict, job: str, revision: int, plan: dict):
     """script.py holds this around each of its renders. It gives that run's proof for render_verified (None when the
@@ -488,7 +502,7 @@ def checkpoint(cfg: dict) -> tuple[dict, dict] | None:
     """(owner, frame count) of this pipeline's live render, only when the ownership record, progress record, process
     and lock are all one execution. None: unknown."""
     o = owner(cfg)
-    if not o or lock_identity(cfg) != o.get("lock"):
+    if not o or not o.get("lock") or lock_identity(cfg) != o["lock"]:
         return None
     try:
         p = json.loads((cfg["data"].parents[1] / ".render-progress.json").read_text())
@@ -499,16 +513,16 @@ def checkpoint(cfg: dict) -> tuple[dict, dict] | None:
             return None
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
-    if process_identity(pid) != o["process"]:
-        return None
+    if process_identity(pid) != o["process"] or owner(cfg) != o or lock_identity(cfg) != o["lock"]:
+        return None  # asking takes a moment: the record and lock must still be the ones read
     return o, {"execution": o["execution"], "stage": stage, "done": done, "total": total}
 
 
-def observe(cfg: dict, now: tuple, fresh=None) -> None:
+def observe(cfg: dict, timer, fresh=None) -> None:
     """A frame count unchanged for two expected intervals is checked once. A heartbeat alone proves no progress."""
-    wall, up = now[0], now[1]
     got = checkpoint(cfg)
     with store(cfg, fresh) as con:
+        wall, up = timer()[:2]  # after the count was read, and after any wait for the store
         if not got:
             con.execute("delete from progress")
             return
@@ -519,10 +533,11 @@ def observe(cfg: dict, now: tuple, fresh=None) -> None:
             if prev and prev["checkpoint"]["execution"] == cp["execution"] and prev["checkpoint"] != cp:
                 for rec in _open(con):
                     if rec["class"] == "stalled" and rec["execution"] == cp["execution"]:
-                        rec["note"] = "progress is advancing again; waiting for the finished render"
+                        rec["note"] = ADVANCING
                         _put(con, rec)
             prev = {"checkpoint": cp, "since": up, "checked": False}
-        elif not prev["checked"] and up - prev["since"] >= MISSED * INTERVALS[cp["stage"]]:
+        elif (not prev["checked"] and up - prev["since"] >= MISSED * INTERVALS[cp["stage"]]
+              and checkpoint(cfg) == got):  # still the same run at the same count
             prev["checked"] = True  # recorded once, from the run's own record: production is read by the inspection
             inputs = o.get("inputs")
             _record(cfg, con, o["job"], o["revision"], o["artifact"], "stalled",
@@ -545,25 +560,34 @@ def _used_today(con, now: tuple) -> int:
                        (now[0], DAY_S, now[2], DAY_S)).fetchone()[0]
 
 
-def _finish(cfg: dict, fresh, rec: dict, effect: str, outcome: str, note: str, retry: dict | None = None) -> None:
+def _finish(cfg: dict, fresh, rec: dict, effect: str, timer, outcome: str, note: str,
+            retry: dict | None = None) -> None:
     with store(cfg, fresh) as con:
-        con.execute("update claims set outcome = ? where effect = ?", (outcome, effect))
-        if retry and not retries_enabled(fresh()):
-            retry = None
+        done = timer()  # a retry counts for a day from when it ended, not from when it was claimed
+        con.execute("update claims set outcome = ?, at = case kind when 'retry' then ? else at end, "
+                    "mono = case kind when 'retry' then ? else mono end where effect = ?",
+                    (outcome, done[0], done[2], effect))
         cur = _get(con, rec["id"])
-        cur.update(note=note, retry=None if cur["drifted"] else retry)
+        keep = retry and not cur["drifted"] and cur["state"] == "open" and retries_enabled(fresh())
+        cur.update(note=note, retry=retry if keep else None)
         _put(con, cur)
 
 
-def _run(cfg: dict, fresh, rec: dict, effect: str, now: tuple, reader, again: bool) -> None:
-    retry, profile = None, _profile(cfg)  # as it was before the read
+def _run(cfg: dict, fresh, rec: dict, effect: str, timer, reader, profile, again: bool) -> None:
+    """The one read behind a claim. profile: the pipeline.json that authorized it."""
+    switched_on = retries_enabled if again else enabled
+    if not switched_on(fresh()) or _profile(cfg) != profile:  # nothing comes between this and the read
+        _finish(cfg, fresh, rec, effect, timer, "skipped", "not read: switched off or the profile changed")
+        return
+    retry = None
     try:
         note, outcome = reader(cfg, rec), "read"
     except Exception as e:  # noqa: BLE001  (the failure's words are never kept)
+        failed = timer()  # the delay starts when the read failed, however long it took
         note, outcome = "the local record couldn't be read", "failed"
-        if not again and transient(e) and retries_enabled(fresh()):
-            retry = {"wall": now[0], "up": now[1], "profile": profile}
-    _finish(cfg, fresh, rec, effect, outcome, note, retry)
+        if not again and transient(e):
+            retry = {"wall": failed[0], "up": failed[1], "profile": profile}
+    _finish(cfg, fresh, rec, effect, timer, outcome, note, retry)
 
 
 def _drop_retry(cfg: dict, fresh, ident: str, note: str) -> None:
@@ -573,18 +597,22 @@ def _drop_retry(cfg: dict, fresh, ident: str, note: str) -> None:
         _put(con, cur)
 
 
-def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
-    """At most one due retry. It is claimed first; then the switch, the owner and the post's whole record (revision and
-    approval, against what was recorded first) are checked again. Nothing of production's is read for one that isn't
-    due."""
-    wall, up = now[0], now[1]
+def _retry(cfg: dict, timer, reader, fresh) -> bool:
+    """At most one due retry. It is claimed first; then the owner and the post's whole record (revision and approval,
+    against what was recorded first) are checked, and right before the read the switches and the profile. Nothing of
+    production's is read for one that isn't due."""
     with store(cfg, fresh) as con:
+        seen = timer()  # a claim with no outcome ended at some unknown later time: count it from now
+        con.execute("update claims set at = ?, mono = ?, outcome = 'unfinished' where kind = 'retry' "
+                    "and outcome is null", (seen[0], seen[2]))
         waiting = [r for r in _open(con) if r["retry"]]
     for rec in waiting:
         since = rec["retry"]
-        if since.get("profile") != _profile(cfg):
+        profile = since.get("profile")
+        if profile != _profile(cfg):
             _drop_retry(cfg, fresh, rec["id"], "not retried: the profile changed after it was scheduled")
             continue
+        wall, up = timer()[:2]
         if wall < since["wall"] or up < since["up"]:  # a clock change or restart: wait the whole delay again
             with store(cfg, fresh) as con:
                 cur = _get(con, rec["id"])
@@ -597,6 +625,7 @@ def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
         with store(cfg, fresh) as con:
             if not retries_enabled(fresh()):
                 return False
+            now = timer()
             rec, why = _get(con, rec["id"]), ""
             if not rec["retry"]:
                 continue  # ended since it was listed
@@ -614,55 +643,60 @@ def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
         try:
             with store(cfg, fresh) as con:
                 rec = _get(con, rec["id"])
-            same = (not rec["drifted"] and ownership_clear(cfg, rec)
-                    and fingerprint(cfg, rec["job"]) == rec["authority"]["inputs"])
+            held = _held(cfg)
+            same = ownership_clear(cfg, rec) and fingerprint(cfg, rec["job"]) == rec["authority"]["inputs"]
+            with store(cfg, fresh) as con:  # the incident itself, after the slower checks
+                rec = _get(con, rec["id"])
+            # last, after any wait for the store: the record and lock haven't moved since they were judged
+            same = (same and rec["state"] == "open" and not rec["drifted"] and bool(rec["retry"])
+                    and _held(cfg) == held)
         except Disabled:
             raise
         except Exception:  # noqa: BLE001  (spent: it isn't tried a third time)
-            _finish(cfg, fresh, rec, effect, "failed", "the inputs couldn't be rechecked; the retry is spent")
+            _finish(cfg, fresh, rec, effect, timer, "failed", "the inputs couldn't be rechecked; the retry is spent")
             return True
         if not same:
-            _finish(cfg, fresh, rec, effect, "skipped", DRIFTED)
-        elif not retries_enabled(fresh()):
-            _finish(cfg, fresh, rec, effect, "skipped", "not retried: switched off")
+            _finish(cfg, fresh, rec, effect, timer, "skipped", DRIFTED)
         else:
-            _run(cfg, fresh, rec, effect, now, reader, again=True)
+            _run(cfg, fresh, rec, effect, timer, reader, profile, again=True)
         return True
     return False
 
 
-def cycle(cfg: dict, now: tuple | None = None, reader=None, fresh=None) -> None:
-    """One pass, run by watch.sh. fresh: the switches as they are now, read again before every read and write."""
+def cycle(cfg: dict, now=None, reader=None, fresh=None) -> None:
+    """One pass, run by watch.sh. fresh: the switches as they are now, read again before every read and write. now: a
+    fixed clock() triple or a function giving one; the time is taken again at each event, never once per pass."""
     if not enabled(cfg):
         return
     fresh = fresh or (lambda: switch(cfg))
     try:
-        _pass(cfg, now or clock(), reader or inspect, fresh)
+        timer = now if callable(now) else (lambda: now) if now else clock
+        _pass(cfg, timer, reader or inspect, fresh)
     except Disabled:
         return
 
 
-def _pass(cfg: dict, now: tuple, reader, fresh) -> None:
+def _pass(cfg: dict, timer, reader, fresh) -> None:
     if not enabled(fresh()):
         return
-    observe(cfg, now, fresh)
+    observe(cfg, timer, fresh)
     if retries_enabled(fresh()):
-        if _retry(cfg, now, reader, fresh):
+        if _retry(cfg, timer, reader, fresh):
             return
     else:
         with store(cfg, fresh) as con:
             waiting = [r["id"] for r in _open(con) if r["retry"]]
         for ident in waiting:
             _drop_retry(cfg, fresh, ident, "not retried: switched off")
+    profile = _profile(cfg)  # what authorizes the claim and the read
     with store(cfg, fresh) as con:
         for rec in _open(con):
             effect = "inspect:" + rec["id"]
-            if _claim(con, effect, "inspect", now):
+            if _claim(con, effect, "inspect", timer()):
                 break
         else:
             return
-    if enabled(fresh()):
-        _run(cfg, fresh, rec, effect, now, reader, again=False)
+    _run(cfg, fresh, rec, effect, timer, reader, profile, again=False)
 
 
 def view(cfg: dict) -> list[dict]:
