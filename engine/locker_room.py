@@ -155,14 +155,15 @@ def inspect(cfg, path, start=0.0, end=None, expected_s=None, known=None):
         if result is None:
             _may_ask(store)
             coverage = None if still else frame_coverage.Coverage(FFMPEG, path, start, end, expected_s, whole)
-            at = start
-            while at < end:
-                until = min(at + 12, end)
+            # the windows the sheets are planned on, counted from the same exact times: never more calls than sheets
+            first, last = frame_coverage.exact(start), frame_coverage.exact(end)
+            for n in range(math.ceil((last - first) / frame_coverage.WINDOW_S)):
+                at = first + n * frame_coverage.WINDOW_S
+                until = min(at + frame_coverage.WINDOW_S, last)
                 _may_ask(store)
-                result = _sample(path, at, until - at, still, coverage=coverage)
+                result = _sample(path, float(at), float(until - at), still, coverage=coverage)
                 if result is not True:
                     break
-                at = until
             if result is None:
                 return None, UNKNOWN, UNDECIDED
             if _identity(path) != before or _sha256(path) != sha:

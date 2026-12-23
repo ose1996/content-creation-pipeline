@@ -470,5 +470,52 @@ class EveryTick(unittest.TestCase):
         self.assertTrue(fc.plan(tail, Fraction(0), Fraction(6, 5)))  # a verified audio-only tail
 
 
+class SuppliedBoundaries(Case):
+    """30 fps: frame n comes on screen at exactly n/30. A supplied time is never rounded onto the other side."""
+    AT = 2 / 30
+    BELOW, ABOVE = math.nextafter(AT, 0), math.nextafter(AT, 1)
+
+    def test_floats_are_read_without_rounding(self):
+        self.assertEqual((fc.exact(self.AT), fc.exact(0.1), fc.exact(63.06), fc.exact(Fraction(2, 30))),
+                         (Fraction(1, 15), Fraction(1, 10), Fraction("63.06"), Fraction(1, 15)))
+        self.assertLess(fc.exact(self.BELOW), Fraction(1, 15))
+        self.assertGreater(fc.exact(self.ABOVE), Fraction(1, 15))
+        for x in (self.AT, self.BELOW, self.ABOVE, 1 / 3, 12.000000000000002, 3599.999):
+            self.assertEqual(float(fc.exact(x)), x)
+
+    def test_an_end_on_or_beside_a_frame(self):
+        path = self.file("a.mp4", 90)
+        for end, want in ((self.BELOW, [0, 1]), (self.AT, [0, 1]), (Fraction(2, 30), [0, 1]), (self.ABOVE, [0, 2]),
+                          (0.066667, [0, 2])):
+            self.assertEqual(self.sheets(path, 0.0, end), [want], end)
+
+    def test_a_start_on_or_beside_a_frame(self):
+        path = self.file("a.mp4", 90)
+        for start, first, second in ((self.BELOW, 1, 9), (self.AT, 2, 9), (self.ABOVE, 2, 9), (0.0333333, 0, 8),
+                                     (0.0333334, 1, 8)):
+            self.assertEqual(self.sheets(path, start, 0.5), [[first, second, 14]], start)
+
+    def test_a_whole_file_keeps_its_boundaries_too(self):
+        path = self.file("a.mp4", 90)
+        for start, first in ((self.BELOW, 1), (self.AT, 2), (self.ABOVE, 2)):
+            self.assertEqual(self.sheets(path, start, 3.0, whole=True, expected_s=3.0)[0][0], first, start)
+
+    def test_source_windows_take_one_call_each_at_exact_boundaries(self):
+        path = self.file("long.mp4", 750)  # 25 s
+        cfg = {"data": self.dir, "broll": {"locker_room_exclusion": True}}
+        for start, end, calls in ((self.AT, 11.5 + self.AT, 1), (0.1, 23.6, 2), (0.0, 11.75, 1),
+                                  (0.0, math.nextafter(12.0, 13), 2)):
+            with patch("ingest.FFMPEG", FF), patch("publish.run_claude", return_value=json.dumps(ALLOW)) as ask:
+                self.assertEqual(room.inspect(cfg, path, start, end)[:2], (True, ""), (start, end))
+            length = fc.exact(end) - fc.exact(start)
+            self.assertEqual((ask.call_count, math.ceil(length / 12)), (calls, calls), (start, end))
+        # exactly 12 s, with a new picture in its last quarter second: held, not given a second call
+        self.assertEqual(fc.exact(12 + self.AT) - fc.exact(self.AT), 12)
+        with patch("ingest.FFMPEG", FF), patch("publish.run_claude", side_effect=AssertionError) as ask:
+            ok, why, code = room.inspect(cfg, path, self.AT, 12 + self.AT)
+        self.assertEqual((ok, code, ask.call_count), (None, "coverage", 0))
+        self.assertIn("one more sheet", why)
+
+
 if __name__ == "__main__":
     unittest.main()

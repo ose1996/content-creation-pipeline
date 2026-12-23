@@ -52,8 +52,25 @@ def facts(**known) -> dict:
     return {k: v if isinstance(v, int) else float(v) for k, v in known.items() if v is not None}
 
 
+def _simplest(low: Fraction, high: Fraction) -> Fraction:
+    """The fraction with the smallest denominator strictly between low and high (0 <= low < high)."""
+    whole = math.floor(low)
+    if whole + 1 < high:
+        return Fraction(whole + 1)
+    low, high = low - whole, high - whole
+    return whole + (Fraction(1, math.floor(1 / high) + 1) if not low else 1 / _simplest(1 / high, 1 / low))
+
+
 def exact(x) -> Fraction:
-    return Fraction(f"{float(x):.6f}")
+    """A supplied time as an exact rational, never rounded to a number of places. A float stands for the simplest
+    fraction it is the nearest float to: 0.1 is 1/10 and 2/30 is 1/15, while the floats either side of them stay on
+    their own side of those times."""
+    if not isinstance(x, float):
+        return Fraction(x)
+    if x <= 0:
+        return -exact(-x) if x else Fraction(0)
+    at = Fraction(x)
+    return _simplest((at + Fraction(math.nextafter(x, -math.inf))) / 2, (at + Fraction(math.nextafter(x, math.inf))) / 2)
 
 
 def _run(cmd: list, timeout: int, limit: int | None = None):
