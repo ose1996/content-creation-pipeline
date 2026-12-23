@@ -22,7 +22,8 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 2  # 2: the card step records exactly what was completed
+JOURNAL_V = 3  # 3: withdrawn steps; a journal that existed is never made again
+MARKER = ".held-recovery.initialized"
 RECOVERABLE = ("incomplete_frame_coverage",)  # every other failure needs its own evidence and scope
 ACTIONS = ("qa", "transition", "upload", "card")
 KEPT_HOLDS = ("editorial_hold", "scheduling_hold")  # left as they are; they don't stop a private preview
@@ -62,6 +63,7 @@ REASONS = {
     "qa_interrupted": ("engineering", "A check started and left no result. It counts as spent."),
     "qa_evidence_mismatch": ("engineering", "The pass isn't bound to these bytes, interval, policy and sampler."),
     "staged_changed": ("engineering", "The staging copy changed or went missing. Nothing was sent."),
+    "not_sent": ("engineering", "A claimed step was withdrawn before anything was sent. It counts as spent."),
     "effect_uncertain": ("engineering", "Reconcile by stable ID. Don't repeat the write."),
     "preview_unverified": ("engineering", "Check the private file and the card by ID."),
 }
@@ -347,7 +349,8 @@ def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict]:
     if card["archived"] or (card["source"], card["cut"], card["version"]) != (key["source"], key["cut"], key["version"]):
         why.append("card_drift")
     moved = steps.get("transition", {}).get("state")
-    allowed = {None: ("Blocked",), "claimed": ("Blocked", "Rendered"), "done": ("Rendered",)}[moved]
+    allowed = {None: ("Blocked",), "claimed": ("Blocked", "Rendered"), "done": ("Rendered",),
+               "failed": ("Blocked",)}[moved]
     if card["production_status"] not in allowed:
         why.append("card_drift")
     baseline = steps.get("qa", {}).get("evidence", {}).get("baseline")
@@ -407,26 +410,52 @@ def _authorized(world, iid: str, sha: str) -> bool:
 
 # ---------- journal ----------
 
+def _sync(folder: Path) -> None:
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _mark(folder: Path) -> None:
+    """From here on a journal has existed in this folder. Written before the first claim can be."""
+    with open(folder / MARKER, "a") as f:
+        os.fsync(f.fileno())
+    _sync(folder)
+
+
+def _create(path: Path) -> None:
+    """A first journal is built aside and renamed into place whole."""
+    tmp = path.with_name(f"{path.name}.new")
+    tmp.unlink(missing_ok=True)  # left by an interrupted first run; it is never read
+    with contextlib.closing(sqlite3.connect(tmp, isolation_level=None)) as db:
+        db.execute("pragma synchronous = full")
+        db.executescript("begin immediate; create table effects (item text, step text, state text not null, "
+                         f"evidence text not null, primary key (item, step)); pragma user_version = {JOURNAL_V}; "
+                         "commit;")
+    os.replace(tmp, path)
+
+
 def _journal(state: Path, write: bool):
     """The effect journal, or None when reading and there is none. One row per (item, step), claimed before the step."""
     path = Path(state) / "held-recovery.db"
     try:
-        if not write:
-            if not path.exists():
+        if not path.exists():
+            if (Path(state) / MARKER).exists():  # it was here: what it recorded is lost
+                raise Stop("store_unavailable")
+            if not write:
                 return None
-            db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-        else:
-            db = sqlite3.connect(path, isolation_level=None)
-            db.execute("pragma synchronous = full")
-        version = db.execute("pragma user_version").fetchone()[0]
-        tables = db.execute("select count(*) from sqlite_master where type = 'table'").fetchone()[0]
-        if write and version == 0 and not tables:
-            db.executescript("begin immediate; create table effects (item text, step text, state text not null, "
-                             f"evidence text not null, primary key (item, step)); pragma user_version = {JOURNAL_V}; "
-                             "commit;")
-        elif version != JOURNAL_V:  # another version's journal is never read as this one's, or rewritten
+            _create(path)
+        db = sqlite3.connect(f"{path.resolve().as_uri()}?mode={'rw' if write else 'ro'}", uri=True,
+                             isolation_level=None)
+        # an empty, damaged or other version's journal is never initialized, read as this one's, or rewritten
+        if db.execute("pragma user_version").fetchone()[0] != JOURNAL_V:
             raise Stop("store_unavailable")
         db.execute("select item, step, state, evidence from effects limit 1")
+        if write:
+            db.execute("pragma synchronous = full")
+            _mark(Path(state))
         return db
     except (sqlite3.Error, OSError) as e:
         raise Stop("store_unavailable") from e
@@ -434,6 +463,10 @@ def _journal(state: Path, write: bool):
 
 def _check_row(step: str, state: str, ev) -> None:
     """Exactly what this module writes for that step and state; anything else raises."""
+    if state == "failed":
+        codes = {"qa": ("qa_failed", "qa_excluded", "qa_uncertain", "qa_evidence_mismatch", "staged_changed"),
+                 "upload": ("staged_changed",)}.get(step, ())
+        _need(isinstance(ev, dict) and ev.get("code") in (*codes, "not_sent"))
     if step == "qa":
         _keys(ev, "baseline" + {"claimed": "", "done": " result", "failed": " code"}[state])
         base = _keys(ev["baseline"], " ".join(CARD_KEPT))
@@ -444,18 +477,13 @@ def _check_row(step: str, state: str, ev) -> None:
         if state == "done":
             r = check_qa(ev["result"])
             _need(r["playback"] == "pass" and r["visual"] == "pass")
-        elif state == "failed":
-            _need(ev["code"] in ("qa_failed", "qa_excluded", "qa_uncertain", "qa_evidence_mismatch", "staged_changed"))
     elif step == "upload":
         _keys(ev, "file_id code" if state == "failed" else "file_id")
         _ident(ev["file_id"])
-        _need(state != "failed" or ev["code"] == "staged_changed")
     elif step == "transition":
-        _need(state != "failed")
-        _keys(ev, "")
+        _keys(ev, "code" if state == "failed" else "")
     else:  # card: the preview as it was written
-        _need(state != "failed")
-        _keys(ev, "status file_id sha256 version qa link")
+        _keys(ev, "status file_id sha256 version qa link" + (" code" if state == "failed" else ""))
         _ident(ev["file_id"]), _sha(ev["sha256"])
         _need(type(ev["version"]) is int and (ev["status"], ev["qa"]) == (READY, "passed")
               and ev["link"] == f"synthetic://drive/{ev['file_id']}")
@@ -549,6 +577,19 @@ def _qa_current(world, iid: str, steps: dict) -> bool:
         return False
 
 
+def _recorded(state: Path, iid: str) -> dict:
+    """This item's journal rows, read only, for reporting; nothing when they can't be trusted."""
+    try:
+        db = _journal(state, write=False)
+        try:
+            return _steps(db, iid)
+        finally:
+            if db is not None:
+                db.close()
+    except Stop:
+        return {}
+
+
 def _finished(world, iid: str, steps: dict) -> dict:
     """The report entry of a recovery whose last step is recorded. Reads only."""
     try:
@@ -574,6 +615,15 @@ def _unfinished(world, db, iid: str) -> None:
             raise Stop("expansion_stopped")
 
 
+def _spent(steps: dict) -> None:
+    """A check that left no result, or any step that failed or was withdrawn, is never run again."""
+    if steps.get("qa", {}).get("state") == "claimed":
+        raise Stop("qa_interrupted")
+    for row in steps.values():
+        if row["state"] == "failed":
+            raise Stop(row["evidence"]["code"])
+
+
 def report(world, state: Path | None = None) -> list[dict]:
     """Every listed item's eligibility. Writes nothing: no journal, lock, staging copy, check or card."""
     out = []
@@ -592,17 +642,11 @@ def report(world, state: Path | None = None) -> list[dict]:
                 out.append(_finished(world, iid, steps))
                 continue
             _, t, _ = _evaluate(world, iid, steps)
-            qa = steps.get("qa", {})
-            if qa.get("state") == "failed":
-                code = qa["evidence"].get("code")
-                raise Stop(code if code in REASONS else "store_unavailable")
-            if qa.get("state") == "claimed":
-                raise Stop("qa_interrupted")
-            if steps.get("upload", {}).get("state") == "failed":
-                raise Stop("staged_changed")
+            _spent(steps)
             if any(v["state"] != "done" for v in steps.values()):
                 raise Stop("effect_uncertain")
-            out.append(_entry(iid, "eligible", authorized=_authorized(world, iid, t["export_sha256"])))
+            out.append(_entry(iid, "eligible", qa=_qa_current(world, iid, steps),
+                              authorized=_authorized(world, iid, t["export_sha256"])))
         except Stop as e:
             out.append(_entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps)))
     return out
@@ -657,7 +701,7 @@ def recover(world, iid: str, state: Path) -> dict:
             finally:
                 db.close()
     except Stop as e:
-        return _entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps))
+        return _entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps or _recorded(state, iid)))
 
 
 def _run(world, iid: str, state: Path, db, steps: dict) -> None:
@@ -682,21 +726,39 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
         with contextlib.suppress(Exception):
             effect()
 
+    def send(step: str, evidence: dict, effect, still=None):
+        """Claim, then read records, authority and matches again, then the effect with nothing in between. A step
+        that no longer passes is recorded as withdrawn."""
+        claim(step, evidence)
+        try:
+            _, _, now = gate()
+            if still and not still(now):
+                raise Stop("card_drift")
+        except Stop:
+            settle(step, "failed", {**evidence, "code": "not_sent"})
+            raise
+        return effect(now)
+
     key, t, c = gate()
+    _spent(steps)
     sha = t["export_sha256"]
     staged = _staged(world, iid, state, sha)
 
     # 1. every playback and visual check, on the staging copy
-    qa = steps.get("qa")
-    if qa is None:
+    if "qa" not in steps:
         key, t, c = gate()
         baseline = {k: c["card"][k] for k in CARD_KEPT}
-        claim("qa", {"baseline": baseline})
-        try:
-            result = _read(lambda: world.qa(iid, staged), check_qa)
-        except Stop:
+
+        def check(_):
+            try:
+                return _read(lambda: world.qa(iid, staged), check_qa)
+            except Stop:
+                return None
+        result = send("qa", {"baseline": baseline}, check)
+        if result is None:
             settle("qa", "failed", {"baseline": baseline, "code": "qa_uncertain"})
             raise Stop("qa_uncertain")
+        _, t, _ = gate()
         code = None
         if result["visual"] == "excluded":
             code = "qa_excluded"
@@ -712,11 +774,6 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
             settle("qa", "failed", {"baseline": baseline, "code": code})
             raise Stop(code)
         settle("qa", "done", {"baseline": baseline, "result": result})
-    elif qa["state"] == "claimed":
-        raise Stop("qa_interrupted")
-    elif qa["state"] == "failed":
-        code = qa["evidence"].get("code")
-        raise Stop(code if code in REASONS else "store_unavailable")
     if not _qa_bound(steps["qa"]["evidence"], t):  # other bytes, interval, policy or sampler: never reused
         raise Stop("qa_evidence_mismatch")
 
@@ -724,8 +781,8 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
     step = steps.get("transition")
     if step is None:
         gate()
-        claim("transition", {})
-        attempt(lambda: world.set_status(iid, "Rendered"))
+        send("transition", {}, lambda _: attempt(lambda: world.set_status(iid, "Rendered")),
+             still=lambda now: now["card"]["production_status"] == "Blocked")
     if steps["transition"]["state"] != "done":
         if _read(lambda: world.observe(iid), check_current)["card"]["production_status"] != "Rendered":
             raise Stop("effect_uncertain")
@@ -747,17 +804,15 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
             claim("upload", {"file_id": file_id})
         else:
             file_id = _read(world.new_id)
-            claim("upload", {"file_id": file_id})
             try:
                 data = staged.read_bytes()
             except OSError:
                 data = None
             if data is None or hashlib.sha256(data).hexdigest() != sha:
+                claim("upload", {"file_id": file_id})
                 settle("upload", "failed", {"file_id": file_id, "code": "staged_changed"})
                 raise Stop("staged_changed")
-            attempt(lambda: world.upload(file_id, name, data))
-    if steps["upload"]["state"] == "failed":
-        raise Stop("staged_changed")
+            send("upload", {"file_id": file_id}, lambda _: attempt(lambda: world.upload(file_id, name, data)))
     file_id = steps["upload"]["evidence"]["file_id"]
     if not _file_ok(world, file_id, sha, size):
         raise Stop("effect_uncertain" if steps["upload"]["state"] != "done" else "preview_unverified")
@@ -768,10 +823,12 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
     want = _wanted(world, iid, key, sha, file_id)
     step = steps.get("card")
     if step is None:
-        _, _, c = gate()
-        claim("card", want)
-        if c["card"]["preview"] != want:
-            attempt(lambda: world.write_preview(iid, want))
+        gate()
+
+        def write(now):
+            if now["card"]["preview"] != want:
+                attempt(lambda: world.write_preview(iid, want))
+        send("card", want, write)
     _, _, c = _evaluate(world, iid, steps)  # holds, decision, time and copy are as they were
     if c["card"]["preview"] != want:
         raise Stop("effect_uncertain")

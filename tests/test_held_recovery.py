@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 import held_recovery as hr  # noqa: E402
@@ -601,6 +602,156 @@ class SecondReviewHold(Base):
         for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
             self.assertEqual(self.codes(e), ["store_unavailable"])
         self.assertEqual((path.read_bytes(), len(world.effects)), (before, 4))
+
+
+class ThirdReviewHold(Base):
+    """The three findings of the independent review of 0773678, on every claim and effect."""
+
+    STEPS = ("qa", "transition", "upload", "card")
+
+    def pair(self):
+        return self.build(item(), item("b", None, 1, "other media"))
+
+    def at_claim(self, step, action, before=False):
+        """Run action just before, or just after, the journal claim of one step."""
+        real = hr._record
+
+        def record(db, iid, name, state, evidence, new=False):
+            hit = new and name == step
+            if hit and before:
+                action()
+            real(db, iid, name, state, evidence, new=new)
+            if hit and not before:
+                action()
+        return mock.patch.object(hr, "_record", record)
+
+    def changes(self):
+        def current(**kw):
+            return lambda w: w.items[0]["current"].update(kw)
+
+        def appears(f):
+            return lambda w: w.drive.update({f["file_id"]: f})
+        return (
+            (current(permissions={"card_write": True, "drive_write": False}), "permission_missing"),
+            (lambda w: w.items[0].update(authorization=None), "not_authorized"),
+            (current(receipts=[{"kind": "metricool", "state": "sent", "file_id": "syn-m", "sha256": SHA}]),
+             "downstream_delivery"),
+            (lambda w: w.items[0]["current"]["card"]["holds"].append("exclusion"), "editorial_hold_blocks"),
+            (appears(drive_file("syn-x", NAME)), "duplicate_delivery"),
+            (appears(drive_file("syn-x", "elsewhere.mp4")), "duplicate_delivery"),
+        )
+
+    def withdrawn(self, world, change, code, trigger, sent, qa):
+        saved = {}
+
+        def act():
+            saved.update(item=copy.deepcopy(world.items[0]), drive=copy.deepcopy(world.drive))
+            change(world)
+        with trigger(act):
+            first = hr.recover(world, IID, self.state)
+        self.assertEqual((first["state"], first["qa_passed"]), ("held", qa))
+        self.assertIn(code, self.codes(first))
+        self.assertEqual(self.kinds(world), sent)
+        world.items[0], world.drive = saved["item"], saved["drive"]  # the cause goes away; the step stays spent
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual((e["state"], e["qa_passed"], self.codes(e)), ("held", qa, ["not_sent"]))
+        self.assertEqual(self.kinds(world), sent)
+
+    def test_authority_or_matches_changing_while_the_upload_id_is_made(self):
+        for change, code in self.changes():
+            with self.subTest(code=code):
+                world = self.build()
+
+                @contextlib.contextmanager
+                def during_new_id(act, world=world):
+                    def new_id():
+                        act()
+                        return hr.SyntheticWorld.new_id(world)
+                    world.new_id = new_id
+                    yield
+                self.withdrawn(world, change, code, during_new_id, ["qa", "transition"], True)
+
+    def test_every_effect_is_checked_again_after_its_claim(self):
+        for n, step in enumerate(self.STEPS):
+            for change, code in self.changes()[:4]:
+                with self.subTest(step=step, code=code):
+                    world = self.build()
+                    self.withdrawn(world, change, code, lambda act, step=step: self.at_claim(step, act),
+                                   list(self.STEPS[:n]), step != "qa")
+
+    def test_status_moved_by_someone_else_is_not_written_over(self):
+        world = self.build()
+
+        def move():
+            world.items[0]["current"]["card"]["production_status"] = "Rendered"
+        with self.at_claim("transition", move):
+            e = hr.recover(world, IID, self.state)
+        self.assertEqual((e["state"], self.codes(e), self.kinds(world)), ("held", ["card_drift"], ["qa"]))
+
+    def test_a_journal_that_existed_is_never_initialized_again(self):
+        for spoil in (lambda p: p.write_bytes(b""), lambda p: p.unlink()):
+            world = self.pair()
+            world.fault = ("qa", "after", Crash)
+            with self.assertRaises(Crash):
+                hr.recover(world, IID, self.state)
+            path = self.state / "held-recovery.db"
+            spoil(path)
+            left = path.read_bytes() if path.exists() else None
+            for iid in (IID, OTHER):
+                self.assertEqual(self.codes(hr.recover(world, iid, self.state)), ["store_unavailable"])
+            self.assertEqual([self.codes(e) for e in hr.report(world, self.state)], [["store_unavailable"]] * 2)
+            self.assertEqual(self.kinds(world), ["qa"])
+            self.assertEqual(path.read_bytes() if path.exists() else None, left)
+
+    def test_an_empty_file_that_was_never_marked_is_not_initialized(self):
+        world = self.build()
+        path = self.state / "held-recovery.db"
+        path.write_bytes(b"")
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["store_unavailable"])
+        self.assertEqual((path.read_bytes(), world.effects), (b"", []))
+
+    def test_an_interrupted_first_initialization_can_be_finished(self):
+        for target, name in ((hr.os, "replace"), (hr, "_mark")):
+            with self.subTest(interrupted=name):
+                world = self.build()
+                with mock.patch.object(target, name, side_effect=Crash), self.assertRaises(Crash):
+                    hr.recover(world, IID, self.state)
+                self.assertEqual(world.effects, [])
+                self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+                self.assertTrue((self.state / hr.MARKER).exists())
+
+    def test_previous_journal_version_is_refused(self):
+        world = self.build()
+        hr.recover(world, IID, self.state)
+        path = self.state / "held-recovery.db"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("pragma user_version = 2")
+        before = path.read_bytes()
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["store_unavailable"])
+        self.assertEqual((path.read_bytes(), len(world.effects)), (before, 4))
+
+    def test_a_recorded_pass_is_reported_when_the_preview_never_started(self):
+        def die():
+            raise Crash()
+        world = self.build()
+        with self.at_claim("transition", die, before=True), self.assertRaises(Crash):
+            hr.recover(world, IID, self.state)
+        [e] = hr.report(world, self.state)
+        self.assertEqual((e["state"], e["qa_passed"], e["preview_verified"]), ("eligible", True, False))
+        with open(self.state / ".held-recovery.lock", "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            busy = hr.recover(world, IID, self.state)
+        self.assertEqual((busy["qa_passed"], busy["preview_verified"], self.codes(busy)),
+                         (True, False, ["owned_elsewhere"]))
+        world.items[0]["current"]["active"] = ["render"]
+        held = hr.report(world, self.state)[0]
+        self.assertEqual((held["state"], held["qa_passed"]), ("held", True))
+        world.items[0]["current"]["active"] = []
+        world.items[0]["trusted"]["qa_requirements"]["sampler"] = "s3"
+        self.assertFalse(hr.report(world, self.state)[0]["qa_passed"])
+        world.items[0]["trusted"]["qa_requirements"]["sampler"] = "s2"
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+        self.assertEqual(self.kinds(world), list(self.STEPS))
 
 
 class Command(Base):
