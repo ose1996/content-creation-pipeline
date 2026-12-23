@@ -128,13 +128,6 @@ To make a new style, copy a preset file, change it, and point a pipeline at it.
 `style-notes.md` holds plain-language editing rules ("titles under 30 characters", …). Feedback gets appended
 there and applies to every future draft. Each draft records a `style_version` so results can be compared per version.
 
-## The dashboard
-
-`workspace/<name>/status.html` is a read-only file you can open at any time. With the model settings service installed
-(`engine/install-model-controls.sh <name>`), the same view is the **Overview** tab of one private local dashboard, next
-to Engineering approvals, Skill approvals and Models (each when the profile has it on). Open it by its private local
-link, on this Mac only; see [docs/model-controls.md](docs/model-controls.md), "The dashboard's tabs".
-
 ## Day-to-day
 
 ```sh
