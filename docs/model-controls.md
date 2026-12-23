@@ -53,7 +53,7 @@ and neither do the deterministic steps above. A new task without labels fails `I
 
 | Selectable task | Complexity | Suggested |
 | --- | --- | --- |
-| `verified-planner-read` | Low | `claude-sonnet-5-6` (verified baseline; Haiku not validated here) |
+| `verified-planner-read` | Low | `claude-sonnet-5-6` (verified baseline; Haiku 4.5 also has verified planner reads) |
 | `pending-edit-direction`, `footage-look`, `cut-plan`, `broll-tag-refine` | Medium | `claude-sonnet-5-6` |
 | `live-scan`, `live-sets`, `live-find` | High | `claude-sonnet-5-6` |
 
