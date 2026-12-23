@@ -654,7 +654,7 @@ class Web(Client):
         body = mc.settings_body(self.cfg, snap, hist, "c", {}, "", self.cli("9.9.9"), "now")
         warned = "(unavailable: not in this Claude Code version&#x27;s catalog)"
         self.assertIn(f"Chosen: {OPUS} {warned}", body)
-        idle = body.split("Not selectable</h2>")[1].split("<details>")[0]
+        idle = body.split("Fixed and inactive tasks</summary>")[1].split("</details>")[0]
         self.assertIn(f"Suggested: {SONNET} {warned}", idle)
 
     def test_history_joins_receipts_once_and_leaves_unattributed_calls_out(self):

@@ -797,19 +797,19 @@ def settings_body(cfg: dict, snap: dict, hist: dict, csrf: str, draft: dict, mes
                      "run as before and nothing here can be saved.</p>")
     elif snap["problem"]:
         parts.append(f'<p class="alert">Held: {esc(mp.REASONS[snap["problem"]])}. Nothing can be saved.</p>')
-    parts.append('<p class="mute">A saved choice applies to the task\'s next ordinary run. Saving starts nothing, '
-                 "schedules nothing and compares nothing. Complexity and suggestions are fixed guidance, not measured "
-                 "quality or savings, and change nothing.</p>")
+    parts.append('<p class="mute">Model choices apply on the next run.</p>'
+                 '<details><summary>About model choices</summary><p>Saving starts nothing, schedules nothing and compares '
+                 'nothing. Complexity and suggestions are fixed guidance, not measured quality or savings.</p></details>')
     eligible = [t for t in snap["tasks"] if t["eligible"]]
     active = "".join(_task_form(t, snap, hist, csrf, draft, writable, exe) for t in eligible if t["active"])
-    parts.append(f'<section class="panel"><h2>Tasks you can choose a model for</h2>'
+    parts.append(f'<section class="panel"><h2>Task models</h2>'
                  f'{active or "<p>No task with a selectable model runs in this profile.</p>"}</section>')
     section = cfg.get("routine_planner")
     cap = section.get("max_cost") if isinstance(section, dict) else None
     if type(cap) is int:
-        parts.append(f'<p class="mute">Verified planner read budget: ${cap / 100:.2f} per read, checked against the '
-                     "command line tool's estimate (not a bill). A costlier model can exceed it, and that read is then "
-                     "not used. Read-only here.</p>")
+        parts.append(f'<details><summary>Planner budget · ${cap / 100:.2f} per read</summary>'
+                     '<p>Checked against the command line estimate (not a bill). An over-budget read is not used. '
+                     'Read-only here.</p></details>')
     def labelled(t, extra="") -> str:
         a = t["advice"]
         said = f' Suggested: {_offered(a["recommended"], exe)}.' if a["recommended"] else ""
@@ -824,13 +824,11 @@ def settings_body(cfg: dict, snap: dict, hist: dict, csrf: str, draft: dict, mes
             fixed.setdefault(t["reason"], []).append(t)
     locked = "".join(f"<li><b>{esc(reason)}</b><ul>{''.join(map(labelled, tasks))}</ul></li>"
                      for reason, tasks in fixed.items())
-    parts.append('<section class="panel"><h2>Not selectable</h2>'
+    parts.append('<details class="panel"><summary>Fixed and inactive tasks</summary>'
                  + (f"<ul>{inactive}</ul>" if inactive else "")
-                 + f"<details><summary>Fixed tasks, including release, safety and Notion decisions</summary>"
-                   f"<ul>{locked}</ul></details><p class=mute>No model at all: {esc(', '.join(snap['no_model']))}."
-                   "</p></section>")
-    parts.append(_history(hist))
-    parts.append(f'<p class="mute">Generated {esc(generated)}. Reload to see newer records.</p>')
+                 + f"<ul>{locked}</ul><p class=mute>No model at all: {esc(', '.join(snap['no_model']))}.</p></details>")
+    parts.append('<details class="panel"><summary>Model usage and history</summary>' + _history(hist)
+                 + f'<p class="mute">Generated {esc(generated)}.</p></details>')
     return "".join(parts)
 
 
@@ -844,12 +842,14 @@ def _task_form(t: dict, snap: dict, hist: dict, csrf: str, draft: dict, writable
     want = draft.get(key, chosen or "")
     default = f"Profile baseline: {base}" if base else "Claude Code default"
     options = [f'<option value=""{" selected" if not want else ""}>{esc(default)}</option>']
+    evidence = []
     for m in mp.MODELS:
         ok = mp.supported(m, exe)
         note = _evidence(key, m, hist) if ok else "not in this Claude Code version's catalog"
+        evidence.append(f"<li>{esc(NAMES[m])}: {esc(note)}</li>")
         options.append(f'<option value="{m}"{" selected" if want == m else ""}{"" if ok else " disabled"}>'
-                       f"{esc(NAMES[m])} ({esc(note)})</option>")
-    options.append("<option disabled>Haiku 5.5: unavailable, not in the installed catalog</option>")
+                       f"{esc(NAMES[m])}{'' if ok else ' · unavailable'}</option>")
+    options.append("<option disabled>Haiku 5.5 · unavailable</option>")
     now = (f"Chosen: {chosen}" if chosen else f"Nothing chosen: verified planner baseline {base}" if base
            else "Nothing chosen: Claude Code default")
     if snap["problem"]:
@@ -872,13 +872,15 @@ def _task_form(t: dict, snap: dict, hist: dict, csrf: str, draft: dict, writable
                  "A call still running is not stopped.</small></form>")
     a = t["advice"]
     model = a["recommended"] and _offered(a["recommended"], exe)
-    said = (f'<p><b>{esc(_labels(a))}</b> · Suggested: {esc(model or "none")}<br><small>{esc(a["note"])}</small></p>'
-            f'<p><small>Last recorded actual: {esc(last_actual(hist, key))}</small></p>')
+    said = (f'<p><b>{esc(_labels(a))}</b> · Suggested: {esc(model or "none")}<br>'
+            f'<small>Last recorded actual: {esc(last_actual(hist, key))}</small></p>')
+    guidance = (f'<details><summary>Model guidance</summary><p>{esc(a["note"])}</p><ul>{"".join(evidence)}</ul>'
+                '<p>Haiku 5.5: unavailable, not in the installed catalog.</p></details>')
     uid = f"m-{key}"
     return (f'<div class="task" id="{key}"><h3>{esc(t["title"])}</h3>{said}<p>{esc(now)}</p>{state}'
             f'<form method="post" action="/save" class="pick">{_hidden(csrf=csrf, task=key, revision=t["revision"])}'
-            f'<label for="{uid}">Model for {esc(t["title"])}<select id="{uid}" name="model"{off}>{"".join(options)}'
-            f'</select></label><button class="primary"{off}>Save</button></form>{retry}</div>')
+            f'<label for="{uid}">Model<select aria-label="Model for {esc(t["title"])}" id="{uid}" name="model"{off}>{"".join(options)}'
+            f'</select></label><button class="primary"{off}>Save</button></form>{retry}{guidance}</div>')
 
 
 def _history(hist: dict) -> str:
@@ -984,33 +986,35 @@ def _recorded(receipt: dict) -> str:
 
 def approvals_body(items: list, forms: dict, message: str, password: bool = True) -> str:
     oa = approvals()
-    parts = [f'<p class="note" role="status">{esc(message)}</p>' if message else "",
-             f'<p class="note">Approving covers {esc(oa.ALLOWS)}. {esc(oa.NEVER)}</p>',
-             "" if password else f'<p class="note">{esc(LINK_NOTE)}</p>']
-    older = []
+    parts = [f'<p class="note" role="status">{esc(message)}</p>' if message else ""]
+    history = []
     for item in items:
         files = item["files"] or []
-        head = (f'<h2>{esc(item["name"])} <small>revision {item["revision"]} · {esc(item["state"])}</small></h2>'
-                f'<p>{esc(item["why"])}</p><p class="mute">Tree digest <code>'
-                f'{esc(item["digest"] or "none (source link only)")}</code></p>')
+        head = (f'<h2>{esc(item["name"])} <small>{esc(item["state"])}</small></h2>'
+                f'<p>{esc(item["why"])}</p>')
         listing_ = "".join(_file(f, oa.is_script(f), oa.PREVIEW) for f in files)
         decided = item["receipt"]
         record = (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {_recorded(decided)}, for digest '
                   f'<code>{esc(decided["digest"])}</code></p>' if decided else "")
         form = ""
         if item["id"] in forms:
-            label_ = f"Approve means {oa.ALLOWS}. {oa.NEVER}"
-            # a disabled first button: Enter in the password field submits nothing, so a choice is always clicked
-            form = (f'<form method="post" action="/decide">{_hidden(**forms[item["id"]])}<button disabled hidden></button>'
+            form = (f'<p class="mute">Private offline evaluation only.</p>'
+                    f'<form method="post" action="/decide">{_hidden(**forms[item["id"]])}<button disabled hidden></button>'
                     f'{_again(item, password)}'
-                    f'<p><button class="primary" name="choice" value="approved">Approve evaluation</button> '
-                    f'<button name="choice" value="declined">Decline</button></p><p><b>{esc(label_)}</b></p></form>')
-        section = f'<section class="panel">{head}{_evidence_list(item)}{listing_}{record}{form}</section>'
-        (older if item["state"] == "superseded" else parts).append(section)
-    if not items:
-        parts.append("<p>Nothing has been queued.</p>")
-    if older:
-        parts.append(f'<details><summary>Replaced proposals ({len(older)})</summary>{"".join(older)}</details>')
+                    '<p><button class="primary" name="choice" value="approved">Approve evaluation</button> '
+                    '<button name="choice" value="declined">Decline</button></p></form>')
+        evidence = (f'<p class="mute">Revision {item["revision"]} · Tree digest <code>'
+                    f'{esc(item["digest"] or "none (source link only)")}</code></p>'
+                    f'<p>Approving covers {esc(oa.ALLOWS)}. {esc(oa.NEVER)}</p>'
+                    + _evidence_list(item) + listing_ + record)
+        section = f'<section class="panel">{head}{form}<details><summary>Skill and evaluation details</summary>{evidence}</details></section>'
+        (parts if item["state"] == "pending" else history).append(section)
+    if not any(i["state"] == "pending" for i in items):
+        parts.append("<p>No pending skill approvals.</p>")
+    if history:
+        parts.append(f'<details class="panel"><summary>Skill history ({len(history)})</summary>{"".join(history)}</details>')
+    if not password:
+        parts.append(f'<details><summary>Private link access</summary><p>{esc(LINK_NOTE)}</p></details>')
     return "".join(parts)
 
 
@@ -1047,30 +1051,35 @@ def _engineering_item(item: dict, form: dict | None, password: bool) -> str:
                   ("Author session", r["author_session"])]
         text, hidden = _visible(item["plan"])
         shown = (('<p class="wait">The plan has hidden characters; they are written out.</p>' if hidden else "")
-                 + f'<details{" open" if form else ""}><summary>The whole plan as queued</summary>'
+                 + f'<details><summary>The whole plan as queued</summary>'
                  + f"<pre>{esc(text)}</pre></details>")
     decided = item["receipt"]
-    body = (f'<h2>{esc(title)} <small>{esc(item["action"])} · {esc(item["state"])}</small></h2>'
-            f'<p>{esc(item["why"])}</p>'
+    effect = ("Deploy this commit once, automatically." if auto else
+              "Deploy this commit once." if deploy else "Start this reviewed plan.")
+    body = (f'<h2>{esc(title)} <small>{esc(item["state"])}</small></h2>'
             f'<p><b>{esc(_visible(said["synopsis"])[0])}</b></p>'
-            f'<p>{esc(_visible(said["limits"])[0])}</p>'
-            f'<p class="note">{esc(ea.AUTO_ALLOWS if auto else ea.ALLOWS[item["action"]])}</p>'
-            + (f'<p class="alert">{esc(ea.EFFECT)}</p>' if deploy else "")
-            + (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {_recorded(decided)}.</p>' if decided else ""))
-    details = (rows(target) + f'<p class="mute">Request {esc(item["id"])}'
+            f'<p class="mute">{esc(effect)}</p>'
+            + (f'<p>{esc(item["why"])}</p>' if item["state"] not in ("pending", "approved", "applied") else ""))
+    details = (f'<p>{esc(ea.AUTO_ALLOWS if auto else ea.ALLOWS[item["action"]])}</p>'
+               + (f'<p>{esc(ea.EFFECT)}</p>' if deploy else "")
+               + f'<p><b>Limits:</b> {esc(_visible(said["limits"])[0])}</p>'
+               + (f'<p>Recorded: <b>{esc(decided["choice"])}</b> on {_recorded(decided)}.</p>' if decided else "")
+               + rows(target) + f'<p class="mute">Request {esc(item["id"])}'
                + (f' replaces {esc(item["supersedes"])}' if item["supersedes"] else "")
                + f". Queued {esc(item['created'])}. Expires {esc(expires)} unless the lead renews it.</p>"
                + '<p class="mute">Reported by the lead, not checked here:</p>'
                + rows(review) + shown)
     if job:
         body += f'<p><b>Worker: {esc(str(job.get("state", "unavailable")))}</b> · {esc(str(job.get("at") or ""))}</p>'
-        body += f'<p>{esc(str(job.get("reason") or ""))} {esc(str(job.get("next") or ""))}</p>'
+        body += f'<p>{esc(str(job.get("reason") or ""))}</p>'
         if job.get("head"):
-            body += f'<p>Recorded checkout: <code>{esc(str(job["head"]))}</code></p>'
+            details += f'<p>Recorded checkout: <code>{esc(str(job["head"]))}</code></p>'
         if job.get("refresh"):
             body += '<p class="wait">Owner service refresh needed (separate approval).</p>'
     elif auto and item["state"] == "approved":
-        body += '<p>Waiting for the deployment worker.</p>'
+        body += '<p>Worker queued.</p>'
+    if job and job.get("next"):
+        details += f'<p>{esc(str(job["next"]))}</p>'
     if form:
         what = "Approve automatic deployment" if auto else "Approve deployment" if deploy else "Approve start"
         action = "/decide-auto-deploy" if auto else "/decide-engineering"
@@ -1085,21 +1094,22 @@ def _engineering_item(item: dict, form: dict | None, password: bool) -> str:
 
 def engineering_body(items: list, forms: dict, message: str, password: bool = True, auto_problem: bool = False) -> str:
     parts = [f'<p class="note" role="status">{esc(message)}</p>' if message else "",
-             '<p class="note">Plan and manual deployment decisions are recorded for the lead. An automatic deployment '
-             'approval authorizes the worker to apply the displayed exact commit once. What was checked on this Mac '
-             'now is the state line of each request.</p>',
-             '<p class="alert">Automatic deployment records are unavailable.</p>' if auto_problem else "",
-             "" if password else f'<p class="note">{esc(LINK_NOTE)}</p>']
-    for heading, states in (("Waiting for your decision", ("pending",)), ("Worker active", ("intent", "waiting", "applying")),
+             '<p class="alert">Automatic deployment records are unavailable.</p>' if auto_problem else ""]
+    for heading, states in (("Pending approvals", ("pending",)), ("Worker active", ("intent", "waiting", "applying")),
                             ("Approved", ("approved",)), ("Applied deployments", ("applied", "present")),
                             ("Held or expired", ("held", "expired", "blocked")), ("History", ("declined", "superseded"))):
         found = [_engineering_item(i, forms.get(i["id"]), password) for i in items if i["state"] in states]
         if not found:
             continue
-        parts.append(f"<details><summary>{heading} ({len(found)})</summary>{''.join(found)}</details>"
-                     if heading == "History" else f"<h2>{heading}</h2>{''.join(found)}")
-    if not items and not auto_problem:
-        parts.append("<p>Nothing has been queued.</p>")
+        if heading in ("Pending approvals", "Worker active"):
+            parts.append(f"<h2>{heading} ({len(found)})</h2>{''.join(found)}")
+        else:
+            parts.append(f"<details class=panel><summary>{heading} ({len(found)})</summary>{''.join(found)}</details>")
+    if not any(i["state"] == "pending" for i in items) and not auto_problem:
+        parts.insert(1, "<p>No pending engineering approvals.</p>")
+    parts.append('<details><summary>About approvals</summary><p>Plan and manual deployment decisions are recorded for the lead. '
+                 'An automatic deployment approval authorizes the worker to apply the displayed exact commit once.</p>'
+                 + (f'<p>{esc(LINK_NOTE)}</p>' if not password else "") + '</details>')
     return "".join(parts)
 
 

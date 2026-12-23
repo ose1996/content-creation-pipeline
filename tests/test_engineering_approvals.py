@@ -528,7 +528,7 @@ class Page(Fixture):
         self.assertIn("&lt;script&gt;alert(1)", page)
         self.assertNotIn("<script", page)
         for words in (ea.ALLOWS["scope"], ea.ALLOWS["deploy"], ea.EFFECT, self.base, self.candidate,
-                      "Reported by the lead", "Waiting for your decision", "Expires "):
+                       "Reported by the lead", "Pending approvals", "Expires "):
             self.assertIn(mc.esc(words), page)
         yes, no = self.form(scope), self.form(deploy, "declined")
         head = self.git("rev-parse", "HEAD")

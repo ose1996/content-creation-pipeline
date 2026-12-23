@@ -791,7 +791,7 @@ class Overview(Records):
                        for i, (e, a) in enumerate(cases))
         two, lost, none = run_page(self, body + "console.log(JSON.stringify([r0, r1, r2]));")
         self.assertEqual(two[0], False)
-        self.assertIn("2 engineering waiting for you", two[1])
+        self.assertIn("2 engineering approvals", two[1])
         self.assertNotIn("skill", two[1])
         self.assertIn(link, two[1])
         self.assertIn("engineering count unavailable", lost[1])
@@ -799,6 +799,9 @@ class Overview(Records):
         self.assertNotIn("nothing recorded", lost[2])
         self.assertEqual(none[0], True)
         self.assertLess(status.PAGE.index("id=apps"), status.PAGE.index("id=over"))
+        for panel in ("s-posts", "s-vo", "s-live"):
+            self.assertIn(f'id={panel}><details><summary>', status.PAGE)
+
 
     def test_missing_or_damaged_records_are_unknown(self):
         (self.cfg["data"] / "blocked.json").write_text("{")
@@ -821,8 +824,8 @@ console.log(JSON.stringify(Object.fromEntries(["o-needs", "o-wait", "o-ready", "
         self.assertNotIn("<b>blocked", got["o-actions"])
         self.assertIn("Next: Dot", got["o-actions"])
         self.assertIn("publish time unknown", got["o-actions"])
-        self.assertIn("at most 3 candidates", got["o-bank"])
-        self.assertIn("checking in", got["o-work"])
+        self.assertIn("max 3/live", got["o-bank"])
+        self.assertIn("Heartbeat current", got["o-work"])
 
 
 if __name__ == "__main__":

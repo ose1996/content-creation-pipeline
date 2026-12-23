@@ -953,6 +953,7 @@ input{width:100%;padding-left:32px;caret-color:var(--cob)}input::placeholder{col
 .empty{padding:20px 0;color:var(--mute)}
 #rail{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:16px 32px;margin:12px 0 24px;align-items:start}
 #rail h2{font-size:16px;margin-bottom:8px}#diag>summary{font-weight:600;min-height:32px}
+.panel>details>summary>h2{display:inline;margin:0}.panel>details[open]>summary{margin-bottom:12px}.acts details{grid-column:1/-1}.acts details summary{font-size:12px;color:var(--mute)}
 .none thead,.none small,#board.none #shown{display:none}.none h2,#board.none h2{margin:0;font-size:15px}.none td{border:0;padding-bottom:0}
 #board.none .empty{padding:4px 0 0}.nowp .now{display:block}.nowp .dot{display:inline-block;margin-right:8px}
 #models li{margin-top:8px}#s-models{grid-column:1/-1}.tasks{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:4px 24px;align-items:start}
@@ -996,7 +997,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <section class=card id=o-c3 hidden><h2 tabindex=-1>Ready and release</h2><div id=o-ready></div></section>
 <section class="card nowp" aria-labelledby=nowh><h2 id=nowh tabindex=-1>Right now</h2><ul id=now></ul><div id=o-work></div><ul class=beat id=beat aria-label="Age of each check"></ul></section>
 </div>
-<section class=panel id=s-why hidden><h2 tabindex=-1>What’s waiting, and why</h2><ul class=acts id=o-actions></ul><div id=o-more></div></section>
+<section class=panel id=s-why hidden><h2 tabindex=-1>Waiting &amp; blocked</h2><ul class=acts id=o-actions></ul><div id=o-more></div></section>
 <p class=panel id=o-bank hidden></p>
 <section class=panel id=s-deploy hidden><h2 tabindex=-1>Approved deployments</h2><ul class=acts id=deployjobs></ul><div id=deploymore></div></section>
 <div id=work>
@@ -1004,13 +1005,13 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <div id=alerts hidden></div>
 <div class=tools id=tools><div id=filters role=group aria-label="Filter the queue"></div><div class=search><svg width=15 height=15 viewBox="0 0 16 16" fill=none stroke=currentColor stroke-width=1.8 stroke-linecap=round aria-hidden=true><circle cx=7 cy=7 r=4.5 /><path d="M10.5 10.5 14 14"/></svg><input id=q type=search aria-label="Search the queue" placeholder="Search the queue"></div></div>
 <p class=mute id=shown role=status></p><ul id=items></ul></section></div>
-<section class=panel id=s-posts><h2 tabindex=-1>Posts</h2><table><thead><tr><th>Post</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=posts></tbody></table>
-<small>From production's records. The reviewer's latest card change shows here after the next card check (every 10 min).</small></section>
-<section class=panel id=s-vo><h2 tabindex=-1>Voiceovers</h2><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=vo></tbody></table>
-<small>Recordings from the voiceover folder, matched to their cards.</small></section>
-<section class=panel id=s-live><h2 tabindex=-1>Lives</h2><table><thead><tr><th>Livestream</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=lives></tbody></table>
-<small>Livestreams from the lives folder: moments found, then the reviewer's keep, rework or bank in Live candidates.</small></section>
-<details class=panel id=diag><summary>Diagnostics: approvals, models, checks, usage, storage, activity</summary>
+<section class=panel id=s-posts><details><summary><h2 tabindex=-1>Posts <small id=n-posts></small></h2></summary><table><thead><tr><th>Post</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=posts></tbody></table>
+<small>Card changes appear after the next check.</small></details></section>
+<section class=panel id=s-vo><details><summary><h2 tabindex=-1>Voiceovers <small id=n-vo></small></h2></summary><table><thead><tr><th>Card</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=vo></tbody></table>
+</details></section>
+<section class=panel id=s-live><details><summary><h2 tabindex=-1>Livestreams <small id=n-live></small></h2></summary><table><thead><tr><th>Livestream</th><th>Status</th><th>Updated</th><th>Link</th></tr></thead><tbody id=lives></tbody></table>
+</details></section>
+<details class=panel id=diag><summary>Diagnostics &amp; usage</summary>
 <aside id=rail>
 <section id=s-approvals hidden><h2 tabindex=-1>Skill approvals</h2><div id=approvals></div></section>
 <section id=s-engineering hidden><h2 tabindex=-1>Engineering approvals</h2><div id=engineering></div></section>
@@ -1240,10 +1241,9 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     const recent = jobs.filter(j => ["applied", "present"].includes(j.state)).slice(-1);
     const rows = [...active, ...recent].slice(0, 4);
     put("deployjobs", (a.problem ? '<li class="bad">Deployment job records unavailable.</li>' : "") +
-      rows.map(j => '<li><b>' + esc(j.state || "unavailable") +
-        (j.candidate ? " · " + esc(String(j.candidate).slice(0,12)) : "") + '</b>' +
-        '<span class=by>' + esc(j.at || "") + '</span><span class=why>' + esc(j.reason || "") + '</span>' +
-        '<small>' + esc(j.next || "") + (j.refresh ? " Owner service refresh needed." : "") + '</small></li>').join(""));
+      rows.map(j => '<li><b>' + esc(({intent:"Queued", waiting:"Waiting", applying:"Applying", applied:"Applied", present:"Already present", blocked:"Blocked"})[j.state] || "Unknown") + '</b>' +
+        '<span class=by>' + esc(j.at || "") + '</span><span class=why>' + esc(j.reason || "") + (j.refresh ? " · Owner service refresh needed" : "") + '</span>' +
+        '<details><summary>Details</summary><small>' + (j.candidate ? "Commit " + esc(String(j.candidate).slice(0,12)) + " · " : "") + esc(j.next || "") + '</small></details></li>').join(""));
     put("deploymore", d.engineering && d.engineering.link ? link(d.engineering.link, "Engineering approvals", settingsPage) : "");
   };
   const models = m => {
@@ -1327,38 +1327,43 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     text("o-needsh", "Needs " + o.ose);
     $("o-c1").className = "card" + (known ? " hot" : "");
     put("o-needs", `<p><span class=num>${all ? known : known ? "at least " + known : "unknown"}</span>` +
-      `${all && !known ? "nothing recorded for you" : ""}</p>` + lines([
-        !isNum(mine) ? "Decisions: the Production log read is not current" : "",
-        pending ? `${pending} ${plural(pending, "approval", "approvals")}, shown at the top` : "",
-        ...o.needs.items.map(esc), all ? "" : "Not every source of your decisions can be read"]));
+      `${all && !known ? "Clear" : ""}</p>` + lines([
+        !isNum(mine) ? "Decision count unavailable" : "",
+        pending ? `${pending} ${plural(pending, "approval", "approvals")}` : "",
+        ...o.needs.items.map(esc), !all && isNum(mine) ? "Approval count unavailable" : ""]));
     const w = o.waiting;
     text("o-waith", "Waiting on " + o.dot);
     put("o-wait", `<p><span class=num>${[w.reviews, w.candidates, w.holds].every(isNum) ? w.reviews + w.candidates + w.holds : "unknown"}</span></p>` +
-      lines([`${n(w.reviews)} ${plural(w.reviews, "script", "scripts")} to review`,
-        `${n(w.candidates)} open live ${plural(w.candidates, "candidate", "candidates")} (listed lives)`,
-        `${n(w.holds)} held ${plural(w.holds, "item", "items")} sent to ${esc(o.dot)}`]));
+      lines([`${n(w.reviews)} ${plural(w.reviews, "script", "scripts")}`,
+        `${n(w.candidates)} open live ${plural(w.candidates, "candidate", "candidates")}`,
+        `${n(w.holds)} ${plural(w.holds, "hold", "holds")} sent`]));
     const r = o.ready, some = (v, label) => v === 0 ? "" : `${n(v)} ${label}`;
     const none = ["queued", "rendered", "copy", "package", "scheduled", "published"].every(k => r[k] === 0);
-    put("o-ready", lines(none ? ["Nothing rendered or queued"] : [some(r.queued, "approved, in the render queue"),
-      some(r.rendered, "rendered, not scheduled"), some(r.copy, "waiting for post copy"),
-      some(r.package, "waiting on a release package"), some(r.scheduled, "scheduled"), some(r.published, "published")]) +
-      `<p><small>Latest render: ${esc(r.latest || "none recorded")}${r.published ? " · publish times aren't recorded here" : ""}</small></p>`);
+    put("o-ready", lines(none ? ["Nothing queued"] : [some(r.queued, "queued"),
+      some(r.rendered, "rendered"), some(r.copy, "awaiting copy"),
+      some(r.package, "awaiting package"), some(r.scheduled, "scheduled"), some(r.published, "published")]) +
+      `<p><small>Last render: ${esc(r.latest || "none")}</small></p>`);
     const k = o.work;
-    put("o-work", `<p class="${k.heartbeat === "ok" ? "ok" : "bad"}"><b>${k.heartbeat === "ok" ? "Watcher is checking in"
-      : k.heartbeat === "stale" ? "Watcher heartbeat is stale" : "Watcher heartbeat unknown"}</b></p>` +
-      `<p><small>${k.trouble ? esc(k.trouble) + " technical " + plural(k.trouble, "item", "items") + " in the queue below" : "No technical trouble recorded"}</small></p>`);
-    const unread = o.unreadable.length ? `<li class=bad data-k=unread>Unknown: ${o.unreadable.map(esc).join(", ")} couldn't be read, so this list may be incomplete.</li>` : "";
+    put("o-work", `<p class="${k.heartbeat === "ok" ? "ok" : "bad"}"><b>${k.heartbeat === "ok" ? "Heartbeat current"
+      : k.heartbeat === "stale" ? "Heartbeat stale" : "Heartbeat unknown"}</b></p>` +
+      `<p><small>${k.trouble ? esc(k.trouble) + " technical " + plural(k.trouble, "issue", "issues") : "No recorded technical issues"}</small></p>`);
+    const unread = o.unreadable.length ? `<li class=bad data-k=unread>Unavailable: ${o.unreadable.map(esc).join(", ")}.</li>` : "";
     const key = keys();
-    put("o-actions", unread + (o.actions.map(a => `<li${key(a.id)}><b>${esc(a.title)}</b><span class=by>Next: ${esc(a.who)}</span>` +
-      `<span class=why>${esc(a.why)}</span>${a.note ? `<small class="${/NOT|NO /.test(a.note) ? "bad" : ""}">${esc(a.note)}</small>` : ""}</li>`).join("")
-      || (unread ? "" : "<li><span class=why>No held or blocked content recorded.</span></li>")));
-    put("o-more", o.more ? `<p><small>${esc(o.more)} more in the tables below.</small></p>` : "");
+    put("o-actions", unread + (o.actions.map(a => {
+      const reason = String(a.why || "").replace("Not rendered after approval: the approval asks for something production can't do", "Unsupported edit request");
+      const warning = a.note && /NOT SENT|NO DELIVERY|NO ROUTE/.test(a.note);
+      const extra = reason !== a.why || a.note;
+      return `<li${key(a.id)}><b>${esc(a.title)}</b><span class=by>Next: ${esc(a.who)}</span>` +
+        `<span class=why>${esc(reason)}${warning ? " · Delivery unconfirmed" : ""}</span>` +
+        (extra ? `<details><summary>Details</summary><small>${esc(a.why)}${a.note ? " · " + esc(a.note) : ""}</small></details>` : "") + "</li>";
+    }).join("") || (unread ? "" : "<li><span class=why>No blocked content.</span></li>")));
+    put("o-more", o.more ? `<p><small>${esc(o.more)} more in Queue.</small></p>` : "");
     const b = o.bank;
-    put("o-bank", "<b>Live bank</b> " + (!b || !isNum(b.rows) ? "unknown" : (b.rows ? `(history, not a queue): ` +
+    put("o-bank", "<b>Live bank</b> " + (!b || !isNum(b.rows) ? "unknown" : (b.rows ? `(history): ` +
       `${n(b.banked_by_production)} banked by Production · ${n(b.banked_explicitly)} banked by ${esc(o.dot)} · ` +
-      `${n(b.carded)} carded · ${n(b.undecided_proposals)} undecided` : "(history): no rows recorded") +
+      `${n(b.carded)} carded · ${n(b.undecided_proposals)} undecided` : "(history): empty") +
       (b.new_discoveries ? ` · ${n(b.new_discoveries)} newer, counted apart` : "")) +
-      (isNum(o.limit) ? ` — each new live proposes at most ${o.limit} candidates` : ""));
+      (isNum(o.limit) ? ` · max ${o.limit}/live` : ""));
   };
 
   const topApprovals = d => {
@@ -1367,9 +1372,10 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     const show = list.filter(([a]) => bad(a) || a.pending > 0);
     $("apps").hidden = !show.length;
     const link_ = (show.find(([a]) => a.link) || [{}])[0].link;
-    put("apps", !show.length ? "" : "Approvals: " + show.map(([a, what]) => (bad(a) ? `${what} count unavailable`
-      : `${a.pending} ${what} waiting for you`) + (served && a.link ? " " + link(a.link, `Open ${what} approvals`, settingsPage) : ""))
-      .join(" · ") + (!served && link_ ? link(link_, "Open approvals", settingsPage) : ""));
+    put("apps", show.map(([a, what]) => {
+      const label = bad(a) ? `${what} count unavailable` : `${a.pending} ${what} ${a.pending === 1 ? "approval" : "approvals"}`;
+      return served && a.link ? link(a.link, label, settingsPage) : esc(label);
+    }).join(" · ") + (!served && link_ ? " " + link(link_, "Open approvals", settingsPage) : ""));
   };
 
   const badges = d => [["n-engineering", d.engineering], ["n-skills", d.approvals]].forEach(([i, a]) => {
@@ -1422,8 +1428,10 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
         `<td>${c.card ? link(c.card, "card") : link(c.row, "row")}</td></tr>`).join("") +
       (p.banked ? `<tr class=cand${key("b:" + p.id)}><td colspan=4><small>${esc(p.banked)} more moment(s) banked by production, with reasons in Live candidates</small></td></tr>` : "")
     ).join("") || none(lost("lives") ? "Lives can't be read." : "No livestreams recorded."));
-    [["s-posts", d.posts], ["s-vo", d.voiceovers], ["s-live", d.lives]].forEach(([i, rows]) =>
-      $(i).className = (rows || []).length ? "panel" : "panel none");
+    [["s-posts", "n-posts", d.posts], ["s-vo", "n-vo", d.voiceovers], ["s-live", "n-live", d.lives]].forEach(([i, count, rows]) => {
+      $(i).className = (rows || []).length ? "panel" : "panel none";
+      text(count, String((rows || []).length));
+    });
     key = keys();
     put("act", (d.activity || []).map(a => `<li${key(a.when + " " + a.text)}><small>${esc(a.when)}</small> ${esc(a.text)}</li>`).join("") || "<li>No activity recorded.</li>");
     key = keys();

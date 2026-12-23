@@ -566,7 +566,7 @@ class AutomaticDashboard(Fixture):
         self.run_worker()
         self.assert_job("applied")
         page = self.call("GET", "/engineering")[2]
-        self.assertIn("Applied deployments", page)
+        self.assertIn("<summary>Applied deployments", page)
         self.assertIn("Recorded checkout:", page)
         self.assertIn(self.candidate, page)
         self.assertNotIn('action="/decide-auto-deploy"', page)
