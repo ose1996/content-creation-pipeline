@@ -114,6 +114,46 @@ class Page(unittest.TestCase):
         for raw in ("<img", "<b>t", "<x", "<script"):
             self.assertNotIn(raw, html)
 
+    def test_current_tasks_and_progress_widgets_are_above_summary_and_history(self):
+        running = snapshot(now=[{"what": "Checking cards", "since": "12:00"}],
+                           progress={"post": "src_x", "pct": 42, "label": "Encoding"},
+                           posts=[{"id": "src_x", "v": 1, "title": "Current edit", "status": "Rendering",
+                                   "tone": "wait", "file": "", "updated": "", "card": ""}],
+                           lives=[{"id": "live-x", "title": "Current live <clip>", "status": "Scanning", "tone": "wait",
+                                   "updated": "", "progress": {"pct": 29, "label": "Checking frames"}},
+                                  {"id": "old", "title": "Finished live", "status": "Decided", "tone": "ok", "updated": ""}],
+                           board=board([item("pending", "working"), item("old", "done")]))
+        idle = snapshot()
+        actual = run_page(self, f"window.showStatus({json.dumps(running)});\n"
+                          "const active = els.now.innerHTML;\n"
+                          f"window.showStatus({json.dumps(idle)});\n"
+                          "console.log(JSON.stringify([active, els.now.innerHTML]));")
+        active, empty = actual
+        for val in ("Current edit", "42%", "Current live &lt;clip&gt;", "29%", "Checking cards", "title pending"):
+            self.assertIn(val, active)
+        self.assertNotIn("Finished live", active)
+        self.assertNotIn("title old", active)
+        self.assertNotIn("Idle", active)
+        self.assertIn("Idle", empty)
+        self.assertNotIn("Current edit", empty)
+        self.assertLess(status.PAGE.index("id=apps"), status.PAGE.index("id=now"))
+        self.assertLess(status.PAGE.index("id=now"), status.PAGE.index("id=over"))
+        self.assertLess(status.PAGE.index("id=s-deploy"), status.PAGE.index("id=over"))
+        self.assertLess(status.PAGE.index("id=now"), status.PAGE.index("id=s-live"))
+
+    def test_unfinished_lives_stay_visible_beyond_the_history_limit(self):
+        data = self.root / "data"
+        data.mkdir()
+        history = {f"old-{i}": {"original": f"Old {i}", "received": f"2026-12-22T10:{i:02d}:00+00:00",
+                                "status": "batched"} for i in range(7)}
+        live_now = {"older-active": {"original": "Still transcribing", "received": "2026-12-20T10:00:00+00:00",
+                                     "status": "received"}}
+        (data / "live.json").write_text(json.dumps({"lives": {**history, **live_now}}))
+        rows = status.lives(data)
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(rows[0]["id"], "older-active")
+        self.assertIsNotNone(rows[0]["progress"])
+
     def test_deployment_jobs_and_guard_status_show_without_creating_approval(self):
         d = snapshot(deployment_guard={"paused": True, "reason": "Paused for recovery."},
                      auto_deploy={"paused": "", "problem": None,
@@ -232,6 +272,8 @@ class ActiveWork(unittest.TestCase):
         commands = [
             "/usr/bin/python3 /repo/content-studio/engine/live.py t run",
             "/usr/bin/python3 -B /repo/content-studio/engine/ingest.py t",
+            "/usr/bin/python3 /repo/content-studio/engine/preview_delivery.py t run",
+            "/usr/bin/python3 /repo/content-studio/engine/voiceover.py t run",
             "claude -p review /repo/content-studio/engine/approved_deploy.py t",
             "/usr/bin/python3 /private/tmp/worktree/engine/live.py t run /repo/content-studio",
             "/usr/bin/python3 /repo/content-studio/engine/approved_deploy.py t",
@@ -239,7 +281,7 @@ class ActiveWork(unittest.TestCase):
         with mock.patch("status.subprocess.run", return_value=mock.Mock(
                 stdout="\n".join(start + command for command in commands))):
             self.assertEqual([x["what"] for x in status.running(root)],
-                             ["Working on a livestream (see Lives)", "Transcribing a video"])
+                             ["Working on a livestream", "Transcribing a video", "Delivering private previews", "Processing voiceovers"])
 
     def test_lock_held_for_other_work_does_not_invent_render_progress(self):
         with tempfile.TemporaryDirectory() as tmp:

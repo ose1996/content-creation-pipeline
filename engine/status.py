@@ -31,7 +31,9 @@ STEPS = {"script.py": {"check": "Reading cards; rendering approved versions", "n
          "sync.py": "Syncing the Production log and Metricool", "revise.py": "Checking cards for brief changes",
          "broll.py": "Tagging new B-roll", "intake.py": "Receiving or transcribing videos",
          "publish.py": "Sending drafts to Metricool", "ingest.py": "Transcribing a video",
-         "live.py": {"run": "Working on a livestream (see Lives)", "pending": "Checking for new livestreams"}}
+         "live.py": {"run": "Working on a livestream", "pending": "Checking for new livestreams"},
+         "voiceover.py": {"run": "Processing voiceovers", "pending": "Checking for voiceovers"},
+         "preview_delivery.py": {"run": "Delivering private previews", "pending": "Checking finished previews"}}
 KEEP = re.compile(r"posted script|rendered |approved|held|HELD|blocked|banked|Tagged|FAILED|Rendering|swap|"
                   r"asked for changes|banked \d|Got \d|received|transcribed|picked up|answered|passed to|Scheduled|published|"
                   r"plan v\d+ posted|^live |: (matched|unmatched|ambiguous|incomplete) ", re.I)
@@ -292,7 +294,10 @@ def lives(d: Path, cfg: dict | None = None) -> list[dict]:
                      "review": view if st not in LIVE_STAGE and st != "failed" else "",
                      "updated": local(lv.get("batched") or lv.get("received")), "_at": lv.get("received") or ""})
     rows.sort(key=lambda r: r.pop("_at"), reverse=True)
-    return rows[:6]
+    # Keep every unfinished livestream visible, even when newer completed recordings fill the history.
+    active = [r for r in rows if r["progress"] is not None]
+    history = [r for r in rows if r["progress"] is None]
+    return active + history[:max(0, 6 - len(active))]
 
 
 def hms(t) -> str:
@@ -912,12 +917,17 @@ main{max-width:1320px;margin:0 auto;padding:20px 20px 40px;display:grid;grid-tem
 .panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 20px}
 #alarm{background:var(--bad);color:var(--page);padding:10px 20px;font-weight:600}
 ul{list-style:none;margin:0;padding:0}small,.mute{color:var(--mute);font-size:13px}p{margin:8px 0 0}
-.nowp{background:var(--zone)}.beat{margin-top:8px}
+.now-head{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:4px 16px}.now-head h2{margin:0}
+#o-work{display:flex;gap:4px 12px;flex-wrap:wrap;font-size:13px}#o-work p{margin:0}
+#now{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:8px 20px;margin-top:8px}
+#now>li{border-top:1px solid var(--rule);padding:8px 0 4px;align-self:start}#now>li:only-child.idle{border:0;padding:4px 0}
+#now .task-title{display:block;font-size:15px;font-weight:600;margin-bottom:3px}#now .task-note{display:block;color:var(--mute);font-size:13px}
+.now-checks{margin-top:6px;color:var(--mute);font-size:13px}.now-checks summary{min-height:24px}.beat{margin-top:4px}
 .now{font-size:15px;font-weight:600;display:flex;align-items:center;gap:10px;flex-wrap:wrap}.now small{font-weight:400}
 .idle{color:var(--mute);font-weight:500;font-size:16px}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--cob);animation:p 1.4s infinite}@keyframes p{50%{opacity:.3}}
 .beat li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;font-size:13px}.beat span{color:var(--mute);text-align:right}
-.over{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:stretch}.over.solo{grid-template-columns:minmax(0,1fr)}
+.over{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;align-items:stretch}.over.solo{grid-template-columns:minmax(0,1fr)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 16px}.card h2,#s-why h2{font-size:15px;margin-bottom:6px}
 .card li{margin-top:4px;font-size:13px}.num{font-size:30px;font-weight:700;letter-spacing:-.02em;line-height:1.15;margin-right:8px}
 .card.hot{border-color:var(--bad);border-width:2px}
@@ -970,12 +980,11 @@ th{font-size:12px;color:var(--mute);font-weight:600;border-bottom-color:var(--li
 .ok{color:var(--ok)}.bad{color:var(--bad)}.wait{color:var(--wait)}.off{color:var(--mute)}.st{font-weight:600}
 .file{font:12px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;color:var(--mute)}
 .bar{display:block;width:100%;height:8px;background:var(--card);border:1px solid var(--line);border-radius:4px;margin:4px 0;overflow:hidden}.bar rect{fill:var(--cob);transition:width .25s ease-out}
-.nowbar{flex-basis:100%;max-width:560px;font-size:13px;font-weight:400}
+.nowbar{width:100%;font-size:13px;font-weight:400}
 .cand td:first-child{padding-left:20px}
 .three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px;align-items:start}.three li{margin-bottom:7px}.three h2{font-size:16px}
-@media(max-width:1100px){.over{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:980px){.three{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:700px){.over{grid-template-columns:repeat(2,minmax(0,1fr))}.over.solo,#o-c3,.nowp{grid-column:1/-1}.over.solo{grid-template-columns:minmax(0,1fr)}.card{padding:10px 12px}.card a,.apps a{display:inline-flex;align-items:center;min-height:44px}.apps a{margin-left:0}main{padding:12px;gap:12px}header{padding:12px}.panel{padding:14px}button,input,#filters button{min-height:44px}.search{max-width:none}
+@media(max-width:700px){.over{grid-template-columns:repeat(2,minmax(0,1fr))}.over.solo,#o-c3,.nowp{grid-column:1/-1}.now-head{align-items:flex-start}.now-checks summary{min-height:44px}.over.solo{grid-template-columns:minmax(0,1fr)}.card{padding:10px 12px}.card a,.apps a{display:inline-flex;align-items:center;min-height:44px}.apps a{margin-left:0}main{padding:12px;gap:12px}header{padding:12px}.panel{padding:14px}button,input,#filters button{min-height:44px}.search{max-width:none}
 thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid var(--rule)}td{border:0;padding:1px 0}td:empty{display:none}
 td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summary{min-height:44px}
 .cand td{padding-left:12px}.cand td:first-child{padding-left:12px}
@@ -991,15 +1000,15 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <main>
 <div class=apps id=apps role=status hidden></div>
 <div class=apps id=deployguard role=alert hidden></div>
+<section class="panel nowp" aria-labelledby=nowh><div class=now-head><h2 id=nowh tabindex=-1>Right now</h2><div id=o-work></div></div><ul id=now></ul><details class=now-checks><summary>Watcher checks</summary><ul class=beat id=beat aria-label="Age of each check"></ul></details></section>
+<section class=panel id=s-deploy hidden><h2 tabindex=-1>Approved deployments</h2><ul class=acts id=deployjobs></ul><div id=deploymore></div></section>
 <div class="over solo" id=over>
 <section class=card id=o-c1 hidden><h2 id=o-needsh tabindex=-1>Needs you</h2><div id=o-needs></div></section>
 <section class=card id=o-c2 hidden><h2 id=o-waith tabindex=-1>Waiting on the reviewer</h2><div id=o-wait></div></section>
 <section class=card id=o-c3 hidden><h2 tabindex=-1>Ready and release</h2><div id=o-ready></div></section>
-<section class="card nowp" aria-labelledby=nowh><h2 id=nowh tabindex=-1>Right now</h2><ul id=now></ul><div id=o-work></div><ul class=beat id=beat aria-label="Age of each check"></ul></section>
 </div>
 <section class=panel id=s-why hidden><h2 tabindex=-1>Waiting &amp; blocked</h2><ul class=acts id=o-actions></ul><div id=o-more></div></section>
 <p class=panel id=o-bank hidden></p>
-<section class=panel id=s-deploy hidden><h2 tabindex=-1>Approved deployments</h2><ul class=acts id=deployjobs></ul><div id=deploymore></div></section>
 <div id=work>
 <section class=panel id=board hidden aria-labelledby=qh><h2 id=qh tabindex=-1>Queue</h2>
 <div id=alerts hidden></div>
@@ -1315,6 +1324,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
   const overview = d => {
     const o = d.overview;
     ["o-c1", "o-c2", "o-c3", "s-why", "o-bank"].forEach(i => $(i).hidden = !o);
+    $("over").hidden = !o;
     $("over").className = o ? "over" : "over solo";
     put("o-work", "");
     if (!o) return;
@@ -1400,12 +1410,26 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     const pr = d.progress;
     const prog = p => pr && pr.post && (p.id === pr.post || String(p.id).startsWith(pr.post + "#"));
     const rendering = [...(d.posts || []), ...(d.voiceovers || [])].find(prog);
-    const nowbar = pr ? `<div class=nowbar>${bar(pr.pct, (rendering ? rendering.title + " · " : "") + pr.label, "Render progress")}</div>` : "";
-    put("now", !d.now ? "<li class='now idle'>Current work unknown</li>"
-      : d.now.length ? d.now.map((x, i) => `<li class=now data-k="n${i}"><span class=dot></span>${esc(x.what)} <small>since ${esc(x.since)}</small></li>`).join("") +
-        (nowbar ? `<li class=now data-k=pr>${nowbar}</li>` : "")
-      : d.busy || pr ? `<li class=now><span class=dot></span>Busy${nowbar}</li>`
-      : "<li class='now idle'>Idle: waiting for new videos, card changes or replies</li>");
+    const activeKey = keys();
+    const widget = (id, title, detail, progress, running = false) => `<li${activeKey(id)}>` +
+      `<span class=task-title>${running ? '<span class=dot aria-hidden=true></span>' : ''}${esc(title)}</span>` +
+      (detail ? `<span class=task-note>${esc(detail)}</span>` : "") + (progress || "") + `</li>`;
+    const work = Array.isArray(d.now) ? d.now : null;
+    const widgets = [];
+    if (pr) widgets.push(widget("render", rendering ? rendering.title : "Rendering", "",
+      `<div class=nowbar>${bar(pr.pct, pr.label, "Render progress")}</div>`));
+    for (const live of d.lives || []) {
+      if (live.progress) widgets.push(widget("live:" + live.id, live.title, "",
+        `<div class=nowbar>${bar(live.progress.pct, live.progress.label, "Livestream progress")}</div>`));
+    }
+    for (const task of work || []) widgets.push(widget("run:" + task.what, task.what,
+      task.since ? "Since " + task.since : "", "", true));
+    for (const task of (d.board && d.board.items || []).filter(t => t.bucket === "working")) {
+      widgets.push(widget("queue:" + task.id, task.title, task.next || "Queued", ""));
+    }
+    if (!work) widgets.push(widget("unknown", "Current work unknown", "", ""));
+    else if (d.busy && !widgets.length) widgets.push(widget("busy", "Busy", "", "", true));
+    put("now", widgets.join("") || "<li class='now idle'>Idle: waiting for new videos, card changes or replies</li>");
     const el = elapsedMin();
     put("beat", (d.beat || []).map((b, i) => `<li data-k="b${i}"><b>${esc(b.what)}</b><span>${isNum(b.min) ? ago(b.min + el) : "time unknown"}</span></li>`).join(""));
     const under = (p, key) => prog(p) ? `<tr${key("p:" + p.id)}><td colspan=4>${bar(pr.pct, pr.label, "Render progress")}</td></tr>` : "";
