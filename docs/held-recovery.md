@@ -15,7 +15,9 @@ folder that is removed afterwards, and prints both results and the number of eff
 (pipeline, source, cut, card, version), `media` (text that stands for the original export), `trusted`, `current`,
 `authorization` and `qa_result`. The pipeline starts `syn`, the source `syn_` and the card `syn-card-`. Objects must
 have exactly the expected keys and types; anything else is held. A repeated JSON key, in the records or the journal,
-makes them unusable. `tests/test_held_recovery.py` has a complete example.
+makes them unusable. Every Drive record, trusted record (other items' too), card observation and authorization is
+type-checked each time it is read, before anything is matched or done; hashes are lowercase and the card's approval,
+status and publish decision take only known values. `tests/test_held_recovery.py` has a complete example.
 
 The item id is `pipeline/source#cN/card@vN` (`#cN` is left out without a cut).
 
@@ -42,7 +44,8 @@ again before each. Each step is then claimed, everything is read once more, incl
 then is it sent. A step that no longer passes is recorded as withdrawn (`not_sent`) and counts as spent. A pass counts
 only for the same bytes, interval, policy and sampler, checked against the current
 requirements at every step and every later inspection. The staging copy is hashed again before upload, and only the
-hashed bytes are sent. Publish decision, publish time,
+hashed bytes are sent. The file's ID is derived from the item and hash. Creation is conditional: an existing ID is never
+overwritten, a matching file found there is adopted without an upload, and any other file there holds the item. Publish decision, publish time,
 holds, plan, copy and approval must not change. The original is only read.
 
 Each step is claimed in `held-recovery.db` before it runs. The first journal is built aside and renamed into place, and
@@ -58,7 +61,8 @@ A completed recovery is read again before another item is reported eligible and 
 longer verifies for any reason, including a later legitimate delivery recorded downstream, no other item is started.
 
 `qa_passed` and `preview_verified` are reported separately: a recorded pass that is still bound to the current bytes and
-requirements is reported even when the preview never started or no longer verifies. `recovered` needs a fresh readback of the file (ID, hash,
+requirements is reported even when the preview never started or no longer verifies. The original is hashed again for
+that report. `recovered` needs a fresh readback of the file (ID, hash,
 size, owner, access, type) and of the card.
 
 ## Limits

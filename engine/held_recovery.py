@@ -68,6 +68,8 @@ REASONS = {
     "preview_unverified": ("engineering", "Check the private file and the card by ID."),
 }
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+CARD_VALUES = {"approval": ("Approved", "Changes requested", "Pending"), "production_status": ("Blocked", "Rendered"),
+               "publish_decision": ("", "Hold", "Schedule", "Bank")}  # a near-miss spelling is never "not Schedule"
 
 
 class Stop(Exception):
@@ -159,15 +161,15 @@ def check_current(c) -> dict:
     _ident(card["source"]), _ident(card["plan_hash"]), _ident(card["copy_hash"])
     _need(card["cut"] is None or type(card["cut"]) is int)
     _need(type(card["version"]) is int and type(card["archived"]) is bool)
-    for name in ("approval", "production_status", "publish_decision"):
-        _need(isinstance(card[name], str))
+    for name, values in CARD_VALUES.items():
+        _need(isinstance(card[name], str) and card[name] in values)
     _need(card["publish_time"] is None or isinstance(card["publish_time"], str))
     for h in _list(card["holds"]):
         _ident(h)
     if card["preview"] is not None:
         p = _keys(card["preview"], "status file_id sha256 version qa link")
-        _ident(p["file_id"])
-        _need(all(isinstance(p[k], str) for k in ("status", "sha256", "qa", "link")))
+        _ident(p["file_id"]), _sha(p["sha256"])
+        _need(all(isinstance(p[k], str) for k in ("status", "qa", "link")))
         _need(type(p["version"]) is int)
     for name in ("active", "pending_writes", "queued"):
         _list(c[name])
@@ -189,6 +191,42 @@ def check_qa(r) -> dict:
     return r
 
 
+def check_authorization(a):
+    if a is not None:
+        _keys(a, "item_id export_sha256 actions")
+        _need(isinstance(a["item_id"], str))
+        _sha(a["export_sha256"])
+        for action in _list(a["actions"]):
+            _ident(action)
+    return a
+
+
+def check_drive_file(f) -> dict:
+    _keys(f, "file_id name sha256 size owner access mime")
+    _ident(f["file_id"]), _sha(f["sha256"]), _ident(f["owner"])
+    _need(isinstance(f["name"], str) and bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", f["name"])))
+    _need(type(f["size"]) is int and f["size"] >= 0)
+    for who in _list(f["access"]):
+        _ident(who)
+    _need(isinstance(f["mime"], str) and bool(re.fullmatch(r"[a-z0-9.+-]+/[a-z0-9.+-]+", f["mime"])))
+    return f
+
+
+def check_listing(files) -> dict:
+    """{ID: record} of every private file, each one valid before any is matched: a bad one can't hide from a search."""
+    by_id = {}
+    for f in _list(files):
+        if check_drive_file(f)["file_id"] in by_id:  # neither record may hide the other
+            raise Stop("conflicting_records")
+        by_id[f["file_id"]] = f
+    return by_id
+
+
+def preview_id(iid: str, sha: str) -> str:
+    """One ID for one item's exact bytes, the same on every run."""
+    return "syn-file-" + hashlib.sha256(f"{iid}\n{sha}".encode()).hexdigest()[:48]
+
+
 def file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -208,14 +246,8 @@ class SyntheticWorld:
         _need(doc["schema"] == SCHEMA and doc["synthetic"] is True)
         self.owner = _ident(doc["owner"])
         self.items = copy.deepcopy(_list(doc["items"]))
-        self.drive = {}
-        for f in _list(doc["drive"]):
-            _keys(f, "file_id name sha256 size owner access mime")
-            if _ident(f["file_id"]) in self.drive:  # neither record may hide the other
-                raise Stop("conflicting_records")
-            self.drive[f["file_id"]] = copy.deepcopy(f)
+        self.drive = copy.deepcopy(check_listing(doc["drive"]))
         self.effects: list[tuple] = []
-        self.ids = 0
         originals = Path(root) / "originals"
         originals.mkdir(parents=True, exist_ok=True)
         self.paths = []
@@ -248,12 +280,9 @@ class SyntheticWorld:
     def trusted(self, iid):
         return copy.deepcopy(self._item(iid)["trusted"])
 
-    def shares_export(self, iid) -> bool:
-        """Another item's trusted record claims the same card or the same export bytes."""
-        me = self._item(iid)
-        sha = me["trusted"].get("export_sha256")
-        return any(i is not me and (i["key"]["card"] == me["key"]["card"]
-                                    or (sha and i["trusted"].get("export_sha256") == sha)) for i in self.items)
+    def records(self) -> list:
+        """Every item's (key, trusted record)."""
+        return [(copy.deepcopy(i["key"]), copy.deepcopy(i["trusted"])) for i in self.items]
 
     def observe(self, iid):
         return copy.deepcopy(self._item(iid)["current"])
@@ -264,15 +293,11 @@ class SyntheticWorld:
     def authorization(self, iid):
         return copy.deepcopy(self._item(iid)["authorization"])
 
-    def preview_meta(self, file_id):
-        return copy.deepcopy(self.drive.get(file_id))
+    def listing(self) -> list:
+        return [copy.deepcopy(f) for f in self.drive.values()]
 
-    def find_previews(self, name, sha):
-        return [copy.deepcopy(f) for f in self.drive.values() if f["name"] == name or f["sha256"] == sha]
-
-    def new_id(self) -> str:
-        self.ids += 1
-        return f"syn-file-{self.ids}"
+    def new_id(self, iid, sha) -> str:
+        return preview_id(iid, sha)
 
     def qa(self, iid, path: Path):
         self.effects.append(("qa", iid))
@@ -285,9 +310,10 @@ class SyntheticWorld:
         self._item(iid)["current"]["card"]["production_status"] = status
 
     def upload(self, file_id: str, name: str, data: bytes) -> None:
-        self.effects.append(("upload", file_id))
+        """Conditional create: an ID that exists is refused and left exactly as it is."""
         if file_id in self.drive:
-            raise ValueError("that ID exists")
+            raise FileExistsError("that ID exists")
+        self.effects.append(("upload", file_id))
         self.drive[file_id] = {"file_id": file_id, "name": name, "sha256": hashlib.sha256(data).hexdigest(),
                                "size": len(data), "owner": self.owner, "access": [self.owner],
                                "mime": "video/mp4"}
@@ -313,24 +339,29 @@ def _preview_name(key: dict, sha: str) -> str:
     return f"{key['source']}-c{key['cut'] or 0}-v{key['version']}-{sha[:12]}.mp4"
 
 
-def _existing(world, key: dict, sha: str, c: dict) -> set:
-    """Every private file the receipts, the card or a Drive search (by name or bytes) say may be this render."""
+def _existing(iid: str, key: dict, sha: str, c: dict, files: dict) -> set:
+    """Every private file that may be this render: named by the receipts or the card, matching by name or bytes, or
+    sitting at the ID it would be created under."""
     ids = {r["file_id"] for r in c["receipts"] if r["kind"] == "drive_preview"}
     if c["card"]["preview"]:
         ids.add(c["card"]["preview"]["file_id"])
-    return ids | set(_read(lambda: [_ident(f["file_id"]) for f in world.find_previews(_preview_name(key, sha), sha)]))
+    name, own = _preview_name(key, sha), preview_id(iid, sha)
+    return ids | {i for i, f in files.items() if f["name"] == name or f["sha256"] == sha or i == own}
 
 
-def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict]:
-    """(key, trusted, current), or Stop with every reason found. steps: this item's journal, which says how far a
+def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict, dict]:
+    """(key, trusted, current, files), all of it validated before any of it is used, or Stop with every reason found. steps: this item's journal, which says how far a
     recovery already got (and so what the card may show)."""
     key = _read(lambda: world.key(iid), check_key)
     t = _read(lambda: world.trusted(iid), check_trusted)
     c = _read(lambda: world.observe(iid), check_current)
+    _read(lambda: world.authorization(iid), check_authorization)
+    files = _read(world.listing, check_listing)
+    others = _read(world.records, lambda all_: [(check_key(k), check_trusted(x)) for k, x in all_])
     card, why = c["card"], []
-    if _read(lambda: world.shares_export(iid)):
-        why.append("conflicting_records")
     sha = t["export_sha256"]
+    if any(item_id(k) != iid and (k["card"] == key["card"] or (sha and x["export_sha256"] == sha)) for k, x in others):
+        why.append("conflicting_records")
     if sha is None:
         why.append("original_hash_missing")
     if t["approval"] is None:
@@ -378,12 +409,12 @@ def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict]:
     if sha and "original_changed" not in why:  # before anything moves, not only when it is time to upload
         upload = steps.get("upload", {})
         saved, delivered = upload.get("evidence", {}).get("file_id"), upload.get("state") == "done"
-        found = _existing(world, key, sha, c)
+        found = _existing(iid, key, sha, c, files)
         if len(found | ({saved} if saved else set())) > 1:
             why.append("duplicate_delivery")
         size = _read(lambda: world.original(iid).stat().st_size)
         for file_id in sorted(found):
-            if not _file_ok(world, file_id, sha, size):
+            if not _file_ok(files, world.owner, file_id, sha, size):
                 why.append("preview_unverified" if delivered and file_id == saved else "uncertain_delivery")
         if delivered and saved not in found:
             why.append("preview_unverified")
@@ -396,16 +427,13 @@ def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict]:
         why.append("permission_missing")
     if why:
         raise Stop(*why)
-    return key, t, c
+    return key, t, c, files
 
 
 def _authorized(world, iid: str, sha: str) -> bool:
-    a = _read(lambda: world.authorization(iid))
-    if a is None:
-        return False
-    _keys(a, "item_id export_sha256 actions")
-    return a["item_id"] == iid and a["export_sha256"] == sha \
-        and sorted(map(_ident, _list(a["actions"]))) == sorted(ACTIONS)
+    a = _read(lambda: world.authorization(iid), check_authorization)
+    return a is not None and a["item_id"] == iid and a["export_sha256"] == sha \
+        and sorted(a["actions"]) == sorted(ACTIONS)
 
 
 # ---------- journal ----------
@@ -552,10 +580,10 @@ def _wanted(world, iid: str, key: dict, sha: str, file_id: str) -> dict:
             "link": f"synthetic://drive/{file_id}"}
 
 
-def _file_ok(world, file_id: str, sha: str, size: int) -> bool:
-    f = _read(lambda: world.preview_meta(file_id))
-    return bool(f) and (f.get("file_id"), f.get("sha256"), f.get("size"), f.get("owner"), f.get("access"),
-                        f.get("mime")) == (file_id, sha, size, world.owner, [world.owner], "video/mp4")
+def _file_ok(files: dict, owner: str, file_id: str, sha: str, size: int) -> bool:
+    f = files.get(file_id)
+    return f is not None and (f["sha256"], f["size"], f["owner"], f["access"], f["mime"]) \
+        == (sha, size, owner, [owner], "video/mp4")
 
 
 def _verified(world, iid: str, key: dict, t: dict, steps: dict) -> bool:
@@ -563,16 +591,19 @@ def _verified(world, iid: str, key: dict, t: dict, steps: dict) -> bool:
     file_id = steps["upload"]["evidence"]["file_id"]
     c = _read(lambda: world.observe(iid), check_current)
     size = _read(lambda: world.original(iid).stat().st_size)
-    return _file_ok(world, file_id, t["export_sha256"], size) \
+    return _file_ok(_read(world.listing, check_listing), world.owner, file_id, t["export_sha256"], size) \
         and c["card"]["preview"] == _wanted(world, iid, key, t["export_sha256"], file_id)
 
 
 def _qa_current(world, iid: str, steps: dict) -> bool:
+    """The recorded pass still matches the requirements and the original's bytes as they are now."""
     qa = steps.get("qa", {})
     if qa.get("state") != "done":
         return False
     try:
-        return _qa_bound(qa["evidence"], _read(lambda: world.trusted(iid), check_trusted))
+        t = _read(lambda: world.trusted(iid), check_trusted)
+        return _qa_bound(qa["evidence"], t) \
+            and _read(lambda: file_sha256(world.original(iid))) == t["export_sha256"]
     except Stop:
         return False
 
@@ -593,7 +624,7 @@ def _recorded(state: Path, iid: str) -> dict:
 def _finished(world, iid: str, steps: dict) -> dict:
     """The report entry of a recovery whose last step is recorded. Reads only."""
     try:
-        key, t, _ = _evaluate(world, iid, steps)
+        key, t, _, _ = _evaluate(world, iid, steps)
         if not _verified(world, iid, key, t, steps):
             raise Stop("preview_unverified")
     except Stop as e:
@@ -641,7 +672,7 @@ def report(world, state: Path | None = None) -> list[dict]:
             if steps.get("card", {}).get("state") == "done":
                 out.append(_finished(world, iid, steps))
                 continue
-            _, t, _ = _evaluate(world, iid, steps)
+            _, t, _, _ = _evaluate(world, iid, steps)
             _spent(steps)
             if any(v["state"] != "done" for v in steps.values()):
                 raise Stop("effect_uncertain")
@@ -705,13 +736,13 @@ def recover(world, iid: str, state: Path) -> dict:
 
 
 def _run(world, iid: str, state: Path, db, steps: dict) -> None:
-    def gate() -> tuple[dict, dict, dict]:
+    def gate() -> tuple[dict, dict, dict, dict]:
         """Identity, records, holds and authority as they are right now: before every effect."""
         _unfinished(world, db, iid)
-        key, t, c = _evaluate(world, iid, steps)
+        key, t, c, files = _evaluate(world, iid, steps)
         if not _authorized(world, iid, t["export_sha256"]):
             raise Stop("not_authorized")
-        return key, t, c
+        return key, t, c, files
 
     def claim(step: str, evidence: dict) -> None:
         _record(db, iid, step, "claimed", evidence, new=True)
@@ -731,25 +762,25 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
         that no longer passes is recorded as withdrawn."""
         claim(step, evidence)
         try:
-            _, _, now = gate()
+            _, _, now, files = gate()
             if still and not still(now):
                 raise Stop("card_drift")
         except Stop:
             settle(step, "failed", {**evidence, "code": "not_sent"})
             raise
-        return effect(now)
+        return effect(now, files)
 
-    key, t, c = gate()
+    key, t, c, _ = gate()
     _spent(steps)
     sha = t["export_sha256"]
     staged = _staged(world, iid, state, sha)
 
     # 1. every playback and visual check, on the staging copy
     if "qa" not in steps:
-        key, t, c = gate()
+        key, t, c, _ = gate()
         baseline = {k: c["card"][k] for k in CARD_KEPT}
 
-        def check(_):
+        def check(*_):
             try:
                 return _read(lambda: world.qa(iid, staged), check_qa)
             except Stop:
@@ -758,7 +789,7 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
         if result is None:
             settle("qa", "failed", {"baseline": baseline, "code": "qa_uncertain"})
             raise Stop("qa_uncertain")
-        _, t, _ = gate()
+        t = _read(lambda: world.trusted(iid), check_trusted)
         code = None
         if result["visual"] == "excluded":
             code = "qa_excluded"
@@ -781,7 +812,7 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
     step = steps.get("transition")
     if step is None:
         gate()
-        send("transition", {}, lambda _: attempt(lambda: world.set_status(iid, "Rendered")),
+        send("transition", {}, lambda *_: attempt(lambda: world.set_status(iid, "Rendered")),
              still=lambda now: now["card"]["production_status"] == "Blocked")
     if steps["transition"]["state"] != "done":
         if _read(lambda: world.observe(iid), check_current)["card"]["production_status"] != "Rendered":
@@ -793,17 +824,17 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
     name = _preview_name(key, sha)
     step = steps.get("upload")
     if step is None:
-        _, _, c = gate()
-        existing = _existing(world, key, sha, c)
+        _, _, c, files = gate()
+        existing = _existing(iid, key, sha, c, files)
         if len(existing) > 1:
             raise Stop("duplicate_delivery")
         if existing:  # reconcile what is there; never upload beside it
             file_id = existing.pop()
-            if not _file_ok(world, file_id, sha, size):
+            if not _file_ok(files, world.owner, file_id, sha, size):
                 raise Stop("uncertain_delivery")
             claim("upload", {"file_id": file_id})
         else:
-            file_id = _read(world.new_id)
+            file_id = _read(lambda: world.new_id(iid, sha), _ident)
             try:
                 data = staged.read_bytes()
             except OSError:
@@ -812,9 +843,13 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
                 claim("upload", {"file_id": file_id})
                 settle("upload", "failed", {"file_id": file_id, "code": "staged_changed"})
                 raise Stop("staged_changed")
-            send("upload", {"file_id": file_id}, lambda _: attempt(lambda: world.upload(file_id, name, data)))
+
+            def create(_, now_files):
+                if file_id not in now_files:  # the gate passed, so a file already there is this one: adopted
+                    attempt(lambda: world.upload(file_id, name, data))
+            send("upload", {"file_id": file_id}, create)
     file_id = steps["upload"]["evidence"]["file_id"]
-    if not _file_ok(world, file_id, sha, size):
+    if not _file_ok(_read(world.listing, check_listing), world.owner, file_id, sha, size):
         raise Stop("effect_uncertain" if steps["upload"]["state"] != "done" else "preview_unverified")
     if steps["upload"]["state"] != "done":
         settle("upload", "done", {"file_id": file_id})
@@ -825,11 +860,11 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
     if step is None:
         gate()
 
-        def write(now):
+        def write(now, _):
             if now["card"]["preview"] != want:
                 attempt(lambda: world.write_preview(iid, want))
         send("card", want, write)
-    _, _, c = _evaluate(world, iid, steps)  # holds, decision, time and copy are as they were
+    _, _, c, _ = _evaluate(world, iid, steps)  # holds, decision, time and copy are as they were
     if c["card"]["preview"] != want:
         raise Stop("effect_uncertain")
     settle("card", "done", want)

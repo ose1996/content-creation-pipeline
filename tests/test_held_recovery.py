@@ -56,6 +56,7 @@ def drive_file(file_id, name, sha=SHA, **kw):
 
 
 NAME = f"syn_a-c1-v2-{SHA[:12]}.mp4"
+PID = hr.preview_id(IID, SHA)
 
 
 class Crash(BaseException):
@@ -217,7 +218,7 @@ class Rehearsal(Base):
     def test_qa_and_preview_are_reported_separately(self):
         world = self.build()
         hr.recover(world, IID, self.state)
-        world.drive["syn-file-1"]["access"].append("syn-stranger")
+        world.drive[PID]["access"].append("syn-stranger")
         e = hr.recover(world, IID, self.state)
         self.assertEqual((e["state"], e["qa_passed"], e["preview_verified"]), ("held", True, False))
         self.assertEqual((self.codes(e), len(world.effects)), (["preview_unverified"], 4))
@@ -416,9 +417,9 @@ class ReviewHold(Base):
             world = self.build()
             path = self.state / "staging" / f"{SHA}.mp4"
 
-            def new_id(world=world, path=path, spoil=spoil):
+            def new_id(*a, world=world, path=path, spoil=spoil):
                 spoil(path)  # after the last gate, right before the upload
-                return hr.SyntheticWorld.new_id(world)
+                return hr.SyntheticWorld.new_id(world, *a)
             world.new_id = new_id
             for e in (hr.recover(world, IID, self.state), hr.recover(world, IID, self.state),
                       hr.report(world, self.state)[0]):
@@ -512,7 +513,7 @@ class SecondReviewHold(Base):
 
     def test_completion_that_no_longer_verifies_stops_expansion(self):
         changes = {
-            "access": lambda w: w.drive["syn-file-1"]["access"].append("syn-stranger"),
+            "access": lambda w: w.drive[PID]["access"].append("syn-stranger"),
             "file gone": lambda w: w.drive.clear(),
             "card": lambda w: w.items[0]["current"]["card"].update(preview=None),
             "requirements": lambda w: w.items[0]["trusted"]["qa_requirements"].update(sampler="s3"),
@@ -533,7 +534,7 @@ class SecondReviewHold(Base):
 
         def then(*a):
             out = hr.SyntheticWorld.qa(world, *a)
-            world.drive["syn-file-1"]["access"].append("syn-stranger")
+            world.drive[PID]["access"].append("syn-stranger")
             return out
         world.qa = then
         self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
@@ -664,9 +665,9 @@ class ThirdReviewHold(Base):
 
                 @contextlib.contextmanager
                 def during_new_id(act, world=world):
-                    def new_id():
+                    def new_id(*a):
                         act()
-                        return hr.SyntheticWorld.new_id(world)
+                        return hr.SyntheticWorld.new_id(world, *a)
                     world.new_id = new_id
                     yield
                 self.withdrawn(world, change, code, during_new_id, ["qa", "transition"], True)
@@ -752,6 +753,150 @@ class ThirdReviewHold(Base):
         world.items[0]["trusted"]["qa_requirements"]["sampler"] = "s2"
         self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
         self.assertEqual(self.kinds(world), list(self.STEPS))
+
+
+class FourthReviewHold(Base):
+    """The findings of the independent review of 0f9769d."""
+
+    at_claim = ThirdReviewHold.at_claim
+
+    def assert_adopted(self, world):
+        e = hr.recover(world, IID, self.state)
+        self.assertEqual((e["state"], e["reasons"]), ("recovered", []))
+        self.assertEqual(self.kinds(world), ["qa", "transition", "card"])
+        self.assertEqual(world.drive, {PID: drive_file(PID, NAME)})
+
+    def test_matching_file_at_the_allocated_id_is_adopted_without_an_upload(self):
+        with self.subTest("after the claim"):
+            world = self.build()
+            with self.at_claim("upload", lambda: world.drive.update({PID: drive_file(PID, NAME)})):
+                self.assert_adopted(world)
+        with self.subTest("while the ID is made"):
+            world = self.build()
+
+            def new_id(*a, world=world):
+                world.drive[PID] = drive_file(PID, NAME)
+                return hr.SyntheticWorld.new_id(world, *a)
+            world.new_id = new_id
+            self.assert_adopted(world)
+        with self.subTest("after the last read"):
+            world = self.build()
+
+            def upload(*a, world=world):
+                world.drive[PID] = drive_file(PID, NAME)
+                return hr.SyntheticWorld.upload(world, *a)
+            world.upload = upload
+            self.assert_adopted(world)
+
+    def test_another_file_at_the_allocated_id_is_held_and_never_overwritten(self):
+        other = drive_file(PID, "other.mp4", "0" * 64)
+        d = doc()
+        d["drive"] = [other]
+        world = self.build(document=d)
+        for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
+            self.assertEqual(self.codes(e), ["uncertain_delivery"])
+        self.assertEqual((world.effects, world.drive), ([], {PID: other}))
+        world = self.build()
+        with self.at_claim("upload", lambda: world.drive.update({PID: dict(other)})):
+            e = hr.recover(world, IID, self.state)
+        self.assertEqual((self.codes(e), world.drive), (["uncertain_delivery"], {PID: other}))
+        self.assertEqual(self.kinds(world), ["qa", "transition"])
+        with self.assertRaises(FileExistsError):
+            world.upload(PID, NAME, MEDIA.encode())
+        self.assertEqual((world.drive, len(world.effects)), ({PID: other}, 2))
+
+    def test_ids_are_the_same_every_run_and_differ_by_item_and_bytes(self):
+        self.assertEqual(len({PID, hr.preview_id(OTHER, SHA), hr.preview_id(IID, "0" * 64)}), 3)
+        for _ in range(2):
+            world = self.build()
+            hr.recover(world, IID, self.state)
+            self.assertEqual(list(world.drive), [PID])
+
+    def bad_files(self):
+        good = drive_file("syn-x", "elsewhere.mp4")
+        for field, value in (("sha256", SHA.upper()), ("sha256", None), ("size", str(len(MEDIA))), ("size", True),
+                             ("owner", None), ("access", "syn-owner"), ("access", [1]), ("mime", None),
+                             ("name", None), ("file_id", "a b")):
+            yield f"{field}={value!r}"[:40], {**good, field: value}
+        yield "extra", {**good, "extra": 1}
+
+    def test_malformed_drive_records_are_refused_before_anything_is_matched(self):
+        for label, bad in self.bad_files():
+            with self.subTest(bad=label):
+                d = doc()
+                d["drive"] = [bad]
+                with self.assertRaises(hr.Stop) as caught:
+                    self.build(document=d)
+                self.assertEqual(caught.exception.codes, ["evidence_malformed"])
+                world = self.build()
+                world.drive["syn-x"] = bad
+                for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
+                    self.assertEqual((e["state"], self.codes(e)), ("held", ["evidence_malformed"]))
+                self.assertEqual(world.effects, [])
+
+    def test_evidence_that_turns_malformed_after_a_claim_stops_that_effect(self):
+        steps = ("qa", "transition", "upload", "card")
+        bad = {**drive_file("syn-x", "elsewhere.mp4"), "sha256": SHA.upper()}
+        for n, step in enumerate(steps):
+            with self.subTest(step=step):
+                world = self.build()
+                with self.at_claim(step, lambda world=world: world.drive.update({"syn-x": bad})):
+                    e = hr.recover(world, IID, self.state)
+                self.assertEqual((e["state"], self.codes(e)), ("held", ["evidence_malformed"]))
+                self.assertEqual(self.kinds(world), list(steps[:n]))
+
+    def test_malformed_records_of_any_kind_hold(self):
+        def card(**kw):
+            return lambda w: w.items[0]["current"]["card"].update(kw)
+        changes = (
+            card(publish_decision="Schedule "), card(publish_decision="schedule"), card(approval="approved"),
+            card(production_status="Done"),
+            lambda w: w.items[0]["authorization"].update(export_sha256=SHA.upper()),
+            lambda w: w.items[0]["authorization"].update(actions="qa"),
+            lambda w: w.items[1]["trusted"].update(export_sha256=SHA.upper()),
+            lambda w: w.items[1].update(trusted=None),
+        )
+        for n, change in enumerate(changes):
+            with self.subTest(case=n):
+                world = self.build(item(), item("b", None, 1, "other media"))
+                change(world)
+                for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
+                    self.assertEqual((e["state"], self.codes(e)), ("held", ["evidence_malformed"]))
+                self.assertEqual(world.effects, [])
+
+    def test_a_pass_is_reported_only_for_the_bytes_that_are_there_now(self):
+        for spoil in (lambda p: p.write_bytes(b"changed"), lambda p: p.unlink()):
+            with self.subTest("during the check"):
+                world = self.build()
+
+                def qa(*a, world=world, spoil=spoil):
+                    out = hr.SyntheticWorld.qa(world, *a)
+                    spoil(world.original(IID))
+                    return out
+                world.qa = qa
+                for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                    self.assertEqual((e["state"], e["qa_passed"]), ("held", False))
+                self.assertEqual(self.kinds(world), ["qa"])
+            with self.subTest("after recovery"):
+                world = self.build()
+                self.assertTrue(hr.recover(world, IID, self.state)["qa_passed"])
+                spoil(world.original(IID))
+                for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                    self.assertEqual((e["state"], e["qa_passed"]), ("held", False))
+
+    def test_a_pass_is_kept_when_authority_lapses_during_the_check(self):
+        world = self.build()
+
+        def qa(*a):
+            out = hr.SyntheticWorld.qa(world, *a)
+            world.items[0]["current"]["permissions"]["drive_write"] = False
+            return out
+        world.qa = qa
+        e = hr.recover(world, IID, self.state)
+        self.assertEqual((self.codes(e), e["qa_passed"], self.kinds(world)), (["permission_missing"], True, ["qa"]))
+        world.items[0]["current"]["permissions"]["drive_write"] = True
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+        self.assertEqual(self.kinds(world), ["qa", "transition", "upload", "card"])
 
 
 class Command(Base):
