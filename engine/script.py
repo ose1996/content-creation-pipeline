@@ -2306,7 +2306,7 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     final = {**nxt, "approved": True}
     print(f"{key}: v{version} approved — rendering", flush=True)
     try:
-        with render_incidents.owned(cfg, key, version, final):
+        with render_incidents.owned(cfg, key, version, final) as proof:
             res = render_plan(cfg, base, man, final, False, ready_dir)
     except Exception as e:  # noqa: BLE001
         if "QA failed" not in str(e) and render_incidents.qa_code(e) is None:
@@ -2328,7 +2328,7 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     answer(), finished(), unblocked(cfg, key)
     print(f"{key}: rendered {Path(res['output']).name}")
     con.commit()
-    render_incidents.render_verified(cfg, base, key, version, final, res)
+    render_incidents.render_verified(cfg, base, key, version, final, res, proof=proof)
     return "rendered"
 
 
@@ -2493,7 +2493,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 final["brief"]["rb_sig"] = fp
             print(f"{sid}: v{version} approved" + (" with corrections" if ch.get("changed") else "") + " — rendering", flush=True)
             try:
-                with render_incidents.owned(cfg, sid, version, final):
+                with render_incidents.owned(cfg, sid, version, final) as proof:
                     res = render_plan(cfg, base_sid(sid), man, final, False, ready_dir)
             except Exception as e:  # noqa: BLE001
                 print(f"{sid}: FAILED render {str(e)[-300:]}")
@@ -2523,7 +2523,7 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
             con.execute("update scripts set status = 'rendered', plan = ?, updated_at = ? where source_id = ?",
                         (json.dumps(final), now(), sid))
             con.commit()
-            render_incidents.render_verified(cfg, base_sid(sid), sid, version, final, res)
+            render_incidents.render_verified(cfg, base_sid(sid), sid, version, final, res, proof=proof)
             rendered += 1
             print(f"{sid}: rendered {Path(res['output']).name}")
             link = None

@@ -225,41 +225,6 @@ def passed(cfg: dict, source: str, plan: dict, when: float, body: bytes = b"pict
     return {"title": "T", "output": str(out)}
 
 
-class ClosureNeedsProof(Records):
-    def setUp(self):
-        super().setUp()
-        self.post()
-        self.fail(plan=PLAN)
-
-    def verified(self, res, revision=1, plan=PLAN, job="src_a"):
-        return ri.render_verified(self.cfg, "src_a", job, revision, plan, res, now=at(900))
-
-    def test_a_rendered_row_and_a_file_on_disk_close_nothing(self):
-        out = self.root / "stale.mp4"
-        out.write_bytes(b"x")
-        for version in (1, 2):
-            self.post(status="rendered", version=version, output=str(out))
-            self.cycle(version * 60)
-        self.assertEqual(len(ri.view(self.cfg)), 1)
-
-    def test_only_this_revision_plan_and_checked_bytes_close_it(self):
-        later = dict(PLAN, version=2)
-        self.assertEqual(self.verified(passed(self.cfg, "src_a", later, NOW[0] + 60), 2, later), 0)
-        other = dict(PLAN, scenes=[[0, 2]])
-        self.assertEqual(self.verified(passed(self.cfg, "src_a", other, NOW[0] + 60), plan=other), 0)
-        for over in ({"sha256": "0" * 64}, {"problems": ["frozen"]}, {"bytes": 1}, {"qa_passed_at": "yesterday"}):
-            with self.subTest(over=over), mock.patch("builtins.print"):
-                self.assertEqual(self.verified(passed(self.cfg, "src_a", PLAN, NOW[0] + 60, **over)), 0)
-        self.assertEqual(self.verified(passed(self.cfg, "src_a", PLAN, NOW[0] - 60)), 0)  # passed before the hold
-        res = passed(self.cfg, "src_a", PLAN, NOW[0] + 60)
-        Path(res["output"]).write_bytes(b"changed")
-        self.assertEqual(self.verified(res), 0)
-        self.assertEqual(self.verified(passed(self.cfg, "src_a", PLAN, NOW[0] + 60), job="src_other"), 0)
-        self.assertEqual(len(ri.view(self.cfg)), 1)
-        self.assertEqual(self.verified(passed(self.cfg, "src_a", PLAN, NOW[0] + 60)), 1)
-        self.assertEqual(ri.view(self.cfg), [])
-
-
 class BoundedRetry(Records):
     def setUp(self):
         super().setUp()
@@ -450,9 +415,6 @@ class OwnedStall(Records):
         self.progress(**dict(p, done=11))
         self.cycle(2000)
         self.assertIn("advancing again", ri.view(self.cfg)[0]["detail"])
-        self.assertEqual(ri.render_verified(self.cfg, "src_a", "src_a", 1, PLAN,
-                                            passed(self.cfg, "src_a", PLAN, time.time() + 2_000_000)), 1)
-        self.assertEqual(ri.view(self.cfg), [])
 
     def test_slow_but_advancing_waits_and_a_heartbeat_alone_is_no_progress(self):
         self.own()
@@ -562,7 +524,176 @@ class CardRenderOutcomes(Records):
         self.assertEqual(self.run_check(PermissionError("x"))[0], "pending")
         self.assertEqual([(i["class"], i["owner"]) for i in ri.view(self.cfg)], [("permission", "Ose")])
 
-    def test_a_render_that_passes_is_owned_while_it_runs_and_closes_its_incident(self):
+
+class SafeClosure(Records):
+    """Closure needs a QA event of a later run (or the incident's own): never an equal, earlier or carried-over stamp."""
+
+    def setUp(self):
+        super().setUp()
+        self.post()
+        self.t = int(time.time()) + 100  # a whole second after every run here starts
+
+    def failed_at(self, wall: float):
+        ri.render_failed(self.cfg, "src_a", 1, PLAN, QAError("x"), now=(wall, NOW[1], NOW[2]))
+
+    def started(self):
+        with ri.owned(self.cfg, "src_a", 1, PLAN) as proof:
+            pass
+        return proof
+
+    def verify(self, proof, when, body=b"picture", plan=PLAN, job="src_a", revision=1, **over) -> int:
+        res = passed(self.cfg, "src_a", plan, when, body, **over)
+        return ri.render_verified(self.cfg, "src_a", job, revision, plan, res, proof=proof)
+
+    def test_a_pass_in_an_equal_or_earlier_second_closes_nothing(self):
+        self.failed_at(float(self.t))
+        self.assertEqual(self.verify(self.started(), self.t, b"one"), 0)
+        self.failed_at(self.t + 0.5)
+        proof = self.started()
+        self.assertEqual(self.verify(proof, self.t, b"two"), 0)
+        self.assertEqual(self.verify(proof, self.t + 1, b"three"), 1)
+        self.assertEqual(ri.view(self.cfg), [])
+
+    def test_the_pass_already_on_file_is_not_a_new_event(self):
+        self.failed_at(time.time())
+        passed(self.cfg, "src_a", PLAN, self.t)
+        proof = self.started()  # identical bytes keep their first stamp
+        self.assertEqual(self.verify(proof, self.t), 0)
+        self.assertEqual(self.verify(proof, self.t + 5), 1)
+
+    def test_a_run_that_started_before_the_failure_cannot_close_it(self):
+        before = self.started()
+        self.failed_at(time.time())
+        self.assertEqual(self.verify(before, self.t), 0)
+        self.assertEqual(self.verify(self.started(), self.t + 5), 1)
+
+    def test_no_proof_an_older_stamp_or_an_unreadable_prior_pass_closes_nothing(self):
+        self.failed_at(time.time() - 120)
+        self.assertEqual(self.verify(None, self.t), 0)
+        self.assertEqual(self.verify(self.started(), time.time() - 60), 0)  # stamped before this run started
+        (self.cfg["data"] / "drafts" / "src_a" / "export-check-c1-v1.json").write_text("{half")
+        self.assertEqual(self.verify(self.started(), self.t), 0)
+        self.assertEqual(len(ri.view(self.cfg)), 1)
+
+    def test_only_this_post_revision_plan_and_checked_bytes(self):
+        self.failed_at(time.time())
+        proof = self.started()
+        self.assertEqual(self.verify(proof, self.t, plan=dict(PLAN, version=2), revision=2), 0)
+        self.assertEqual(self.verify(proof, self.t, plan=dict(PLAN, scenes=[[0, 2]])), 0)
+        self.assertEqual(self.verify(proof, self.t, job="src_other"), 0)
+        for over in ({"sha256": "0" * 64}, {"problems": ["frozen"]}, {"bytes": 1},
+                     {"qa_passed_at": "2030-01-01T00:00:00"}, {"qa_passed_at": "yesterday"}):
+            with self.subTest(over=over), mock.patch("builtins.print"):
+                self.assertEqual(self.verify(proof, self.t, **over), 0)
+        res = passed(self.cfg, "src_a", PLAN, self.t)
+        Path(res["output"]).write_bytes(b"changed")
+        self.assertEqual(ri.render_verified(self.cfg, "src_a", "src_a", 1, PLAN, res, proof=proof), 0)
+        self.assertEqual(self.verify(proof, self.t + 7), 1)
+
+    def test_a_stalled_runs_own_later_pass_closes_it(self):
+        self.post(status="pending")
+        (self.root / "workspace" / ".render.lock").mkdir()
+        run = ri.owned(self.cfg, "src_a", 1, PLAN)
+        proof = run.__enter__()
+        self.addCleanup(run.__exit__, None, None, None)
+        t = time.time()
+        (self.root / "workspace" / ".render-progress.json").write_text(json.dumps(
+            {"pid": os.getpid(), "started": t, "updated": t, "stage": "rendered", "done": 1, "total": 9, "post": "src_a"}))
+        self.cycle(0)
+        self.cycle(700)
+        self.assertEqual([i["class"] for i in ri.view(self.cfg)], ["stalled"])
+        self.assertEqual(self.verify(proof, self.t), 1)
+
+
+class RetryAuthority(Records):
+    """A retry rests on the first record, and on ownership that can be verified."""
+    post, pending, run_at, note = BoundedRetry.post, BoundedRetry.pending, BoundedRetry.run_at, BoundedRetry.note
+
+    def setUp(self):
+        super().setUp()
+        con = self.db()
+        con.execute("alter table scripts add column plan text")
+        con.commit()
+        con.close()
+        self.reader = mock.Mock(return_value="read")
+
+    def again(self, after):
+        ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(after))
+
+    def approve(self, value):
+        con = self.db()
+        con.execute("update scripts set plan = ? where source_id = 'src_a'", (value,))
+        con.commit()
+        con.close()
+
+    def test_a_repeat_after_a_change_ends_the_retry_even_if_it_changes_back(self):
+        self.pending()
+        self.approve("changed")
+        self.again(60)
+        self.approve(None)
+        self.again(90)
+        self.run_at(600)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 0))
+        self.assertIn("approval or its owner changed", self.note())
+
+    def test_a_repeat_with_the_same_authority_keeps_the_one_retry(self):
+        self.pending()
+        self.again(60)
+        self.run_at(300)
+        self.run_at(900)
+        self.assertEqual((self.reader.call_count, self.claims()), (1, 1))
+
+    def record(self, job, pid):
+        (self.cfg["data"] / ri.OWNER).write_text(json.dumps({
+            "pipeline": "t", "job": job, "revision": 1, "artifact": "a", "pid": pid, "process": "then",
+            "execution": "another", "started": 1.0, "lock": []}))
+
+    def blocked_at(self, n):
+        job = f"src_{n}"
+        self.run_at(n * 1000 + 300)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, n + 1))
+        self.assertIn("approval or its owner changed", self.note(job))
+
+    def test_an_unreadable_record_or_an_unidentified_process_is_not_absence(self):
+        path = self.cfg["data"] / ri.OWNER
+        self.pending("src_0", 0)
+        path.write_text("{half")
+        self.blocked_at(0)
+        path.unlink()
+        self.pending("src_1", 1000)
+        path.mkdir()
+        self.blocked_at(1)
+        path.rmdir()
+        self.pending("src_2", 2000)
+        self.record("src_elsewhere", os.getpid())
+        with mock.patch.object(ri, "process_identity", return_value=None):
+            self.blocked_at(2)
+
+    def test_a_lock_that_nothing_explains_counts_as_an_owner(self):
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        lock = self.root / "workspace" / ".render.lock"
+        self.pending("src_0", 0)
+        lock.mkdir()
+        self.blocked_at(0)
+        self.pending("src_1", 1000)
+        self.record("src_1", gone.pid)
+        self.blocked_at(1)
+        self.assertTrue(lock.is_dir())
+
+    def test_a_process_proved_gone_without_a_lock_does_not_block(self):
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        self.pending()
+        self.record("src_a", gone.pid)
+        self.run_at(300)
+        self.assertEqual((self.reader.call_count, self.claims()), (1, 1))
+
+
+class CardClosure(Records):
+    run_check = CardRenderHold.run_check
+
+    def test_the_card_path_closes_an_earlier_failure_with_its_new_pass(self):
         (self.root / "workspace" / ".render.lock").mkdir()
         con = self.db()
         con.execute("drop table drafts")
@@ -570,34 +701,38 @@ class CardRenderOutcomes(Records):
                     "created_at text, meta text)")
         con.commit()
         con.close()
-        plan = {"version": 1, "sid": "a", "title": "T", "mode": "full_take", "brief": {}}
         self.cfg["render_diagnosis"] = {"enabled": True}
-        ri.render_failed(self.cfg, "a", 1, plan, QAError("x"))
+        ri.render_failed(self.cfg, "a", 1, {"version": 1, "title": "T", "mode": "full_take"}, QAError("x"))
+        self.assertEqual(len(ri.view(self.cfg)), 1)
         seen = []
 
         def render(cfg, source, man, final, photos, ready_dir):
             seen.append(ri.owner(cfg))
-            return passed(cfg, source, final, time.time())
+            return passed(cfg, source, final, time.time() + 2)
         with mock.patch.object(script, "emit"), mock.patch.object(script, "queue_update"):
             self.assertEqual(self.run_check(render)[0], "rendered")
         self.assertEqual((seen[0]["job"], seen[0]["revision"]), ("a", 1))
         self.assertEqual((ri.view(self.cfg), ri.owner(self.cfg)), ([], None))
 
 
-class LiveRenderCloses(tprv.Review):
-    def test_the_live_path_reports_its_passed_render(self):
+class LiveClosureAfterRetry(tprv.Review):
+    def test_a_refused_live_render_is_handed_off_and_closed_by_the_next_runs_pass(self):
         self.w.cfg["render_diagnosis"] = {"enabled": True}
         self.carded("L2")
         self.w.approve(self.w.card(tprv.LIFT), prop=False)
-        seen = []
+        runs = []
 
         def render(cfg, source, man, final, photos, ready_dir):
-            ri.render_failed(cfg, f"{source}#c{final['cut']}", 1, final, QAError("x"))  # the post's key, as recorded
-            seen.append(len(ri.view(cfg)))
-            return passed(cfg, source, final, time.time())
+            runs.append(source)
+            if len(runs) == 1:
+                raise PermissionError("refused")
+            return passed(cfg, source, final, time.time() + 2)
         with mock.patch.object(script, "render_plan", side_effect=render):
             self.turn()
-        self.assertEqual((seen, self.plan(tprv.LIFT)["status"], ri.view(self.w.cfg)), ([1], "rendered", []))
+            key = self.plan(tprv.LIFT)["key"]
+            self.assertEqual([(i["job"], i["class"]) for i in ri.view(self.w.cfg)], [(key, "permission")])
+            self.turn()
+        self.assertEqual((len(runs), self.plan(tprv.LIFT)["status"], ri.view(self.w.cfg)), (2, "rendered", []))
 
 
 class EnabledWatcher(unittest.TestCase):

@@ -32,11 +32,13 @@ While `script.py` renders, `data/render-owner.json` names the pipeline, post, ve
 
 ## What it does
 
-Each incident gets one local read of the post's record. If that read fails for a passing reason (a busy file or database), one retry may run at least 5 minutes later: at most one per cycle, three per pipeline per rolling day, and never twice for the same post, version and plan. A retry counts for a day on both the wall clock and the time since boot. It is claimed before it runs, so a run that stops partway has spent it. It doesn't run if the post's record, its approval or its owner changed. The switch is read again right before each read.
+Each incident gets one local read of the post's record. If that read fails for a passing reason (a busy file or database), one retry may run at least 5 minutes later: at most one per cycle, three per pipeline per rolling day, and never twice for the same post, version and plan. A retry counts for a day on both the wall clock and the time since boot. It is claimed before it runs, so a run that stops partway has spent it. The switch is read again right before each read.
+
+A retry rests on what was recorded when the incident was first seen: the post's record and approval, and the run. A repeat that finds any of it changed ends the retry, even if it later changes back. It also doesn't run when ownership can't be verified: an unreadable ownership record, a process that can't be identified, or a render lock that no record explains.
 
 It never renders, restarts, removes a lock, calls a service or model, or sends a message.
 
-An incident closes only when `script.py` reports a render that just passed its checks: the same post, version and rendered plan, with evidence bound to the file's exact bytes and dated after the incident. A rendered status or a file on disk closes nothing, and neither does a later version.
+An incident closes only when `script.py` reports a render that just passed its checks: the same post, version and rendered plan, from the incident's own run or one started after it was recorded, with evidence bound to the file's exact bytes. The pass must have been stamped during that run, strictly after both its start and the incident. A pass carried over for identical bytes, or a reused render, keeps its old stamp and closes nothing. Neither does a rendered status, a file on disk or a later version.
 
 A handoff is the listed row. It stays "not acknowledged" until someone runs:
 
@@ -53,6 +55,7 @@ Acknowledging closes nothing.
 - No check gives a `budget` reason yet.
 - Ordinary render retries and the voiceover's own retry are outside this cap.
 - An incident whose version is replaced by a later one stays listed.
+- So does one whose only later pass is a reused render or identical bytes.
 
 ## Turning back
 

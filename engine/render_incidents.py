@@ -30,7 +30,7 @@ import common  # noqa: E402
 
 CODES = ("coverage", "exclusion", "unknown")  # an exception's qa_code; anything else it says is "unknown"
 HOLDS = ("permission", "budget", "conflict")  # an exception's hold_code, or a hold production itself decided
-STORE, SCHEMA = "render-incidents.db", 2
+STORE, SCHEMA = "render-incidents.db", 3
 OWNER = "render-owner.json"  # data/: which process is running which render of this pipeline, while it runs
 # Seconds a frame count may stand still before one progress interval is missed. A stage that isn't listed counts
 # nothing while it runs ("starting", "checking"): it is unknown, never stalled.
@@ -40,6 +40,7 @@ TRANSIENT_ERRNO = frozenset({errno.EAGAIN, errno.EINTR, errno.EBUSY, errno.EDEAD
 TRANSIENT_SQLITE = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
 JOB = re.compile(r"[A-Za-z0-9_.-]{1,80}(#[A-Za-z0-9_-]{1,20})?")
 FACTS = ("expected_samples", "decoded_samples", "expected_s", "decoded_s")  # a coverage failure's qa_facts
+DRIFTED = "not retried: the post, its approval or its owner changed"
 
 # class → (who acts next, the next step, what it blocks)
 ROUTES = {
@@ -117,6 +118,8 @@ def store(cfg: dict):
             con.execute("create table incidents (id text primary key, data text not null)")
             con.execute("create table claims (effect text primary key, kind text, at real, mono real, outcome text)")
             con.execute("create table progress (one integer primary key check (one = 1), data text not null)")
+            con.execute("create table counter (n integer not null)")  # the order of renders and failures, not a clock
+            con.execute("insert into counter values (0)")
             con.execute(f"pragma user_version = {SCHEMA}")
         yield con
         con.execute("commit")
@@ -140,19 +143,31 @@ def _open(con) -> list[dict]:
     return sorted((r for r in recs if r["state"] == "open"), key=lambda r: (r["first"], r["id"]))
 
 
+def _next(con) -> int:
+    con.execute("update counter set n = n + 1")
+    return con.execute("select n from counter").fetchone()[0]
+
+
 def _record(cfg: dict, con, job: str, revision: int, artifact: str, klass: str, evidence: dict, wall: float,
             inputs: str | None, execution: str | None = None) -> str:
-    """Repeats are one incident. New evidence, or seeing it again after it was resolved, needs a new acknowledgement."""
+    """Repeats are one incident. New evidence, or seeing it again after it was resolved, needs a new acknowledgement.
+    What a retry rests on is what was recorded first: a repeat that finds it changed ends any retry for good."""
     job = job if JOB.fullmatch(job) else "job-" + digest(job)
     ident = digest(cfg["name"], job, revision, artifact, klass)
+    authority = {"inputs": inputs, "execution": execution}
     rec = _get(con, ident)
     if rec is None:
         rec = {"id": ident, "job": job, "revision": revision, "artifact": artifact, "class": klass, "first": wall,
                "seen": 0, "state": "open", "evidence": evidence, "acknowledged": None, "note": "", "retry": None,
-               "outcome": ""}
-    elif rec["state"] != "open" or rec["evidence"] != evidence:
-        rec.update(state="open", evidence=evidence, acknowledged=None, outcome="")
-    rec.update(last=wall, seen=rec["seen"] + 1, inputs=inputs, execution=execution)
+               "outcome": "", "authority": authority, "drifted": False}
+    else:
+        if rec["state"] != "open" or rec["evidence"] != evidence:
+            rec.update(state="open", evidence=evidence, acknowledged=None, outcome="")
+        if authority != rec["authority"]:
+            rec["drifted"] = True
+            if rec["retry"]:
+                rec.update(retry=None, note=DRIFTED)
+    rec.update(last=wall, seen=rec["seen"] + 1, execution=execution, seq=_next(con))
     _put(con, rec)
     return ident
 
@@ -224,15 +239,36 @@ def render_blocked(cfg: dict, job: str, revision: int, plan: dict, reason: BaseE
     return _note(cfg, job, revision, plan, klass, {}, con, now) if klass in HOLDS else None
 
 
-def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict, res: dict, now=None) -> int:
-    """The one way an incident closes: script.py reports a render that just passed its checks. The same post, revision
-    and rendered plan, and QA evidence bound to the very bytes of the file, dated after the incident. Returns how many
-    closed. source: the take the render was made from (where its evidence is)."""
-    if not enabled(cfg):
+def _evidence(cfg: dict, source: str, plan: dict) -> Path:
+    """Where the renderer keeps the evidence of this plan's check (autoedit.render_plan)."""
+    cut = f"-c{plan['cut']}" if plan.get("cut") else ""
+    return cfg["data"] / "drafts" / source / f"export-check{cut}-v{plan.get('version')}.json"
+
+
+def _prior(path: Path):
+    """The pass already on file as a render starts: [bytes, stamp], None when there is none, False when unreadable."""
+    try:
+        check = json.loads(path.read_text())
+        return [check.get("sha256"), check.get("qa_passed_at")]
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict, res: dict, now=None,
+                    proof: dict | None = None) -> int:
+    """The one way an incident closes: script.py reports a render that just passed its checks. proof: what owned() gave
+    for that very run. Closes only the same post, revision and rendered plan, when
+    - the incident is this run's own, or was recorded before this run started (by order, not by clock),
+    - the pass was stamped during this run: it isn't the one already on file, and is strictly later than both the
+      run's start and the incident (an earlier or equal second proves nothing), and
+    - it is bound to the very bytes of the file.
+    Returns how many closed. source: the take the render was made from (where its evidence is)."""
+    if not enabled(cfg) or not proof or proof["prior"] is False:
         return 0
     try:
-        cut = f"-c{plan['cut']}" if plan.get("cut") else ""
-        check = json.loads((cfg["data"] / "drafts" / source / f"export-check{cut}-v{plan.get('version')}.json").read_text())
+        check = json.loads(_evidence(cfg, source, plan).read_text())
         out = Path(res["output"])
         sha = hashlib.sha256()
         with open(out, "rb") as f:
@@ -240,13 +276,16 @@ def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict,
                 sha.update(chunk)
         passed = datetime.fromisoformat(check["qa_passed_at"])
         if (check.get("problems") != [] or check.get("sha256") != sha.hexdigest() or passed.tzinfo is None
-                or check.get("bytes") != out.stat().st_size or not check["bytes"]):
+                or check.get("bytes") != out.stat().st_size or not check["bytes"]
+                or [check["sha256"], check["qa_passed_at"]] == proof["prior"]
+                or passed.timestamp() <= proof["started"]):
             return 0
         artifact, closed = artifact_of(plan), 0
         with store(cfg) as con:
             for rec in _open(con):
                 if (rec["job"], rec["revision"], rec["artifact"]) != (job, revision, artifact) \
-                        or passed.timestamp() < int(rec["last"]):
+                        or not (rec["execution"] == proof["execution"] or rec["seq"] < proof["seq"]) \
+                        or passed.timestamp() <= rec["last"]:
                     continue
                 rec.update(state="resolved", retry=None, last=(now or clock())[0],
                            outcome=f"v{revision} passed its checks as file {check['sha256'][:16]}")
@@ -299,40 +338,99 @@ def lock_identity(cfg: dict) -> list | None:
     return [st.st_dev, st.st_ino, st.st_mtime_ns]
 
 
-def owner(cfg: dict) -> dict | None:
+def _owner_record(cfg: dict, raw: str) -> dict | None:
+    """A readable, complete ownership record of this pipeline; None for anything else."""
     try:
-        o = json.loads((cfg["data"] / OWNER).read_text())
+        o = json.loads(raw)
         ok = (o["pipeline"] == cfg["name"] and type(o["pid"]) is int and o["pid"] > 0 and type(o["revision"]) is int
               and isinstance(o["job"], str) and JOB.fullmatch(o["job"]) and isinstance(o["process"], str)
               and isinstance(o["execution"], str) and isinstance(o["artifact"], str)
               and type(o["started"]) in (int, float))
-    except (OSError, ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError):
         return None
     return o if ok else None
 
 
+def owner(cfg: dict) -> dict | None:
+    try:
+        return _owner_record(cfg, (cfg["data"] / OWNER).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _unlocked(cfg: dict) -> bool:
+    """True only when there is provably no render lock."""
+    try:
+        (cfg["data"].parents[1] / ".render.lock").lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _gone(o: dict) -> bool | None:
+    """Whether the recorded process has ended. None: that can't be told."""
+    try:
+        os.kill(o["pid"], 0)  # looks only
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass
+    found = process_identity(o["pid"])
+    return None if found is None else found != o["process"]
+
+
+def ownership_clear(cfg: dict, rec: dict) -> bool:
+    """For a retry: nobody else can be working on this post. Anything that can't be verified counts as somebody."""
+    try:
+        raw = (cfg["data"] / OWNER).read_text()
+    except FileNotFoundError:
+        return _unlocked(cfg)  # a lock without a record: someone renders, and it isn't known who
+    except (OSError, ValueError):
+        return False
+    o = _owner_record(cfg, raw)
+    if o is None:
+        return False
+    if o["execution"] == rec["authority"]["execution"]:
+        return True  # the very run this incident was recorded from
+    gone = _gone(o)
+    if gone is None:
+        return False
+    return _unlocked(cfg) if gone else o["job"] != rec["job"]
+
+
 @contextlib.contextmanager
 def owned(cfg: dict, job: str, revision: int, plan: dict):
-    """script.py holds this around each of its renders: the process, this run of it, the render lock, the pipeline and
-    the exact revision. Without it a render is never called stalled. It never affects the render."""
-    execution = None
+    """script.py holds this around each of its renders. It gives that run's proof for render_verified (None when the
+    store can't say where the run sits), and records who renders the exact revision: process, run, lock and pipeline.
+    Without that record a render is never called stalled. It never affects the render."""
+    run = None
     if enabled(cfg):
         try:
-            lock, process = lock_identity(cfg), process_identity(os.getpid())
-            if lock and process:
+            with store(cfg) as con:
+                seq = _next(con)
+            run = {"execution": uuid.uuid4().hex, "seq": seq, "started": time.time(),
+                   "prior": _prior(_evidence(cfg, job.split("#")[0], plan))}
+        except Exception as e:  # noqa: BLE001  (unrecorded: nothing closes and nothing is called stalled)
+            print(f"render diagnosis unavailable ({type(e).__name__})")
+    if run:
+        try:
+            lock = lock_identity(cfg)
+            process = lock and process_identity(os.getpid())
+            if process:
                 rec = {"pipeline": cfg["name"], "job": job, "revision": int(revision), "artifact": artifact_of(plan),
-                       "pid": os.getpid(), "process": process, "execution": uuid.uuid4().hex, "lock": lock,
-                       "started": time.time()}
+                       "pid": os.getpid(), "process": process, "execution": run["execution"], "lock": lock,
+                       "started": run["started"]}
                 p = cfg["data"] / OWNER
                 with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
                     json.dump(rec, f)
-                execution = rec["execution"]
-        except Exception as e:  # noqa: BLE001  (unrecorded: unknown, never stalled)
+        except Exception as e:  # noqa: BLE001
             print(f"render diagnosis unavailable ({type(e).__name__})")
     try:
-        yield
+        yield run
     finally:
-        if execution and (owner(cfg) or {}).get("execution") == execution:
+        if run and (owner(cfg) or {}).get("execution") == run["execution"]:
             with contextlib.suppress(OSError):
                 (cfg["data"] / OWNER).unlink()  # only this run's own record
 
@@ -405,7 +503,7 @@ def _finish(cfg: dict, rec: dict, effect: str, outcome: str, note: str, retry: d
     with store(cfg) as con:
         con.execute("update claims set outcome = ? where effect = ?", (outcome, effect))
         cur = _get(con, rec["id"])
-        cur.update(note=note, retry=retry)
+        cur.update(note=note, retry=None if cur["drifted"] else retry)
         _put(con, cur)
 
 
@@ -420,15 +518,10 @@ def _run(cfg: dict, rec: dict, effect: str, now: tuple, reader, again: bool) -> 
     _finish(cfg, rec, effect, outcome, note, retry)
 
 
-def _owned_elsewhere(cfg: dict, rec: dict) -> bool:
-    o = owner(cfg)
-    return bool(o and o["job"] == rec["job"] and o["execution"] != rec["execution"]
-                and process_identity(o["pid"]) == o["process"])
-
-
 def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
     """At most one due retry. It is claimed first; then the switch, the owner and the post's whole record (revision and
-    approval) are checked again. Nothing of production's is read for one that isn't due."""
+    approval, against what was recorded first) are checked again. Nothing of production's is read for one that isn't
+    due."""
     wall, up = now[0], now[1]
     with store(cfg) as con:
         waiting = [r for r in _open(con) if r["retry"]]
@@ -446,8 +539,10 @@ def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
         with store(cfg) as con:
             if not retries_enabled(fresh()):
                 return False
-            why = ""
-            if not rec["inputs"]:
+            rec, why = _get(con, rec["id"]), ""
+            if not rec["retry"]:
+                continue  # ended since it was listed
+            if not rec["authority"]["inputs"]:
                 why = "not retried: there is no record of its inputs to compare"
             elif _used_today(con, now) >= PER_DAY:
                 why = "not retried: the daily limit is used up"
@@ -459,12 +554,15 @@ def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
                 _put(con, cur)
                 continue
         try:
-            same = not _owned_elsewhere(cfg, rec) and fingerprint(cfg, rec["job"]) == rec["inputs"]
+            with store(cfg) as con:
+                rec = _get(con, rec["id"])
+            same = (not rec["drifted"] and ownership_clear(cfg, rec)
+                    and fingerprint(cfg, rec["job"]) == rec["authority"]["inputs"])
         except Exception:  # noqa: BLE001  (spent: it isn't tried a third time)
             _finish(cfg, rec, effect, "failed", "the inputs couldn't be rechecked; the retry is spent")
             return True
         if not same:
-            _finish(cfg, rec, effect, "skipped", "not retried: the post, its approval or its owner changed")
+            _finish(cfg, rec, effect, "skipped", DRIFTED)
         elif not retries_enabled(fresh()):
             _finish(cfg, rec, effect, "skipped", "not retried: switched off")
         else:
