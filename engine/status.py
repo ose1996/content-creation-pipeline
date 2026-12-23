@@ -8,11 +8,14 @@ Usage: python3 engine/status.py <pipeline>
 """
 from __future__ import annotations
 
+import html
 import json
+import math
 import time
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -956,14 +959,14 @@ input{width:100%;padding-left:32px;caret-color:var(--cob)}input::placeholder{col
 #sources .age{text-align:right;color:var(--mute)}#sources .state{color:var(--ok)}#sources .stale .state{color:var(--wait)}#sources .unavailable .state{color:var(--bad)}
 dl{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;margin:0}dt{color:var(--mute)}dd{margin:0;text-align:right;font-weight:600}
 .big{font-size:20px;letter-spacing:-.01em}
-.stack{display:flex;gap:2px;height:12px;margin:6px 0 10px}.stack i{border-radius:3px;min-width:2px}
-.key{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}.s1{background:var(--s1)}.s2{background:var(--s2)}.s3{background:var(--s3)}
+.stack{display:block;width:100%;height:12px;margin:6px 0 10px}.stack rect{stroke:var(--card);stroke-width:2}
+.key{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px}.s1{background:var(--s1);fill:var(--s1)}.s2{background:var(--s2);fill:var(--s2)}.s3{background:var(--s3);fill:var(--s3)}
 summary{cursor:pointer}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:9px 10px 9px 0;border-bottom:1px solid var(--rule);vertical-align:top}
 th{font-size:12px;color:var(--mute);font-weight:600;border-bottom-color:var(--line)}.n{white-space:nowrap}#steps td,#steps th{padding:4px 6px 4px 0;font-size:13px}#bytask td,#bytask th{padding:4px 6px 4px 0;font-size:13px}
 .ok{color:var(--ok)}.bad{color:var(--bad)}.wait{color:var(--wait)}.off{color:var(--mute)}.st{font-weight:600}
 .file{font:12px ui-monospace,Menlo,monospace;overflow-wrap:anywhere;color:var(--mute)}
-.bar{height:8px;background:var(--card);border:1px solid var(--line);border-radius:4px;margin:4px 0;overflow:hidden}.bar i{display:block;height:100%;background:var(--cob);border-radius:0 4px 4px 0;transition:width .25s ease-out}
+.bar{display:block;width:100%;height:8px;background:var(--card);border:1px solid var(--line);border-radius:4px;margin:4px 0;overflow:hidden}.bar rect{fill:var(--cob);transition:width .25s ease-out}
 .nowbar{flex-basis:100%;max-width:560px;font-size:13px;font-weight:400}
 .cand td:first-child{padding-left:20px}
 .three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px;align-items:start}.three li{margin-bottom:7px}.three h2{font-size:16px}
@@ -977,7 +980,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 #bytask thead{display:table-header-group}#bytask tr{display:table-row}#bytask td{display:table-cell;border-bottom:1px solid var(--rule)}
 .q{grid-template-columns:minmax(0,1fr)}.sum{grid-template-columns:minmax(0,1fr)}.who{grid-column:1;grid-row:auto;text-align:left}.who b{display:inline;margin-right:6px}
 .open{padding:0 0 4px 16px;text-align:left}.open a{display:inline-flex;align-items:center;min-height:44px;min-width:88px}}
-@media(prefers-reduced-motion:reduce){.dot{animation:none}.bar i{transition:none}}
+@media(prefers-reduced-motion:reduce){.dot{animation:none}.bar rect{transition:none}}
 @media(max-width:359px){.over{grid-template-columns:minmax(0,1fr)}}
 </style></head><body>
 <header><div><div class=brand><svg width=34 height=30 viewBox="0 0 34 30" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><rect x=2 y=3 width=30 height=20 rx=4 /><path d="M7 13h4l3-6 5 12 3-6h5M12 27h10"/></svg><h1 id=title>Watcher status</h1></div><p id=upd>Loading…</p></div></header>
@@ -1071,7 +1074,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
   };
   const text = (id, s) => { const el = $(id); if (el.textContent !== s) el.textContent = s; };
 
-  let last = null, failed = false, broken = false, filter = "all", search = "", showDone = false, shows = 0;
+  let last = null, failed = false, broken = false, signedOut = false, filter = "all", search = "", showDone = false, shows = 0;
   const loadedAt = Date.now();
   const snapAge = () => {  // seconds, or null when the snapshot's own timestamp can't be trusted
     if (!last || !isNum(last.at) || last.at <= 0) return null;
@@ -1081,7 +1084,8 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
   const elapsedMin = () => Math.floor((snapAge() ?? 0) / 60);
   const stale = () => {  // judged from when the data was written, so an old snapshot reloaded stays stale
     const s = snapAge();
-    const msg = broken ? "UNREADABLE: this page can't show the newest data. Reload the page."
+    const msg = signedOut ? "SIGNED OUT: this view has stopped updating. " + (document.body.dataset.signin || "")
+      : broken ? "UNREADABLE: this page can't show the newest data. Reload the page."
       : !last ? (failed || Date.now() - loadedAt > 60000 ? "UNAVAILABLE: no status data could be loaded." : "")
       : !isNum(last.at) || last.at <= 0 ? "UNKNOWN AGE: this data has no valid timestamp, so it may be old."
       : s === null ? "UNKNOWN AGE: the data's timestamp is in the future. Check the Mac's clock."
@@ -1095,8 +1099,8 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     text("nowh", !msg ? "Right now" : "At the last snapshot");
   };
 
-  const bar = (pct, label, what) => `<div class=bar role=progressbar aria-label="${esc(what)}" aria-valuenow="${esc(pct)}" aria-valuemin=0 aria-valuemax=100>` +
-    `<i style="width:${Number(pct) || 0}%"></i></div><small><b>${esc(pct)}%</b> · ${esc(label)}</small>`;
+  const bar = (pct, label, what) => `<svg class="bar" role="progressbar" aria-label="${esc(what)}" aria-valuenow="${esc(pct)}" aria-valuemin="0" aria-valuemax="100">` +
+    `<rect width="${Number(pct) || 0}%" height="100%"></rect></svg><small><b>${esc(pct)}%</b> · ${esc(label)}</small>`;
 
   const queue = b => {
     const order = ["needs", "trouble", "working", "waiting", "done"], q = search.trim().toLowerCase();
@@ -1173,9 +1177,14 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
       const parts = [["s1", "Banked", base.banked], ["s2", "Carded", base.carded], ["s3", "Undecided", base.undecided_proposals]];
       const whole = parts.every(p => isNum(p[2])) && parts.reduce((n, p) => n + p[2], 0) === base.rows;
       const said = parts.map(p => `${v(p[2])} ${p[1].toLowerCase()}`).join(", ");
+      let x = 0;
+      const segment = p => {
+        const w = p[2] / base.rows * 100, at = x;
+        x += w;
+        return `<rect class="${p[0]}" x="${at}%" width="${w}%" height="100%"><title>${esc(p[1] + ": " + p[2])}</title></rect>`;
+      };
       bank = !base.rows ? "<small>No historical rows recorded.</small>" : `<p><b class=big>${base.rows}</b> historical rows</p>` +
-        (whole ? `<div class=stack role=img aria-label="${esc(said)}">` + parts.filter(p => p[2]).map(p =>
-          `<i class=${p[0]} style="flex:${p[2]} 1 0" title="${esc(p[1] + ": " + p[2])}"></i>`).join("") + "</div>" : "") +
+        (whole ? `<svg class="stack" role="img" aria-label="${esc(said)}">` + parts.filter(p => p[2]).map(segment).join("") + "</svg>" : "") +
         "<dl>" + parts.map(p => `<dt><span class="key ${p[0]}"></span>${p[1]}</dt><dd>${v(p[2])}</dd>`).join("") +
         `<dt>Banked explicitly</dt><dd>${v(base.banked_explicitly)}</dd><dt>Banked by production</dt><dd>${v(base.banked_by_production)}</dd>` +
         `<dt>Duplicate banked ranges</dt><dd>${v(base.duplicate_ranges)}</dd></dl>`;
@@ -1201,7 +1210,10 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
       (t ? `<p>Test notification ${t.accepted ? "accepted by macOS" : "failed"}.</p>` : ""));
   };
 
-  const settingsPage = u => typeof u === "string" && /^file:\/\/\/[^\s"'<>]+\/open\.html$/.test(u);
+  // the owner's signed-in service serves this view too: it sets each link to one of its own tabs
+  const served = !!(document.body && document.body.dataset && document.body.dataset.snapshot);
+  const settingsPage = u => typeof u === "string"
+    && (served ? /^\/[a-z]+$/ : /^file:\/\/\/[^\s"'<>]+\/open\.html$/).test(u);
   const models = m => {
     $("s-models").hidden = !m;
     if (!m) return;
@@ -1228,7 +1240,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     if (!a) return;
     put("approvals", (a.problem || !isNum(a.pending) ? "<p class=bad>Unavailable: the waiting count can't be verified.</p>"
       : `<p><b class=big>${a.pending}</b> waiting for your decision</p>`) +
-      (a.link ? `<p>${link(a.link, "Open the approvals page", settingsPage)} <small>then Skill approvals</small></p>` : ""));
+      (a.link ? `<p>${link(a.link, "Open the approvals page", settingsPage)}${served ? "" : " <small>then Skill approvals</small>"}</p>` : ""));
   };
 
   const engineering = a => {
@@ -1236,7 +1248,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     if (!a) return;
     put("engineering", (a.problem || !isNum(a.pending) ? "<p class=bad>Unavailable: the recorded count can't be read.</p>"
       : `<p><b class=big>${a.pending}</b> recorded as pending</p><p><small>Checked when you open the page.</small></p>`) +
-      (a.link ? `<p>${link(a.link, "Open the approvals page", settingsPage)} <small>then Engineering approvals</small></p>` : ""));
+      (a.link ? `<p>${link(a.link, "Open the approvals page", settingsPage)}${served ? "" : " <small>then Engineering approvals</small>"}</p>` : ""));
   };
 
   const usage = u => {
@@ -1302,13 +1314,13 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     const k = o.work;
     put("o-work", `<p class="${k.heartbeat === "ok" ? "ok" : "bad"}"><b>${k.heartbeat === "ok" ? "Watcher is checking in"
       : k.heartbeat === "stale" ? "Watcher heartbeat is stale" : "Watcher heartbeat unknown"}</b></p>` +
-      `<p><small>${k.trouble ? k.trouble + " technical " + plural(k.trouble, "item", "items") + " in the queue below" : "No technical trouble recorded"}</small></p>`);
+      `<p><small>${k.trouble ? esc(k.trouble) + " technical " + plural(k.trouble, "item", "items") + " in the queue below" : "No technical trouble recorded"}</small></p>`);
     const unread = o.unreadable.length ? `<li class=bad data-k=unread>Unknown: ${o.unreadable.map(esc).join(", ")} couldn't be read, so this list may be incomplete.</li>` : "";
     const key = keys();
     put("o-actions", unread + (o.actions.map(a => `<li${key(a.id)}><b>${esc(a.title)}</b><span class=by>Next: ${esc(a.who)}</span>` +
       `<span class=why>${esc(a.why)}</span>${a.note ? `<small class="${/NOT|NO /.test(a.note) ? "bad" : ""}">${esc(a.note)}</small>` : ""}</li>`).join("")
       || (unread ? "" : "<li><span class=why>No held or blocked content recorded.</span></li>")));
-    put("o-more", o.more ? `<p><small>${o.more} more in the tables below.</small></p>` : "");
+    put("o-more", o.more ? `<p><small>${esc(o.more)} more in the tables below.</small></p>` : "");
     const b = o.bank;
     put("o-bank", "<b>Live bank</b> " + (!b || !isNum(b.rows) ? "unknown" : (b.rows ? `(history, not a queue): ` +
       `${n(b.banked_by_production)} banked by Production · ${n(b.banked_explicitly)} banked by ${esc(o.dot)} · ` +
@@ -1323,12 +1335,22 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     const show = list.filter(([a]) => bad(a) || a.pending > 0);
     $("apps").hidden = !show.length;
     const link_ = (show.find(([a]) => a.link) || [{}])[0].link;
-    put("apps", !show.length ? "" : "Approvals: " + show.map(([a, what]) => bad(a) ? `${what} count unavailable`
-      : `${a.pending} ${what} waiting for you`).join(" · ") + (link_ ? link(link_, "Open approvals", settingsPage) : ""));
+    put("apps", !show.length ? "" : "Approvals: " + show.map(([a, what]) => (bad(a) ? `${what} count unavailable`
+      : `${a.pending} ${what} waiting for you`) + (served && a.link ? " " + link(a.link, `Open ${what} approvals`, settingsPage) : ""))
+      .join(" · ") + (!served && link_ ? link(link_, "Open approvals", settingsPage) : ""));
   };
+
+  const badges = d => [["n-engineering", d.engineering], ["n-skills", d.approvals]].forEach(([i, a]) => {
+    const el = $(i);
+    if (!el) return;
+    const n = !a ? 0 : a.problem || !isNum(a.pending) ? null : a.pending;
+    el.hidden = n === 0;
+    el.innerHTML = n === 0 ? "" : n === null ? "?<span class=sr> count unavailable</span>" : `${Number(n)}<span class=sr> waiting</span>`;
+  });
 
   const render = d => {
     topApprovals(d);
+    if (served) badges(d);
     showBoard(d.board);
     overview(d);
     models(d.models);
@@ -1410,6 +1432,13 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     paint();
   };
   const load = () => {  // reload only the data file; the page itself stays
+    if (served) {  // signed in: OWNER_SCRIPT asks this service for the same data; null means signed out
+      if (!signedOut) window.ownerSnapshot(document.body.dataset.snapshot)
+        .then(d => { if (d !== null) return window.showStatus(d); signedOut = true; stale(); })
+        .catch(() => { failed = true; stale(); });
+      stale();
+      return;
+    }
     const s = document.createElement("script"), before = shows;
     s.src = "status-data.js?t=" + Date.now();
     const end = () => { s.remove(); if (shows === before) { failed = true; stale(); } };
@@ -1432,6 +1461,56 @@ def encode(d: dict) -> str:
     for c in "<>&\u2028\u2029":
         text = text.replace(c, f"\\u{ord(c):04x}")
     return f"showStatus({text});\n"
+
+
+SNAPSHOT_MAX = 2 * 1024 * 1024
+# only the signed-in view gets this: the data as JSON, never run as a script. PAGE itself makes no request but its file
+OWNER_SCRIPT = """
+window.ownerSnapshot = url => fetch(url, {credentials: "same-origin", cache: "no-store", redirect: "error"}).then(r => {
+  if (r.status === 401) return null;
+  if (!r.ok) throw new Error("status " + r.status);
+  return r.json();
+});
+"""
+
+
+def snapshot(path: Path) -> dict | None:
+    """The data file write() left, parsed as data for the owner's signed-in view and never run: one showStatus(object)
+    statement in this user's own regular file, within SNAPSHOT_MAX. None for anything else."""
+    def number(text: str) -> float | None:
+        value = float(text)
+        return value if math.isfinite(value) else None
+
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                raw = f.read(SNAPSHOT_MAX + 1)
+        finally:
+            os.close(fd)
+        if len(raw) > SNAPSHOT_MAX:
+            return None
+        text = raw.decode("utf-8")
+        if not (text.startswith("showStatus(") and text.endswith(");\n")):
+            return None
+        out = json.loads(text[len("showStatus("):-len(");\n")], parse_float=number, parse_constant=lambda _: None)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return out if isinstance(out, dict) else None
+
+
+def owner_page(nonce: str, header: str, css: str, signin: str) -> str:
+    """PAGE inside the owner's signed-in shell (model_controls.py): its header and tabs, this response's nonce, and the
+    data from one same-origin request instead of the data script."""
+    head, rest = PAGE.split("<header>", 1)
+    rest = rest.split("</header>", 1)[1]
+    head = head.replace("<style>", f'<style nonce="{nonce}">', 1).replace("</style>", css + "</style>", 1)
+    head = head.replace("<body>", f'<body data-snapshot="/overview.json" data-signin="{html.escape(signin)}">', 1)
+    scripts = f'<script nonce="{nonce}">{OWNER_SCRIPT}</script><script nonce="{nonce}">'
+    return head + header + rest.replace("<script>", scripts, 1)
 
 
 def write(p: Path, text: str) -> None:

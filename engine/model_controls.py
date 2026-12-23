@@ -9,6 +9,9 @@ settings store through model_policy and launches nothing: a choice applies to th
   python3 engine/model_controls.py reset <pipeline>    forgotten password: sign everyone out and open setup again
   python3 engine/model_controls.py port|health|plist|check-plist <pipeline>   used by the installer
 
+One dashboard, in tabs: Overview (the status page's recorded data, read-only), Engineering approvals, Skill approvals and
+Models, each only while the profile has it on.
+
 With "owner_approvals_enabled" on, the same page and sign-in also record the owner's skill approvals
 (owner_approvals.py, docs/owner-decisions.md). Off, that page, its link and its store don't exist.
 "engineering_approvals_enabled" does the same, separately, for engineering approvals (engineering_approvals.py).
@@ -621,14 +624,81 @@ pre{white-space:pre-wrap;max-height:360px;overflow:auto;background:var(--zone);b
 code{font-size:12px}
 """
 
+# the signed-in shell, added after a page's own CSS (the overview's is the status page's)
+TAB_CSS = """
+header{background:#1240e0;color:#fff;padding:16px 20px 0}header :focus-visible{outline-color:#fff}
+header>div,header>nav{max-width:1280px;margin:0 auto}header>div{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px 24px}
+header form{margin:0;flex:none}header>div{flex-wrap:nowrap}.brand{flex:0 1 auto}header button{background:transparent;color:#fff;border-color:#9fb0f5}header button:hover{color:#fff;border-color:#fff}
+.brand{display:flex;align-items:center;gap:12px}.brand svg{flex:none}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin-top:12px}
+header .tabs a{display:flex;align-items:center;gap:8px;min-height:40px;padding:6px 16px;border-radius:8px 8px 0 0;color:#fff;font-weight:600;text-decoration:none}
+header .tabs a:hover{background:#2b55e6}
+header .tabs a[aria-current]{background:var(--page);color:var(--ink)}
+header .tabs a:focus-visible{outline-offset:-4px}header .tabs a[aria-current]:focus-visible{outline-color:var(--cob)}
+.badge{min-width:20px;padding:0 6px;border-radius:10px;background:#fff;color:#1240e0;font-size:12px;line-height:20px;text-align:center}
+header .tabs a[aria-current] .badge{background:#1240e0;color:#fff}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+main:not(.narrow){max-width:1320px}.panel>p,.panel li{max-width:90ch}.pick label{max-width:520px}
+@media(max-width:700px){header{padding:12px}.tabs{display:grid;grid-template-columns:1fr 1fr}
+header .tabs a{justify-content:center;text-align:center;min-height:44px;padding:4px 8px;border:1px solid #9fb0f5;border-radius:8px}
+header .tabs a[aria-current]{border-color:var(--page)}header button{min-height:44px}}
+"""
+ICON = ('<svg width="34" height="30" viewBox="0 0 34 30" fill="none" stroke="currentColor" stroke-width="2" '
+        'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="30" height="20" '
+        'rx="4"/><path d="M7 13h4l3-6 5 12 3-6h5M12 27h10"/></svg>')
+# the dashboard's only pages: a fixed local path each, with no query
+TABS = (("overview", "/", "Overview"), ("engineering", "/engineering", "Engineering approvals"),
+        ("skills", "/approvals", "Skill approvals"), ("models", "/models", "Models"))
+BACK = {"/save": "/models", "/retry": "/models", "/models": "/models", "/decide": "/approvals",
+        "/approvals": "/approvals", "/decide-engineering": "/engineering", "/engineering": "/engineering"}
+SHORTCUT = "Open the Watcher Dashboard shortcut on your Desktop again."
+
 esc = html.escape
 
 
-def document(title: str, body: str, nonce: str, header: str = "", script: str = "", narrow: bool = False) -> str:
+def waiting(cfg: dict, now: float) -> dict:
+    """Each approval tab that is on → how many requests its store records as pending, or unavailable (never zero). The
+    stores only: no Git, plan file or process."""
+    out = {}
+    for key, module in (("engineering", engineering), ("skills", approvals)):
+        if module().enabled(cfg):
+            try:
+                out[key] = module().summary(cfg, now)
+            except Exception:  # noqa: BLE001
+                out[key] = None
+            out[key] = out[key] or {"pending": None, "problem": "unavailable"}
+    return out
+
+
+def tab_links(cfg: dict, here: str, now: float) -> str:
+    counts, out = waiting(cfg, now), []
+    shown = {"overview": True, "models": mp.enabled(cfg) is not False or here == "models",
+             **{key: True for key in counts}}
+    for key, to, text in TABS:
+        if not shown.get(key):
+            continue
+        badge = ""
+        if key in counts:
+            n = counts[key]["pending"]
+            said = ("" if n == 0 else "?<span class=sr> count unavailable</span>" if n is None else
+                    f"{int(n)}<span class=sr> waiting</span>")
+            badge = f'<b class="badge" id="n-{key}"{"" if said else " hidden"}>{said}</b>'
+        current = ' aria-current="page"' if key == here else ""
+        out.append(f'<a href="{to}"{current}>{text}{badge}</a>')
+    return f'<nav class="tabs" aria-label="Dashboard">{"".join(out)}</nav>'
+
+
+def shell(title: str, sub: str, csrf: str, tabs: str) -> str:
+    """The header every signed-in page shares. title and sub are markup."""
+    return (f'<header><div><div class="brand">{ICON}<div>{title}{sub}</div></div><form method="post" action="/logout">'
+            f'{_hidden(csrf=csrf)}<button>Sign out</button></form></div>{tabs}</header>')
+
+
+def document(title: str, body: str, nonce: str, top: str = "", script: str = "", narrow: bool = False) -> str:
     return (f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
             f'<meta name="viewport" content="width=device-width, initial-scale=1"><title>{esc(title)}</title>'
-            f'<style nonce="{nonce}">{CSS}</style></head><body>'
-            f'<header><div><h1>{esc(title)}</h1>{header}</div></header>'
+            f'<style nonce="{nonce}">{CSS}{TAB_CSS if top else ""}</style></head><body>'
+            + (top or f'<header><div><h1>{esc(title)}</h1></div></header>') +
             f'<main{" class=narrow" if narrow else ""}>{body}</main>'
             + (f'<script nonce="{nonce}">{script}</script>' if script else "") + "</body></html>")
 
@@ -1236,7 +1306,7 @@ class Service(ThreadingHTTPServer):
                                            "epoch": epoch, "flash": ""}
         return sid
 
-    def _live(self, sid: str | None, state: str, epoch: int) -> dict | None:
+    def _live(self, sid: str | None, state: str, epoch: int, touch: bool = True) -> dict | None:
         """Under self.lock: this cookie's session, if it is of this epoch and neither idle nor too old."""
         if not sid:
             return None
@@ -1249,15 +1319,17 @@ class Service(ThreadingHTTPServer):
                 or now - s["created"] >= ABSOLUTE_S:
             del self.sessions[key]
             return None
-        s["seen"] = now
+        if touch:
+            s["seen"] = now
         return s
 
-    def session(self, sid: str | None) -> dict | None:
+    def session(self, sid: str | None, touch: bool = True) -> dict | None:
+        """touch False: a request the page makes by itself, which doesn't keep an idle session alive."""
         if not sid:
             return None
         with self.lock:
             state, epoch, _ = auth_state(self.name)
-            return self._live(sid, state, epoch)
+            return self._live(sid, state, epoch, touch)
 
     # -- a decision form is bound to what it showed; nothing is kept for it --
 
@@ -1307,7 +1379,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(code, "Request refused.\n", "text/plain; charset=utf-8")
 
     def reply(self, status: int, body: str = "", kind: str = "text/html; charset=utf-8", nonce: str = "",
-              extra: tuple = (), script: str = "") -> None:
+              extra: tuple = (), script: str = "", connect: bool = False) -> None:
         data = body.encode()
         src = f"'nonce-{nonce}'" if nonce else "'none'"
         scripts = _script_hash(script) if script else src
@@ -1316,7 +1388,8 @@ class Handler(BaseHTTPRequestHandler):
                      ("Referrer-Policy", "same-origin"), ("X-Content-Type-Options", "nosniff"),
                      ("X-Frame-Options", "DENY"),
                      ("Content-Security-Policy", f"default-src 'none'; style-src {src}; script-src {scripts}; "
-                                                 "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+                                                 "form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+                                                 + ("; connect-src 'self'" if connect else "")),
                      *extra):
             self.send_header(k, v)
         self.end_headers()
@@ -1381,16 +1454,31 @@ class Handler(BaseHTTPRequestHandler):
             self.server.check_mode()
             run()
         except Refused as e:
-            self.page(e.status, "Model settings", f'<p class="alert">{esc(e.message)}</p><p><a href="/">Back</a></p>',
-                      narrow=True)
+            hint = f"<p>{SHORTCUT}</p>" if e.status == 401 and self.server.mode == LINK_MODE else ""
+            self.trouble(e.status, f'<p class="alert">{esc(e.message)}</p>{hint}')
         except Unavailable as e:
-            self.page(503, "Model settings", f'<p class="alert">Unavailable: {esc(str(e))}.</p>', narrow=True)
+            self.trouble(503, f'<p class="alert">Unavailable: {esc(str(e))}.</p>')
         except (TimeoutError, ConnectionError):
             pass
         except Exception:  # noqa: BLE001  (fixed words only)
             print("model settings service: a request failed", file=sys.stderr)
             self.page(500, "Model settings", '<p class="alert">Something went wrong. Nothing more is shown.</p>',
                       narrow=True)
+
+    def trouble(self, status: int, body: str) -> None:
+        """A refusal or failure. A signed-in browser keeps the tabs and a way back to the one it was on."""
+        back = BACK.get(self.path, "/")
+        body += f'<p><a href="{back}">Back</a></p>'
+        top = ""
+        if status != 421:  # not for a request that named another host
+            try:
+                session = self.server.session(self.sid(), touch=False)
+                if session:
+                    here = next(key for key, to, _ in TABS if to == back)
+                    top = self.shell(session, here, "<h1>Watcher dashboard</h1>")
+            except Exception:  # noqa: BLE001  (what failed may be what the tabs need)
+                top = ""
+        self.page(status, "Watcher dashboard" if top else "Model settings", body, top=top, narrow=not top)
 
     def get(self) -> None:
         s = self.server
@@ -1407,21 +1495,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.go("/login")
             else:
                 self.setup_page()
-        elif self.path == "/":
-            session = s.session(self.sid())
-            if not session:
-                self.unsigned()
-                return
-            with s.lock:
-                message, session["flash"] = session["flash"], ""
-            self.settings(200, session, message)
-        elif (self.path == "/approvals" and self.approvals_on()) \
+        elif self.path == "/overview.json":
+            self.snapshot()
+        elif self.path in ("/", "/models") or (self.path == "/approvals" and self.approvals_on()) \
                 or (self.path == "/engineering" and self.engineering_on()):
             session = s.session(self.sid())
             if not session:
                 self.unsigned()
                 return
-            (self.approvals_page if self.path == "/approvals" else self.engineering_page)(session)
+            if self.path == "/":
+                self.overview_page(session)
+            elif self.path == "/models":
+                with s.lock:
+                    message, session["flash"] = session["flash"], ""
+                self.settings(200, session, message)
+            else:
+                (self.approvals_page if self.path == "/approvals" else self.engineering_page)(session)
         else:
             self.reply(404, "Not found.\n", "text/plain; charset=utf-8")
 
@@ -1430,9 +1519,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.mode == PASSWORD_MODE:
             self.go("/login")
         else:
-            self.page(200, "Model settings", '<section class="panel"><p>This browser isn\'t signed in. Open Model '
-                      "settings from the Watcher status page on this Mac; no password is needed.</p></section>",
-                      narrow=True)
+            self.page(200, "Model settings", '<section class="panel"><p>This browser isn\'t signed in. Open the Watcher '
+                      "Dashboard shortcut on your Desktop, or Model settings from the Watcher status page on this Mac; no "
+                      "password is needed.</p></section>", narrow=True)
 
     def pair_page(self) -> None:
         s = self.server
@@ -1586,7 +1675,7 @@ class Handler(BaseHTTPRequestHandler):
         if conflict:
             self.settings(409, session, conflict, {} if retry else {f["task"]: f["model"]})
         else:
-            self.go(f"/#{f['task']}")
+            self.go(f"/models#{f['task']}")
 
     def still_allowed(self) -> None:
         """Asked inside the settings store's write transaction, under the service lock: reads the profile only."""
@@ -1631,19 +1720,53 @@ class Handler(BaseHTTPRequestHandler):
     def engineering_on(self) -> bool:
         return engineering().enabled(load_profile(self.server.name))
 
-    def links(self, here: str) -> str:
-        """The other pages this profile has on."""
-        pages = [("/", "Model settings", True)]
-        pages += [("/approvals", "Skill approvals", self.approvals_on()),
-                  ("/engineering", "Engineering approvals", self.engineering_on())]
-        return "".join(f'<p><a href="{to}">{text}</a></p>' for to, text, on in pages if on and to != here)
+    def shell(self, session: dict, here: str, title: str, sub: str = "") -> str:
+        s = self.server
+        sub = sub or f"<p>Profile {esc(s.name)}</p>"
+        return shell(title, sub, session["csrf"], tab_links(load_profile(s.name), here, s.clock()))
 
-    def shown(self, session: dict, here: str) -> tuple[str, str]:
-        """(the header of an approvals page, the message waiting for it)."""
+    def shown(self, session: dict, here: str, title: str) -> tuple[str, str]:
+        """(the header of an approvals tab, the message waiting for it)."""
         with self.server.lock:
             message, session["flash"] = session["flash"], ""
-        return (f'<p>Profile {esc(self.server.name)}</p>{self.links(here)}<form method="post" '
-                f'action="/logout">{_hidden(csrf=session["csrf"])}<button>Sign out</button></form>'), message
+        return self.shell(session, here, f"<h1>{title}</h1>"), message
+
+    def overview_page(self, session: dict) -> None:
+        """The status page's own view inside the shell. It holds no decision form, and reads its data by itself."""
+        import status as status_page
+        nonce = secrets.token_urlsafe(16)
+        top = self.shell(session, "overview", '<h1 id="title">Watcher status</h1>', '<p id="upd">Loading…</p>')
+        signin = SHORTCUT if self.server.mode == LINK_MODE else "Reload this page to sign in again."
+        self.reply(200, status_page.owner_page(nonce, top, TAB_CSS, signin), nonce=nonce, connect=True)
+
+    def snapshot(self) -> None:
+        """The overview's data: what the status page last wrote, for a signed-in session, without renewing it. The
+        approval counts are the stores' own now, and every owner link is one of this service's tabs."""
+        import status as status_page
+        s = self.server
+
+        def send(status: int, value: dict) -> None:
+            self.reply(status, json.dumps(value), "application/json")
+
+        if self.headers.get("Sec-Fetch-Site", "same-origin") != "same-origin":
+            raise Refused(403)
+        if not s.session(self.sid(), touch=False):
+            send(401, {"problem": "signed out"})
+            return
+        cfg = load_profile(s.name)
+        found = status_page.snapshot(Path(cfg["data"]).parent / "status-data.js")
+        if found is None:
+            send(503, {"problem": "no readable status snapshot"})
+            return
+        counts = waiting(cfg, s.clock())
+        for key, field in (("engineering", "engineering"), ("skills", "approvals")):
+            found.pop(field, None)
+            if key in counts:
+                found[field] = {**counts[key], "link": BACK["/engineering" if key == "engineering" else "/approvals"]}
+        models = found.pop("models", None)
+        if isinstance(models, dict) and mp.enabled(cfg) is not False:
+            found["models"] = {**models, "link": "/models"}
+        send(200, found)
 
     def engineering_page(self, session: dict) -> None:
         s, sid = self.server, self.sid()
@@ -1652,8 +1775,8 @@ class Handler(BaseHTTPRequestHandler):
         password = s.mode == PASSWORD_MODE
         forms = {i["id"]: {"csrf": session["csrf"], "id": i["id"], "action": i["action"],
                            "challenge": s.challenge(sid, epoch, i)} for i in items if i["state"] == "pending"}
-        header, message = self.shown(session, "/engineering")
-        self.page(200, "Engineering approvals", engineering_body(items, forms, message, password), header=header)
+        top, message = self.shown(session, "engineering", "Engineering approvals")
+        self.page(200, "Engineering approvals", engineering_body(items, forms, message, password), top=top)
 
     def approvals_page(self, session: dict) -> None:
         s, sid = self.server, self.sid()
@@ -1661,9 +1784,8 @@ class Handler(BaseHTTPRequestHandler):
         items = approvals().listing(s.name, s.clock())
         forms = {i["id"]: {"csrf": session["csrf"], "id": i["id"], "challenge": s.challenge(sid, epoch, i)}
                  for i in items if i["state"] == "pending"}
-        header, message = self.shown(session, "/approvals")
-        self.page(200, "Skill approvals", approvals_body(items, forms, message, s.mode == PASSWORD_MODE),
-                  header=header)
+        top, message = self.shown(session, "skills", "Skill approvals")
+        self.page(200, "Skill approvals", approvals_body(items, forms, message, s.mode == PASSWORD_MODE), top=top)
 
     def confirmed(self, f: dict, on) -> tuple:
         """The signed-in session's decision, with the password given again in that mode → the (epoch, credential) it
@@ -1737,9 +1859,7 @@ class Handler(BaseHTTPRequestHandler):
         generated = datetime.now().strftime("%b %-d, %-I:%M:%S %p")
         body = settings_body(cfg, snap, history(cfg, self.server.clock()), session["csrf"], draft or {}, message, exe,
                              generated)
-        header = (f'<p>Profile {esc(self.server.name)}</p>{self.links("/")}<form method="post" action="/logout">'
-                  f'{_hidden(csrf=session["csrf"])}<button>Sign out</button></form>')
-        self.page(status, "Model settings", body, header=header)
+        self.page(status, "Model settings", body, top=self.shell(session, "models", "<h1>Model settings</h1>"))
 
 
 # ---------- the command line ----------

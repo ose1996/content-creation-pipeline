@@ -202,8 +202,9 @@ mismatch is raised but not remembered.
 
 ## The owner's page
 
-`engine/model_controls.py` is a local page where the owner chooses models. It serves one profile on `127.0.0.1:8765`
-only and launches nothing: it reads and writes this store through `snapshot`, `save` and, at setup, `initialize`.
+`engine/model_controls.py` is the owner's local dashboard: the status overview, the approval pages and the model
+choices, in tabs. It serves one profile on `127.0.0.1:8765` only and launches nothing. For models it reads and writes
+this store through `snapshot`, `save` and, at setup, `initialize`.
 
 ```
 engine/install-model-controls.sh <pipeline>              # stores, launchd service, readiness check
@@ -316,7 +317,7 @@ unknown, and a
 receipt that several rows claim is joined to none of them. Nothing is ranked, and these are ordinary runs, not a controlled comparison.
 
 **Skill approvals.** With `dashboard.owner_approvals_enabled` on, the same service, password and session also serve
-`/approvals` and `POST /decide`, the owner's approval of a discovered skill for private offline evaluation
+`/approvals` (its tab) and `POST /decide`, the owner's approval of a discovered skill for private offline evaluation
 (docs/owner-decisions.md). It is a separate switch and a separate store; model choices are unaffected. Off, those two
 answer 404 and nothing links to them. A change to this code needs the model settings service restarted
 (`engine/install-model-controls.sh <pipeline>`); the watcher is not involved.
@@ -325,6 +326,32 @@ answer 404 and nothing links to them. A change to this code needs the model sett
 service also serves `/engineering` and `POST /decide-engineering`: the owner's approval to start one exact reviewed plan,
 or for one local fast-forward to one exact reviewed commit (docs/owner-decisions.md). Opening that page reads the plan
 files and, read-only, the running checkout's Git state. Nothing is executed. Off, both answer 404.
+
+### The dashboard's tabs
+
+Signing in lands on **Overview**. One header and tab strip is shared by every page; each tab is a plain link in the same
+window, and one session covers them all.
+
+| Tab | Path | Shown when |
+| --- | --- | --- |
+| Overview | `/` | always |
+| Engineering approvals | `/engineering` | `engineering_approvals_enabled` |
+| Skill approvals | `/approvals` | `owner_approvals_enabled` |
+| Models | `/models` | `model_settings_enabled` isn't `false` (the path still answers, and says it is off) |
+
+These are the only pages; there are no query strings. An approval tab's number is what its store records as pending now
+(`?` when that can't be read, never zero); the page itself does the live checks and can show a request as held.
+
+**Overview** is the status page's own view (`status.html`) inside that header. It holds no decision form. Its data is
+what the watcher last wrote to `status-data.js`, which the service reads as data and never runs: one
+`showStatus({...})` statement in this user's own file, 2 MB at most; anything else is "unavailable". The page asks
+`GET /overview.json` for it every 30 seconds with the session cookie. That request never extends the 60 idle minutes, so
+an unattended tab signs out and says to open the Desktop shortcut again. In the reply the approval counts are read now,
+and every link to an owner page is a tab path, never a local file. It makes no service call and starts no process. Only
+the overview's policy allows a request (`connect-src 'self'`); scripts and styles run by nonce.
+
+`status.html` still opens as a file, unchanged in use, and is the fallback when the service is stopped. The service keeps
+the status code it started with, so a change to `engine/status.py`'s page also needs this service restarted.
 
 ## The verified planner read
 

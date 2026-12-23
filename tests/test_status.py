@@ -450,6 +450,64 @@ console.log(JSON.stringify(a));
         self.assertTrue(hidden)
 
 
+class OwnerView(unittest.TestCase):
+    """The same page inside the owner's signed-in service (model_controls.py)."""
+
+    def test_the_static_page_is_the_fallback_and_needs_no_style_attribute(self):
+        self.assertIn('s.src = "status-data.js?t="', status.PAGE)
+        self.assertNotIn("data-snapshot=", status.PAGE)
+        self.assertNotIn('style="', status.PAGE)
+        self.assertNotIn("fetch(", status.PAGE)
+        page = status.owner_page("N0nce", "<header>TABS</header>", ".extra{}", 'Say "this"')
+        for part in ('<style nonce="N0nce">', ".extra{}</style>", '<script nonce="N0nce">', "<header>TABS</header>",
+                     'data-signin="Say &quot;this&quot;"', 'data-snapshot="/overview.json"'):
+            self.assertIn(part, page)
+        self.assertNotIn("<h1 id=title>", page)
+
+    def test_the_data_file_is_read_as_bounded_data_only(self):
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "status-data.js"
+            self.assertIsNone(status.snapshot(path))
+            status.write(path, status.encode({"a": "</script>", "n": float("nan")}))
+            self.assertEqual(status.snapshot(path), {"a": "</script>", "n": None})
+            path.chmod(0o622)
+            self.assertIsNone(status.snapshot(path))
+            path.chmod(0o600)
+            with mock.patch.object(status, "SNAPSHOT_MAX", 10):
+                self.assertIsNone(status.snapshot(path))
+            self.assertIsNone(status.snapshot(Path(t)))
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_signed_in_it_fetches_data_links_tabs_and_says_when_signed_out(self):
+        data = snapshot(engineering={"pending": 2, "problem": None, "link": "/engineering"},
+                        approvals={"pending": None, "problem": "unavailable", "link": "/approvals"},
+                        progress={"pct": 40, "label": "x", "post": ""}, now=[{"what": "w", "since": "s"}])
+        script = status.PAGE.split("<script>")[1].split("</script>")[0]
+        js = (FAKE_PAGE + 'document.body.dataset = {snapshot: "/overview.json", signin: "Use the shortcut."};\n'
+              "const asked = []; let code = 200;\n"
+              "globalThis.fetch = async (url, o) => { asked.push([url, o.credentials]);\n"
+              f"  return {{status: code, ok: code === 200, json: async () => ({json.dumps(data)})}}; }};\n"
+              "const timers = []; globalThis.setInterval = f => timers.push(f);\n"
+              + status.OWNER_SCRIPT + script +
+              "\nsetTimeout(() => { const a = [els.apps.innerHTML, els.engineering.innerHTML, els['n-engineering'].innerHTML,\n"
+              "  els['n-skills'].innerHTML, els.now.innerHTML, els.alarm.textContent];\n"
+              "  code = 401; timers[0](); setTimeout(() => { timers[0]();\n"
+              "    console.log(JSON.stringify([...a, els.alarm.textContent, asked])); }, 5); }, 5);\n")
+        r = subprocess.run([NODE, "-"], input=js, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        apps, engineering, badge, unknown, now, before, after, asked = json.loads(r.stdout)
+        self.assertIn('href="/engineering"', apps)
+        self.assertIn('href="/approvals"', apps)
+        self.assertIn('href="/engineering"', engineering)
+        self.assertNotIn("then Engineering", engineering)
+        self.assertEqual(badge, "2<span class=sr> waiting</span>")
+        self.assertIn("count unavailable", unknown)
+        self.assertIn('<rect width="40%"', now)
+        self.assertNotIn("SIGNED OUT", before)
+        self.assertEqual(after, "SIGNED OUT: this view has stopped updating. Use the shortcut.")
+        self.assertEqual(asked, [["/overview.json", "same-origin"]] * 2)  # none once signed out
+
+
 class Review(unittest.TestCase):
     """OF-017 review fixes: alerts under filters, unrecorded counters, render titles, mobile usage labels."""
     setUp = Board.setUp

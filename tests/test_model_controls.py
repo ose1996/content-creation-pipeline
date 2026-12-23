@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "engine"))
 import common  # noqa: E402
 import model_controls as mc  # noqa: E402
 import model_policy as mp  # noqa: E402
+import status  # noqa: E402
 
 PASSWORD = "fictional-password-1"
 SONNET, OPUS, HAIKU = mp.MODELS
@@ -125,7 +126,7 @@ class Client(Temp):
         self.assertEqual(status, 303)
         self.assertIn("HttpOnly; SameSite=Lax", headers["Set-Cookie"])
         self.cookie = headers["Set-Cookie"].split(";")[0]
-        page = self.call("GET", "/")[2]
+        page = self.call("GET", "/models")[2]
         return self.hidden(page, "csrf"), page
 
     def pair_token(self):
@@ -140,7 +141,7 @@ class Client(Temp):
         status, headers, _ = self.call("POST", "/pair", self.pair_fields())
         self.assertEqual(status, 303)
         self.cookie = headers["Set-Cookie"].split(";")[0]
-        return self.hidden(self.call("GET", "/")[2], "csrf")
+        return self.hidden(self.call("GET", "/models")[2], "csrf")
 
     def restart(self, mode):
         """A new service run on the same stores, with the profile asking for mode (None: unset)."""
@@ -361,7 +362,7 @@ class Web(Client):
         self.save(csrf, task, OPUS, self.row(task)["revision"])
         pin = mp.resolve(self.cfg, task, self.exe)
         mp.record_hold(pin, "access_denied")
-        page = self.call("GET", "/")[2]
+        page = self.call("GET", "/models")[2]
         self.assertIn("Held: access to the chosen model was denied", page)
         self.assertIn('action="/retry"', page)
         self.assertEqual(self.save(csrf, task, "", pin.selection_revision, "/retry")[0], 303)
@@ -369,7 +370,7 @@ class Web(Client):
         self.assertEqual((row["selected"], row["hold"]), (OPUS, None))
         self.assertGreater(row["revision"], pin.selection_revision)
         mp.claim(mp.resolve(self.cfg, task, self.exe), 300)
-        self.assertIn("Running: a call for this choice is already in progress", self.call("GET", "/")[2])
+        self.assertIn("Running: a call for this choice is already in progress", self.call("GET", "/models")[2])
         mp.initialize(self.cfg)
         mp.store_path(self.cfg).write_bytes(b"broken")
         status, _, page = self.save(csrf, task, HAIKU, row["revision"])
@@ -703,6 +704,136 @@ class Web(Client):
             body = mc.settings_body(self.cfg, mp.snapshot(self.cfg), h, "c", {}, "", "unused", "now")
         self.assertIn(f"Suggested: {SONNET} (unavailable: not in this Claude Code version&#x27;s catalog)", body)
         self.assertEqual(mc.last_actual(dict(h, problem="x"), "cut-plan"), "unknown, the usage log can't be read")
+
+
+class Dashboard(Client):
+    """One signed-in shell with tabs: the overview reads the status page's data file and holds no decision form."""
+
+    def snapshot_file(self, data) -> Path:
+        path = self.cfg["data"].parent / "status-data.js"
+        path.write_text(status.encode(data) if isinstance(data, dict) else data)
+        path.chmod(0o600)
+        return path
+
+    def approvals_on(self, engineering=2, skills=0):
+        self.cfg["dashboard"].update(engineering_approvals_enabled=True, owner_approvals_enabled=True)
+        for module, n in ((mc.engineering(), engineering), (mc.approvals(), skills)):
+            found = {"pending": n, "problem": None if n is not None else "unavailable"}
+            p = mock.patch.object(module, "summary", lambda cfg, now, found=found: dict(found))
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tabs(self, page):
+        nav = page.split('<nav class="tabs" aria-label="Dashboard">')[1].split("</nav>")[0]
+        return re.findall(r'<a href="([^"]*)"( aria-current="page")?>([^<]*)', nav)
+
+    def test_nothing_is_shown_without_a_session(self):
+        self.snapshot_file({"name": "private-title"})
+        self.approvals_on()
+        status_, headers, body = self.call("GET", "/overview.json")
+        self.assertEqual(status_, 401)
+        self.assertNotIn("private-title", body)
+        for path in ("/", "/models", "/approvals", "/engineering"):
+            status_, headers, body = self.call("GET", path)
+            self.assertEqual((status_, headers["Location"]), (303, "/login"), path)
+        status_, _, body = self.call("GET", "/overview.json", headers={"Host": ["localhost:1"]})
+        self.assertEqual(status_, 421)
+        self.assertNotIn("private-title", body)
+        self.assertNotIn("<nav", body)
+
+    def test_tabs_are_fixed_paths_shown_only_when_on_with_recorded_counts(self):
+        csrf, _ = self.sign_in()
+        page = self.call("GET", "/")[2]
+        self.assertEqual([(to, bool(here)) for to, here, _ in self.tabs(page)], [("/", True), ("/models", False)])
+        for path in ("/approvals", "/engineering", "/dashboard", "/models?tab=x", "/overview.json?x=1"):
+            self.assertEqual(self.call("GET", path)[0], 404, path)
+        self.approvals_on(engineering=2, skills=0)
+        page = self.call("GET", "/models")[2]
+        self.assertEqual([(to, bool(here), text) for to, here, text in self.tabs(page)],
+                         [("/", False, "Overview"), ("/engineering", False, "Engineering approvals"),
+                          ("/approvals", False, "Skill approvals"), ("/models", True, "Models")])
+        self.assertIn('id="n-engineering">2<span class=sr> waiting</span></b>', page)
+        self.assertIn('id="n-skills" hidden></b>', page)
+        self.assertNotIn("target=", page)
+        self.cfg["dashboard"]["model_settings_enabled"] = False
+        self.assertEqual([to for to, _, _ in self.tabs(self.call("GET", "/")[2])], ["/", "/engineering", "/approvals"])
+        self.approvals_on(engineering=None)
+        self.assertIn('id="n-engineering">?<span class=sr> count unavailable</span></b>', self.call("GET", "/")[2])
+        # a tab whose store can't be read says so and keeps the way out
+        status_, _, page = self.call("GET", "/engineering")
+        self.assertEqual(status_, 503)
+        self.assertIn("Unavailable:", page)
+        self.assertEqual([to for to, here, _ in self.tabs(page) if here], ["/engineering"])
+        self.assertIn('<a href="/engineering">Back</a>', page)
+
+    def test_the_overview_holds_no_decision_form_and_only_it_may_fetch(self):
+        self.sign_in()
+        self.approvals_on()
+        self.snapshot_file({"name": "private-title"})
+        status_, headers, page = self.call("GET", "/")
+        self.assertEqual(status_, 200)
+        policy = headers["Content-Security-Policy"]
+        nonce = re.search(r"script-src 'nonce-([^']+)'", policy)[1]
+        self.assertIn(f"style-src 'nonce-{nonce}'", policy)
+        self.assertIn("connect-src 'self'", policy)
+        self.assertNotIn("unsafe", policy)
+        for part in (f'<style nonce="{nonce}">', f'<script nonce="{nonce}">', 'data-snapshot="/overview.json"'):
+            self.assertIn(part, page)
+        self.assertEqual(re.findall(r'<form method="post" action="([^"]+)"', page), ["/logout"])
+        for absent in ('name="challenge"', 'style="', "private-title", "file://"):
+            self.assertNotIn(absent, page)
+        self.assertNotIn("connect-src", self.call("GET", "/models")[1]["Content-Security-Policy"])
+
+    def test_the_snapshot_is_bounded_data_with_tab_links_and_live_counts(self):
+        self.sign_in()
+        self.assertEqual(self.call("GET", "/overview.json")[0], 503)  # nothing written yet
+        hostile = "</script><script>alert(1)</script>"
+        opener = "file:///Users/fictional/private/open.html"
+        path = self.snapshot_file({"name": hostile, "models": {"link": opener, "tasks": []},
+                                   "approvals": {"pending": 9, "link": opener},
+                                   "engineering": {"pending": 9, "link": opener}})
+        status_, headers, body = self.call("GET", "/overview.json")
+        self.assertEqual((status_, headers["Content-Type"], headers["Cache-Control"]),
+                         (200, "application/json", "no-store"))
+        got = json.loads(body)
+        self.assertEqual((got["name"], got["models"]["link"]), (hostile, "/models"))
+        self.assertNotIn("approvals", got)  # off now, whatever the file recorded
+        self.assertNotIn("engineering", got)
+        self.assertNotIn("file://", body)
+        self.approvals_on(engineering=1, skills=None)
+        got = json.loads(self.call("GET", "/overview.json")[2])
+        self.assertEqual(got["engineering"], {"pending": 1, "problem": None, "link": "/engineering"})
+        self.assertEqual(got["approvals"], {"pending": None, "problem": "unavailable", "link": "/approvals"})
+        self.assertEqual(self.call("GET", "/overview.json", headers={"Sec-Fetch-Site": ["same-site"]})[0], 403)
+        for bad in ("alert(1);\n", "showStatus(alert(1));\n", "showStatus([1]);\n", 'showStatus({"a":1});x();\n'):
+            self.snapshot_file(bad)
+            self.assertEqual(self.call("GET", "/overview.json")[0], 503, bad)
+        path.unlink()
+        path.symlink_to(self.log)
+        self.assertEqual(self.call("GET", "/overview.json")[0], 503)
+
+    def test_the_pages_own_fetch_does_not_keep_a_session_alive(self):
+        self.sign_in()
+        self.snapshot_file({"name": "p"})
+        for _ in range(3):
+            self.clock.now += mc.IDLE_S // 4
+            self.assertEqual(self.call("GET", "/overview.json")[0], 200)
+        self.clock.now += mc.IDLE_S // 4
+        self.assertEqual(self.call("GET", "/overview.json")[0], 401)
+        self.assertEqual(self.call("GET", "/")[0], 303)
+
+    def test_the_link_lands_on_the_overview_and_an_ended_session_names_the_shortcut(self):
+        self.restart(mc.LINK_MODE)
+        status_, headers, _ = self.call("POST", "/pair", self.pair_fields())
+        self.assertEqual((status_, headers["Location"]), (303, "/"))
+        self.cookie = headers["Set-Cookie"].split(";")[0]
+        page = self.call("GET", "/")[2]
+        self.assertIn('data-signin="Open the Watcher Dashboard shortcut on your Desktop again."', page)
+        self.clock.now += mc.IDLE_S
+        self.assertIn("Watcher Dashboard shortcut on your Desktop", self.call("GET", "/")[2])
+        status_, _, page = self.call("POST", "/logout", {"csrf": "x"})
+        self.assertEqual(status_, 401)
+        self.assertIn(mc.SHORTCUT, page)
 
 
 class Command(Temp):
