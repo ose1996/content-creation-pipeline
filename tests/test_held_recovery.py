@@ -336,7 +336,7 @@ class Rehearsal(Base):
 
         def newer(path):
             with contextlib.closing(sqlite3.connect(path)) as db:
-                db.execute("pragma user_version = 2")
+                db.execute(f"pragma user_version = {hr.JOURNAL_V + 1}")
 
         for spoil in (garbage, newer):
             world = self.build()
@@ -471,6 +471,136 @@ class ReviewHold(Base):
         for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
             self.assertEqual(self.codes(e), ["store_unavailable"])
         self.assertEqual(world.effects, [])
+
+
+class SecondReviewHold(Base):
+    """The four findings of the independent review of 959ec77, and agreement between journal steps."""
+
+    SECOND = ("b", None, 1, "other media")
+
+    def pair(self):
+        return self.build(item(), item(*self.SECOND))
+
+    def rewrite(self, step, change):
+        with contextlib.closing(sqlite3.connect(self.state / "held-recovery.db")) as db:
+            [text] = db.execute("select evidence from effects where step = ?", (step,)).fetchone()
+            db.execute("update effects set evidence = ? where step = ?", (change(text), step))
+            db.commit()
+
+    def test_card_preview_that_disagrees_in_any_field_holds(self):
+        good = {"status": hr.READY, "file_id": "syn-1", "sha256": SHA, "version": 2, "qa": "passed",
+                "link": "synthetic://drive/syn-1"}
+        for field, value in (("link", "synthetic://drive/syn-other"), ("status", "Delivery failed"),
+                             ("qa", "failed")):
+            with self.subTest(field=field):
+                d = doc()
+                d["drive"] = [drive_file("syn-1", NAME)]
+                d["items"][0]["current"]["card"]["preview"] = {**good, field: value}
+                world = self.build(document=d)
+                for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
+                    self.assertEqual((e["state"], self.codes(e)), ("held", ["uncertain_delivery"]))
+                self.assertEqual(world.effects, [])
+                self.assertEqual(world.items[0]["current"]["card"]["preview"][field], value)
+
+    def test_link_changed_after_completion_is_not_recovered(self):
+        world = self.build()
+        hr.recover(world, IID, self.state)
+        world.items[0]["current"]["card"]["preview"]["link"] = "synthetic://drive/syn-other"
+        e = hr.recover(world, IID, self.state)
+        self.assertEqual((e["state"], self.codes(e), len(world.effects)), ("held", ["preview_unverified"], 4))
+
+    def test_completion_that_no_longer_verifies_stops_expansion(self):
+        changes = {
+            "access": lambda w: w.drive["syn-file-1"]["access"].append("syn-stranger"),
+            "file gone": lambda w: w.drive.clear(),
+            "card": lambda w: w.items[0]["current"]["card"].update(preview=None),
+            "requirements": lambda w: w.items[0]["trusted"]["qa_requirements"].update(sampler="s3"),
+            "original": lambda w: w.original(IID).write_bytes(b"changed"),
+        }
+        for name, change in changes.items():
+            with self.subTest(change=name):
+                world = self.pair()
+                self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+                change(world)
+                for e in (hr.report(world, self.state)[1], hr.recover(world, OTHER, self.state)):
+                    self.assertEqual((e["state"], self.codes(e)), ("held", ["expansion_stopped"]))
+                self.assertEqual(len(world.effects), 4)
+
+    def test_completion_is_read_again_before_each_later_effect(self):
+        world = self.pair()
+        hr.recover(world, IID, self.state)
+
+        def then(*a):
+            out = hr.SyntheticWorld.qa(world, *a)
+            world.drive["syn-file-1"]["access"].append("syn-stranger")
+            return out
+        world.qa = then
+        self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
+        self.assertEqual(self.kinds(world)[4:], ["qa"])
+
+    def test_a_still_verified_completion_allows_the_next_item(self):
+        world = self.pair()
+        for iid in (IID, OTHER):
+            self.assertEqual(hr.recover(world, iid, self.state)["state"], "recovered")
+
+    def test_staging_file_removed_or_changed_during_qa_is_a_structured_hold(self):
+        for spoil in (lambda p: p.unlink(), lambda p: p.write_bytes(b"swapped")):
+            world = self.build()
+
+            def qa(iid, path, world=world, spoil=spoil):
+                out = hr.SyntheticWorld.qa(world, iid, path)
+                spoil(path)
+                return out
+            world.qa = qa
+            for e in (hr.recover(world, IID, self.state), hr.recover(world, IID, self.state),
+                      hr.report(world, self.state)[0]):
+                self.assertEqual((e["state"], e["qa_passed"], self.codes(e)), ("held", False, ["staged_changed"]))
+                self.assertTrue(e["reasons"][0]["owner"] and e["reasons"][0]["next_action"])
+            self.assertEqual(self.kinds(world), ["qa"])
+
+    def test_repeated_keys_in_records_are_refused(self):
+        text = json.dumps(doc())
+        for key in ("authorization", "approval", "export_sha256", "publish_decision", "synthetic"):
+            with self.subTest(key=key):
+                path = self.tmp / f"{key}.json"
+                path.write_text(text.replace(f'"{key}":', f'"{key}": null, "{key}":', 1))
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = hr.main(["rehearse", str(path), "--item", IID])
+                self.assertEqual((code, out.getvalue()), (2, ""))
+
+    def test_repeated_keys_or_disagreeing_steps_in_the_journal_are_refused(self):
+        def edit(**kw):
+            return lambda text: json.dumps({**json.loads(text), **kw})
+
+        def repeat(key):
+            return lambda text: text.replace(f'"{key}":', f'"{key}": null, "{key}":', 1)
+        cases = (("qa", repeat("baseline")), ("qa", repeat("visual")), ("upload", repeat("file_id")),
+                 ("card", repeat("sha256")), ("upload", edit(file_id="syn-other")),
+                 ("card", edit(file_id="syn-other", link="synthetic://drive/syn-other")),
+                 ("card", edit(sha256="0" * 64)), ("card", edit(version=3)),
+                 ("card", edit(link="synthetic://drive/syn-other")), ("card", lambda text: "{}"),
+                 ("transition", lambda text: "[" * 100000))
+        for n, (step, change) in enumerate(cases):
+            with self.subTest(case=n, step=step):
+                world = self.pair()
+                hr.recover(world, IID, self.state)
+                self.rewrite(step, change)
+                for iid in (IID, OTHER):
+                    self.assertEqual(self.codes(hr.recover(world, iid, self.state)), ["store_unavailable"])
+                self.assertEqual([self.codes(e) for e in hr.report(world, self.state)], [["store_unavailable"]] * 2)
+                self.assertEqual(len(world.effects), 4)
+
+    def test_earlier_journal_version_is_neither_read_nor_rewritten(self):
+        world = self.build()
+        hr.recover(world, IID, self.state)
+        path = self.state / "held-recovery.db"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("pragma user_version = 1")
+        before = path.read_bytes()
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual(self.codes(e), ["store_unavailable"])
+        self.assertEqual((path.read_bytes(), len(world.effects)), (before, 4))
 
 
 class Command(Base):

@@ -14,7 +14,8 @@ folder that is removed afterwards, and prints both results and the number of eff
 `{"schema": "held-recovery/1", "synthetic": true, "owner", "drive": [files], "items": [...]}`. Each item has `key`
 (pipeline, source, cut, card, version), `media` (text that stands for the original export), `trusted`, `current`,
 `authorization` and `qa_result`. The pipeline starts `syn`, the source `syn_` and the card `syn-card-`. Objects must
-have exactly the expected keys and types; anything else is held. `tests/test_held_recovery.py` has a complete example.
+have exactly the expected keys and types; anything else is held. A repeated JSON key, in the records or the journal,
+makes them unusable. `tests/test_held_recovery.py` has a complete example.
 
 The item id is `pipeline/source#cN/card@vN` (`#cN` is left out without a cut).
 
@@ -28,7 +29,8 @@ next action.
 - No other record claims the same card or export.
 - No active process, pending write, queued card work, downstream receipt, uncertain or duplicate delivery. Drive is
   searched by name and by bytes before anything moves: a second match, other bytes or wider access holds the item.
-  Two records with one Drive ID make the records unusable.
+  Two records with one Drive ID make the records unusable. A preview already on the card must agree in every field,
+  its link included.
 - Publish decision isn't Schedule and ordinary automation can't release the item.
 - Both write permissions are present. No exclusion, editorial conflict or unknown hold. Plain editorial and scheduling
   holds are left as they are.
@@ -45,7 +47,11 @@ Each step is claimed in `held-recovery.db` before it runs. A claim found unfinis
 shows exactly its result (the status, the file under its saved ID, the card fields); otherwise the item is held and the
 write isn't repeated. An interrupted or failed check is never run again. While any recovery is started and unfinished,
 no other item is started. Another journal version is neither read nor rewritten. A journal whose steps are out of
-order, or whose evidence isn't exactly what its step writes, is `store_unavailable`.
+order, whose evidence isn't exactly what its step writes, or whose card step names another file, hash or version than
+the earlier steps, is `store_unavailable`.
+
+A completed recovery is read again before another item is reported eligible and before each of its effects. If it no
+longer verifies for any reason, including a later legitimate delivery recorded downstream, no other item is started.
 
 `qa_passed` and `preview_verified` are reported separately. `recovered` needs a fresh readback of the file (ID, hash,
 size, owner, access, type) and of the card.

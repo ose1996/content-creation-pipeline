@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 1
+JOURNAL_V = 2  # 2: the card step records exactly what was completed
 RECOVERABLE = ("incomplete_frame_coverage",)  # every other failure needs its own evidence and scope
 ACTIONS = ("qa", "transition", "upload", "card")
 KEPT_HOLDS = ("editorial_hold", "scheduling_hold")  # left as they are; they don't stop a private preview
@@ -61,7 +61,7 @@ REASONS = {
     "qa_uncertain": ("engineering", "The check couldn't decide. Keep the hold; don't run it again unasked."),
     "qa_interrupted": ("engineering", "A check started and left no result. It counts as spent."),
     "qa_evidence_mismatch": ("engineering", "The pass isn't bound to these bytes, interval, policy and sampler."),
-    "staged_changed": ("engineering", "The staging copy changed before upload. Nothing was sent."),
+    "staged_changed": ("engineering", "The staging copy changed or went missing. Nothing was sent."),
     "effect_uncertain": ("engineering", "Reconcile by stable ID. Don't repeat the write."),
     "preview_unverified": ("engineering", "Check the private file and the card by ID."),
 }
@@ -75,6 +75,17 @@ class Stop(Exception):
 
 
 # ---------- strict structures ----------
+
+def _unique(pairs: list) -> dict:
+    """A repeated JSON key would silently drop one of two conflicting statements."""
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise ValueError("repeated key")
+    return dict(pairs)
+
+
+def _json(text: str):
+    return json.loads(text, object_pairs_hook=_unique)
+
 
 def _need(ok: bool) -> None:
     if not ok:
@@ -153,7 +164,8 @@ def check_current(c) -> dict:
         _ident(h)
     if card["preview"] is not None:
         p = _keys(card["preview"], "status file_id sha256 version qa link")
-        _need(all(isinstance(p[k], str) for k in ("status", "file_id", "sha256", "qa", "link")))
+        _ident(p["file_id"])
+        _need(all(isinstance(p[k], str) for k in ("status", "sha256", "qa", "link")))
         _need(type(p["version"]) is int)
     for name in ("active", "pending_writes", "queued"):
         _list(c[name])
@@ -358,8 +370,8 @@ def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict]:
     if len({r["file_id"] for r in previews}) > 1:
         why.append("duplicate_delivery")
     shown = card["preview"]
-    if shown and (shown["sha256"] != sha or shown["version"] != key["version"]):
-        why.append("uncertain_delivery")
+    if shown and shown != _wanted(world, iid, key, sha, shown["file_id"]):  # a link elsewhere is conflicting evidence
+        why.append("preview_unverified" if steps.get("card", {}).get("state") == "done" else "uncertain_delivery")
     if sha and "original_changed" not in why:  # before anything moves, not only when it is time to upload
         upload = steps.get("upload", {})
         saved, delivered = upload.get("evidence", {}).get("file_id"), upload.get("state") == "done"
@@ -433,14 +445,20 @@ def _check_row(step: str, state: str, ev) -> None:
             r = check_qa(ev["result"])
             _need(r["playback"] == "pass" and r["visual"] == "pass")
         elif state == "failed":
-            _need(ev["code"] in ("qa_failed", "qa_excluded", "qa_uncertain", "qa_evidence_mismatch"))
+            _need(ev["code"] in ("qa_failed", "qa_excluded", "qa_uncertain", "qa_evidence_mismatch", "staged_changed"))
     elif step == "upload":
         _keys(ev, "file_id code" if state == "failed" else "file_id")
         _ident(ev["file_id"])
         _need(state != "failed" or ev["code"] == "staged_changed")
-    else:  # transition, card
+    elif step == "transition":
         _need(state != "failed")
         _keys(ev, "")
+    else:  # card: the preview as it was written
+        _need(state != "failed")
+        _keys(ev, "status file_id sha256 version qa link")
+        _ident(ev["file_id"]), _sha(ev["sha256"])
+        _need(type(ev["version"]) is int and (ev["status"], ev["qa"]) == (READY, "passed")
+              and ev["link"] == f"synthetic://drive/{ev['file_id']}")
 
 
 def _steps(db, iid: str) -> dict:
@@ -448,7 +466,7 @@ def _steps(db, iid: str) -> dict:
         return {}
     try:
         rows = db.execute("select step, state, evidence from effects where item = ?", (iid,)).fetchall()
-        steps = {s: {"state": st, "evidence": json.loads(ev)} for s, st, ev in rows}
+        steps = {s: {"state": st, "evidence": _json(ev)} for s, st, ev in rows}
         order = ACTIONS[:len(steps)]  # no step without every earlier one, each of them done
         if len(rows) != len(steps) or set(steps) != set(order) \
                 or any(steps[s]["state"] != "done" for s in order[:-1]):
@@ -457,8 +475,14 @@ def _steps(db, iid: str) -> dict:
             if row["state"] not in ("claimed", "done", "failed"):
                 raise ValueError("unknown journal state")
             _check_row(name, row["state"], row["evidence"])
+        if "card" in steps:  # the completion names the file uploaded, the bytes that passed and this version
+            done = steps["card"]["evidence"]
+            if (done["file_id"], done["sha256"]) != (steps["upload"]["evidence"]["file_id"],
+                                                     steps["qa"]["evidence"]["result"]["sha256"]) \
+                    or not iid.endswith(f"@v{done['version']}"):
+                raise ValueError("steps disagree")
         return steps
-    except (sqlite3.Error, ValueError, TypeError, Stop) as e:
+    except (sqlite3.Error, ValueError, TypeError, RecursionError, Stop) as e:
         raise Stop("store_unavailable") from e
 
 
@@ -536,16 +560,18 @@ def _finished(world, iid: str, steps: dict) -> dict:
     return _entry(iid, "recovered", qa=True, preview=True)
 
 
-def _unfinished(db, iid: str) -> None:
-    """A recovery of another item that started and didn't finish stops any expansion."""
+def _unfinished(world, db, iid: str) -> None:
+    """Another item's recovery that didn't finish, or no longer verifies, stops any expansion."""
     if db is None:
         return
     try:
         others = db.execute("select distinct item from effects where item != ?", (iid,)).fetchall()
     except sqlite3.Error as e:
         raise Stop("store_unavailable") from e
-    if [o for (o,) in others if _steps(db, o).get("card", {}).get("state") != "done"]:
-        raise Stop("expansion_stopped")
+    for (other,) in others:
+        steps = _steps(db, other)
+        if steps.get("card", {}).get("state") != "done" or _finished(world, other, steps)["state"] != "recovered":
+            raise Stop("expansion_stopped")
 
 
 def report(world, state: Path | None = None) -> list[dict]:
@@ -558,7 +584,7 @@ def report(world, state: Path | None = None) -> list[dict]:
             try:
                 steps = _steps(db, iid)
                 if steps.get("card", {}).get("state") != "done":
-                    _unfinished(db, iid)
+                    _unfinished(world, db, iid)
             finally:
                 if db is not None:
                     db.close()
@@ -601,6 +627,13 @@ def _staged(world, iid: str, state: Path, sha: str) -> Path:
     return path
 
 
+def _intact(path: Path, sha: str) -> bool:
+    try:
+        return file_sha256(path) == sha
+    except OSError:
+        return False
+
+
 def _qa_bound(evidence: dict, t: dict) -> bool:
     want = {**t["qa_requirements"], "sha256": t["export_sha256"], "playback": "pass", "visual": "pass"}
     return evidence.get("result") == want
@@ -628,10 +661,9 @@ def recover(world, iid: str, state: Path) -> dict:
 
 
 def _run(world, iid: str, state: Path, db, steps: dict) -> None:
-    _unfinished(db, iid)
-
     def gate() -> tuple[dict, dict, dict]:
         """Identity, records, holds and authority as they are right now: before every effect."""
+        _unfinished(world, db, iid)
         key, t, c = _evaluate(world, iid, steps)
         if not _authorized(world, iid, t["export_sha256"]):
             raise Stop("not_authorized")
@@ -672,8 +704,10 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
             code = "qa_failed"
         elif result["playback"] != "pass" or result["visual"] != "pass":
             code = "qa_uncertain"
-        elif not _qa_bound({"result": result}, t) or file_sha256(staged) != sha:
+        elif not _qa_bound({"result": result}, t):
             code = "qa_evidence_mismatch"
+        elif not _intact(staged, sha):
+            code = "staged_changed"
         if code:
             settle("qa", "failed", {"baseline": baseline, "code": code})
             raise Stop(code)
@@ -735,13 +769,13 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
     step = steps.get("card")
     if step is None:
         _, _, c = gate()
-        claim("card", {})
+        claim("card", want)
         if c["card"]["preview"] != want:
             attempt(lambda: world.write_preview(iid, want))
     _, _, c = _evaluate(world, iid, steps)  # holds, decision, time and copy are as they were
     if c["card"]["preview"] != want:
         raise Stop("effect_uncertain")
-    settle("card", "done", {})
+    settle("card", "done", want)
 
 
 def main(argv=None) -> int:
@@ -756,7 +790,7 @@ def main(argv=None) -> int:
         state = Path(tmp) / "state"
         state.mkdir()
         try:
-            doc = json.loads(a.records.read_text())
+            doc = _json(a.records.read_text())
             world = SyntheticWorld(doc, Path(tmp))
             if a.command == "report":
                 out = {"synthetic": True, "items": report(world)}
@@ -766,7 +800,7 @@ def main(argv=None) -> int:
                 again = recover(world, a.item, state)
                 out = {"synthetic": True, "first": first, "repeat": again,
                        "repeat_effects": len(world.effects) - before}
-        except (OSError, ValueError, Stop):
+        except (OSError, ValueError, RecursionError, Stop):
             print("the records can't be read as synthetic held-recovery records", file=sys.stderr)
             return 2
     print(json.dumps(out, indent=1))
