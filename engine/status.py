@@ -502,11 +502,14 @@ def model_settings(cfg: dict, now: float) -> dict | None:
                      "recommended": a["recommended"] or "", "actual": model_controls.last_actual(hist, t["key"])}
             if a["recommended"] and a["recommended"] not in model_policy.MODELS:
                 label["recommended"] += " (unavailable)"
-            if not (t["eligible"] and t["active"]):
-                out["other"].append(dict(label, why=t["inactive_reason"] if t["eligible"] else "fixed"))
+            if not t["eligible"]:
+                out["other"].append(dict(label, why="fixed"))
                 continue
             model = ("unknown" if snap["problem"] else t["selected"]
                      or (f"profile baseline {t['baseline']}" if t["baseline"] else "Claude Code default"))
+            if not t["active"]:  # configured, not running: no CLI is asked whether it could launch
+                out["other"].append(dict(label, why=t["inactive_reason"], model=model))
+                continue
             held = (f"Held: {model_policy.REASONS[t['hold']['reason']]}" if t["hold"] else
                     f"{'Uncertain' if t['marker']['reason'] == 'uncertain' else 'Running'}: {t['marker']['message']}"
                     if t["marker"] else "")
@@ -1206,7 +1209,8 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
         `${t.state ? `<br><span class=bad>${esc(t.state)}</span>` : ""}</li>`).join("") || "<li><small>No selectable task runs in this profile.</small></li>"}</ul>` +
       (other.length ? `<details><summary><small>Fixed and inactive tasks (${other.length})</small></summary><ul class=tasks>` +
         other.map(t => `<li><b>${esc(t.title)}</b> <small>(${esc(t.why)})</small><br><small>${esc(labels(t))}` +
-          `${t.recommended ? " · Suggested: " + esc(t.recommended) : ""}</small><br><small>${esc(t.note)}</small><br>` +
+          `${t.recommended ? " · Suggested: " + esc(t.recommended) : ""}</small><br>` +
+          `${t.model ? `<small>Chosen: ${esc(t.model)} · availability not checked here</small><br>` : ""}<small>${esc(t.note)}</small><br>` +
           `<small>${esc(actual(t))}</small></li>`).join("") + "</ul></details>" : "") +
       (m.no_model ? `<p><small>No model: ${esc(m.no_model.join(", "))}.</small></p>` : "") +
       (m.broll ? `<p><small>${esc(m.broll)}</small></p>` : "") + `<p><small>Recorded ${esc(m.generated)}.</small></p>`);

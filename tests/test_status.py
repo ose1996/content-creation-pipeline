@@ -321,6 +321,7 @@ class ModelSettings(unittest.TestCase):
                          ("Medium", model_policy.MODELS[0], "not recorded"))  # the choice is never taken as the actual
         other = {x["title"]: x for x in got["other"]}
         self.assertEqual((other["Cut plan"]["why"][:5], other["Script post"]["why"]), ("inbox", "fixed"))
+        self.assertEqual((other["Cut plan"]["model"], "model" in other["Script post"]), ("Claude Code default", False))
         self.assertEqual(len(got["tasks"]) + len(got["other"]), len(model_policy.TASKS))
         (self.cfg["data"].parent / "usage.jsonl").write_text(json.dumps({
             "row": "attempt", "schema": 2, "attempt_id": "a1", "at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -338,6 +339,7 @@ class ModelSettings(unittest.TestCase):
                                            f"const s{i} = els.models.innerHTML;\n" for i, m in enumerate((got, old)))
                              + "console.log(JSON.stringify([s0, s1]));")
             for text in ("Complexity: Medium", "Suggested: claude-sonnet-5-6", "Chosen: ", "Last recorded actual",
+                         "availability not checked here",
                          "control-sensitive, fixed", "No model: transcription"):
                 self.assertIn(text, shown[0])
             self.assertIn("Chosen: Claude Code default", shown[1])

@@ -58,8 +58,15 @@ and neither do the deterministic steps above. A new task without labels fails `I
 | `live-scan`, `live-sets`, `live-find` | High | `claude-sonnet-5-6` |
 
 Both pages show the suggestion, the choice (or default) and the **last recorded actual** model separately. The actual
-comes only from usage rows attributed to this profile and task (planner reads also through their receipts). With none it
-reads "not recorded": it is never inferred from the choice or the default.
+comes only from usage rows attributed to this profile and task, ordered by their time in UTC. A planner read counts only
+with a valid receipt that verified it and agrees with its row; a missing, malformed, mismatched, ambiguous, unreadable or
+unfinished one proves nothing. Any other call counts by the model its main assistant reported, held or not. When a later
+attempt proves no model, or an attempt's time can't be read, the page says the latest is unavailable beside the last
+trustworthy one. With attempts but no trustworthy record it says unavailable, and with no attempts "not recorded". It is
+never inferred from the choice or the default.
+
+An inactive selectable task also shows its configured choice or default. The owner's page says when the installed CLI's
+catalog can't be shown to list it or the suggestion; the status page asks no CLI and says availability isn't checked.
 
 ### Active and inactive
 

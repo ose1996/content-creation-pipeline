@@ -37,7 +37,7 @@ import tempfile
 import threading
 import time
 import unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl
@@ -453,6 +453,14 @@ _REPORTED = (("models", common.clean_models), ("requested_model", common.model_n
              ("selection_revision", lambda v: common.amount(v, whole=True)))
 
 
+def _instant(at) -> datetime | None:
+    """A usage row's time as written by the engine, offset included, in UTC; None for anything else."""
+    try:
+        return datetime.strptime(at, "%Y-%m-%dT%H:%M:%S%z").astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _garbled() -> set:
     """Attempt IDs whose row reports a model or revision that can't be read. The loader leaves such a field out, which
     must not pass for not reported."""
@@ -539,8 +547,22 @@ def history(cfg: dict, now: float | None = None) -> dict:
         if a["result"] == "ok" and a["key"] and a["main"] and a["day"]:
             key = (a["key"], a["main"])
             out["observed"][key] = max(a["day"], out["observed"].get(key, ""))
-    for a in sorted((a for a in mine if a["at"] and a["key"] and a["main"]), key=lambda a: a["at"]):
-        out["last"][a["key"]] = (a["main"], a["day"])
+    # last actual: (model, day, behind). A planner read proves a model only through a receipt that verified it; any
+    # other call by its main assistant's own report, held or not. behind: a later attempt, or one whose time can't be
+    # read, proves none.
+    attempts: dict = {}
+    for a in mine:
+        if a["key"]:
+            proven = bool(a["main"]) and (not planner(a) or a["receipt"] == "verified")
+            attempts.setdefault(a["key"], []).append((_instant(a["at"]), proven, a["main"], a["day"]))
+    for key, tried in attempts.items():
+        good = sorted((x for x in tried if x[0] and x[1]), key=lambda x: x[0])
+        if not good:
+            out["last"][key] = (None, None, True)
+            continue
+        when, _, model, day = good[-1]
+        behind = any(at is None or (not proven and at > when) for at, proven, _, _ in tried)
+        out["last"][key] = (model, day, behind)
     groups: dict = {}
     for a in mine:
         if a["day"] and since <= a["day"] <= until:
@@ -638,15 +660,42 @@ history.replaceState(null, "", location.pathname);
 
 
 def last_actual(hist: dict, task: str) -> str:
-    """The model last recorded as answering this task, from attributable usage rows only; never the choice or default."""
+    """The model last proven to have answered this task, from attributable records only; never the choice or default."""
     if hist.get("problem"):
         return "unknown, the usage log can't be read"
-    model, day = hist["last"].get(task, (None, None))
-    return f"{model} ({day})" if model else "not recorded"
+    if task not in hist["last"]:
+        return "not recorded"
+    model, day, behind = hist["last"][task]
+    if not model:
+        return "unavailable, no trustworthy record of which model answered"
+    said = f"{model} ({day})"
+    return f"latest unavailable; last trustworthy: {said}" if behind else said
 
 
 def _labels(a: dict) -> str:
     return f'Complexity: {a["complexity"]}' + (" · control-sensitive, fixed" if a["control"] else "")
+
+
+def _offered(model: str, exe: str) -> str:
+    """The model ID, with a warning when this Claude Code's catalog can't be shown to list it. Nothing is substituted."""
+    if model in mp.MODELS and mp.supported(model, exe):
+        return model
+    return f"{model} (unavailable: not in this Claude Code version's catalog)"
+
+
+def _idle_choice(t: dict, snap: dict, exe: str) -> str:
+    """What an inactive selectable task is configured to use, should it become active."""
+    if snap["problem"]:
+        return "Current choice can't be read"
+    chosen, base = t["selected"], t["baseline"]
+    lead = "Settings off, saved choice not read; " if snap["enabled"] is False else ""
+    if chosen:
+        return f"Chosen: {_offered(chosen, exe)}"
+    if base:
+        return f"{lead}Nothing chosen: profile baseline {_offered(base, exe)}"
+    if t["key"] == mp.PLANNER:
+        return f"{lead}Nothing chosen and no usable profile baseline"
+    return f"{lead}Nothing chosen: Claude Code default (availability not checked)"
 
 
 def settings_body(cfg: dict, snap: dict, hist: dict, csrf: str, draft: dict, message: str, exe: str,
@@ -674,8 +723,9 @@ def settings_body(cfg: dict, snap: dict, hist: dict, csrf: str, draft: dict, mes
                      "not used. Read-only here.</p>")
     def labelled(t, extra="") -> str:
         a = t["advice"]
-        said = f' Suggested: {a["recommended"]}.' if a["recommended"] else ""
-        return (f'<li><b>{esc(t["title"])}</b>{extra}<br><small>{esc(_labels(a) + "." + said)} {esc(a["note"])} '
+        said = f' Suggested: {_offered(a["recommended"], exe)}.' if a["recommended"] else ""
+        choice = f'<br><small>{esc(_idle_choice(t, snap, exe))}</small>' if t["eligible"] else ""
+        return (f'<li><b>{esc(t["title"])}</b>{extra}{choice}<br><small>{esc(_labels(a) + "." + said)} {esc(a["note"])} '
                 f'Last recorded actual: {esc(last_actual(hist, t["key"]))}.</small></li>')
 
     inactive = "".join(labelled(t, f': inactive, {esc(t["inactive_reason"])}') for t in eligible if not t["active"])
@@ -732,9 +782,7 @@ def _task_form(t: dict, snap: dict, hist: dict, csrf: str, draft: dict, writable
                  f"<button>Retry {esc(t['title'])}</button><small>Keeps the choice and lets the next ordinary run try. "
                  "A call still running is not stopped.</small></form>")
     a = t["advice"]
-    model = a["recommended"]
-    if model and not (model in mp.MODELS and mp.supported(model, exe)):
-        model += " (unavailable: not in this Claude Code version's catalog)"
+    model = a["recommended"] and _offered(a["recommended"], exe)
     said = (f'<p><b>{esc(_labels(a))}</b> · Suggested: {esc(model or "none")}<br><small>{esc(a["note"])}</small></p>'
             f'<p><small>Last recorded actual: {esc(last_actual(hist, key))}</small></p>')
     uid = f"m-{key}"

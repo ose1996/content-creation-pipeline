@@ -590,6 +590,72 @@ class Web(Client):
         self.assertEqual((sum(r["ok"] for r in h["rows"]), h["observed"]), (0, {}))
 
 
+    def test_last_actual_comes_only_from_trustworthy_records_in_utc_order(self):
+        def row(n, at, **more):
+            return {"row": "attempt", "schema": 2, "attempt_id": f"a{n}", "at": at, "step": "sync", "outcome": "ok",
+                    "error": False, "pipeline": "p", "requested_model": SONNET, **more}
+
+        def read(n, at, action, **more):
+            return row(n, at, task="planner-read", job_id=action, main_model=OPUS, **more)
+
+        def cut(n, at, **more):
+            return row(n, at, task="cut-plan", policy_task="cut-plan", **more)
+
+        self.cfg["data"].mkdir(exist_ok=True)
+        with contextlib.closing(sqlite3.connect(self.cfg["data"] / mc.RECEIPTS)) as con, con:
+            con.execute("create table planner_read (action text primary key, requested_model, actual_model, status, "
+                        "reason, latency_ms, estimated_cost_usd, selection_revision)")
+            con.executemany("insert into planner_read values (?, ?, ?, ?, ?, ?, null, null)", [
+                ("good", SONNET, SONNET, "verified", None, 5), ("contra", SONNET, SONNET, "verified", None, 5),
+                ("bad", SONNET, SONNET, "verified", None, "soon"), ("twice", SONNET, SONNET, "verified", None, 5),
+                ("held", SONNET, None, "unknown", "receipt_mismatch", 5)])
+
+        def last(rows, task=mp.PLANNER):
+            self.log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+            return mc.last_actual(mc.history(self.cfg, self.clock.now), task)
+
+        good = row(0, "2026-12-20T10:00:00+0000", task="planner-read", job_id="good", main_model=SONNET)
+        self.assertEqual(last([good]), f"{SONNET} (2026-12-20)")
+        later = "2026-12-21T10:00:00+0000"
+        for bad in ([read(1, later, "contra")], [read(1, later, "bad")], [read(1, later, "held")],
+                    [read(1, later, "nowhere")], [read(1, later, "twice"), read(2, later, "twice")]):
+            with self.subTest(bad=bad[0]["job_id"]):
+                self.assertEqual(last([good, *bad]), f"latest unavailable; last trustworthy: {SONNET} (2026-12-20)")
+                self.assertTrue(last(bad).startswith("unavailable"), last(bad))
+        unnamed = read(1, later, "contra")
+        del unnamed["pipeline"]
+        self.assertTrue(last([unnamed]).startswith("unavailable"))
+        # an ordinary call's own main assistant counts, held or failed
+        held = cut(1, later, main_model=OPUS, policy_hold="receipt_mismatch", outcome="invalid_reply", error=True)
+        self.assertEqual(last([held], "cut-plan"), f"{OPUS} (2026-12-21)")
+        # 23:00 at -0500 is after 01:00 UTC the next day, though its text sorts first
+        rows = [cut(1, "2026-12-21T01:00:00+0000", main_model=SONNET),
+                cut(2, "2026-12-20T23:00:00-0500", main_model=OPUS)]
+        self.assertEqual(last(rows, "cut-plan"), f"{OPUS} (2026-12-20)")
+        self.assertEqual(last([*rows, cut(3, later)], "cut-plan"),
+                         f"latest unavailable; last trustworthy: {OPUS} (2026-12-20)")
+        for at in (None, "2026-13-45T10:00:00+0000", "2026-12-21 10:00"):
+            with self.subTest(at=at):
+                alone = last([cut(1, at, main_model=OPUS)], "cut-plan")
+                self.assertTrue(alone.startswith("unavailable"), alone)
+                self.assertNotIn("None", last([rows[0], cut(2, at, main_model=OPUS)], "cut-plan"))
+        self.assertEqual(last([], "cut-plan"), "not recorded")
+
+    def test_an_inactive_task_shows_its_choice_and_what_the_catalog_cant_confirm(self):
+        mp.initialize(self.cfg)
+        snap = mp.snapshot(self.cfg)
+        next(t for t in snap["tasks"] if t["key"] == "cut-plan")["selected"] = OPUS
+        hist = mc.history(self.cfg, self.clock.now)
+        body = mc.settings_body(self.cfg, snap, hist, "c", {}, "", self.exe, "now")
+        self.assertIn(f"Chosen: {OPUS}<", body)
+        self.assertIn("Nothing chosen: Claude Code default (availability not checked)", body)
+        self.assertNotIn("unavailable: not in", body)
+        body = mc.settings_body(self.cfg, snap, hist, "c", {}, "", self.cli("9.9.9"), "now")
+        warned = "(unavailable: not in this Claude Code version&#x27;s catalog)"
+        self.assertIn(f"Chosen: {OPUS} {warned}", body)
+        idle = body.split("Not selectable</h2>")[1].split("<details>")[0]
+        self.assertIn(f"Suggested: {SONNET} {warned}", idle)
+
     def test_history_joins_receipts_once_and_leaves_unattributed_calls_out(self):
         now = datetime.fromtimestamp(self.clock.now).strftime("%Y-%m-%dT%H:%M:%S+0000")
 
