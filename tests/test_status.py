@@ -146,13 +146,16 @@ class Page(unittest.TestCase):
         data.mkdir()
         history = {f"old-{i}": {"original": f"Old {i}", "received": f"2026-12-22T10:{i:02d}:00+00:00",
                                 "status": "batched"} for i in range(7)}
+        history["old-1"]["candidates"] = [{"id": "review", "title": "Still waiting for review"}]
         live_now = {"older-active": {"original": "Still transcribing", "received": "2026-12-20T10:00:00+00:00",
                                      "status": "received"}}
         (data / "live.json").write_text(json.dumps({"lives": {**history, **live_now}}))
         rows = status.lives(data)
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 7)
         self.assertEqual(rows[0]["id"], "older-active")
         self.assertIsNotNone(rows[0]["progress"])
+        self.assertEqual([r["id"] for r in rows[1:]], [f"old-{i}" for i in range(6, 0, -1)])
+        self.assertTrue(rows[-1]["candidates"][0]["open"])
 
     def test_deployment_jobs_and_guard_status_show_without_creating_approval(self):
         d = snapshot(deployment_guard={"paused": True, "reason": "Paused for recovery."},

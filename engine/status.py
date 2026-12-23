@@ -296,8 +296,8 @@ def lives(d: Path, cfg: dict | None = None) -> list[dict]:
     rows.sort(key=lambda r: r.pop("_at"), reverse=True)
     # Keep every unfinished livestream visible, even when newer completed recordings fill the history.
     active = [r for r in rows if r["progress"] is not None]
-    history = [r for r in rows if r["progress"] is None]
-    return active + history[:max(0, 6 - len(active))]
+    history = [r for r in rows[:6] if r["progress"] is None]
+    return active + history
 
 
 def hms(t) -> str:
