@@ -63,7 +63,8 @@ def running(root: Path) -> list[dict]:
             continue
         match = re.match(r"(?:-[A-Za-z]+\s+)*" + engine + r"/(\w+\.py)\s+\S+(?:\s+(\w+))?", args)
         if not match or match[1] in ("status.py", "model_controls.py", "owner_approvals.py",
-                                     "engineering_approvals.py", "approved_deploy.py", "deployment_guard.py"):
+                                     "engineering_approvals.py", "approved_deploy.py", "deployment_guard.py",
+                                     "render_incidents.py"):
             continue
         step = STEPS.get(match[1], match[1])
         if isinstance(step, dict):
@@ -325,6 +326,7 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
     import dot_drive
     import dot_requests
     import logbook
+    import render_incidents
     import watcher_health
     d, ose, dot = cfg["data"], common.creator(cfg), common.reviewer(cfg)
     items, sources = [], []
@@ -411,6 +413,18 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
         plain_item("trouble-" + t["key"], "needs" if who == "ose" else "trouble", f"{t['what']}: {why}",
                    ose if who == "ose" else "Technical queue", step, t["since"],
                    result=t.get("detail", ""), alert=True, system=True)
+
+    # held and stalled renders as their own diagnosis recorded them (read only; nothing unless the profile has it on)
+    try:
+        renders = render_incidents.view(cfg)
+    except Exception:  # noqa: BLE001
+        renders = []
+        unreadable.append("Render incidents")
+    titles = {p["id"]: p["title"] for p in posts}
+    for r in renders:
+        plain_item("render-" + r["id"], "waiting" if r["route"] == "reviewer" else "trouble",
+                   f"{titles.get(r['job'], r['job'])} v{r['revision']}: {r['what']}", r["owner"], r["next"], r["first"],
+                   result=r["detail"], alert=True, system=True)
 
     stale_min = watcher_health.rules(cfg)["heartbeat_stale_min"]
     logbook.beat(cfg, "dashboard")

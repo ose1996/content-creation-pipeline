@@ -31,11 +31,16 @@ python3 -I "$GUARD" shared 9 || exit 0
 eval "$(python3 "$ROOT/engine/common.py" shell "$NAME")" || exit 2
 LOG="$P_DATA/watch.log"
 touch "$P_DATA/.beat-watch"  # alive: the status page and the health monitor read its age
+# Held and stalled renders (engine/render_incidents.py, off unless the profile's pipeline.json has "render_diagnosis"):
+# local records only. Also in the loop below, since a render keeps this run busy.
+DIAGNOSE=0; grep -q '"render_diagnosis"' "$ROOT/pipelines/$NAME/pipeline.json" 2>/dev/null && DIAGNOSE=1
+diagnose() { [ "$DIAGNOSE" != 1 ] || python3 "$ROOT/engine/render_incidents.py" "$NAME" cycle >> "$LOG" 2>&1; }
+diagnose
 # status page data (workspace/<name>/status-data.js): read-only, a fraction of a second, every minute. Not in the
 # background: launchd ends a run's leftover background jobs when the run exits.
 python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1
 # a long run (a render, B-roll tagging) blocks the next minute's run, so keep the data fresh while this one lasts
-( while sleep 30 && kill -0 $$ 2>/dev/null; do touch "$P_DATA/.beat-watch"; python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1; done ) &
+( while sleep 30 && kill -0 $$ 2>/dev/null; do touch "$P_DATA/.beat-watch"; diagnose; python3 "$ROOT/engine/status.py" "$NAME" >/dev/null 2>&1; done ) &
 LOCK="$ROOT/workspace/.render.lock"   # one edit at a time across all pipelines (rendering is heavy)
 PHOTOS_EVERY_MIN=${PHOTOS_EVERY_MIN:-30}
 SYNC_WAIT=${SYNC_WAIT:-120}

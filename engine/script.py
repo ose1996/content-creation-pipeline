@@ -37,6 +37,7 @@ import autoedit  # noqa: E402
 import model_policy  # noqa: E402
 from logbook import blocked, emit, queue_update, trouble, trouble_cleared  # noqa: E402
 import preview_delivery  # noqa: E402
+import render_incidents  # noqa: E402
 from autoedit import FFMPEG, brief_sig, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
 from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
 from common import pipeline  # noqa: E402
@@ -2306,11 +2307,13 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     try:
         res = render_plan(cfg, base, man, final, False, ready_dir)
     except Exception as e:  # noqa: BLE001
-        if "QA failed" not in str(e):
+        if "QA failed" not in str(e) and render_incidents.qa_code(e) is None:
             raise
-        con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?", (str(e)[-500:], now(), key))
+        con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
+                    (qa_note(e), now(), key))
         blocked(cfg, key, f"Render failed playback checks: {cards_title}", str(e)[-900:] + "\nNothing was shared or sent.",
                 card=url, unblock=f"tell {common.creator(cfg)}: the render or its checks need a fix.")
+        render_incidents.render_failed(cfg, key, version, final, e)
         finished()
         return "held"
     con.execute("update drafts set status = 'ready', title = ?, output = ?, meta = ? where source_id = ?",
@@ -2488,17 +2491,19 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 res = render_plan(cfg, base_sid(sid), man, final, False, ready_dir)
             except Exception as e:  # noqa: BLE001
                 print(f"{sid}: FAILED render {str(e)[-300:]}")
-                if "QA failed" in str(e):  # a broken video: hold it rather than re-render every check
+                # a broken video (said by the check's message or its qa_code): hold it rather than re-render every check
+                if "QA failed" in str(e) or render_incidents.qa_code(e) is not None:
                     # the card as it stood at the failure: Changes requested after it counts as new (see the held read)
                     plan["held_sig"] = card_sig(cfg, page) or plan.get("held_sig")
                     plan["qa_failed"] = {"version": version, "at": now(), "why": str(e)[-300:]}
                     con.execute("update scripts set status = 'held', note = ?, plan = ?, updated_at = ? where source_id = ?",
-                                (str(e)[-500:], json.dumps(plan), now(), sid))
+                                (qa_note(e), json.dumps(plan), now(), sid))
                     con.commit()
                     blocked(cfg, sid, f"Render failed playback checks: {plan.get('title')} v{version}",
                             str(e)[-900:] + "\nNothing was sent to Drive or Metricool.", card=page.split("?")[0],
                             for_="reviewer", unblock=f"tell {common.creator(cfg)}: production's render or its checks "
                                                      "need a fix.")
+                    render_incidents.render_failed(cfg, sid, version, final, e)
                 elif render_failed_again(cfg, sid, version, str(e)) == RENDER_STUCK_AFTER:  # told once, not every try
                     blocked(cfg, sid, f"Render failed {RENDER_STUCK_AFTER} times: {plan.get('title')} v{version}",
                             str(e)[-900:] + "\nProduction keeps retrying on every card check, but the same render keeps "
@@ -2626,6 +2631,12 @@ def card_sig(cfg: dict, page: str | None) -> str | None:
 
 
 RENDER_STUCK_AFTER = 3
+
+
+def qa_note(e: BaseException) -> str:
+    """A playback hold's note. It names "QA failed", which the held read and the status page go by."""
+    said = str(e)
+    return said[-500:] if "QA failed" in said else ("QA failed: " + said)[:500]
 
 
 def render_failed_again(cfg: dict, sid: str, version: int, why: str) -> int:
