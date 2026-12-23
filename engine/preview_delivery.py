@@ -89,6 +89,24 @@ def _row(db: sqlite3.Connection, ref: str, version: int, sha: str):
     return db.execute("select * from receipts where ref = ? and version = ? and sha = ?", (ref, version, sha)).fetchone()
 
 
+class Waiting(Failed):
+    """Delivery waits for something already queued for the card."""
+
+
+UNSENT = {"decision_applied", "at", "awaiting_copy", "asked", "problems", "preview_hold", "metricool"}
+
+
+def unsent_draft(status: str | None, meta) -> bool:
+    """A "draft" record the earlier sync left on a post it never sent (a Hold on a waiting record): a decision was
+    applied, there are no Metricool entries, and nothing says a send was tried."""
+    return status == "draft" and isinstance(meta, dict) and "decision_applied" in meta and set(meta) <= UNSENT \
+        and meta.get("metricool", {}) == {}
+
+
+def _authority(rec: dict) -> str:
+    return common.digest([rec["card"], rec.get("plan_hash"), (rec.get("plan") or {}).get("approval_code")])
+
+
 # ---------- what is finished on this Mac ----------
 
 def _base(ref: str) -> str:
@@ -225,7 +243,12 @@ def _guard(cfg: dict, rec: dict, row) -> dict:
     """Right before anything is written outside this Mac: the same render is still current, its bytes are the ones that
     passed, and the card still authorizes it. Returns the card."""
     from autoedit import file_sha256
-    now_ = [r for r in records(cfg, []) if r["ref"] == rec["ref"]]
+    problems: list = []
+    every = records(cfg, problems)
+    ledgers = ("studio.db", rec["ref"], *(["voiceover.json"] if "plan_hash" in rec else []))
+    if unread := [why for what, why in problems if what in ledgers]:
+        raise Failed("whether this render was released can't be told: " + "; ".join(unread))
+    now_ = [r for r in every if r["ref"] == rec["ref"]]
     keys = ("version", "card", "output", "plan_hash", "plan")
     if len(now_) != 1 or now_[0]["released"] or any(now_[0].get(k) != rec.get(k) for k in keys):
         raise Held("production's record of this render changed")
@@ -316,12 +339,12 @@ def _schema(cfg: dict) -> dict:
     return memo["preview_schema"]
 
 
-def _queued(cfg: dict, card: str) -> bool:
-    """A queued log row or card update that would change the same card properties is still unsent."""
+def _queued(cfg: dict, card: str) -> list[str]:
+    """What is queued and unsent that would change the same card properties: log rows and card updates, as written."""
     try:
         lines = (cfg["data"] / "outbox.jsonl").read_text().splitlines()
     except FileNotFoundError:
-        return False
+        return []
     page = notion_api.page_id(card)
     mine = {LINK, "Production status", *ADDED, logbook.blocking(cfg)["reason_property"]}
 
@@ -330,14 +353,17 @@ def _queued(cfg: dict, card: str) -> bool:
             return notion_api.page_id(url) == page
         except notion_api.NotionError:
             return False
+    found = []
     for line in filter(str.strip, lines):
         item = json.loads(line)
         if "update" in item:
-            if same(item["update"]) and set(item.get("props") or {}) & mine:
-                return True
+            props = item.get("props") or {}
+            if same(item["update"]) and set(props) & mine:
+                said = json.dumps({k: props[k] for k in sorted(set(props) & mine)}, ensure_ascii=False)
+                found.append(f"card update {said[:200]}")
         elif item.get("prod_status") and same(item.get("card")):
-            return True
-    return False
+            found.append(f"log row with Production status {item['prod_status']}")
+    return found
 
 
 def _flush(cfg: dict, card: str) -> bool:
@@ -351,8 +377,9 @@ def _flush(cfg: dict, card: str) -> bool:
 
 
 def _publish(cfg: dict, rec: dict, row) -> str:
-    if not _flush(cfg, rec["card"]):
-        return "waiting"
+    if not _flush(cfg, rec["card"]):  # the queue is left as it is
+        raise Waiting("waiting: unsent queued updates for this card would overwrite the preview: "
+                      + "; ".join(_queued(cfg, rec["card"])))
     types = _schema(cfg)
     page = _guard(cfg, rec, row)  # again, right before the write: a newer decision wins
     want = _want(row)
@@ -435,7 +462,7 @@ def _receipt(db: sqlite3.Connection, rec: dict):
         _set(db, {"ref": rec["ref"], "version": rec["version"], "sha": sha}, output=str(out),
              size=st.st_size if st else None, mtime=st.st_mtime_ns if st else None)
         row = _row(db, rec["ref"], rec["version"], sha)
-    authority = common.digest([rec["card"], rec.get("plan_hash"), (rec.get("plan") or {}).get("approval_code")])
+    authority = _authority(rec)
     if (row["card"], row["authority"]) != (rec["card"], authority):
         _set(db, row, card=rec["card"], authority=authority, ready=0, superseded=0, await_notion=0)
         row = _row(db, row["ref"], row["version"], row["sha"])
@@ -508,6 +535,9 @@ def _deliver(cfg: dict, db: sqlite3.Connection, rec: dict) -> str:
             print(f"{rec['ref']}: private preview v{rec['version']} is on its card")
     except Held:
         return "held"
+    except Waiting as e:
+        _fail(cfg, db, rec, _row(db, row["ref"], row["version"], row["sha"]), stage, e)
+        return "waiting"
     except Exception as e:  # noqa: BLE001  (this post only; only the failed step is tried again)
         _fail(cfg, db, rec, _row(db, row["ref"], row["version"], row["sha"]), stage, e)
         return "failed"
@@ -617,36 +647,46 @@ def release_gate(cfg: dict, ref: str, card: str | None, out: Path) -> tuple[str 
     if why := slot_problem(cfg, c["publish_time"]):
         return no(why)
     sha = file_sha256(out)
+    problems: list = []
+    found = [r for r in records(cfg, problems) if r["ref"] == ref]
+    rec = found[0] if len(found) == 1 else None
+    if rec is None or rec["released"] or rec["card"] != card.split("?")[0] or str(Path(rec["output"])) != str(out):
+        return no("the render isn't production's current, unreleased record for this card and file"
+                  + "".join(f"; {why}" for _, why in problems))
     db = _db(cfg)
     try:
-        row = db.execute("select * from receipts where ref = ? and sha = ? and ready = 1 and superseded = 0 "
-                         "order by version desc", (ref, sha)).fetchone()
+        row = db.execute("select * from receipts where ref = ? and version = ? and sha = ? and card = ? and output = ? "
+                         "and authority = ? and ready = 1 and superseded = 0",
+                         (ref, rec["version"], sha, rec["card"], str(out), _authority(rec))).fetchone()
     finally:
         db.close()
     if not row:
         return no("there is no verified private preview of this exact file yet")
-    rec = next((r for r in records(cfg, []) if r["ref"] == ref and r["version"] == row["version"]
-                and r["card"] == card.split("?")[0]), None)
-    if not rec:
-        return no("the render isn't production's current record for this card")
-    try:
-        _card(cfg, rec)
-    except Held as e:
-        return no(str(e))
-    check = logbook.export_check(cfg, ref, row["version"]) or {}
-    if check.get("problems") != [] or check.get("sha256") != sha:
-        return no("there is no passed playback check for these exact bytes")
+
+    def current() -> dict:  # the card as it is now, still showing exactly this preview
+        page = _guard(cfg, rec, row)
+        if not _matches(page, _want(row)):
+            raise Held("the card doesn't show this exact private preview")
+        return page
     render = {"version": row["version"], "file": out.name, "drive_id": row["file_id"], "sha256": sha}
-    con = sqlite3.connect(cfg["data"] / "studio.db")
     try:
-        vd = voiceover_draft(con, ref)
-    finally:
-        con.close()
-    if vd:
-        why = "; ".join(voiceover_problems(cfg, ref, render, vd))
-    else:
-        why = size_problem(rec.get("plan") or {}, c, common.creator(cfg))
-    if why := why or signoff_problem(cfg, card, render):
+        current()
+        con = sqlite3.connect(cfg["data"] / "studio.db")
+        try:
+            vd = voiceover_draft(con, ref)
+        finally:
+            con.close()
+        why = "; ".join(voiceover_problems(cfg, ref, render, vd)) if vd else None
+        why = why or signoff_problem(cfg, card, render)
+        c = notion_api.card_of(current())  # read last: the decision, time and size it gives are the ones acted on
+    except (Held, Failed) as e:
+        return no(str(e))
+    scheduled = c["decision"] == "Schedule"
+    if c["archived"] or not scheduled:
+        return no("the card is archived or its Publish decision isn't Schedule")
+    why = why or slot_problem(cfg, c["publish_time"]) or (None if vd else size_problem(rec.get("plan") or {}, c,
+                                                                                       common.creator(cfg)))
+    if why:
         return no(why)
     return None, True, _want(row)[LINK]
 

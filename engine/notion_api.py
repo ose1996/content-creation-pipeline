@@ -297,7 +297,11 @@ def version_notes(cfg: dict, page: str, version: int, top: list | None = None) -
 
 def card(cfg: dict, url: str) -> dict:
     """What release depends on, read straight from the card."""
-    p = get(cfg, f"pages/{page_id(url)}")
+    return card_of(get(cfg, f"pages/{page_id(url)}"))
+
+
+def card_of(p: dict) -> dict:
+    """card()'s fields from a page already read."""
     ver = prop(p, "Script version") or ""
     m = re.match(r"\s*v(\d+)\b", ver)
     when = prop(p, "Publish time") or {}

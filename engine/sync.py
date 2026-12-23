@@ -890,7 +890,8 @@ def apply_decision(cfg: dict, con: sqlite3.Connection, d: dict, snap: dict) -> N
                         (ref, now(), json.dumps({"decision_applied": key})))
             continue
         ents, record = entries(meta), None
-        if preview_delivery.active(cfg) and not ents and (row[0] or "") != "draft":
+        if preview_delivery.active(cfg) and not ents and \
+                ((row[0] or "") != "draft" or preview_delivery.unsent_draft(row[0], meta)):
             # nothing is in Metricool yet (a release waiting on its checks): the record keeps its state, so publish.py
             # reads it again; "draft" would mark it sent
             if decision == "Schedule" and not when_s:

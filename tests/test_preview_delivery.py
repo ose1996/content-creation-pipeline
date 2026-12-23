@@ -254,6 +254,7 @@ class Delivery(Base):
         self.assertEqual(self.notion.page_writes(), [])
         self.cfg["notion"]["log"] = "collection://x"
         with mock.patch.object(sync, "flush_by_api", lambda cfg, p: p.write_text("")):
+            self.later()
             pd.reconcile(self.cfg)
         self.assertEqual(self.status(), "Ready for review")
 
@@ -266,6 +267,43 @@ class Delivery(Base):
         with mock.patch.object(notion_api, "sections", lambda *a: [{"heading": "Voiceover plan abc"}]):
             pd.reconcile(self.cfg)
         self.assertEqual(self.status(), "Ready for review")
+
+    def receipt(self, columns):
+        db = sqlite3.connect(self.cfg["data"] / "preview.db")
+        try:
+            return db.execute(f"select {columns} from receipts").fetchone()
+        finally:
+            db.close()
+
+    def test_an_unreadable_release_ledger_delivers_no_voiceover(self):
+        self.con.execute("delete from scripts")
+        self.con.execute("drop table publish")
+        self.con.execute("create table publish (source_id text)")
+        self.con.commit()
+        take = {"status": "rendered", "version": 1, "output": str(self.out), "rendered": "2026-12-20T10:00:07+00:00",
+                "plan": {"hash": "abc", "card": {"url": CARD}}}
+        (self.cfg["data"] / "voiceover.json").write_text(json.dumps({"takes": {REF: take}}))
+        with mock.patch.object(notion_api, "sections", lambda *a: [{"heading": "Voiceover plan abc"}]):
+            pd.reconcile(self.cfg)
+        self.assertEqual((self.drive.uploads, self.status()), (0, "Delivery failed"))
+        self.assertIn("whether this render was released can't be told: studio.db", self.receipt("error")[0])
+
+    def test_a_queued_conflict_is_named_kept_and_only_the_card_write_is_retried(self):
+        box = self.cfg["data"] / "outbox.jsonl"
+        queued = json.dumps({"update": CARD, "props": {"Footage or edit": "old take and https://x.test/v0"}}) + "\n"
+        box.write_text(queued)
+        pd.reconcile(self.cfg)
+        error, tries, waiting, next_at = self.receipt("error, tries, await_notion, next_at")
+        self.assertIn("waiting: unsent queued updates", error)
+        self.assertIn("old take and https://x.test/v0", error)
+        self.assertEqual((tries, waiting, box.read_text(), self.notion.page_writes()), (1, 1, queued, []))
+        self.assertTrue(next_at > 0)
+        self.assertIn(f"preview:{REF}", " ".join(logbook._state(self.cfg, "trouble.json")))
+        calls = len(self.drive.calls)
+        box.write_text("")
+        self.later()
+        pd.reconcile(self.cfg)
+        self.assertEqual((self.status(), len(self.drive.calls)), ("Ready for review", calls))
 
     def test_qa_evidence_binds_bytes_and_keeps_the_first_time(self):
         p = self.root / "check.json"
@@ -445,6 +483,92 @@ class Release(Base):
             publish.run(self.cfg, a)
         self.assertIn("release-copy-id", sent.call_args.args[1]["media"][0])
         self.assertEqual(self.con.execute("select status from publish").fetchone()[0], "draft")
+
+
+    def qualified_run(self, sent):
+        a = argparse.Namespace(only=None, ready_dir=self.synced.parent, wait=0)
+        with mock.patch.object(publish, "drive_link", lambda *a: f"https://drive.google.com/file/d/{self.private}/view"), \
+                mock.patch.object(publish, "metricool_draft", sent), \
+                mock.patch.object(publish, "drive_copy_problem", lambda *a: None), \
+                mock.patch.object(publish, "link_in_notion", lambda *a: "no brief"), \
+                mock.patch.object(autoedit, "qa_video", lambda *a, **k: []):
+            publish.run(self.cfg, a)
+
+    def test_gate_refuses_a_receipt_or_card_that_is_not_the_current_exact_preview(self):
+        self.eligible()
+        gate = lambda: pd.release_gate(self.cfg, REF, CARD, self.out)  # noqa: E731
+        self.assertIsNone(gate()[0])
+        saved = copy.deepcopy(self.notion.props)
+        for name, value in (("Drive file ID", text("another-file")), ("Render SHA-256", text("0" * 64))):
+            self.notion.props[name]["rich_text"] = value
+            self.assertIn("exact private preview", gate()[0])
+            self.notion.props = copy.deepcopy(saved)
+        db = sqlite3.connect(self.cfg["data"] / "preview.db")
+        self.addCleanup(db.close)
+        for column in ("authority", "output", "card"):
+            old = db.execute(f"select {column} from receipts").fetchone()[0]
+            db.execute(f"update receipts set {column} = 'other'")
+            db.commit()
+            self.assertEqual(gate()[::2], ("there is no verified private preview of this exact file yet", None))
+            db.execute(f"update receipts set {column} = ?", (old,))
+            db.commit()
+        self.con.execute("insert into publish values (?, 'published', 'x', '{}')", (REF,))
+        self.con.commit()
+        self.assertIn("unreleased", gate()[0])
+
+    def test_gate_acts_on_the_decision_and_time_read_last(self):
+        for name, late in (("Publish decision", {"type": "select", "select": {"name": "Hold"}}),
+                           ("Publish time", {"type": "date", "date": None})):
+            self.eligible()
+
+            def signed(*a, name=name, late=late):
+                self.notion.props[name] = late
+            with mock.patch.object(release, "signoff_problem", signed):
+                why, _, link = pd.release_gate(self.cfg, REF, CARD, self.out)
+            self.assertTrue(why)
+            self.assertIsNone(link)
+
+    def test_card_copy_changed_after_it_was_chosen_is_not_sent(self):
+        self.eligible()
+        self.cfg["metricool"]["networks"] = ["tiktok"]
+        later = {"tiktok": {"title": "Split squats", "text": "New."}}
+        self.patch(publish, "card_copy_of", mock.Mock(side_effect=[(self.copy, [])] + [(later, [])] * 9))
+        sent = mock.Mock()
+        self.qualified_run(sent)
+        sent.assert_not_called()
+        self.made.assert_called_once()  # held at the boundary before the send
+        status, meta = self.con.execute("select status, meta from publish").fetchone()
+        self.assertEqual(status, "preview_hold")
+        self.assertIn("approved post copy changed", meta)
+
+    def test_a_swap_stops_when_valid_copy_changes_after_it_was_checked(self):
+        self.eligible()
+        later = {"tiktok": {"title": "Split squats", "text": "New."}}
+        self.patch(revise, "card_copy_of", mock.Mock(side_effect=[(self.copy, [])] + [(later, [])] * 9))
+        self.swap().assert_not_called()
+        self.assertIn("approved post copy changed", self.con.execute("select meta from publish").fetchone()[0])
+
+    def test_an_existing_blank_draft_goes_from_hold_to_schedule_and_is_sent_once(self):
+        self.eligible()
+        self.cfg["metricool"]["networks"] = ["tiktok"]
+        (self.cfg["data"] / "drafts" / REF / "plan.json").write_text(json.dumps({"approved": True, "copy": self.copy}))
+        old = {"decision_applied": "Hold|", "asked": "no copy"}
+        for extra in ({"partial": True}, {"error": "timed out"}, {"metricool": {"tiktok": {"uuid": "u"}}},
+                      {"swap_pending": {}}):
+            self.con.execute("insert or replace into publish values (?, 'draft', 'x', ?)",
+                             (REF, json.dumps({**old, **extra})))
+            self.con.commit()
+            self.assertEqual(publish.pending(self.con, self.cfg), 0, extra)
+        self.con.execute("update publish set meta = ?", (json.dumps(old),))
+        self.con.commit()
+        self.assertEqual(self.decide("Schedule", "2099-01-02T18:00:00.000-05:00"), "draft")
+        meta = json.loads(self.con.execute("select meta from publish").fetchone()[0])
+        self.assertEqual((meta["asked"], meta["decision_applied"].split("|")[0]), ("no copy", "Schedule"))
+        self.assertEqual(publish.pending(self.con, self.cfg), 1)
+        sent = mock.Mock(return_value={"plannerUrl": "p"})
+        self.qualified_run(sent)
+        self.qualified_run(sent)
+        sent.assert_called_once()
 
 
 class Authority(Base):

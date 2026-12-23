@@ -381,6 +381,8 @@ def hold_release(cfg: dict, con: sqlite3.Connection, sid: str, title: str, card:
             emit(cfg, sid, "Held", f"Release held: {title or sid}", f"The private preview is separate and stays. Before "
                  f"this can go to Metricool: {why}", card=card, status="Open", for_="reviewer")
     applied = {k: meta[k] for k in ("decision_applied",) if k in meta}
+    if row and preview_delivery.unsent_draft(row[0], meta):  # an old record keeps its fields
+        applied = meta
     con.execute("insert or replace into publish values (?, 'preview_hold', ?, ?)",
                 (sid, now, json.dumps({**applied, "preview_hold": why, "at": now})))
     con.commit()
@@ -406,7 +408,9 @@ def pending(con: sqlite3.Connection, cfg: dict | None = None) -> int:
             continue  # a record that can't be read isn't sent from here
         try:
             waiting = (*WAITING, "pending") if cfg and preview_delivery.active(cfg) else WAITING  # "pending": sync's record
-            n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st in waiting and copy_due(m, cfg=cfg))
+            old = bool(cfg) and preview_delivery.active(cfg) and preview_delivery.unsent_draft(st, m)
+            n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or \
+                ((st in waiting or old) and copy_due(m, cfg=cfg))
         except (ValueError, TypeError, AttributeError):
             continue  # a field that can't be read (a malformed time) isn't sent from here
     return n
@@ -657,6 +661,11 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
     failed = {sid: meta_of(sid, m) for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")
               if not held_rec(sid)}
     handled -= {sid for sid, m in failed.items() if due(retry_due, sid, m)}
+    if preview_delivery.active(cfg):
+        for sid, raw in con.execute("select source_id, meta from publish where status = 'draft'").fetchall():
+            m = meta_of(sid, raw)
+            if not held_rec(sid) and preview_delivery.unsent_draft("draft", m) and due(copy_due, sid, m):
+                handled.discard(sid)
     handled |= {sid for sid, m in con.execute(f"select source_id, meta from publish where status in {WAITING}")
                 if held_rec(sid) or not due(copy_due, sid, meta_of(sid, m))}  # waiting for the reviewer's copy
     handled |= unread | held
@@ -722,24 +731,26 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
             else:
                 share_anyone_with_link(cfg, copy)
             base, ctag = sid.split("#")[0], (f"-{sid.split('#')[1]}" if "#" in sid else "")
-            brief = load_brief(cfg, base)
             plan_p = cfg["data"] / "drafts" / base / f"plan{ctag}.json"
-            plan = json.loads(plan_p.read_text()) if plan_p.exists() else {}
-            if (plan.get("brief") or {}).get("page_url"):  # this post's own card (several posts per take)
-                brief = dict(brief, page_url=plan["brief"]["page_url"], matched=True)
-            if vo and dmeta.get("card"):  # a voiceover render belongs to the card its plan was approved on
-                brief = dict(brief, page_url=dmeta["card"], matched=True, name=brief.get("name") or title)
             # Only approved copy goes to Metricool, verbatim; production never writes it here.
-            card = (card_for(con, sid) or dmeta.get("card") or (brief.get("page_url") if brief.get("matched")
-                                                               else None) or "").split("?")[0] or None
-            gaps: list[str] = []
-            bcopy = (brief.get("approved_copy") or {}) if brief.get("matched") else {}
-            if plan.get("approved") and all((plan.get("copy") or {}).get(n) for n in networks):
-                caps = {n: plan["copy"][n] for n in networks}  # copy the reviewer approved in the pre-edit script
-            elif bcopy and all(bcopy.get(n) for n in networks):
-                caps = {n: bcopy[n] for n in networks}  # copy the planner marked approved on the brief
-            else:
-                caps, gaps = card_copy_of(cfg, card, networks)  # the card's "Approved post copy"
+
+            def approved_now() -> tuple:  # (where the copy came from, card, copy, gaps, brief), all read fresh
+                brief = load_brief(cfg, base)
+                plan = json.loads(plan_p.read_text()) if plan_p.exists() else {}
+                if (plan.get("brief") or {}).get("page_url"):  # this post's own card (several posts per take)
+                    brief = dict(brief, page_url=plan["brief"]["page_url"], matched=True)
+                if vo and dmeta.get("card"):  # a voiceover render belongs to the card its plan was approved on
+                    brief = dict(brief, page_url=dmeta["card"], matched=True, name=brief.get("name") or title)
+                card = (card_for(con, sid) or dmeta.get("card") or (brief.get("page_url") if brief.get("matched")
+                                                                   else None) or "").split("?")[0] or None
+                bcopy = (brief.get("approved_copy") or {}) if brief.get("matched") else {}
+                if plan.get("approved") and all((plan.get("copy") or {}).get(n) for n in networks):
+                    return "plan", card, {n: plan["copy"][n] for n in networks}, [], brief  # the pre-edit script's
+                if bcopy and all(bcopy.get(n) for n in networks):
+                    return "brief", card, {n: bcopy[n] for n in networks}, [], brief  # marked approved on the brief
+                return ("card", card, *card_copy_of(cfg, card, networks), brief)  # the card's "Approved post copy"
+            picked = approved_now()
+            _, card, caps, gaps, brief = picked
             cp = gaps or copy_problems(cfg, caps)
             if cp:  # no approved copy, or it breaks the hashtag rules: the reviewer's call, not production's
                 ask_for_copy(cfg, con, sid, title or "", card, networks, cp, now)
@@ -757,10 +768,8 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                 raise RuntimeError("QA failed before Metricool: " + "; ".join(probs))
             media, gate = link, lambda: None
             if gated:
-                from_card = not gaps and card_copy_of(cfg, card, networks)[0] == caps
-                gate = preview_delivery.release_boundary(
-                    cfg, sid, gate_card, out, private,
-                    lambda: not from_card or card_copy_of(cfg, card, networks)[0] == caps)
+                gate = preview_delivery.release_boundary(cfg, sid, gate_card, out, private,
+                                                         lambda: approved_now()[:4] == picked[:4])
                 media = preview_delivery.release_copy(cfg, sid, out, link, gate)
             entries = {}  # one unpublished entry per network, each with its own copy
             try:

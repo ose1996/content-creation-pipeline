@@ -30,21 +30,28 @@ from publish import (build_info, card_copy_of, copy_problems, drive_link, share_
                      swap_media)
 
 
-def _copy_problem(cfg: dict, con: sqlite3.Connection, sid: str, card: str | None, nets: list[str],
-                  new_copy: dict | None) -> str | None:
-    """Why there is no approved post copy for these drafts, or None: the new or script copy, else the card's."""
+def _copy_state(cfg: dict, con: sqlite3.Connection, sid: str, card: str | None, nets: list[str],
+                new_copy: dict | None) -> tuple[str | None, tuple | None]:
+    """(why there is no approved post copy for these drafts, or None; (source, the approved copy, what would be
+    written)). The source is the new or script copy, else the card's."""
     if nets == ["all"]:
         nets = (cfg.get("metricool") or {}).get("networks", ["tiktok"])
     try:
         plan = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
-        caps = new_copy or (json.loads((plan or ["{}"])[0] or "{}").get("copy")) or {}
+        given = new_copy or (json.loads((plan or ["{}"])[0] or "{}").get("copy")) or {}
+        source, caps, differ = "new" if new_copy else "plan", given, []
         if not all(caps.get(n) for n in nets):
+            source = "card"
             caps, gaps = card_copy_of(cfg, card, nets)
             if gaps:
-                return "; ".join(gaps)
-        return "; ".join(copy_problems(cfg, caps)) or None
+                return "; ".join(gaps), None
+            differ = [n for n in nets if given.get(n) and given[n] != caps[n]]
+        why = "; ".join(copy_problems(cfg, caps))
+        if differ:
+            why = f"the card's copy for {', '.join(differ)} differs from the copy that would be written"
+        return why or None, (source, {n: caps[n] for n in nets}, {n: given[n] for n in nets if given.get(n)})
     except Exception as e:  # noqa: BLE001
-        return f"the approved post copy couldn't be read ({str(e)[-200:]})"
+        return f"the approved post copy couldn't be read ({str(e)[-200:]})", None
 
 
 def _hold_swap(cfg: dict, con: sqlite3.Connection, sid: str, p: dict, res: dict, card: str | None, why: str,
@@ -93,8 +100,9 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
             why, scheduled, private = preview_delivery.release_gate(cfg, sid, card, Path(res["output"]))
         except Exception as e:  # noqa: BLE001
             why, scheduled, private = f"the release checks couldn't be read ({str(e)[-200:]})", False, None
+        copy_now = None
         if not why:  # the copy that would go with it is approved and within the rules
-            why = _copy_problem(cfg, con, sid, card, list(entries), new_copy)
+            why, copy_now = _copy_state(cfg, con, sid, card, list(entries), new_copy)
         if why:  # not a failed swap: no try is used, and it is said once per reason
             _hold_swap(cfg, con, sid, p, res, card, why, scheduled)
             return
@@ -117,10 +125,12 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
         if gated:  # only now, with every check passed, is the separate copy made
             gate = preview_delivery.release_boundary(
                 cfg, sid, card, Path(res["output"]), private,
-                lambda: not _copy_problem(cfg, con, sid, card, list(entries), new_copy))
+                lambda: _copy_state(cfg, con, sid, card, list(entries), new_copy) == (None, copy_now))
             media = preview_delivery.release_copy(cfg, sid, Path(res["output"]), link, gate)
         plan_row = con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()
         approved = new_copy or (json.loads((plan_row or ["{}"])[0] or "{}").get("copy")) or {}
+        if gated:  # exactly what was checked, never a later read
+            approved = copy_now[2]
         for net, m in entries.items():
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
             net_copy = None
