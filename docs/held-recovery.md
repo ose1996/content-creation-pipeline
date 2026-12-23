@@ -30,6 +30,10 @@ next action.
 - The card is this source, cut and version, with that plan and copy, Approved, not archived and still Blocked.
 - The post isn't banked (preview delivery holds banked posts too).
 - No other record claims the same card or export.
+- No file has two owners. Every other item's card is read too: what it names (receipts, preview, links), what that item
+  was ever seen with and the ID it would upload under may not include a file this item has been seen with, saved or
+  plans to create. Each card's references are written to the journal as it is read. Another card that can't be read or
+  isn't valid holds the item being evaluated, for good.
 - No active process, pending write, queued card work, downstream receipt, uncertain or duplicate delivery. Drive is
   searched by name and by bytes before anything moves: a second match, other bytes or wider access holds the item.
   Two records with one Drive ID make the records unusable. A preview already on the card must agree in every field,
@@ -63,7 +67,8 @@ repairing what it lost doesn't make it `recovered` again.
 
 ## Recovery
 Exclusive lock, then: verified staging copy, playback and visual checks, Blocked → Rendered, one private file, the
-card's preview fields. Records, holds, permissions and the exact authorization (item, hash, all four actions) are read
+card's preview fields. The checks run on a private copy written from staging bytes hashed just before them, after the
+claim; a substituted or missing staging file is `staged_changed` and nothing is checked. Records, holds, permissions and the exact authorization (item, hash, all four actions) are read
 again before each. Each step is then claimed, everything is read once more, including existing Drive matches, and only
 then is it sent. A step that no longer passes is recorded as withdrawn (`not_sent`) and counts as spent. A pass counts
 only for the same bytes, interval, policy and sampler, checked against the current

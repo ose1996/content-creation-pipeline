@@ -1507,7 +1507,7 @@ class EighthReviewHold(Base):
 
     def test_unusable_holds_or_an_earlier_version_stop_everything(self):
         for n, statement in enumerate(("drop table holds", "insert into holds values ('%s', 'nonsense')" % IID,
-                                       "pragma user_version = 8")):
+                                       "pragma user_version = 9")):
             with self.subTest(case=n):
                 world = self.build()
                 hr._journal(self.state, write=True).close()
@@ -1792,6 +1792,119 @@ class TenthReviewHold(Base):
                     self.assertEqual(e["state"], "held")
                     self.assertIn("effect_uncertain", self.codes(e))
                     self.assertEqual(world.effects, [])
+
+
+class EleventhReviewHold(Base):
+    """The findings of the independent review of 2411221: QA only on verified bytes, one owner for each file."""
+
+    STEPS = ("stage", "qa", "transition", "upload", "card")
+
+    at_claim = FourthReviewHold.at_claim
+
+    def pair(self):
+        return self.build(item(), item("b", None, 1, "other media"))
+
+    def staged(self):
+        return self.state / "staging" / f"{SHA}.mp4"
+
+    def test_copy_substituted_after_the_qa_claim_is_never_checked(self):
+        for name, spoil in (("replaced", lambda p: p.write_bytes(b"substitute")), ("removed", Path.unlink)):
+            with self.subTest(copy=name):
+                world = self.build()
+                with self.at_claim("qa", lambda: spoil(self.staged())):
+                    first = hr.recover(world, IID, self.state)
+                for e in (first, hr.recover(world, IID, self.state)):
+                    self.assertEqual((e["state"], e["qa_passed"], self.codes(e)), ("held", False, ["staged_changed"]))
+                self.assertEqual((world.effects, world.drive), ([], {}))
+
+    def test_checks_get_a_private_copy_of_the_verified_bytes(self):
+        world, given = self.build(), []
+
+        def qa(iid, path):
+            given.append((path, path.read_bytes()))
+            self.staged().write_bytes(b"substitute")  # the shared copy changes while they run
+            self.assertEqual(path.read_bytes(), MEDIA.encode())
+            return hr.SyntheticWorld.qa(world, iid, path)
+        world.qa = qa
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["staged_changed"])
+        [(path, data)] = given
+        self.assertEqual((data, path != self.staged(), path.exists()), (MEDIA.encode(), True, False))
+        self.assertEqual(self.kinds(world), ["qa"])
+
+    def references(self, file_id):
+        """Every way another card can name a file."""
+        link = f"synthetic://drive/{file_id}"
+        receipt = {"kind": "drive_preview", "state": "verified", "file_id": file_id, "sha256": "0" * 64}
+        preview = {"status": hr.READY, "file_id": file_id, "sha256": "0" * 64, "version": 1, "qa": "passed",
+                   "link": link}
+        return {"preview": lambda c: c["card"].update(preview=preview),
+                "receipt": lambda c: c["receipts"].append(receipt),
+                "downstream receipt": lambda c: c["receipts"].append({**receipt, "kind": "metricool"}),
+                "link alone": lambda c: c["card"].update(preview={**preview, "file_id": "syn-z"})}
+
+    def assert_conflict(self, world, *effects):
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual(e["state"], "held")
+            self.assertIn("conflicting_records", self.codes(e))
+        self.assertEqual(self.kinds(world), list(effects))
+
+    def test_another_card_naming_the_planned_file_holds_before_any_effect(self):
+        for name, refer in self.references(PID).items():
+            with self.subTest(by=name):
+                world = self.pair()
+                tidy = copy.deepcopy(world.items[1])
+                refer(world.items[1]["current"])
+                self.assert_conflict(world)
+                world.items[1] = tidy  # and after a restart, with the reference gone
+                self.n += 1
+                later = Faulty(doc(item(), item("b", None, 1, "other media")), self.tmp / f"restart{self.n}")
+                self.assert_conflict(later)
+                self.assertEqual((later.drive, world.drive), ({}, {}))
+
+    def test_reference_arriving_after_any_claim_stops_that_effect(self):
+        for n, step in enumerate(self.STEPS):
+            with self.subTest(step=step):
+                world = self.pair()
+                refer = self.references(PID)["receipt"]
+                with self.at_claim(step, lambda world=world: refer(world.items[1]["current"])):
+                    e = hr.recover(world, IID, self.state)
+                self.assertIn("conflicting_records", self.codes(e))
+                self.assertEqual(self.kinds(world), ["qa", "transition", "upload"][:max(n - 1, 0)])
+
+    def test_file_another_item_was_seen_with_stays_theirs(self):
+        world = self.pair()
+        refer = self.references("syn-x")["receipt"]
+        refer(world.items[1]["current"])
+        self.assertEqual(hr.recover(world, OTHER, self.state)["state"], "held")  # seen on the other card
+        world.items[1]["current"]["receipts"] = []
+        world.drive["syn-x"] = drive_file("syn-x", NAME)  # now it looks like this item's
+        self.assert_conflict(world)
+
+    def test_planned_file_of_another_item_on_this_card_holds(self):
+        world = self.pair()
+        theirs = hr.preview_id(OTHER, world.items[1]["trusted"]["export_sha256"])
+        self.references(theirs)["receipt"](world.items[0]["current"])
+        self.assert_conflict(world)
+
+    def test_other_card_that_cannot_be_read_holds_after_restart(self):
+        for error in (Crash, OSError):
+            with self.subTest(error=error.__name__):
+                world = self.pair()
+
+                def observe(iid, world=world, error=error):
+                    if iid == OTHER:
+                        raise error("synthetic")
+                    return hr.SyntheticWorld.observe(world, iid)
+                world.observe = observe
+                if error is Crash:
+                    with self.assertRaises(Crash):
+                        hr.recover(world, IID, self.state)
+                else:
+                    self.assertEqual(hr.recover(world, IID, self.state)["state"], "held")
+                del world.observe
+                e = hr.recover(world, IID, self.state)
+                self.assertIn("observation_incomplete", self.codes(e))
+                self.assertEqual(world.effects, [])
 
 
 class Command(Base):

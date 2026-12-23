@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 9  # 9: readbacks and completed verifications that failed are durable holds
+JOURNAL_V = 10  # 10: file references are kept and checked across items
 DOWNSTREAM = ("metricool", "publish", "release")
 LINK = "synthetic://drive/"
 # seen once, these hold the item for good: a later tidy read can't show what the doubtful one meant
@@ -438,6 +438,19 @@ def _identity(value) -> bool:
     return isinstance(value, str) and bool(_ID.match(value))
 
 
+def _references(card, downstream: bool = False) -> set:
+    """Every file ID a card names, in any shape: receipts, preview and links."""
+    ids = set()
+    for d in _dicts(card):
+        if not downstream and d.get("kind") in DOWNSTREAM:
+            continue
+        if _identity(d.get("file_id")):
+            ids.add(d["file_id"])
+        ids.update(v[len(LINK):] for v in d.values()
+                   if isinstance(v, str) and v.startswith(LINK) and _identity(v[len(LINK):]))
+    return ids
+
+
 def _doubts(card, sha) -> set:
     """What the card shows as unsettled, readable on its own even when the rest of the observation isn't."""
     found = set()
@@ -455,7 +468,7 @@ def _doubts(card, sha) -> set:
 
 
 def _observe(world, iid: str, seen: _Seen) -> tuple:
-    """The only read of the card and of Drive. What each read shows, identities and doubts, is kept before the next
+    """The only read of this item's card and of Drive. What each read shows, identities and doubts, is kept before the next
     read and before anything is validated, from partial or invalid data too. (trusted, card, listing, identities)."""
     got, failed, known = {}, [], set()
 
@@ -496,15 +509,7 @@ def _observe(world, iid: str, seen: _Seen) -> tuple:
     keep(ids, doubts)
 
     card = read("card", lambda: world.observe(iid))
-    ids = set()
-    for d in _dicts(card):
-        if d.get("kind") in DOWNSTREAM:
-            continue
-        if _identity(d.get("file_id")):
-            ids.add(d["file_id"])
-        ids.update(v[len(LINK):] for v in d.values()
-                   if isinstance(v, str) and v.startswith(LINK) and _identity(v[len(LINK):]))
-    keep(ids, _doubts(card, sha))
+    keep(_references(card), _doubts(card, sha))
 
     if failed:
         raise failed[0] if isinstance(failed[0], Stop) else Stop("evidence_unavailable")
@@ -558,11 +563,26 @@ def _collect(world, iid: str, seen: _Seen) -> dict:
     _read(lambda: world.authorization(iid), check_authorization)
     files = _read(lambda: check_listing(raw))
     others = _read(world.records, lambda all_: [(check_key(k), check_trusted(x)) for k, x in all_])
+    # what every other item plans, shows or has ever shown, kept card by card
+    mine = known | ({preview_id(iid, t["export_sha256"])} if t["export_sha256"] else set())
+    theirs = set()
+    for k, x in others:
+        other = item_id(k)
+        if other == iid:
+            continue
+        card = _read(lambda: world.observe(other))
+        named = seen.add(other, _references(card, downstream=True))
+        if x["export_sha256"]:
+            named.add(preview_id(other, x["export_sha256"]))
+        if named & mine:
+            seen.hold(iid, ["conflicting_records"])
+        theirs |= named
+        _read(lambda: card, check_current)
     original = size = None
     if t["export_sha256"]:
         path = _read(lambda: world.original(iid))
         original, size = _read(lambda: file_sha256(path)), _read(lambda: path.stat().st_size)
-    return {"key": key, "t": t, "c": c, "files": files, "others": others, "known": known,
+    return {"key": key, "t": t, "c": c, "files": files, "others": others, "known": known, "theirs": theirs,
             "original": original, "size": size}
 
 
@@ -573,6 +593,10 @@ def _judge(world, iid: str, steps: dict, observed: dict, expect=None) -> tuple[d
     card, why = c["card"], []
     sha = t["export_sha256"]
     if any(item_id(k) != iid and (k["card"] == key["card"] or (sha and x["export_sha256"] == sha)) for k, x in others):
+        why.append("conflicting_records")
+    planned = {preview_id(iid, sha)} if sha else set()
+    saved_id = steps.get("upload", {}).get("evidence", {}).get("file_id")
+    if observed["theirs"] & (known | planned | ({saved_id} if saved_id else set())):  # one file, two owners
         why.append("conflicting_records")
     if sha is None:
         why.append("original_hash_missing")
@@ -1029,11 +1053,25 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
         baseline = {k: c["card"][k] for k in CARD_KEPT}
 
         def check(*_):
+            """(result, intact). The checks get a private copy written from the bytes just hashed."""
             try:
-                return _read(lambda: world.qa(iid, staged), check_qa)
-            except Stop:
-                return None
-        result = send("qa", {"baseline": baseline}, check)
+                data = staged.read_bytes()
+                if hashlib.sha256(data).hexdigest() != sha:
+                    return None, False
+                with tempfile.TemporaryDirectory(dir=staged.parent) as private:
+                    copy_ = Path(private) / staged.name
+                    copy_.write_bytes(data)
+                    try:
+                        result = _read(lambda: world.qa(iid, copy_), check_qa)
+                    except Stop:
+                        result = None
+                    return result, _intact(copy_, sha) and _intact(staged, sha)
+            except OSError:
+                return None, False
+        result, intact = send("qa", {"baseline": baseline}, check)
+        if not intact:
+            settle("qa", "failed", {"baseline": baseline, "code": "staged_changed"})
+            raise Stop("staged_changed")
         if result is None:
             settle("qa", "failed", {"baseline": baseline, "code": "qa_uncertain"})
             raise Stop("qa_uncertain")
@@ -1047,8 +1085,6 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
             code = "qa_uncertain"
         elif not _qa_bound({"result": result}, t):
             code = "qa_evidence_mismatch"
-        elif not _intact(staged, sha):
-            code = "staged_changed"
         if code:
             settle("qa", "failed", {"baseline": baseline, "code": code})
             raise Stop(code)
