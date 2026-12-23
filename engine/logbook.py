@@ -16,6 +16,8 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
+import locker_room
+
 
 # ---------- reviewer contact (pipeline.json "production_contact", off by default; docs/production-contact.md) ----------
 
@@ -560,15 +562,25 @@ def playback(check: dict | None) -> str:
     return "playback check at 1×: passed (" + ", ".join(b for b in bits if b) + ")"
 
 
+def check_name(cfg: dict, tag: str, version) -> str:
+    """A saved export check's file name. With the locker-room rule on it names the sampler, so code from before or
+    after a sampler change never reads the other's evidence."""
+    return f"export-check{tag}-v{version}{('.' + locker_room.SAMPLER) if locker_room.enabled(cfg) else ''}.json"
+
+
 def export_check(cfg: dict, ref: str, version) -> dict | None:
     sid, _, cut = ref.partition("#")
-    f = cfg["data"] / "drafts" / sid / f"export-check{('-' + cut) if cut else ''}-v{version}.json"
+    f = cfg["data"] / "drafts" / sid / check_name(cfg, ('-' + cut) if cut else '', version)
     if not f.exists():  # a voiceover take keeps its export check with the take
-        f = cfg["data"].parent / "voiceover" / sid / f"export-check-v{version}.json"
+        f = cfg["data"].parent / "voiceover" / sid / check_name(cfg, "", version)
     try:
-        return json.loads(f.read_text())
+        check = json.loads(f.read_text())
     except (OSError, json.JSONDecodeError):
         return None
+    # a failed check stays readable; a pass counts only when it is bound to this sampler and policy
+    if locker_room.enabled(cfg) and not check.get("problems") and not locker_room.bound(check):
+        return None
+    return check
 
 
 def link_preview(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None) -> dict:

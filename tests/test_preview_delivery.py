@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import autoedit  # noqa: E402
 import dot_drive  # noqa: E402
+import locker_room  # noqa: E402
 import logbook  # noqa: E402
 import metricool_auto  # noqa: E402
 import notion_api  # noqa: E402
@@ -314,6 +315,36 @@ class Delivery(Base):
         for check, tested in (({"problems": []}, "0" * 64), ({"problems": [], "sha256": "0" * 64}, SHA)):
             with self.assertRaisesRegex(RuntimeError, "QA failed"):
                 autoedit.qa_evidence(p, check, self.out, tested)
+
+
+class SamplerUpgrade(Base):
+    """A render in flight across a sampler change, with the locker-room rule on."""
+
+    def evidence(self):
+        return {"problems": [], "sha256": SHA, "qa_passed_at": "2026-12-23T10:00:00+00:00",
+                "locker": {"sampler": locker_room.SAMPLER, "policy": locker_room.VERSION, "sha256": SHA}}
+
+    def test_an_earlier_pass_delivers_nothing_until_checked_again(self):
+        self.cfg["broll"] = {"locker_room_exclusion": True}
+        pd.reconcile(self.cfg)
+        self.assertEqual((self.drive.uploads, self.status()), (0, "Delivery failed"))
+        (self.check_p.parent / logbook.check_name(self.cfg, "", 1)).write_text(json.dumps(self.evidence()))
+        self.later()
+        pd.reconcile(self.cfg)
+        self.assertEqual((self.drive.uploads, self.status()), (1, "Ready for review"))
+
+    def test_code_from_before_the_change_sees_no_new_pass(self):
+        self.cfg["broll"] = {"locker_room_exclusion": True}
+        self.check_p.unlink()
+        (self.check_p.parent / logbook.check_name(self.cfg, "", 1)).write_text(json.dumps(self.evidence()))
+        self.assertFalse(self.check_p.exists())  # the one name earlier code reads
+
+    def test_a_delivered_preview_is_left_alone_by_the_upgrade(self):
+        pd.reconcile(self.cfg)
+        before = (len(self.notion.writes), self.drive.uploads)
+        self.cfg["broll"] = {"locker_room_exclusion": True}
+        pd.reconcile(self.cfg)
+        self.assertEqual((len(self.notion.writes), self.drive.uploads), before)
 
 
 class Release(Base):

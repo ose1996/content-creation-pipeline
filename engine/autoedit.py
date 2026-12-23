@@ -36,6 +36,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common
 import preview_delivery  # noqa: E402
 import locker_room  # noqa: E402
+import logbook  # noqa: E402
+from frame_coverage import QAError  # noqa: E402
 import model_policy  # noqa: E402
 from common import ROOT, pipeline  # noqa: E402
 from brief import as_prompt, get_brief  # noqa: E402
@@ -377,17 +379,18 @@ def checked_export(cfg: dict, out: Path, plan: dict, man: dict, caption_words: l
             "file": out.name, "sha256": sha}
 
 
-def qa_evidence(path: Path, check: dict, out: Path, tested: str) -> dict:
+def qa_evidence(path: Path, check: dict, out: Path, tested: str, locker: dict | None = None) -> dict:
     """A passed check bound to the exact bytes it passed, with when it did. tested: the file's SHA-256 before the
     picture, playback and privacy checks; a file that changed since, or a check of other bytes, is never bound. The same
     bytes keep their first time."""
     sha = file_sha256(out)
-    if sha != tested or check.get("sha256") not in (None, sha):
+    if sha != tested or check.get("sha256") not in (None, sha) or (locker and locker["sha256"] != sha):
         raise RuntimeError("QA failed: the file changed while it was checked")
     old = common.read_json(path, {})
     at = (old.get("qa_passed_at") if old.get("sha256") == sha else None) or check.get("qa_passed_at") \
         or datetime.now(timezone.utc).isoformat(timespec="seconds")
-    return {**check, "sha256": sha, "bytes": out.stat().st_size, "qa_passed_at": at}
+    return {**check, "sha256": sha, "bytes": out.stat().st_size, "qa_passed_at": at,
+            **({"locker": locker} if locker else {})}
 
 
 RENDER_KEYS = ("title", "subtitle", "data_card", "fixes", "scenes", "drop", "cuts", "scene_times", "mode", "start_at",
@@ -411,7 +414,9 @@ RENDERS = "live-renders.json"  # data/: what went into a live highlight's render
 def render_key(cfg: dict, plan: dict, man: dict) -> str:
     s = Path(man["path"]).stat()
     return common.digest([EXPORT_V, {k: plan.get(k) for k in RENDER_KEYS}, man.get("source_id"), s.st_size, s.st_mtime_ns,
-                          common.digest(man.get("transcript")), pins(cfg)], 32)
+                          common.digest(man.get("transcript")), pins(cfg),
+                          # a render checked under other sampling rules is never reused as checked
+                          *([locker_room.SAMPLER, locker_room.VERSION] if locker_room.enabled(cfg) else [])], 32)
 
 
 def clips_cover(props: dict) -> list[str]:
@@ -831,20 +836,23 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
     tested = file_sha256(out) if out.is_file() else ""
     check = checked_export(cfg, out, plan, man, props["words"], props.get("durationInSeconds"), still or 0.0)
     probs = check["problems"]
+    locker = None
     if not probs:
-        probs.extend(locker_room.problem(cfg, out))
+        found, locker = locker_room.finished(cfg, out, props.get("durationInSeconds"))
+        probs.extend(found)
     if not check.get("picture"):
         (cfg["data"] / "drafts" / sid).mkdir(parents=True, exist_ok=True)
-        check_p = (cfg["data"] / "drafts" / sid / f"export-check{('-c' + str(plan['cut'])) if plan.get('cut') else ''}"
-                                                  f"-v{plan.get('version')}.json")
+        check_p = cfg["data"] / "drafts" / sid / logbook.check_name(
+            cfg, f"-c{plan['cut']}" if plan.get("cut") else "", plan.get("version"))
         if not probs:
-            check = qa_evidence(check_p, check, out, tested)
+            check = qa_evidence(check_p, check, out, tested, locker)
         check_p.write_text(json.dumps(check, indent=1))
     clear_progress()  # the export checks are done: nothing is rendering now
     if probs:  # never let a broken video reach Drive or Metricool
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
         out.rename(bad)
-        raise RuntimeError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})")
+        raise QAError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})",
+                      getattr(probs[0], "qa_code", "unknown"))
     # An update replaces the earlier version (only once the new render has succeeded).
     # A one-pass live highlight's earlier renders stay: a package names each of them.
     # With private preview delivery the Ready folder's copy is delivery's own upload: none is made or removed here.
@@ -886,14 +894,16 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
 def reuse_render(cfg: dict, sid: str, plan: dict, made: dict, ready_dir: Path | None) -> dict:
     """The same edit of the same source by the same renderer is already made and checked (a run that stopped before
     recording it, or a version that only changed words on the card): that file stands, nothing is rendered or played."""
-    if problems := locker_room.problem(cfg, Path(made["output"])):
-        raise RuntimeError("Cannot reuse this edit. " + "; ".join(problems))
-    if file_sha256(Path(made["output"])) != made["sha256"]:
-        raise RuntimeError("QA failed: the file changed while it was checked")
+    problems, locker = locker_room.finished(cfg, Path(made["output"]), (made.get("res") or {}).get("expected_s"))
+    if problems:
+        raise QAError("Cannot reuse this edit. " + "; ".join(problems), problems[0].qa_code)
+    if file_sha256(Path(made["output"])) != made["sha256"] or (locker and locker["sha256"] != made["sha256"]):
+        raise QAError("QA failed: the file changed while it was checked", "unknown")
     common.tally("renders reused")
     out, d, ctag = Path(made["output"]), cfg["data"] / "drafts" / sid, f"-c{plan['cut']}" if plan.get("cut") else ""
     d.mkdir(parents=True, exist_ok=True)
-    (d / f"export-check{ctag}-v{plan.get('version')}.json").write_text(json.dumps(made["check"], indent=1))
+    check = {**made["check"], "sha256": made["sha256"], "locker": locker} if locker else made["check"]
+    (d / logbook.check_name(cfg, ctag, plan.get("version"))).write_text(json.dumps(check, indent=1))
     (d / f"plan{ctag}.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
     own = preview_delivery.uploads_itself(cfg) and plan.get("approved")
     if ready_dir and not own and not (ready_dir / out.name).exists():

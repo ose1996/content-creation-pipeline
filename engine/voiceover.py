@@ -47,6 +47,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 import locker_room  # noqa: E402
+from frame_coverage import QAError  # noqa: E402
 from common import pipeline  # noqa: E402
 from ingest import FFMPEG, WHISPER, WHISPER_DIR, source_id, transcribe as whisper  # noqa: E402
 import notion_api  # noqa: E402
@@ -2036,10 +2037,9 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
             shutil.copy2(out, ready_dir / out.name)
             from publish import drive_link
             link = drive_link(ready_dir / out.name, 180)
-        from logbook import queue_update
-        from logbook import playback
+        from logbook import check_name, playback, queue_update
         try:
-            check = json.loads((Path(t["local"]).parent / f"export-check-v{ver}.json").read_text())
+            check = json.loads((Path(t["local"]).parent / check_name(cfg, "", ver)).read_text())
         except (OSError, json.JSONDecodeError):
             check = None
         if not preview_delivery.active(cfg):  # delivery is then the only writer of the card's link
@@ -2111,6 +2111,7 @@ def queue_for_metricool(cfg: dict, st: dict, ready_dir: Path) -> None:
 def render(cfg: dict, take: dict, plan: dict) -> Path:
     """Render exactly the plan: the voice span untouched (one fixed gain), the timeline's shots, the captions."""
     import autoedit as ae
+    from logbook import check_name
     rel = f"jobs/{cfg['name']}/{take['id']}"
     job = ae.RENDER / "public" / rel
     job.mkdir(parents=True, exist_ok=True)
@@ -2161,25 +2162,28 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
         props["captionsLow"] = {"windows": win, "top": low}
     short = ae.clips_cover(props)
     if short:
-        raise RuntimeError("QA failed: " + "; ".join(short))
+        raise QAError("QA failed: " + "; ".join(short), "unknown")
     out = cfg["out"] / f"{datetime.now():%Y-%m-%d}_{ae.slug(plan['title'])}-vo-v{take['version']}_{take['id'][3:9]}.mp4"
     ae.render(cfg, job, props, out, post=take["id"], title=plan["title"])
     tested = ae.file_sha256(out) if out.is_file() else ""
     still_until = plan["timeline"][0]["to"] if plan["timeline"][0].get("still_of") else 0.0
-    probs = ae.qa_video(out, D, still_until=still_until) or locker_room.problem(cfg, out)
+    probs, locker = ae.qa_video(out, D, still_until=still_until), None
+    if not probs:
+        probs, locker = locker_room.finished(cfg, out, D)
+    check_p = Path(take["local"]).parent / check_name(cfg, "", take["version"])
     if not probs:
         check = ae.verify_export(out, {"mode": "full_take"}, {"path": str(job / "voice_src.wav"), "duration_s": D},
                                  words)
-        (Path(take["local"]).parent / f"export-check-v{take['version']}.json").write_text(json.dumps(check, indent=1))
+        check_p.write_text(json.dumps(check, indent=1))
         probs = check["problems"]
         if not probs:
-            check_p = Path(take["local"]).parent / f"export-check-v{take['version']}.json"
-            check_p.write_text(json.dumps(ae.qa_evidence(check_p, check, out, tested), indent=1))
+            check_p.write_text(json.dumps(ae.qa_evidence(check_p, check, out, tested, locker), indent=1))
     ae.clear_progress()  # the export checks are done: nothing is rendering now
     if probs:
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
         out.rename(bad)
-        raise RuntimeError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})")
+        raise QAError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})",
+                      getattr(probs[0], "qa_code", "unknown"))
     return out
 
 

@@ -1,0 +1,237 @@
+"""Sampling identities on synthetic numbered frames with the installed FFmpeg. The oracle is each frame's own number
+and the timestamps it was written with, never a second decode. No model call, no creator file."""
+import json
+import math
+from fractions import Fraction
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+import auto_recheck
+import frame_coverage as fc
+import locker_room as room
+
+FF = auto_recheck.installed_ffmpeg()
+W, H = 90, 160
+SKIP = {"shirtless": True, "locker_room": True, "other_person": True, "other_reflection": False}
+ALLOW = dict(SKIP, other_person=False)
+
+
+def ffmpeg(*args, **kw):
+    return subprocess.run([str(FF), "-v", "error", "-y", *map(str, args)], check=True, capture_output=True, **kw)
+
+
+def numbered(path: Path, frames: int, rate: int = 30, audio: float | None = None, red_last: bool = False,
+             setpts: str | None = None, codec=("-bf", "0")):
+    """Frame n is a flat colour that spells n."""
+    raw = bytearray()
+    for n in range(frames):
+        colour = (250, 10, 250) if red_last and n == frames - 1 else (n % 16 * 16 + 8, n // 16 % 16 * 16 + 8,
+                                                                      n // 256 * 16 + 8)
+        raw += bytes(colour) * (W * H)
+    sound = [] if audio is None else ["-f", "lavfi", "-i", f"sine=r=48000:d={audio}"]
+    ffmpeg("-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", rate, "-i", "pipe:0", *sound,
+           *(["-vf", f"setpts='{setpts}'", "-fps_mode", "vfr"] if setpts else []),
+           "-c:v", "libx264", "-pix_fmt", "yuv444p", "-qp", "0", *codec, *(["-c:a", "aac"] if sound else []), path,
+           input=bytes(raw))
+
+
+def number(picture: bytes) -> int:
+    at = (256 * 288 + 144) * 3
+    r, g, b = (min(15, max(0, round((c - 8) / 16))) for c in picture[at:at + 3])
+    return r + 16 * g + 256 * b
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.dir = Path(t.name)
+
+    def file(self, name, frames, **kw) -> Path:
+        path = self.dir / name
+        numbered(path, frames, **kw)
+        return path
+
+    def sheets(self, path, start, end, **kw) -> list[list[int]]:
+        """The frame numbers actually on each sheet, read off the decoded pictures."""
+        cov, out, at = fc.Coverage(FF, path, start, end, **kw), [], start
+        while at < end:
+            pictures, count = cov.sheet(at)
+            self.assertLessEqual(count, fc.SHEET)
+            self.assertEqual(len(pictures), count * fc.FRAME_BYTES)
+            out.append([number(pictures[i * fc.FRAME_BYTES:(i + 1) * fc.FRAME_BYTES]) for i in range(count)])
+            at = min(at + 12, end)
+        return out
+
+    def held(self, path, start, end, words, **kw):
+        with self.assertRaises(fc.QAError) as caught:
+            self.sheets(path, start, end, **kw)
+        self.assertEqual(caught.exception.qa_code, "coverage")
+        self.assertRegex(str(caught.exception), words)
+
+
+def oracle(times, start, end, stop):
+    """times: when each frame comes on screen; stop: when the last one leaves."""
+    visible = min(Fraction(str(end)), Fraction(stop))
+    at = lambda t: max(i for i, x in enumerate(times) if x <= t)  # noqa: E731
+    got = [at(Fraction(str(start)) + Fraction(k, 4))
+           for k in range(math.ceil((visible - Fraction(str(start))) * 4))]
+    final = max(i for i, x in enumerate(times) if x < visible)
+    return got + ([final] if final > got[-1] else [])
+
+
+class Timing(Case):
+    def test_container_longer_than_picture_by_a_sound_tail(self):
+        path = self.file("tail.mp4", 1890, audio=63.06)  # 63.00 s of picture in a 63.06 s container
+        old = subprocess.run([str(FF), "-v", "error", "-nostdin", "-xerror", "-ss", "60", "-t", "3.06", "-i", str(path),
+                              "-an", "-vf", "fps=4:start_time=0:round=up,scale=8:8", "-frames:v", "13", "-pix_fmt",
+                              "rgb24", "-f", "rawvideo", "pipe:1"], capture_output=True, check=True)
+        self.assertEqual(len(old.stdout) // 192, 12)  # the old request: 13 asked, 12 given, exit status 0
+        line = fc.Timeline(FF, path)
+        self.assertEqual((line.video_end, len(line.starts)), (63, 1890))
+        self.assertGreater(line.container_end, Fraction("63.04"))
+        times = [Fraction(n, 30) for n in range(1890)]
+        sheets = self.sheets(path, 0.0, 63.06, whole=True, expected_s=63.0)
+        self.assertEqual([len(s) for s in sheets], [48, 48, 48, 48, 48, 13])
+        self.assertEqual(sum(sheets, []), oracle(times, 0, 63.06, 63))
+        self.assertEqual(sheets[-1][-1], 1889)
+
+    def test_quarter_seconds_and_short_clips(self):
+        path = self.file("three.mp4", 90)
+        times = [Fraction(n, 30) for n in range(90)]
+        for start, end in ((0, 3.0), (0, 2.75), (0, 2.76), (0.25, 1.6), (1.3, 2.9), (0, 0.1), (2.95, 3.0),
+                           (0, 3.01)):
+            self.assertEqual(sum(self.sheets(path, start, end), []), oracle(times, start, end, 3), (start, end))
+        self.assertEqual(self.sheets(path, 0, 0.1), [[0, 2]])
+        self.held(path, 0, 3.1, "incomplete frame coverage")     # no sound to explain the excess
+        self.held(path, 0, 3.0, "approved cut", expected_s=3.6)
+
+    def test_twelve_second_boundaries_never_add_a_call(self):
+        path = self.file("long.mp4", 363, audio=12.1)  # 12.10 s
+        line = fc.Timeline(FF, path)
+        with patch.object(fc.Timeline, "decode") as decode:
+            # 48 targets and an uncovered final picture: a second call would be needed
+            for start, end in ((0.0, 12.0), (0.1, 12.1), (0.0, 11.9)):
+                self.held(path, start, end, "authorized visual calls")
+            decode.assert_not_called()
+        for end, sizes in ((11.5, [47]), (11.75, [48]), (12.1, [48, 2])):
+            got = fc.plan(line, Fraction(0), fc.exact(end))
+            self.assertEqual([len(s) for s in got if s], sizes, end)
+            self.assertLessEqual(len(got), math.ceil(end / 12))
+        # the next window exists but holds no picture: the final one goes there, still within two calls
+        short = self.file("edge.mp4", 360, audio=12.02)
+        got = fc.plan(fc.Timeline(FF, short), Fraction(0), Fraction("12.02"))
+        self.assertEqual([[i for _, i in s] for s in got][1], [359])
+
+    def test_variable_rate_and_nonzero_start(self):
+        # ten frames a tenth apart, then three tenths apart: a long-held picture covers several targets
+        times = [Fraction(n if n < 10 else 10 + (n - 10) * 3, 10) for n in range(30)]
+        stop = times[-1] + Fraction(3, 10)
+        for name, codec in (("vfr.mp4", ("-bf", "0")), ("vfr-b.mp4", ("-qp", "12", "-bf", "3", "-b_strategy", "0"))):
+            path = self.file(name, 30, rate=10, setpts="round(if(lt(N,10),N,10+(N-10)*3)/10/TB)", codec=codec)
+            line = fc.Timeline(FF, path)
+            self.assertEqual(line.starts, times)
+            if codec[-1] == "0" and "3" in codec:  # this one really has reordered (B) pictures
+                packets = ffmpeg("-i", path, "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-").stdout.decode()
+                rows = [x.split(",") for x in packets.splitlines() if not x.startswith("#")]
+                self.assertTrue(any(int(x[1]) != int(x[2]) - int(rows[0][2]) + int(rows[0][1]) for x in rows))
+            end = float(line.video_end)
+            self.assertEqual(sum(self.sheets(path, 0, end), []), oracle(times, 0, end, line.video_end), name)
+        self.assertGreaterEqual(line.video_end, stop - Fraction(2, 10))
+        plain = self.file("plain.mp4", 90, audio=3.0, codec=())
+        moved = self.dir / "moved.mp4"
+        ffmpeg("-i", plain, "-c", "copy", "-output_ts_offset", "5", moved)
+        line = fc.Timeline(FF, moved)  # the sound's priming starts just before the first picture
+        lead = 5 - line.origin
+        self.assertTrue(Fraction(2, 100) < lead < Fraction(3, 100), lead)
+        self.assertEqual(sum(self.sheets(moved, 0.5, 2.5), []),
+                         oracle([lead + Fraction(n, 30) for n in range(90)], 0.5, 2.5, 3 + lead))
+
+    def test_trimmed_edit_list_keeps_only_visible_pictures(self):
+        path = self.file("src.mp4", 90, codec=("-g", "300"))
+        cut = self.dir / "cut.mp4"
+        ffmpeg("-ss", "0.5", "-i", path, "-c", "copy", cut)  # earlier packets stay, marked as not shown
+        line = fc.Timeline(FF, cut)
+        got = sum(self.sheets(cut, 0, float(line.video_end)), [])
+        self.assertEqual(got, [15 + i for i in oracle([Fraction(n, 30) for n in range(75)], 0, 2.5, Fraction(5, 2))])
+
+    def test_sound_tails(self):
+        ok = self.file("small.mp4", 90, audio=3.2)
+        self.assertEqual(sum(self.sheets(ok, 0, 3.2, whole=True), [])[-1], 89)
+        long = self.file("cut-short.mp4", 90, audio=4.0)
+        self.held(long, 0, 4.0, "the sound at", whole=True)
+        self.held(long, 0, 4.0, "incomplete frame coverage")
+        self.assertEqual(sum(self.sheets(long, 0, 2.0), [])[-1], 59)  # a range inside the picture is unaffected
+
+    def test_truncated_and_corrupt_files_are_held(self):
+        path = self.file("whole.mp4", 90, codec=("-bf", "0", "-g", "30", "-movflags", "+faststart"))
+        data = path.read_bytes()
+        cut = self.dir / "truncated.mp4"
+        cut.write_bytes(data[:len(data) // 2])
+        self.held(cut, 0, 3.0, "failed")
+        self.held(cut, 0, 0.5, "failed")  # even a range before the damage
+        bad = self.dir / "corrupt.mp4"
+        start = data.index(b"mdat") + (len(data) - data.index(b"mdat")) // 3
+        bad.write_bytes(data[:start] + b"\xff" * 600 + data[start + 600:])
+        self.held(bad, 0, 3.0, "failed|incomplete")
+        (self.dir / "junk.mp4").write_bytes(b"not a video")
+        self.held(self.dir / "junk.mp4", 0, 1.0, "no container duration")
+
+
+class Verdicts(Case):
+    """locker_room.check end to end, the model replaced by a reader of the sheet itself."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg = {"data": self.dir, "broll": {"locker_room_exclusion": True}}
+        self.sheets_seen = 0
+
+    def model(self, prompt, tools):
+        self.sheets_seen += 1
+        sheet = prompt.split("contact sheet ")[1].split(" of a creator")[0]
+        rgb = ffmpeg("-i", sheet, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1").stdout
+        magenta = sum(1 for i in range(0, len(rgb), 3 * 997) if rgb[i] > 200 and rgb[i + 1] < 60 and rgb[i + 2] > 200)
+        return json.dumps(SKIP if magenta > 20 else ALLOW)
+
+    def ask(self, path, reply=None, **kw):
+        with patch("ingest.FFMPEG", FF), patch("publish.run_claude", side_effect=reply or self.model):
+            return room.inspect(self.cfg, path, **kw)
+
+    def test_exclusion_only_in_the_final_picture_is_found(self):
+        path = self.file("end.mp4", 90, red_last=True, audio=3.1)
+        with patch("ingest.probe", return_value={"duration_s": 3.1}):
+            self.assertEqual(self.ask(path, expected_s=3.0), (False, room.EXCLUDE, "exclusion"))
+        self.assertEqual(self.ask(path, start=0.0, end=2.5), (True, "", None))
+
+    def test_undecided_unverified_stale_and_altered(self):
+        path = self.file("a.mp4", 90)
+        ok, why, code = self.ask(path, reply=lambda *a, **k: json.dumps(dict(ALLOW, other_person=None)),
+                                 start=0.0, end=3.0)
+        self.assertEqual((ok, why, code), (None, room.UNKNOWN, "unknown"))
+        ok, why, code = self.ask(path, start=0.0, end=3.5)
+        self.assertEqual((ok, code, self.sheets_seen), (None, "coverage", 0))
+        # a verdict cached by the earlier sampler is never read
+        s = path.stat()
+        old = "locker:" + room.common.digest([str(path.resolve()), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns,
+                                             s.st_ctime_ns, 0.0, 3.0, room.VERSION], 48)
+        (self.dir / "locker-room-checks.json").write_text(json.dumps({old: False}))
+        self.assertIs(self.ask(path, start=0.0, end=3.0)[0], True)
+        self.assertIs(self.ask(path, start=0.0, end=3.0)[0], True)
+        self.assertEqual(self.sheets_seen, 1)
+        numbered(path, 90, red_last=True)
+        self.assertIs(self.ask(path, start=0.0, end=3.0)[0], False)
+
+        def replaces(prompt, tools):
+            path.write_bytes(path.read_bytes() + b"\0")
+            return json.dumps(ALLOW)
+        numbered(path, 60)
+        self.assertEqual(self.ask(path, reply=replaces, start=0.0, end=2.0), (None, room.UNKNOWN, "coverage"))
+
+
+if __name__ == "__main__":
+    unittest.main()
