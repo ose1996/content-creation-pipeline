@@ -3,6 +3,7 @@ import errno
 import hashlib
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -417,7 +418,7 @@ class OwnedStall(Records):
             self.cycle(599)
             self.assertEqual(rows.call_count, 0)
             self.cycle(600)
-            self.assertEqual(rows.call_count, 2)  # the one receipts check, then the incident's one inspection
+            self.assertEqual((rows.call_count, self.claims("inspect")), (1, 1))  # the one read, claimed
         with mock.patch.object(ri, "job_row", wraps=ri.job_row) as rows:
             for t in (900, 1800):
                 self.cycle(t)
@@ -911,6 +912,127 @@ class DisabledWritesNothing(Records):
             self.assertEqual((self.db_file.exists(), (cfg["data"] / ri.OWNER).exists()), (False, False))
         enable(cfg)
         self.assertTrue(ri.render_failed(cfg, "src_a", 1, PLAN, QAError("x")))
+
+
+class OneClaimedStallRead(Records):
+    progress = OwnedStall.progress
+
+    def setUp(self):
+        super().setUp()
+        self.post(status="pending")
+        (self.root / "workspace" / ".render.lock").mkdir()
+        run = ri.owned(self.cfg, "src_a", 1, PLAN)
+        run.__enter__()
+        self.addCleanup(run.__exit__, None, None, None)
+        self.progress()
+        self.cycle(0)
+
+    def read_count(self, *passes):
+        with mock.patch.object(ri, "job_row", wraps=ri.job_row) as rows, \
+                mock.patch.object(ri, "fingerprint", wraps=ri.fingerprint) as prints:
+            for t in passes:
+                self.cycle(t)
+        return rows.call_count, prints.call_count
+
+    def test_a_stall_is_one_claim_and_one_read(self):
+        self.assertEqual(self.read_count(700, 1400, 2100), (1, 0))
+        self.assertEqual(self.claims("inspect"), 1)
+
+    def test_a_pass_killed_during_the_read_has_spent_it(self):
+        code = ("import json, os, signal, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import render_incidents as ri\n"
+                "cfg = {'name': 't', 'data': Path(sys.argv[2]), 'render_diagnosis': {'enabled': True}}\n"
+                "ri.process_identity = lambda pid: f'started {pid}'\n"
+                "ri.cycle(cfg, now=tuple(json.loads(sys.argv[3])), fresh=lambda: cfg,\n"
+                "         reader=lambda *_: os.kill(os.getpid(), signal.SIGKILL))\n")
+        child = subprocess.run([sys.executable, "-B", "-c", code, str(Path(ri.__file__).parent), str(self.cfg["data"]),
+                                json.dumps(at(700))], capture_output=True, text=True, timeout=60)
+        self.assertEqual(child.returncode, -signal.SIGKILL, child.stderr)
+        self.assertEqual(([i["class"] for i in ri.view(self.cfg)], self.claims("inspect")), (["stalled"], 1))
+        self.assertEqual(self.read_count(1400, 2100), (0, 0))
+        self.assertEqual(self.claims(), 0)
+
+    def test_a_pass_that_dies_before_the_claim_reads_once_later(self):
+        with mock.patch.object(ri, "_claim", side_effect=KeyboardInterrupt), \
+                mock.patch.object(ri, "job_row", wraps=ri.job_row) as rows:
+            self.assertRaises(KeyboardInterrupt, self.cycle, 700)
+        self.assertEqual((rows.call_count, [i["class"] for i in ri.view(self.cfg)]), (0, ["stalled"]))
+        self.assertEqual(self.read_count(1400, 2100), (1, 0))
+
+
+class NoRetryCarriedOver(Records):
+    post, note = BoundedRetry.post, BoundedRetry.note
+
+    def setUp(self):
+        super().setUp()
+        con = self.db()
+        con.execute("alter table scripts add column plan text")
+        con.commit()
+        con.close()
+        profile = self.root / "profile"
+        profile.mkdir()
+        self.cfg["dir"] = profile
+        self.writes = 0
+        self.set(retries=True)
+        self.post()
+        ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
+        self.reader = mock.Mock(return_value="read")
+
+    def set(self, enabled=True, retries=False):
+        p = self.cfg["dir"] / "pipeline.json"
+        p.write_text(json.dumps({"render_diagnosis": {"enabled": enabled, "retries": retries}}))
+        self.writes += 1
+        os.utime(p, ns=(self.writes * 10**9,) * 2)
+        self.cfg["render_diagnosis"] = {"enabled": enabled, "retries": retries}
+
+    def run_at(self, after, reader=None):
+        ri.cycle(self.cfg, now=at(after), reader=reader or self.reader)
+
+    def assert_never_retried(self):
+        for t in (400, 800, 4000):
+            self.run_at(t)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 0))
+
+    def test_left_on_it_is_retried(self):
+        self.run_at(0, busy)
+        self.run_at(300)
+        self.assertEqual((self.reader.call_count, self.claims()), (1, 1))
+
+    def test_a_failure_seen_with_retries_off_is_not_retried_once_on(self):
+        self.set(retries=False)
+        self.run_at(0, busy)
+        self.set(retries=True)
+        self.assert_never_retried()
+
+    def test_retries_switched_off_during_the_read_schedule_nothing(self):
+        def read(*_):
+            self.set(retries=False)
+            busy()
+        self.run_at(0, read)
+        self.set(retries=True)
+        self.assert_never_retried()
+
+    def test_a_pass_with_retries_off_drops_a_waiting_one(self):
+        self.run_at(0, busy)
+        self.set(retries=False)
+        self.run_at(100)
+        self.assertIn("switched off", self.note())
+        self.set(retries=True)
+        self.assert_never_retried()
+
+    def test_off_and_on_again_with_no_pass_between_drops_it(self):
+        for off in ({"retries": False}, {"enabled": False}):
+            with self.subTest(off=off):
+                (self.cfg["data"] / ri.STORE).unlink()
+                self.set(retries=True)
+                ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
+                self.run_at(0, busy)
+                self.set(**off)
+                self.set(retries=True)
+                self.assert_never_retried()
+                self.assertIn("profile changed", self.note())
 
 
 class EnabledWatcher(unittest.TestCase):

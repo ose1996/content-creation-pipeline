@@ -92,6 +92,18 @@ def switch(cfg: dict) -> dict:
         return {}
 
 
+def _profile(cfg: dict) -> list | None:
+    """The pipeline.json a retry was scheduled under. Switching anything off and on rewrites the file, even when no
+    pass ran in between to see it."""
+    if "dir" not in cfg:
+        return None
+    try:
+        st = (Path(cfg["dir"]) / "pipeline.json").stat()
+    except OSError:
+        return None
+    return [st.st_ino, st.st_mtime_ns, st.st_ctime_ns]
+
+
 def qa_code(error: BaseException) -> str | None:
     """The structured reason set where the check failed; None when there is none. Never taken from the message."""
     v = getattr(error, "qa_code", None)
@@ -434,7 +446,8 @@ def ownership_clear(cfg: dict, rec: dict) -> bool:
 def owned(cfg: dict, job: str, revision: int, plan: dict):
     """script.py holds this around each of its renders. It gives that run's proof for render_verified (None when the
     store can't say where the run sits), and records who renders the exact revision: process, run, lock and pipeline.
-    Without that record a render is never called stalled. It never affects the render."""
+    Without that record a render is never called stalled. It never affects the render. The record carries a digest of
+    the post's record as the render started: what a retry of its stall would rest on."""
     run = None
     if enabled(cfg):
         try:
@@ -451,9 +464,13 @@ def owned(cfg: dict, job: str, revision: int, plan: dict):
             lock = lock_identity(cfg)
             process = lock and process_identity(os.getpid())
             if process and enabled(switch(cfg)):
+                try:
+                    inputs = fingerprint(cfg, job)
+                except (OSError, ValueError, AttributeError, sqlite3.Error):
+                    inputs = None  # nothing to compare with later: never retried
                 rec = {"pipeline": cfg["name"], "job": job, "revision": int(revision), "artifact": artifact_of(plan),
                        "pid": os.getpid(), "process": process, "execution": run["execution"], "lock": lock,
-                       "started": run["started"]}
+                       "started": run["started"], "inputs": inputs}
                 p = cfg["data"] / OWNER
                 with os.fdopen(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
                     json.dump(rec, f)
@@ -506,14 +523,11 @@ def observe(cfg: dict, now: tuple, fresh=None) -> None:
                         _put(con, rec)
             prev = {"checkpoint": cp, "since": up, "checked": False}
         elif not prev["checked"] and up - prev["since"] >= MISSED * INTERVALS[cp["stage"]]:
-            prev["checked"] = True  # the record is looked at this once
-            try:
-                job, inputs = job_row(cfg, o["job"]), fingerprint(cfg, o["job"])
-            except (OSError, ValueError, AttributeError, sqlite3.Error):
-                job, inputs = {"status": None, "version": o["revision"]}, None
-            if job and job["version"] == o["revision"] and job["status"] != "rendered":
-                _record(cfg, con, o["job"], o["revision"], o["artifact"], "stalled",
-                        {k: cp[k] for k in ("stage", "done", "total")}, wall, inputs, o["execution"])
+            prev["checked"] = True  # recorded once, from the run's own record: production is read by the inspection
+            inputs = o.get("inputs")
+            _record(cfg, con, o["job"], o["revision"], o["artifact"], "stalled",
+                    {k: cp[k] for k in ("stage", "done", "total")}, wall,
+                    inputs if isinstance(inputs, str) else None, o["execution"])
         con.execute("insert or replace into progress values (1, ?)", (json.dumps(prev),))
 
 
@@ -534,20 +548,29 @@ def _used_today(con, now: tuple) -> int:
 def _finish(cfg: dict, fresh, rec: dict, effect: str, outcome: str, note: str, retry: dict | None = None) -> None:
     with store(cfg, fresh) as con:
         con.execute("update claims set outcome = ? where effect = ?", (outcome, effect))
+        if retry and not retries_enabled(fresh()):
+            retry = None
         cur = _get(con, rec["id"])
         cur.update(note=note, retry=None if cur["drifted"] else retry)
         _put(con, cur)
 
 
 def _run(cfg: dict, fresh, rec: dict, effect: str, now: tuple, reader, again: bool) -> None:
-    retry = None
+    retry, profile = None, _profile(cfg)  # as it was before the read
     try:
         note, outcome = reader(cfg, rec), "read"
     except Exception as e:  # noqa: BLE001  (the failure's words are never kept)
         note, outcome = "the local record couldn't be read", "failed"
-        if not again and transient(e):
-            retry = {"wall": now[0], "up": now[1]}
+        if not again and transient(e) and retries_enabled(fresh()):
+            retry = {"wall": now[0], "up": now[1], "profile": profile}
     _finish(cfg, fresh, rec, effect, outcome, note, retry)
+
+
+def _drop_retry(cfg: dict, fresh, ident: str, note: str) -> None:
+    with store(cfg, fresh) as con:
+        cur = _get(con, ident)
+        cur.update(note=note, retry=None)
+        _put(con, cur)
 
 
 def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
@@ -559,10 +582,13 @@ def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
         waiting = [r for r in _open(con) if r["retry"]]
     for rec in waiting:
         since = rec["retry"]
+        if since.get("profile") != _profile(cfg):
+            _drop_retry(cfg, fresh, rec["id"], "not retried: the profile changed after it was scheduled")
+            continue
         if wall < since["wall"] or up < since["up"]:  # a clock change or restart: wait the whole delay again
             with store(cfg, fresh) as con:
                 cur = _get(con, rec["id"])
-                cur["retry"] = {"wall": wall, "up": up}
+                cur["retry"] = dict(since, wall=wall, up=up)
                 _put(con, cur)
             continue
         if wall - since["wall"] < DELAY_S or up - since["up"] < DELAY_S:
@@ -620,8 +646,14 @@ def _pass(cfg: dict, now: tuple, reader, fresh) -> None:
     if not enabled(fresh()):
         return
     observe(cfg, now, fresh)
-    if retries_enabled(cfg) and _retry(cfg, now, reader, fresh):
-        return
+    if retries_enabled(fresh()):
+        if _retry(cfg, now, reader, fresh):
+            return
+    else:
+        with store(cfg, fresh) as con:
+            waiting = [r["id"] for r in _open(con) if r["retry"]]
+        for ident in waiting:
+            _drop_retry(cfg, fresh, ident, "not retried: switched off")
     with store(cfg, fresh) as con:
         for rec in _open(con):
             effect = "inspect:" + rec["id"]
