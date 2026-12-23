@@ -1001,7 +1001,7 @@ class FifthReviewHold(Base):
             "no staging row": [qa],
             "staging unfinished": [(IID, "stage", "claimed", {}), qa],
             "staging failed": [(IID, "stage", "failed", {"code": "original_changed"}), qa],
-            "staging withdrawn": [(IID, "stage", "failed", {"code": "not_sent"})],
+            "another step's code": [(IID, "stage", "failed", {"code": "staged_changed"})],
             "extra evidence": [(IID, "stage", "done", {"x": 1})],
             "no code": [(IID, "stage", "failed", {})],
         }
@@ -1021,6 +1021,171 @@ class FifthReviewHold(Base):
         path = self.state / "held-recovery.db"
         with contextlib.closing(sqlite3.connect(path)) as db:
             db.execute("pragma user_version = 3")
+        before = path.read_bytes()
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["store_unavailable"])
+        self.assertEqual((path.read_bytes(), len(world.effects)), (before, 4))
+
+
+class SixthReviewHold(Base):
+    """The findings of the independent review of 5e12764, and a crash at every journal write."""
+
+    at_claim = ThirdReviewHold.at_claim
+
+    def pair(self):
+        return self.build(item(), item("b", None, 1, "other media"))
+
+    def drifts(self):
+        def card(**kw):
+            return lambda w: w.items[0]["current"]["card"].update(kw)
+
+        def receipt(w):
+            w.items[0]["current"]["receipts"].append(
+                {"kind": "drive_preview", "state": "verified", "file_id": PID, "sha256": SHA})
+        return (
+            (card(version=3), "card_drift"),
+            (card(approval="Changes requested"), "approval_drift"),
+            (card(holds=["exclusion"]), "editorial_hold_blocks"),
+            (card(production_status="Blocked"), "card_drift"),
+            (card(publish_decision="Bank"), "post_banked"),
+            (card(preview=None), "preview_unverified"),
+            (card(publish_decision="bank"), "evidence_malformed"),
+            (lambda w: w.drive.update({"syn-2": drive_file("syn-2", NAME)}), "duplicate_delivery"),
+            (lambda w: w.drive[PID]["access"].append("syn-stranger"), "preview_unverified"),
+            (receipt, "state_changed"),
+        )
+
+    def after_first_observation(self, world, change):
+        """The change lands after the first observation has been taken, before the next one."""
+        def observe(iid):
+            seen = hr.SyntheticWorld.observe(world, iid)
+            if iid == IID:
+                del world.observe
+                change(world)
+            return seen
+        world.observe = observe
+
+    def test_drift_during_final_verification_is_never_recovered(self):
+        for n, (change, code) in enumerate(self.drifts()):
+            with self.subTest(case=n, code=code):
+                world = self.build()
+                self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+                self.after_first_observation(world, change)
+                e = hr.recover(world, IID, self.state)
+                self.assertEqual((e["state"], e["preview_verified"]), ("held", False))
+                self.assertIn(code, self.codes(e))
+                self.assertEqual(len(world.effects), 4)
+
+    def test_drift_right_after_the_last_write_is_never_recovered(self):
+        real = hr._record
+        for n, (change, code) in enumerate(self.drifts()):
+            with self.subTest(case=n, code=code):
+                world = self.build()
+
+                def record(db, iid, step, state, evidence, new=False, world=world, change=change):
+                    real(db, iid, step, state, evidence, new=new)
+                    if (step, state) == ("card", "done"):
+                        self.after_first_observation(world, change)
+                with mock.patch.object(hr, "_record", record):
+                    e = hr.recover(world, IID, self.state)
+                self.assertEqual(e["state"], "held")
+                self.assertIn(code, self.codes(e))
+
+    def test_drift_while_rechecking_a_completion_stops_expansion(self):
+        for n, (change, _) in enumerate(self.drifts()):
+            with self.subTest(case=n):
+                world = self.pair()
+                hr.recover(world, IID, self.state)
+                self.after_first_observation(world, change)
+                e = hr.recover(world, OTHER, self.state)
+                self.assertEqual((e["state"], self.codes(e)), ("held", ["expansion_stopped"]))
+                self.assertEqual(len(world.effects), 4)
+
+    def lapses(self):
+        def current(**kw):
+            return lambda w: w.items[0]["current"].update(kw)
+        return (
+            (current(permissions={"card_write": True, "drive_write": False}), "permission_missing"),
+            (lambda w: w.items[0].update(authorization=None), "not_authorized"),
+            (lambda w: w.items[0]["current"]["card"]["holds"].append("exclusion"), "editorial_hold_blocks"),
+            (lambda w: w.items[0]["current"]["card"].update(publish_decision="Bank"), "post_banked"),
+            (current(receipts=[{"kind": "metricool", "state": "sent", "file_id": "syn-m", "sha256": SHA}]),
+             "downstream_delivery"),
+        )
+
+    def test_authority_lost_at_the_staging_claim_copies_nothing(self):
+        for change, code in self.lapses():
+            with self.subTest(code=code):
+                world = self.pair()
+                saved = copy.deepcopy(world.items[0])
+                with self.at_claim("stage", lambda world=world, change=change: change(world)):
+                    e = hr.recover(world, IID, self.state)
+                self.assertEqual(e["state"], "held")
+                self.assertIn(code, self.codes(e))
+                self.assertFalse((self.state / "staging").exists())
+                world.items[0] = saved
+                self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["not_sent"])
+                self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
+                self.assertEqual(world.effects, [])
+
+    def test_resumed_staging_needs_authority_before_copying_again(self):
+        for name, step in (("unfinished staging", None), ("finished staging", "transition")):
+            with self.subTest(name):
+                world = self.build()
+
+                def die():
+                    raise Crash()
+                if step:
+                    with self.at_claim(step, die, before=True), self.assertRaises(Crash):
+                        hr.recover(world, IID, self.state)
+                    (self.state / "staging" / f"{SHA}.mp4").unlink()
+                else:
+                    with mock.patch.object(hr, "_staged", side_effect=Crash), self.assertRaises(Crash):
+                        hr.recover(world, IID, self.state)
+                saved = copy.deepcopy(world.items[0]["authorization"])
+                world.items[0]["authorization"] = None
+                self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["not_authorized"])
+                self.assertFalse((self.state / "staging" / f"{SHA}.mp4").exists())
+                world.items[0]["authorization"] = saved
+                self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+
+    def test_a_crash_around_every_journal_write_never_repeats_an_effect(self):
+        # (step, state written) -> outcome of the next run when the process dies before / after that write
+        done = "recovered"
+        table = {
+            ("stage", "claimed"): (done, done), ("stage", "done"): (done, done),
+            ("qa", "claimed"): (done, "qa_interrupted"), ("qa", "done"): ("qa_interrupted", done),
+            ("transition", "claimed"): (done, "effect_uncertain"), ("transition", "done"): (done, done),
+            ("upload", "claimed"): (done, "effect_uncertain"), ("upload", "done"): (done, done),
+            ("card", "claimed"): (done, "effect_uncertain"), ("card", "done"): (done, done),
+        }
+        real = hr._record
+        for write, outcomes in table.items():
+            for when, want in zip(("before", "after"), outcomes):
+                with self.subTest(write=write, when=when):
+                    world = self.build()
+
+                    def record(db, iid, step, state, evidence, new=False, write=write, when=when):
+                        if (step, state) == write and when == "before":
+                            raise Crash()
+                        real(db, iid, step, state, evidence, new=new)
+                        if (step, state) == write:
+                            raise Crash()
+                    with mock.patch.object(hr, "_record", record), self.assertRaises(Crash):
+                        hr.recover(world, IID, self.state)
+                    for _ in range(2):
+                        e = hr.recover(world, IID, self.state)
+                        self.assertEqual(e["state"] if want == done else self.codes(e),
+                                         done if want == done else [want])
+                    kinds = self.kinds(world)
+                    self.assertEqual(len(kinds), len(set(kinds)))
+                    self.assertLessEqual(len(world.drive), 1)
+
+    def test_version_4_journal_is_refused(self):
+        world = self.build()
+        hr.recover(world, IID, self.state)
+        path = self.state / "held-recovery.db"
+        with contextlib.closing(sqlite3.connect(path)) as db:
+            db.execute("pragma user_version = 4")
         before = path.read_bytes()
         self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["store_unavailable"])
         self.assertEqual((path.read_bytes(), len(world.effects)), (before, 4))

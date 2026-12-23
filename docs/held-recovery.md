@@ -50,7 +50,8 @@ overwritten, a matching file found there is adopted without an upload, and any o
 holds, plan, copy and approval must not change. The original is only read.
 
 Each step is claimed in `held-recovery.db` before it runs, in one order: staging, checks, status, file, card. A staging
-failure is recorded and stops every item. A crash during staging stops other items until the same item, which may stage
+failure is recorded and stops every item. Records and authority are read again after the staging claim, right before
+any copy; if they no longer pass, nothing is copied and the step is withdrawn. A crash during staging stops other items until the same item, which may stage
 again, finishes. The first journal is built aside and renamed into place, and
 a marker records that it existed: an empty, damaged or missing journal after that is `store_unavailable` and is never
 made again. A claim found unfinished is adopted only when the world
@@ -65,7 +66,8 @@ longer verifies for any reason, including a later legitimate delivery recorded d
 
 `qa_passed` and `preview_verified` are reported separately: a recorded pass that is still bound to the current bytes and
 requirements is reported even when the preview never started or no longer verifies. The original is hashed again for
-that report. `recovered` needs a fresh readback of the file (ID, hash,
+that report. `recovered` needs two complete, matching observations of the records, the card and the file, the second passing every
+gate (`state_changed` if they differ), with a fresh readback of the file (ID, hash,
 size, owner, access, type) and of the card.
 
 ## Limits

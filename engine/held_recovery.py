@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 4  # 4: staging is the first recorded step
+JOURNAL_V = 5  # 5: staging can be withdrawn
 MARKER = ".held-recovery.initialized"
 RECOVERABLE = ("incomplete_frame_coverage",)  # every other failure needs its own evidence and scope
 ACTIONS = ("qa", "transition", "upload", "card")  # what an authorization names
@@ -68,6 +68,7 @@ REASONS = {
     "staged_changed": ("engineering", "The staging copy changed or went missing. Nothing was sent."),
     "not_sent": ("engineering", "A claimed step was withdrawn before anything was sent. It counts as spent."),
     "effect_uncertain": ("engineering", "Reconcile by stable ID. Don't repeat the write."),
+    "state_changed": ("engineering", "The records moved while they were verified. Inspect again."),
     "preview_unverified": ("engineering", "Check the private file and the card by ID."),
 }
 _ID = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
@@ -482,13 +483,17 @@ def _journal(state: Path, write: bool):
             _create(path)
         db = sqlite3.connect(f"{path.resolve().as_uri()}?mode={'rw' if write else 'ro'}", uri=True,
                              isolation_level=None)
-        # an empty, damaged or other version's journal is never initialized, read as this one's, or rewritten
-        if db.execute("pragma user_version").fetchone()[0] != JOURNAL_V:
-            raise Stop("store_unavailable")
-        db.execute("select item, step, state, evidence from effects limit 1")
-        if write:
-            db.execute("pragma synchronous = full")
-            _mark(Path(state))
+        try:
+            # an empty, damaged or other version's journal is never initialized, read as this one's, or rewritten
+            if db.execute("pragma user_version").fetchone()[0] != JOURNAL_V:
+                raise Stop("store_unavailable")
+            db.execute("select item, step, state, evidence from effects limit 1")
+            if write:
+                db.execute("pragma synchronous = full")
+                _mark(Path(state))
+        except BaseException:
+            db.close()
+            raise
         return db
     except (sqlite3.Error, OSError) as e:
         raise Stop("store_unavailable") from e
@@ -499,7 +504,7 @@ def _check_row(step: str, state: str, ev) -> None:
     if state == "failed":
         codes = {"qa": ("qa_failed", "qa_excluded", "qa_uncertain", "qa_evidence_mismatch", "staged_changed"),
                  "upload": ("staged_changed",)}.get(step, ())
-        codes = STAGE_CODES if step == "stage" else (*codes, "not_sent")
+        codes = (*(STAGE_CODES if step == "stage" else codes), "not_sent")
         _need(isinstance(ev, dict) and ev.get("code") in codes)
     if step == "qa":
         _keys(ev, "baseline" + {"claimed": "", "done": " result", "failed": " code"}[state])
@@ -592,13 +597,18 @@ def _file_ok(files: dict, owner: str, file_id: str, sha: str, size: int) -> bool
         == (sha, size, owner, [owner], "video/mp4")
 
 
-def _verified(world, iid: str, key: dict, t: dict, steps: dict) -> bool:
-    """A fresh readback of the private file and the card. A journal row alone proves nothing."""
+def _verify(world, iid: str, steps: dict) -> None:
+    """A journal row alone proves nothing. Everything is read and judged twice; the second, complete observation must
+    pass every gate, match the first, and itself show the delivered file and the card's preview."""
     file_id = steps["upload"]["evidence"]["file_id"]
-    c = _read(lambda: world.observe(iid), check_current)
+    _, t_before, c_before, files_before = _evaluate(world, iid, steps)
+    key, t, c, files = _evaluate(world, iid, steps)
     size = _read(lambda: world.original(iid).stat().st_size)
-    return _file_ok(_read(world.listing, check_listing), world.owner, file_id, t["export_sha256"], size) \
-        and c["card"]["preview"] == _wanted(world, iid, key, t["export_sha256"], file_id)
+    if not _file_ok(files, world.owner, file_id, t["export_sha256"], size) \
+            or c["card"]["preview"] != _wanted(world, iid, key, t["export_sha256"], file_id):
+        raise Stop("preview_unverified")
+    if (t, c, files.get(file_id)) != (t_before, c_before, files_before.get(file_id)):
+        raise Stop("state_changed")
 
 
 def _qa_current(world, iid: str, steps: dict) -> bool:
@@ -630,9 +640,7 @@ def _recorded(state: Path, iid: str) -> dict:
 def _finished(world, iid: str, steps: dict) -> dict:
     """The report entry of a recovery whose last step is recorded. Reads only."""
     try:
-        key, t, _, _ = _evaluate(world, iid, steps)
-        if not _verified(world, iid, key, t, steps):
-            raise Stop("preview_unverified")
+        _verify(world, iid, steps)
     except Stop as e:
         return _entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps))
     return _entry(iid, "recovered", qa=True, preview=True)
@@ -787,10 +795,11 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
     if "stage" not in steps:
         claim("stage", {})
     try:
+        gate()  # right before any copy, on a first run and on a resume
         staged = _staged(world, iid, state, sha)
     except Stop as e:
         if steps["stage"]["state"] == "claimed":
-            code = e.codes[0] if e.codes[0] in STAGE_CODES else "evidence_unavailable"
+            code = e.codes[0] if e.codes[0] in STAGE_CODES else "not_sent"
             settle("stage", "failed", {"code": code})
         raise
     if steps["stage"]["state"] == "claimed":
