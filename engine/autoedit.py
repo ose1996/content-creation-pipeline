@@ -385,7 +385,7 @@ def qa_evidence(path: Path, check: dict, out: Path, tested: str, locker: dict | 
     bytes keep their first time."""
     sha = file_sha256(out)
     if sha != tested or check.get("sha256") not in (None, sha) or (locker and locker["sha256"] != sha):
-        raise RuntimeError("QA failed: the file changed while it was checked")
+        raise QAError("QA failed: the file changed while it was checked", "unknown")
     old = common.read_json(path, {})
     at = (old.get("qa_passed_at") if old.get("sha256") == sha else None) or check.get("qa_passed_at") \
         or datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -828,7 +828,8 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         out = out.with_name(f"{out.stem.rsplit('_', 1)[0]}-{same[:6]}_{tag}.mp4")
     short = clips_cover(props)
     if short:
-        raise RuntimeError("QA failed: " + "; ".join(short) + " (a clip would run out: sped-up or frozen picture)")
+        raise QAError("QA failed: " + "; ".join(short) + " (a clip would run out: sped-up or frozen picture)",
+                      "unknown")
     render(cfg, job, props, out, post=f"{sid}#c{plan['cut']}" if plan.get("cut") else sid, title=title)
     still = opener_end if any((c.get("clip") or "").split("#")[0].lower().endswith((".jpg", ".jpeg", ".png", ".heic"))
                               for c in ((plan.get("opener") or {}).get("clips") or [])) else 0.0
@@ -852,7 +853,7 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
         out.rename(bad)
         raise QAError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})",
-                      getattr(probs[0], "qa_code", "unknown"))
+                      getattr(probs[0], "qa_code", "unknown"), getattr(probs[0], "qa_facts", None))
     # An update replaces the earlier version (only once the new render has succeeded).
     # A one-pass live highlight's earlier renders stay: a package names each of them.
     # With private preview delivery the Ready folder's copy is delivery's own upload: none is made or removed here.
@@ -896,7 +897,7 @@ def reuse_render(cfg: dict, sid: str, plan: dict, made: dict, ready_dir: Path | 
     recording it, or a version that only changed words on the card): that file stands, nothing is rendered or played."""
     problems, locker = locker_room.finished(cfg, Path(made["output"]), (made.get("res") or {}).get("expected_s"))
     if problems:
-        raise QAError("Cannot reuse this edit. " + "; ".join(problems), problems[0].qa_code)
+        raise QAError("Cannot reuse this edit. " + "; ".join(problems), problems[0].qa_code, problems[0].qa_facts)
     if file_sha256(Path(made["output"])) != made["sha256"] or (locker and locker["sha256"] != made["sha256"]):
         raise QAError("QA failed: the file changed while it was checked", "unknown")
     common.tally("renders reused")

@@ -132,16 +132,11 @@ class Timing(Case):
         # ten frames a tenth apart, then three tenths apart: a long-held picture covers several targets
         times = [Fraction(n if n < 10 else 10 + (n - 10) * 3, 10) for n in range(30)]
         stop = times[-1] + Fraction(3, 10)
-        for name, codec in (("vfr.mp4", ("-bf", "0")), ("vfr-b.mp4", ("-qp", "12", "-bf", "3", "-b_strategy", "0"))):
-            path = self.file(name, 30, rate=10, setpts="round(if(lt(N,10),N,10+(N-10)*3)/10/TB)", codec=codec)
-            line = fc.Timeline(FF, path)
-            self.assertEqual(line.starts, times)
-            if codec[-1] == "0" and "3" in codec:  # this one really has reordered (B) pictures
-                packets = ffmpeg("-i", path, "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "-").stdout.decode()
-                rows = [x.split(",") for x in packets.splitlines() if not x.startswith("#")]
-                self.assertTrue(any(int(x[1]) != int(x[2]) - int(rows[0][2]) + int(rows[0][1]) for x in rows))
-            end = float(line.video_end)
-            self.assertEqual(sum(self.sheets(path, 0, end), []), oracle(times, 0, end, line.video_end), name)
+        path = self.file("vfr.mp4", 30, rate=10, setpts="round(if(lt(N,10),N,10+(N-10)*3)/10/TB)")
+        line = fc.Timeline(FF, path)
+        self.assertEqual(line.starts, times)
+        end = float(line.video_end)
+        self.assertEqual(sum(self.sheets(path, 0, end), []), oracle(times, 0, end, line.video_end))
         self.assertGreaterEqual(line.video_end, stop - Fraction(2, 10))
         plain = self.file("plain.mp4", 90, audio=3.0, codec=())
         moved = self.dir / "moved.mp4"
@@ -231,6 +226,109 @@ class Verdicts(Case):
             return json.dumps(ALLOW)
         numbered(path, 60)
         self.assertEqual(self.ask(path, reply=replaces, start=0.0, end=2.0), (None, room.UNKNOWN, "coverage"))
+
+
+class Hardening(Case):
+    def setUp(self):
+        super().setUp()
+        self.cfg = {"data": self.dir, "broll": {"locker_room_exclusion": True}}
+
+    def inspect(self, path, reply, **kw):
+        with patch("ingest.FFMPEG", FF), patch("publish.run_claude", side_effect=reply):
+            return room.inspect(self.cfg, path, **kw)
+
+    def test_every_window_is_verified_before_the_first_call(self):
+        path = self.file("long.mp4", 390)
+        events, shown, real = [], [], fc.Timeline.decode
+
+        def decode(line, wanted):
+            events.append("decode")
+            return real(line, wanted)
+
+        def reply(prompt, tools):
+            events.append("call")
+            shown.append(Path(prompt.split("contact sheet ")[1].split(" of a creator")[0]))
+            self.assertTrue(shown[-1].is_file())
+            return json.dumps(ALLOW)
+        with patch.object(fc.Timeline, "decode", decode):
+            self.assertIs(self.inspect(path, reply, start=0.0, end=13.0)[0], True)
+        self.assertEqual(events, ["decode", "decode", "call", "call"])
+        self.assertFalse(any(p.exists() for p in shown))
+
+        def broken(line, wanted):  # only the last window is bad
+            if wanted[0] >= 360:
+                raise fc.QAError("frame coverage: bad tail", qa_facts={"expected_samples": 5, "decoded_samples": 4})
+            return real(line, wanted)
+        events.clear()
+        known: dict = {}
+        with patch.object(fc.Timeline, "decode", broken):
+            ok, _, code = self.inspect(path, reply, start=0.25, end=13.0, known=known)
+        self.assertEqual((ok, code, events), (None, "coverage", []))
+        self.assertEqual(known["qa_facts"], {"expected_samples": 5, "decoded_samples": 4})
+
+    def test_a_stretch_with_no_proven_picture_is_held(self):
+        plain = self.file("plain.mp4", 90)
+        gap = self.dir / "gap.mp4"  # frame 30 comes on a second after frame 29's stated time is over
+        ffmpeg("-i", plain, "-c", "copy", "-bsf:v", r"setts=pts=PTS+gte(N\,30)*15360", gap)
+        self.held(gap, 0, 4.0, "nothing is shown")
+        self.held(gap, 0, 1.5, "nothing is shown")
+        self.assertEqual(self.sheets(gap, 0, 1.0), [[0, 7, 15, 22, 29]])
+
+    def test_nothing_is_taken_from_a_picture_not_yet_on_screen(self):
+        plain = self.file("plain.mp4", 90)
+        late = self.dir / "late.mp4"  # half a second of sound before the first picture
+        ffmpeg("-itsoffset", "0.5", "-i", plain, "-f", "lavfi", "-i", "sine=r=48000:d=3.5", "-map", "0:v", "-map",
+               "1:a", "-c:v", "copy", "-c:a", "aac", late)
+        self.held(late, 0, 0.4, "no picture before")
+        self.held(late, 0, 2.0, "no picture before")
+        self.assertEqual(self.sheets(late, 0.5, 2.0), [[0, 7, 15, 22, 30, 37, 44]])
+
+    def test_a_whole_export_shows_its_real_final_picture(self):
+        path = self.file("fast.mp4", 500, rate=250)  # 2.000 s; the last picture comes on at 1.996
+        line = fc.Timeline(FF, path)
+        rounded = Fraction("1.996")
+        self.assertEqual(fc.plan(line, Fraction(0), rounded)[0][-1][1], 498)
+        self.assertEqual(fc.plan(line, Fraction(0), rounded, whole=True)[0][-1][1], 499)
+        with self.assertRaisesRegex(fc.QAError, "outlasts"):
+            fc.plan(line, Fraction(0), Fraction("1.9"), whole=True)
+
+    def test_a_full_sequential_decode_agrees(self):
+        path = self.file("b.mp4", 150, codec=("-qp", "12", "-bf", "3", "-b_strategy", "0"))
+        rgb = ffmpeg("-i", path, "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1").stdout
+        every = []
+        for at in range((H // 2 * W + W // 2) * 3, len(rgb), W * H * 3):
+            r, g, b = (round((c - 8) / 16) for c in rgb[at:at + 3])
+            every.append(r + 16 * g + 256 * b)
+        self.assertEqual(every, list(range(150)))
+        listing = ffmpeg("-copyts", "-i", path, "-map", "0:v:0", "-fps_mode", "passthrough", "-enc_time_base",
+                         "demux", "-f", "framecrc", "-").stdout.decode().splitlines()
+        base = Fraction(next(x for x in listing if x.startswith("#tb 0:")).split(":")[1].strip())
+        line = fc.Timeline(FF, path)
+        self.assertEqual([int(x.split(",")[2]) * base - line.origin for x in listing if not x.startswith("#")],
+                         line.starts)
+        times = [Fraction(n, 30) for n in range(150)]
+        self.assertEqual(sum(self.sheets(path, 0, 5.0), []), [every[i] for i in oracle(times, 0, 5.0, 5)])
+
+    def test_resource_limits_stop_the_work(self):
+        path = self.file("a.mp4", 300)
+        with patch.object(fc, "MAX_TABLE_BYTES", 3000):
+            self.held(path, 0, 1.0, "resource limit")
+        with patch.object(fc, "MAX_PACKETS", 10):
+            self.held(path, 0, 1.0, "too many frames")
+        with patch.object(fc, "PREPARE_S", -1), self.assertRaisesRegex(fc.QAError, "took too long"):
+            fc.Coverage(FF, path, 0.0, 1.0).card(0.0)
+        with self.assertRaisesRegex(fc.QAError, "too much decoder output"):  # an endless stream is cut off as it runs
+            fc._run([FF, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x240", "-f", "rawvideo", "pipe:1"], 60,
+                    100_000)
+
+    def test_failures_carry_their_numbers(self):
+        path = self.file("a.mp4", 90)
+        for end, expected, want in (
+                (3.1, None, {"expected_samples": 13, "decoded_samples": 12, "expected_s": 3.1, "decoded_s": 3.0}),
+                (3.0, 3.6, {"expected_s": 3.6, "decoded_s": 3.0})):
+            with self.assertRaises(fc.QAError) as caught:
+                self.sheets(path, 0.0, end, expected_s=expected)
+            self.assertEqual(caught.exception.qa_facts, want)
 
 
 if __name__ == "__main__":

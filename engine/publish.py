@@ -248,6 +248,7 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     link and nothing goes to Metricool here. Returns whether a package was posted."""
     import notion_api
     from logbook import blocking, changed, export_check, fingerprint, is_blocked, playback, queue_update, unblocked
+    from logbook import evidence_problem
     from release import make_package, package_blocks, slot_problem, local_time
     from script import approval_problem, plan_code
     row = con.execute("select version, status, plan, page_url, markdown from scripts where source_id = ?", (sid,)).fetchone()
@@ -285,6 +286,8 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         if not bad and (chk.get("problems") or chk.get("sha256") != fingerprint(out)["sha256"]):
             bad = f"there is no passed playback check for exactly this file (render v{version})"
         probs += [bad] if bad else []
+    elif why := evidence_problem(cfg, sid, out, version):  # an unchanged file still needs a current pass
+        probs.append(why)
     if probs:
         if blocked(cfg, sid, f"No release package yet: {title or sid}", "The render is finished. Before it can be signed "
                    "off:\n- " + "\n- ".join(probs), card=card, key="package " + "|".join(probs),
@@ -378,8 +381,9 @@ def hold_release(cfg: dict, con: sqlite3.Connection, sid: str, title: str, card:
     if meta.get("preview_hold") != why:
         print(f"{sid}: release held: {why[:200]}")
         if scheduled:
-            emit(cfg, sid, "Held", f"Release held: {title or sid}", f"The private preview is separate and stays. Before "
-                 f"this can go to Metricool: {why}", card=card, status="Open", for_="reviewer")
+            stays = "The private preview is separate and stays. " if preview_delivery.active(cfg) else ""
+            emit(cfg, sid, "Held", f"Release held: {title or sid}", f"{stays}Before this can go to Metricool: {why}",
+                 card=card, status="Open", for_="reviewer")
     applied = {k: meta[k] for k in ("decision_applied",) if k in meta}
     if row and preview_delivery.unsent_draft(row[0], meta):  # an old record keeps its fields
         applied = meta
@@ -432,6 +436,9 @@ def drive_link(path: Path, wait_s: int) -> str | None:
 def share_anyone_with_link(cfg: dict, copy: Path, wait_s: int = 600) -> None:
     """Metricool only fetches Drive videos shared as "anyone with the link" (view only). rclone turns that on for
     just this file. Needs RCLONE_REMOTE (an rclone Google Drive remote for the same account) in local.env."""
+    from logbook import file_problem
+    if why := file_problem(cfg, copy):
+        raise RuntimeError(f"not shared: {why}")
     remote, root = cfg["env"].get("RCLONE_REMOTE"), cfg["env"].get("DRIVE_ROOT")
     if not remote or not root:
         raise RuntimeError("RCLONE_REMOTE / DRIVE_ROOT not set in local.env; can't share the video for Metricool")
@@ -717,8 +724,13 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         try:
             gated = preview_delivery.active(cfg)  # the private Ready original is then never shared
+            gate_card = card_for(con, sid) or dmeta.get("card")
+
+            def cleared(path: Path = copy) -> None:  # the locker-room evidence, read fresh at every boundary
+                from logbook import evidence_problem
+                if why := evidence_problem(cfg, sid, path):
+                    raise preview_delivery.ReleaseHeld(why)
             if gated:
-                gate_card = card_for(con, sid) or dmeta.get("card")
                 try:
                     why, scheduled, private = preview_delivery.release_gate(cfg, sid, gate_card, out)
                 except Exception as e:  # noqa: BLE001  (a card that can't be read is not a failed send: next run)
@@ -730,6 +742,7 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
                     hold_release(cfg, con, sid, title or "", gate_card, why, scheduled, now)
                     continue
             else:
+                cleared()
                 share_anyone_with_link(cfg, copy)
             base, ctag = sid.split("#")[0], (f"-{sid.split('#')[1]}" if "#" in sid else "")
             plan_p = cfg["data"] / "drafts" / base / f"plan{ctag}.json"
@@ -767,7 +780,7 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
             probs = qa_video(copy, dmeta.get("expected_s"), still_until=dmeta.get("still_until") or 0.0)
             if probs:
                 raise RuntimeError("QA failed before Metricool: " + "; ".join(probs))
-            media, gate = link, lambda: None
+            media, gate = link, cleared
             if gated:
                 gate = preview_delivery.release_boundary(cfg, sid, gate_card, out, private,
                                                          lambda: approved_now()[:4] == picked[:4])

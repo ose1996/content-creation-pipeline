@@ -63,24 +63,22 @@ def _sample(path, start, length, still, coverage=None):
     from ingest import FFMPEG
     from publish import json_in, run_claude
 
-    # The byte count of every picture is checked rather than trusting FFmpeg's tile filter, which
-    # can silently fill missing frames with black. At most 48 RGB samples per call.
-    if still:
-        pictures, count = _still(path), 1
-    else:
-        coverage = coverage or frame_coverage.Coverage(FFMPEG, path, start, start + length)
-        pictures, count = coverage.sheet(start)
-        if not count:
-            return True
-    with tempfile.TemporaryDirectory(prefix="shot-") as folder:
-        sheet = Path(folder) / "frames.jpg"
-        tile = f"tile={min(count, 6)}x{(count + 5)//6}:nb_frames={count}"
-        subprocess.run([str(FFMPEG), "-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
-                        "-video_size", "288x512", "-i", "pipe:0", "-vf", tile, "-frames:v", "1",
-                        "-q:v", "2", str(sheet)], input=pictures, capture_output=True, timeout=90, check=True)
-        if not sheet.is_file() or not sheet.stat().st_size:
-            raise ValueError("Missing contact sheet")
+    def ask(sheet):
         return verdict(json_in(run_claude(PROMPT.format(sheet=sheet), tools="Read")))
+    if still:
+        with tempfile.TemporaryDirectory(prefix="shot-") as folder:
+            sheet = Path(folder) / "frames.jpg"
+            frame_coverage.contact_sheet(FFMPEG, _still(path), 1, sheet)
+            return ask(sheet)
+    own = None
+    if coverage is None:
+        coverage = own = frame_coverage.Coverage(FFMPEG, path, start, start + length)
+    try:  # at most 48 RGB samples per call; every window is prepared before the first is shown
+        sheet, count = coverage.card(start)
+        return ask(sheet) if count else True
+    finally:
+        if own:
+            own.close()
 
 
 def _sha256(path: Path) -> str:
@@ -96,11 +94,14 @@ def _identity(path: Path) -> tuple:
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
-def inspect(cfg, path, start=0.0, end=None, expected_s=None):
+def inspect(cfg, path, start=0.0, end=None, expected_s=None, known=None):
     """(True, False or None; why; qa_code) for the proposed stretch, or the complete finished file if no end is
-    supplied. expected_s: the approved cut length of a finished file."""
+    supplied. expected_s: the approved cut length of a finished file. known: a dict that receives the checked "end" and
+    the failure's "qa_facts"."""
     if not enabled(cfg):
         return True, "", None
+    coverage = None
+    known = {} if known is None else known
     try:
         from ingest import FFMPEG, probe
 
@@ -114,6 +115,7 @@ def inspect(cfg, path, start=0.0, end=None, expected_s=None):
             end = probe(path)["duration_s"]
         if not (0 <= start < end and math.isfinite(end) and end - start <= 3600):
             return None, UNKNOWN, COVERAGE
+        known["end"] = float(end)
         # Exact bytes, file identity, interval, approved length, prompt and sampler all participate.
         sha = _sha256(path)
         identity = [str(path.resolve()), *before, sha, start, end, expected_s, whole, VERSION, SAMPLER]
@@ -138,7 +140,11 @@ def inspect(cfg, path, start=0.0, end=None, expected_s=None):
             common.write_json(store, seen)
         return (True, "", None) if result else (False, EXCLUDE, EXCLUSION)
     except Exception as exc:
+        known["qa_facts"] = getattr(exc, "qa_facts", {})
         return None, f"{UNKNOWN} ({str(exc)[-160:]})", getattr(exc, "qa_code", UNDECIDED)
+    finally:
+        if coverage:
+            coverage.close()
 
 
 def check(cfg, path, start=0.0, end=None):
@@ -147,30 +153,47 @@ def check(cfg, path, start=0.0, end=None):
 
 
 class Reason(str):
-    """A problem in words, with its qa_code."""
+    """A problem in words, with its qa_code and qa_facts."""
     qa_code = UNDECIDED
+    qa_facts: dict = {}
+
+
+def _length(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
 
 
 def finished(cfg, path, expected_s=None):
     """(problems, what a pass is bound to) for a finished export. The binding goes into its QA evidence; it is None
-    when the rule is off or the file didn't pass."""
+    when the rule is off or the file didn't pass. Without an approved cut length nothing passes."""
     if not enabled(cfg):
         return [], None
     path = Path(path)
     sha = _sha256(path) if path.is_file() else None
-    ok, why, code = inspect(cfg, path, expected_s=expected_s)
+    known: dict = {}
+    ok, why, code = inspect(cfg, path, expected_s=expected_s, known=known)
+    if ok is True and not _length(expected_s):
+        ok, why, code = None, f"{UNKNOWN} (there is no approved cut length to check the export against)", COVERAGE
     if ok is not True:
         reason = Reason(why)
-        reason.qa_code = code
+        reason.qa_code, reason.qa_facts = code, known.get("qa_facts") or {}
         return [reason], None
-    return [], {"sampler": SAMPLER, "policy": VERSION, "sha256": sha, "expected_s": expected_s, "interval": "whole"}
+    return [], {"sampler": SAMPLER, "policy": VERSION, "sha256": sha, "expected_s": float(expected_s),
+                "interval": [0.0, known.get("end")]}
 
 
 def problem(cfg, path, expected_s=None):
     return finished(cfg, path, expected_s)[0]
 
 
-def bound(check) -> bool:
-    """A saved check made under this sampler and policy, for the bytes it names."""
-    got = (check or {}).get("locker") or {}
-    return (got.get("sampler"), got.get("policy")) == (SAMPLER, VERSION) and got.get("sha256") == check.get("sha256")
+def bound(check, approved_s=None) -> bool:
+    """A saved pass of a whole export, made under this sampler and policy for the bytes it names, tied to an approved
+    length (approved_s: production's own record of it, which it must equal)."""
+    got = (check or {}).get("locker")
+    if not isinstance(got, dict):
+        return False
+    sha, want, span = check.get("sha256"), got.get("expected_s"), got.get("interval")
+    return ((got.get("sampler"), got.get("policy")) == (SAMPLER, VERSION) and bool(sha) and got.get("sha256") == sha
+            and _length(want) and isinstance(span, list) and len(span) == 2 and span[0] == 0 and _length(span[1])
+            # the picture is within LENGTH_S of the cut, and sound may carry the file TAIL_S past the picture
+            and abs(span[1] - want) <= float(frame_coverage.LENGTH_S + frame_coverage.TAIL_S)
+            and (approved_s is None or (_length(approved_s) and abs(want - approved_s) < 0.001)))

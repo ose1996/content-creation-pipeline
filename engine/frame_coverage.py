@@ -9,7 +9,11 @@ from fractions import Fraction
 import math
 from pathlib import Path
 import re
+import resource
+import signal
 import subprocess
+import tempfile
+import time
 
 SAMPLER = "frames2"     # bump when sample selection or timing rules change: cache and QA evidence carry it
 RATE, WINDOW_S, SHEET = 4, 12, 48   # samples a second, seconds a sheet covers, pictures a sheet holds
@@ -23,7 +27,9 @@ ROUNDING_S = Fraction(1, 50)     # container durations are printed and probed in
 AUDIO_END_S = Fraction(1, 20)    # how close decoded sound must reach to explain an audio-only tail
 
 MAX_PACKETS = 2_000_000
+MAX_TABLE_BYTES = 128 << 20     # either output stream of a listing run
 TABLE_TIMEOUT_S, DECODE_TIMEOUT_S = 300, 90
+PREPARE_S = 900                 # decoding and drawing every sheet of one range
 NOPTS = -(1 << 63)
 DISCARD = 0x4
 
@@ -33,33 +39,52 @@ COVERAGE, EXCLUSION, UNKNOWN = "coverage", "exclusion", "unknown"
 
 class QAError(RuntimeError):
     """A check that did not pass. qa_code: "coverage" (the pictures or timing couldn't be verified), "exclusion" (a
-    confirmed excluded shot) or "unknown" (anything else, including an undecided picture)."""
+    confirmed excluded shot) or "unknown" (anything else, including an undecided picture). qa_facts: the numbers known
+    at the failure, any of expected_samples, decoded_samples, expected_s, decoded_s."""
 
-    def __init__(self, message: str, qa_code: str = COVERAGE):
+    def __init__(self, message: str, qa_code: str = COVERAGE, qa_facts: dict | None = None):
         super().__init__(message)
         self.qa_code = qa_code
+        self.qa_facts = dict(qa_facts or {})
+
+
+def facts(**known) -> dict:
+    return {k: v if isinstance(v, int) else float(v) for k, v in known.items() if v is not None}
 
 
 def exact(x) -> Fraction:
     return Fraction(f"{float(x):.6f}")
 
 
-def _run(cmd: list, timeout: int):
-    try:
-        return subprocess.run([str(c) for c in cmd], capture_output=True, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise QAError("frame coverage: decoding took too long") from None
+def _run(cmd: list, timeout: int, limit: int | None = None):
+    """Run with each output stream going to a file the kernel stops at `limit` bytes, while the process runs."""
+    limit = limit or MAX_TABLE_BYTES
+
+    def cap() -> None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        try:
+            done = subprocess.run([str(c) for c in cmd], stdout=out, stderr=err, timeout=timeout, preexec_fn=cap)
+        except subprocess.TimeoutExpired:
+            raise QAError("frame coverage: resource limit: decoding took too long") from None
+        out.seek(0, 2)
+        err.seek(0, 2)
+        if done.returncode == -signal.SIGXFSZ or out.tell() >= limit or err.tell() >= limit:
+            raise QAError("frame coverage: resource limit: too much decoder output")
+        out.seek(0)
+        err.seek(0)
+        return subprocess.CompletedProcess(cmd, done.returncode, done.stdout or out.read(), done.stderr or err.read())
 
 
 def _text(b) -> str:
     return b.decode(errors="replace") if isinstance(b, bytes) else (b or "")
 
 
-def _clean(result, what: str) -> str:
+def _clean(result, what: str, known: dict | None = None) -> str:
     """The output of a run that neither failed nor complained. FFmpeg can exit 0 on a truncated file."""
     err = _text(result.stderr).strip()
     if result.returncode or err:
-        raise QAError(f"frame coverage: {what} failed: {err[-160:] or 'no message'}")
+        raise QAError(f"frame coverage: {what} failed: {err[-160:] or 'no message'}", qa_facts=known)
     return _text(result.stdout)
 
 
@@ -75,7 +100,7 @@ def _table(text: str) -> tuple[Fraction, list]:
                 flags = next((int(x[2:], 16) for x in f[6:] if x.startswith("F=")), 1)
                 rows.append((int(f[1]), int(f[2]), int(f[3]), flags))
                 if len(rows) > MAX_PACKETS:
-                    raise QAError("frame coverage: too many frames to verify")
+                    raise QAError("frame coverage: resource limit: too many frames to verify")
     except (ValueError, IndexError, ZeroDivisionError):
         raise QAError("frame coverage: the frame listing can't be read") from None
     if not base or base <= 0 or not rows:
@@ -106,10 +131,13 @@ class Timeline:
         shown = sorted((pts, dur) for _, pts, dur, flags in rows if not flags & DISCARD)
         if not shown:
             raise QAError("frame coverage: no visible frames")
+        self.tick = base
         self.starts = [pts * base - self.origin for pts, _ in shown]
+        # how long each picture is stated to stay: the next one starting later than that is not proven on screen
+        self.ends = [(pts + dur) * base - self.origin for pts, dur in shown]
         if any(b <= a for a, b in zip(self.starts, self.starts[1:])):
             raise QAError("frame coverage: two frames share a timestamp")
-        self.video_end = self.starts[-1] + shown[-1][1] * base
+        self.video_end = self.ends[-1]
         self._audio_end = None
 
     def audio_end(self) -> Fraction | None:
@@ -122,91 +150,165 @@ class Timeline:
         return self._audio_end
 
     def on_screen(self, t: Fraction) -> int:
-        """The frame showing at time t (t < video_end). A lead of up to TAIL_S before the first picture shows it."""
+        """The frame showing at time t (first picture <= t < video_end; plan() holds anything else)."""
         return max(0, bisect.bisect_right(self.starts, t) - 1)
 
     def decode(self, wanted: list[int]) -> bytes:
         """RGB pictures of the wanted frames (ascending, may repeat). Every frame from the first to the last wanted one
         is decoded and its time compared with the sample table."""
         first, last = wanted[0], wanted[-1]
+        count = last - first + 1
+        known = facts(expected_samples=count)
         seek = []
         if first:  # between the previous frame and this one, so decoding starts exactly here
             seek = ["-ss", f"{float((self.starts[first - 1] + self.starts[first]) / 2):.6f}"]
         head = [self.ffmpeg, "-v", "error", "-nostdin", "-xerror", "-copyts", *seek, "-i", self.path]
         base, rows = _table(_clean(_run([*head, "-map", "0:v:0", "-vf", "scale=16:16", "-fps_mode", "passthrough",
-                                         "-enc_time_base", "demux", "-frames:v", last - first + 1, "-f", "framecrc",
-                                         "-"], DECODE_TIMEOUT_S), "decoding"))
+                                         "-enc_time_base", "demux", "-frames:v", count, "-f", "framecrc", "-"],
+                                        DECODE_TIMEOUT_S), "decoding", known))
         got = [pts * base - self.origin for _, pts, _, _ in rows]
-        if len(got) != last - first + 1 or any(abs(a - b) > base for a, b in zip(got, self.starts[first:last + 1])):
-            raise QAError(f"frame coverage: incomplete frame coverage (expected {last - first + 1} decoded frames, "
-                          f"got {len(got)}, or their times differ)")
+        if len(got) != count or any(abs(a - b) > base for a, b in zip(got, self.starts[first:last + 1])):
+            raise QAError(f"frame coverage: incomplete frame coverage (expected {count} decoded frames, "
+                          f"got {len(got)}, or their times differ)",
+                          qa_facts=facts(expected_samples=count, decoded_samples=len(got)))
         unique = sorted(set(wanted))
         pick = "+".join(f"eq(n,{i - first})" for i in unique)
         filters = (f"select='{pick}',scale={W}:{H}:force_original_aspect_ratio=decrease,"
                    f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2")
         result = _run([*head, "-map", "0:v:0", "-vf", filters, "-fps_mode", "passthrough", "-frames:v", len(unique),
-                       "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"], DECODE_TIMEOUT_S)
+                       "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"], DECODE_TIMEOUT_S,
+                      FRAME_BYTES * len(unique) + 1)
         if result.returncode or _text(result.stderr).strip() or len(result.stdout) != FRAME_BYTES * len(unique):
-            raise QAError(f"frame coverage: incomplete frame coverage: {_text(result.stderr).strip()[-160:]}")
+            raise QAError(f"frame coverage: incomplete frame coverage: {_text(result.stderr).strip()[-160:]}",
+                          qa_facts=facts(expected_samples=len(unique),
+                                         decoded_samples=len(result.stdout) // FRAME_BYTES))
         at = {i: result.stdout[k * FRAME_BYTES:(k + 1) * FRAME_BYTES] for k, i in enumerate(unique)}
         return b"".join(at[i] for i in wanted)
 
 
 def plan(line: Timeline, start: Fraction, end: Fraction, expected_s=None, whole: bool = False) -> list[list[tuple]]:
     """The sheets of the half-open range [start, end): one list per 12 s window, each sample (label, frame index).
-    Never more sheets than the range's windows, so never more visual calls than one per 12 s."""
+    Never more sheets than the range's windows, so never more visual calls than one per 12 s. whole: the complete
+    file, whose very last picture is shown even where the container's rounded length stops short of it."""
     video_end = line.video_end
     if expected_s and abs(video_end - exact(expected_s)) > LENGTH_S:
         raise QAError(f"frame coverage: the picture is {float(video_end):.2f} s, the approved cut "
-                      f"{float(expected_s):.2f} s")
-    if line.starts[0] > TAIL_S and start < line.starts[0]:
-        raise QAError(f"frame coverage: no picture before {float(line.starts[0]):.2f} s")
+                      f"{float(expected_s):.2f} s", qa_facts=facts(expected_s=expected_s, decoded_s=video_end))
+    if start < line.starts[0] - line.tick:
+        raise QAError(f"frame coverage: no picture before {float(line.starts[0]):.3f} s")
     sound = line.audio_end() if whole or end - video_end > ROUNDING_S else None
     streams = video_end
     if line.container_end - streams > TAIL_S:  # only sound can explain a longer container
         streams = max(streams, line.audio_end() or 0)
     if line.container_end - streams > TAIL_S:
-        raise QAError(f"frame coverage: the file says {float(line.container_end):.2f} s but its streams end sooner")
+        raise QAError(f"frame coverage: the file says {float(line.container_end):.2f} s but its streams end sooner",
+                      qa_facts=facts(expected_s=line.container_end, decoded_s=streams))
     if whole and sound is not None and sound - video_end > TAIL_S:
         raise QAError(f"frame coverage: the picture ends at {float(video_end):.2f} s, the sound at "
-                      f"{float(sound):.2f} s")
+                      f"{float(sound):.2f} s", qa_facts=facts(expected_s=sound, decoded_s=video_end))
+    if whole and video_end - end > ROUNDING_S:
+        raise QAError(f"frame coverage: the picture outlasts the container's length of {float(end):.2f} s",
+                      qa_facts=facts(expected_s=end, decoded_s=video_end))
+    visible = min(end, video_end)
+    asked, shown = math.ceil((end - start) * RATE), max(0, math.ceil((visible - start) * RATE))
     excess = end - video_end
     if excess > ROUNDING_S and (excess > TAIL_S or sound is None or sound < end - AUDIO_END_S):
         raise QAError(f"frame coverage: incomplete frame coverage: the picture ends at {float(video_end):.2f} s, "
-                      f"before {float(end):.2f} s")
-    visible = min(end, video_end)
+                      f"before {float(end):.2f} s", qa_facts=facts(expected_samples=asked, decoded_samples=shown,
+                                                                   expected_s=end, decoded_s=video_end))
     if visible <= start:
-        raise QAError("frame coverage: no picture in the range")
+        raise QAError("frame coverage: no picture in the range",
+                      qa_facts=facts(expected_samples=asked, decoded_samples=0, decoded_s=video_end))
+    # the last picture that comes on screen before the end
+    final = len(line.starts) - 1 if whole else bisect.bisect_left(line.starts, visible) - 1
+    horizon = video_end if whole else visible
+    for i in range(line.on_screen(start), min(final + 1, len(line.starts) - 1)):
+        if line.starts[i + 1] - line.ends[i] > line.tick and line.ends[i] < horizon:
+            raise QAError(f"frame coverage: nothing is shown to be on screen from {float(line.ends[i]):.3f} s "
+                          f"to {float(line.starts[i + 1]):.3f} s")
     sheets = [[] for _ in range(math.ceil((end - start) / WINDOW_S))]
-    for k in range(math.ceil((visible - start) * RATE)):
+    for k in range(shown):
         t = start + Fraction(k, RATE)
         sheets[k // SHEET].append((t, line.on_screen(t)))
-    final = bisect.bisect_left(line.starts, visible) - 1  # the last picture that comes on screen before the end
     used = max(i for i, s in enumerate(sheets) if s)
     if final > sheets[used][-1][1]:
         if len(sheets[used]) >= SHEET:
             used += 1
         if used >= len(sheets):
-            raise QAError("frame coverage: the final picture needs one more sheet than the authorized visual calls")
+            raise QAError("frame coverage: the final picture needs one more sheet than the authorized visual calls",
+                          qa_facts=facts(expected_samples=shown + 1, decoded_samples=shown))
         sheets[used].append(("final", final))
     return sheets
 
 
+def contact_sheet(ffmpeg, pictures: bytes, count: int, out: Path) -> None:
+    """`count` RGB pictures as one JPEG. Each was counted by byte: the tile filter would fill a short sheet with
+    black."""
+    tile = f"tile={min(count, 6)}x{(count + 5)//6}:nb_frames={count}"
+    done = subprocess.run([str(ffmpeg), "-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size",
+                           f"{W}x{H}", "-i", "pipe:0", "-vf", tile, "-frames:v", "1", "-q:v", "2", str(out)],
+                          input=pictures, capture_output=True, timeout=90)
+    if done.returncode or not out.is_file() or not out.stat().st_size:
+        raise QAError("frame coverage: Missing contact sheet", qa_facts=facts(expected_samples=count))
+
+
+def _identity(path: Path) -> tuple:
+    s = path.stat()
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+
+
 class Coverage:
-    """The verified sampling of one range, worked out in full before its first sheet is shown to anyone."""
+    """The verified sampling of one range. Every window is planned, decoded and drawn before the first sheet is handed
+    out, so a fault late in the file costs no visual call."""
 
     def __init__(self, ffmpeg, path: Path, start: float, end: float, expected_s=None, whole: bool = False):
-        self.args = (ffmpeg, Path(path))
+        self.ffmpeg, self.path = ffmpeg, Path(path)
         self.start, self.end, self.expected_s, self.whole = exact(start), exact(end), expected_s, whole
-        self.line = self.sheets = None
+        self.line = self.sheets = self.cards = self.folder = None
+
+    def _planned(self) -> None:
+        if self.sheets is None:
+            self.line = Timeline(self.ffmpeg, self.path)
+            self.sheets = plan(self.line, self.start, self.end, self.expected_s, self.whole)
+
+    def _window(self, at: float) -> int:
+        return round((exact(at) - self.start) / WINDOW_S)
+
+    def prepare(self) -> None:
+        if self.cards is not None:
+            return
+        before, begun = _identity(self.path), time.monotonic()
+        self._planned()
+        self.close()
+        self.folder = tempfile.TemporaryDirectory(prefix="sheets-")
+        cards = []
+        for n, samples in enumerate(self.sheets):
+            if time.monotonic() - begun > PREPARE_S:
+                raise QAError("frame coverage: resource limit: preparing the sheets took too long")
+            if not samples:
+                cards.append((None, 0))
+                continue
+            out = Path(self.folder.name) / f"frames-{n}.jpg"
+            contact_sheet(self.ffmpeg, self.line.decode([i for _, i in samples]), len(samples), out)
+            cards.append((out, len(samples)))
+        if _identity(self.path) != before:
+            raise QAError("frame coverage: the file changed during the check")
+        self.cards = cards
+
+    def card(self, at: float) -> tuple[Path | None, int]:
+        """(the contact sheet, how many pictures) of the window starting at `at`; (None, 0) if it holds no picture."""
+        self.prepare()
+        return self.cards[self._window(at)]
 
     def sheet(self, at: float) -> tuple[bytes, int]:
-        """(RGB pictures, how many) of the window starting at `at`; (b"", 0) if it holds no picture."""
-        if self.sheets is None:
-            self.line = Timeline(*self.args)
-            self.sheets = plan(self.line, self.start, self.end, self.expected_s, self.whole)
-        samples = self.sheets[round((exact(at) - self.start) / WINDOW_S)]
+        """(RGB pictures, how many) of the window starting at `at`, as drawn on its contact sheet."""
+        self._planned()
+        samples = self.sheets[self._window(at)]
         if not samples:
             return b"", 0
         return self.line.decode([i for _, i in samples]), len(samples)
 
+    def close(self) -> None:
+        if self.folder:
+            self.folder.cleanup()
+            self.folder = self.cards = None

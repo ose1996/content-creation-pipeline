@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -34,6 +35,31 @@ CARD = "https://app.notion.com/p/Split-Squats-" + "4" * 32
 REF = "src_abc"
 BYTES = b"the approved render" * 20
 SHA = hashlib.sha256(BYTES).hexdigest()
+
+
+REAL_SHARE = publish.share_anyone_with_link
+BEFORE = "9fc53df0cf6ad9dd4db5c60e62b63fa4f6db9964"  # the release this sampler change is made against
+
+
+def old_modules() -> tuple:
+    """logbook and preview_delivery as they were before the change, for what a rollback would run."""
+    root, made = Path(__file__).resolve().parents[1], {}
+    for name in ("logbook", "preview_delivery"):
+        source = subprocess.run(["git", "-C", str(root), "show", f"{BEFORE}:engine/{name}.py"], capture_output=True,
+                                text=True, check=True).stdout
+        module = types.ModuleType(name)
+        module.__file__ = str(root / "engine" / f"{name}.py")
+        with mock.patch.dict(sys.modules, made):
+            exec(compile(source, module.__file__, "exec"), module.__dict__)
+        made[name] = module
+    return made["logbook"], made["preview_delivery"]
+
+
+def current_pass(**changes) -> dict:
+    locker = {"sampler": locker_room.SAMPLER, "policy": locker_room.VERSION, "sha256": SHA, "expected_s": 3.0,
+              "interval": [0.0, 3.0], **changes}
+    return {"problems": [], "sha256": SHA, "qa_passed_at": "2026-12-23T10:00:00+00:00",
+            "locker": {k: v for k, v in locker.items() if v is not None}}
 
 
 def text(v):
@@ -315,36 +341,6 @@ class Delivery(Base):
         for check, tested in (({"problems": []}, "0" * 64), ({"problems": [], "sha256": "0" * 64}, SHA)):
             with self.assertRaisesRegex(RuntimeError, "QA failed"):
                 autoedit.qa_evidence(p, check, self.out, tested)
-
-
-class SamplerUpgrade(Base):
-    """A render in flight across a sampler change, with the locker-room rule on."""
-
-    def evidence(self):
-        return {"problems": [], "sha256": SHA, "qa_passed_at": "2026-12-23T10:00:00+00:00",
-                "locker": {"sampler": locker_room.SAMPLER, "policy": locker_room.VERSION, "sha256": SHA}}
-
-    def test_an_earlier_pass_delivers_nothing_until_checked_again(self):
-        self.cfg["broll"] = {"locker_room_exclusion": True}
-        pd.reconcile(self.cfg)
-        self.assertEqual((self.drive.uploads, self.status()), (0, "Delivery failed"))
-        (self.check_p.parent / logbook.check_name(self.cfg, "", 1)).write_text(json.dumps(self.evidence()))
-        self.later()
-        pd.reconcile(self.cfg)
-        self.assertEqual((self.drive.uploads, self.status()), (1, "Ready for review"))
-
-    def test_code_from_before_the_change_sees_no_new_pass(self):
-        self.cfg["broll"] = {"locker_room_exclusion": True}
-        self.check_p.unlink()
-        (self.check_p.parent / logbook.check_name(self.cfg, "", 1)).write_text(json.dumps(self.evidence()))
-        self.assertFalse(self.check_p.exists())  # the one name earlier code reads
-
-    def test_a_delivered_preview_is_left_alone_by_the_upgrade(self):
-        pd.reconcile(self.cfg)
-        before = (len(self.notion.writes), self.drive.uploads)
-        self.cfg["broll"] = {"locker_room_exclusion": True}
-        pd.reconcile(self.cfg)
-        self.assertEqual((len(self.notion.writes), self.drive.uploads), before)
 
 
 class Release(Base):
@@ -779,6 +775,134 @@ class WatcherOrder(unittest.TestCase):
             self.assertEqual(r.returncode, 0, (root / "err").read_text())
             order = (root / "order").read_text().split()
         self.assertEqual(order, ["preview", "publish", "check", "preview", "publish"])
+
+
+class LockerEvidence(Base):
+    def rule_on(self):
+        self.con.execute("update drafts set meta = ?", (json.dumps({"version": 1, "expected_s": 3.0}),))
+        self.con.commit()
+        self.cfg["broll"] = {"locker_room_exclusion": True}
+        self.new_p = self.check_p.parent / logbook.check_name(self.cfg, "", 1)
+
+    def current(self, **changes):
+        self.new_p.write_text(json.dumps(current_pass(**changes)))
+
+
+class InFlightAcrossTheChange(LockerEvidence):
+    def test_delivery_needs_a_whole_export_pass_of_the_approved_length(self):
+        self.rule_on()
+        pd.reconcile(self.cfg)
+        self.assertEqual((self.drive.uploads, self.status()), (0, "Delivery failed"))
+        for changes in ({"interval": None}, {"expected_s": None}, {"expected_s": 2.0, "interval": [0.0, 2.0]}):
+            self.current(**changes)
+            self.later()
+            pd.reconcile(self.cfg)
+            self.assertEqual(self.drive.uploads, 0, changes)
+        self.current()
+        self.later()
+        pd.reconcile(self.cfg)
+        self.assertEqual((self.drive.uploads, self.status()), (1, "Ready for review"))
+
+    def test_rolled_back_code_delivers_nothing_on_a_new_pass(self):
+        self.rule_on()
+        self.current()
+        self.check_p.unlink()
+        _, before = old_modules()
+        before.reconcile(self.cfg)
+        self.assertEqual((self.drive.uploads, self.status()), (0, "Delivery failed"))
+
+
+class ReleaseBoundaries(LockerEvidence):
+    eligible = Release.eligible
+
+    def setUp(self):
+        super().setUp()
+        self.synced = self.root / "drive" / "Ready" / self.out.name
+        self.synced.write_bytes(BYTES)
+        (self.root / "manifest.json").write_text("{}")
+        self.con.execute("insert into sources values (?, ?)", (REF, str(self.root / "manifest.json")))
+        self.con.commit()
+        pd.reconcile(self.cfg)  # delivered before the change, on the earlier check
+        self.private = self.notion.value("Drive file ID")
+        self.rule_on()
+
+    def test_the_release_gate_refuses_the_other_versions_evidence(self):
+        self.eligible()
+        gate = lambda module: module.release_gate(self.cfg, REF, CARD, self.out)[0]  # noqa: E731
+        self.assertIn("playback check", gate(pd))  # new code, earlier pass
+        self.current()
+        self.assertIsNone(gate(pd))
+        _, before = old_modules()
+        self.assertIsNone(gate(before))  # earlier code still reads the check it wrote itself
+        self.check_p.unlink()
+        self.assertIn("playback check", gate(before))  # but never a new one
+
+    def test_a_direct_send_asks_again_before_sharing_and_before_sending(self):
+        self.eligible()
+        self.cfg["preview_delivery"]["enabled"] = False
+        self.cfg["metricool"]["networks"] = ["tiktok"]
+        (self.cfg["data"] / "drafts" / REF / "plan.json").write_text(json.dumps({"approved": True, "copy": self.copy}))
+        sent, share = mock.Mock(return_value={"plannerUrl": "p"}), mock.Mock()
+        self.patch(publish, "metricool_draft", sent)
+        self.patch(publish, "share_anyone_with_link", share)
+        self.patch(publish, "drive_copy_problem", lambda *a: None)
+        self.patch(publish, "link_in_notion", lambda *a: "no brief")
+        self.patch(publish, "drive_link", lambda *a: f"https://drive.google.com/file/d/{self.private}/view")
+        self.patch(autoedit, "qa_video", lambda *a, **k: [])
+        args = argparse.Namespace(only=None, ready_dir=self.synced.parent, wait=0)
+
+        def run() -> str:
+            self.con.execute("delete from publish")
+            self.con.commit()
+            publish.run(self.cfg, args)
+            return self.con.execute("select status from publish").fetchone()[0]
+        self.assertEqual((run(), share.call_count, sent.call_count), ("preview_hold", 0, 0))
+        self.current()
+        share.side_effect = lambda *a: self.new_p.unlink()  # gone between sharing and sending
+        self.assertEqual((run(), share.call_count, sent.call_count), ("preview_hold", 1, 0))
+        self.current()
+        share.side_effect = None
+        self.assertEqual((run(), sent.call_count), ("draft", 1))
+
+    def test_sharing_by_link_needs_a_current_pass(self):
+        ran = mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        with mock.patch.object(publish.subprocess, "run", ran):
+            with self.assertRaisesRegex(RuntimeError, "not shared"):
+                REAL_SHARE(self.cfg, self.synced)
+            ran.assert_not_called()
+            self.current()
+            REAL_SHARE(self.cfg, self.synced)
+        ran.assert_called_once()
+
+    def test_an_unchanged_package_file_needs_a_current_pass(self):
+        self.cfg["preview_delivery"]["enabled"] = False
+        self.con.execute("update scripts set plan = ?", (json.dumps({"networks": ["tiktok"]}),))
+        meta = {"package": {"version": 1, "file": self.out.name, "link": "L", "drive_id": "d", "sha256": SHA,
+                            "md5": "m"}}
+        self.con.execute("insert or replace into publish values (?, 'package', 'x', ?)", (REF, json.dumps(meta)))
+        self.con.commit()
+        card = {"archived": False, "decision": "Hold", "script_version": 1, "review": "Approved",
+                "publish_time": "2099-01-02T18:00:00.000-05:00"}
+
+        class Built(Exception):
+            pass
+        blocked = mock.Mock(return_value=False)
+        self.patch(notion_api, "card", lambda *a: card)
+        self.patch(publish, "package_copy", lambda *a: ({"tiktok": {"title": "t", "text": "t"}}, []))
+        self.patch(release, "slot_problem", lambda *a: None)
+        self.patch(release, "make_package", mock.Mock(side_effect=Built))
+        self.patch(script, "approval_problem", lambda *a: None)
+        self.patch(script, "plan_code", lambda *a: "c")
+        self.patch(publish, "blocked", blocked)
+
+        def package():
+            return publish.package_post(self.cfg, self.con, REF, "t", self.out, self.synced, "L",
+                                        "2026-12-23T10:00:00+00:00")
+        self.assertFalse(package())
+        self.assertIn("no passed playback check", blocked.call_args.args[3])
+        self.current()
+        with self.assertRaises(Built):
+            package()
 
 
 if __name__ == "__main__":

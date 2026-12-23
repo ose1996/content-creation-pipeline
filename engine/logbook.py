@@ -577,10 +577,73 @@ def export_check(cfg: dict, ref: str, version) -> dict | None:
         check = json.loads(f.read_text())
     except (OSError, json.JSONDecodeError):
         return None
-    # a failed check stays readable; a pass counts only when it is bound to this sampler and policy
-    if locker_room.enabled(cfg) and not check.get("problems") and not locker_room.bound(check):
-        return None
+    # a failed check stays readable; a pass counts only for a whole export of the approved length, under this sampler
+    if locker_room.enabled(cfg) and not check.get("problems"):
+        approved = approved_length(cfg, ref, version)
+        if approved is None or not locker_room.bound(check, approved):
+            return None
     return check
+
+
+def approved_length(cfg: dict, ref: str, version) -> float | None:
+    """The approved cut length of this version of a post, from production's own records: the voiceover take's plan, or
+    the script render's draft. None when neither says."""
+    try:
+        take = json.loads((cfg["data"] / "voiceover.json").read_text())["takes"].get(ref)
+        if take and int(take["version"]) == int(version):
+            return float(take["plan"]["voice"]["seconds"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    try:
+        con = sqlite3.connect((cfg["data"] / "studio.db").resolve().as_uri() + "?mode=ro", uri=True)
+        try:
+            row = con.execute("select meta from drafts where source_id = ?", (ref,)).fetchone()
+        finally:
+            con.close()
+        meta = json.loads(row[0] or "{}")
+        made = meta.get("version") or (meta.get("meta") or {}).get("script_version")
+        return float(meta["expected_s"]) if int(made) == int(version) else None
+    except (sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def evidence_problem(cfg: dict, ref: str, path: Path, version=None) -> str | None:
+    """Asked at a release boundary, fresh each time: why these bytes may not go on. None when the locker-room rule is
+    off or a current pass names exactly them."""
+    if not locker_room.enabled(cfg):
+        return None
+    try:
+        if version is None:
+            con = sqlite3.connect(cfg["data"] / "studio.db")
+            try:
+                version = render_of(con, ref)["version"]
+            finally:
+                con.close()
+        check = export_check(cfg, ref, version)
+        if check and check.get("problems") == [] and fingerprint(path)["sha256"] == check.get("sha256"):
+            return None
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return (f"there is no passed playback check for exactly this file and its approved length "
+            f"(render v{version})")
+
+
+def file_problem(cfg: dict, path: Path) -> str | None:
+    """evidence_problem() for a step that only has the file: the one render that goes by this name."""
+    if not locker_room.enabled(cfg):
+        return None
+    try:
+        con = sqlite3.connect(cfg["data"] / "studio.db")
+        try:
+            rows = con.execute("select source_id, output from drafts").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return "production's render records can't be read"
+    refs = [r for r, out in rows if out and Path(out).name == path.name]
+    if len(refs) != 1:
+        return f"which render {path.name} is can't be told"
+    return evidence_problem(cfg, refs[0], path)
 
 
 def link_preview(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None) -> dict:

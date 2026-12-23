@@ -2183,7 +2183,7 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
         out.rename(bad)
         raise QAError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})",
-                      getattr(probs[0], "qa_code", "unknown"))
+                      getattr(probs[0], "qa_code", "unknown"), getattr(probs[0], "qa_facts", None))
     return out
 
 

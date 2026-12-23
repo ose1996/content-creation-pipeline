@@ -9,12 +9,15 @@ The old sampler asked FFmpeg for `ceil(seconds × 4)` pictures from the containe
 ## Sampling
 
 - Times are exact fractions from the container's start. The frame table comes from the container's samples; every frame in a window is then decoded and its time compared with the table.
-- Four targets a second over the half-open range, in windows of 12 s, at most 48 pictures a sheet. Each target gets the picture on screen at that moment. A long-held picture covers several targets because the next frame's timestamp, or the last frame's duration, proves how long it stayed.
-- The last picture that comes on screen before the end is always shown. It is added only if no target already shows it.
+- Every window of a range is decoded and drawn before the first visual call, so a fault late in the range costs no call.
+- Four targets a second over the half-open range, in windows of 12 s, at most 48 pictures a sheet. Each target gets the picture on screen at that moment. A long-held picture covers several targets only as far as its own stated duration reaches; where the next picture starts later than that, or no picture has started yet, the range is held. Some variable-rate files with reordered (B) pictures state durations that fall short and are held for this.
+- The last picture that comes on screen before the end is always shown. It is added only if no target already shows it. For a whole export this is the file's last picture, even where the container's rounded length stops just short of it.
 - The range's end may pass the picture's end by 0.02 s (container rounding), or by up to 0.25 s when decoded sound reaches the end. Nothing is padded.
 - A finished export's picture must be within 0.5 s of its approved length, and its sound may outlast the picture by at most 0.25 s. These are the tolerances `autoedit.qa_video` already uses.
 
-Held, with no model call: a missing or repeated timestamp, a frame without a duration, a gap in the frame table, any FFmpeg error message (including with exit status 0), fewer decoded frames than listed, a container longer than its streams explain, a picture that ends early, or a file that changed during the check. The whole range is planned before the first sheet is shown.
+Held, with no model call: a missing or repeated timestamp, a frame without a duration, a gap in the frame table, any FFmpeg error message (including with exit status 0), fewer decoded frames than listed, a container longer than its streams explain, a picture that ends early, a finished export with no approved length, or a file that changed during the check.
+
+Limits, enforced while FFmpeg runs: 128 MB for each output stream of a listing (the exact picture bytes for a decode), 2,000,000 frames, 300 s per listing, 90 s per decode, and 900 s to prepare one range's sheets (checked between windows).
 
 ## Visual calls
 
@@ -25,13 +28,18 @@ Verdicts cached by the earlier sampler are not read. Each range that is asked ab
 ## Interfaces
 
 - `locker_room.check(cfg, path, start, end)` → `(True | False | None, why)`, unchanged.
-- `locker_room.inspect(cfg, path, start, end, expected_s)` → `(ok, why, qa_code)`.
-- `locker_room.finished(cfg, path, expected_s)` → `(problems, binding)`; each problem has `.qa_code`.
+- `locker_room.inspect(cfg, path, start, end, expected_s, known)` → `(ok, why, qa_code)`; a `known` dict receives `end` and `qa_facts`.
+- `locker_room.finished(cfg, path, expected_s)` → `(problems, binding)`; each problem has `.qa_code` and `.qa_facts`.
+- `QAError.qa_facts` is a dict with whichever of `expected_samples`, `decoded_samples`, `expected_s`, `decoded_s` are known (numbers; empty if none). For a gap between files' stated lengths, `expected_s` is the longer length and `decoded_s` what the streams or picture reach.
 - `frame_coverage.QAError(RuntimeError)` has `.qa_code`. Script renders, reused renders and voiceover renders raise it when a finished export fails. Values: `coverage` (pictures or timing not verified), `exclusion` (confirmed excluded shot), `unknown` (undecided picture or any other failed check). Treat an exception without `qa_code` as `unknown`. The message text is as before.
 
 ## Saved evidence, upgrade and rollback
 
-With the rule on, a passed export check carries `locker: {sampler, policy, sha256, expected_s, interval}` and is saved as `export-check…-v<N>.frames2.json`. With the rule off, names and contents are unchanged.
+With the rule on, a passed export check carries `locker: {sampler, policy, sha256, expected_s, interval}` and is saved as `export-check…-v<N>.frames2.json`. `interval` is `[0, checked length]`. `logbook.export_check` returns a pass only if this is a whole-export interval and `expected_s` equals production's own approved length for that version (the voiceover take's plan, or the script draft). With the rule off, names and contents are unchanged.
+
+Asked fresh at each release step in `publish.py` and `preview_delivery.py`: package posting (also for an unchanged file), sharing by link, before each Metricool send, and the private-preview gate.
+
+**Not covered:** `engine/release.py` schedules entries already in Metricool and releases stored packages (including the automatic and supervised routes) without asking for this evidence, apart from its voiceover record check. It needs `logbook.evidence_problem()` at those points before this change is released.
 
 - New code accepts a pass only with this sampler, this policy and the same bytes. A render in flight, or a delivered preview not yet released, that has only an earlier check is held at its next delivery or release step. Nothing rechecks or releases it automatically.
 - Earlier code reads only the old file name, so after a rollback it finds no new pass. It also computes different keys for cached verdicts and reusable renders.

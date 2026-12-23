@@ -2,6 +2,7 @@
 outside the check itself is mocked; no render, model or service call."""
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,12 @@ import voiceover
 ON = {"locker_room_exclusion": True}
 
 
+def passed(sha, **changes):
+    locker = {"sampler": frame_coverage.SAMPLER, "policy": room.VERSION, "sha256": sha, "expected_s": 3.0,
+              "interval": [0.0, 3.0], **changes}
+    return {"problems": [], "sha256": sha, "locker": {k: v for k, v in locker.items() if v is not None}}
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
@@ -31,41 +38,52 @@ class Base(unittest.TestCase):
         self.file.write_bytes(b"synthetic export")
         self.sha = autoedit.file_sha256(self.file)
 
+    def approved(self, ref, seconds=3.0, version=1):
+        con = sqlite3.connect(self.cfg["data"] / "studio.db")
+        con.execute("create table if not exists drafts (source_id text primary key, meta text)")
+        con.execute("insert or replace into drafts values (?, ?)",
+                    (ref, json.dumps({"expected_s": seconds, "meta": {"script_version": version}})))
+        con.commit()
+        con.close()
 
-class Evidence(Base):
-    def saved(self, name, check):
+
+class ApprovedLength(Base):
+    def saved(self, check):
         d = self.cfg["data"] / "drafts" / "s"
         d.mkdir(parents=True, exist_ok=True)
-        (d / name).write_text(json.dumps(check))
+        (d / logbook.check_name(self.cfg, "", 1)).write_text(json.dumps(check))
+        return logbook.export_check(self.cfg, "s", 1)
 
-    def test_neither_version_reads_the_other(self):
-        legacy = "export-check-v1.json"
-        new = logbook.check_name(self.cfg, "", 1)
-        self.assertEqual(new, f"export-check-v1.{frame_coverage.SAMPLER}.json")
-        self.saved(legacy, {"problems": [], "sha256": self.sha})
-        self.assertIsNone(logbook.export_check(self.cfg, "s", 1))  # new code, old pass
-        for bad in ({"problems": [], "sha256": self.sha},
-                    {"problems": [], "sha256": self.sha, "locker": {"sampler": "old", "policy": room.VERSION,
-                                                                    "sha256": self.sha}},
-                    {"problems": [], "sha256": "other", "locker": {"sampler": frame_coverage.SAMPLER,
-                                                                   "policy": room.VERSION, "sha256": self.sha}}):
-            self.saved(new, bad)
-            self.assertIsNone(logbook.export_check(self.cfg, "s", 1))
-        with patch("locker_room.inspect", return_value=(True, "", None)):
+    def test_only_a_whole_export_pass_of_the_approved_length_counts(self):
+        good = passed(self.sha)
+        self.assertIsNone(self.saved(good))  # production has no record of an approved length
+        self.approved("s")
+        self.assertEqual(self.saved(good), good)
+        for changes in ({"interval": None}, {"expected_s": None}, {"interval": "whole"}, {"interval": [1.0, 3.0]},
+                        {"interval": [0.0, 9.0]}, {"expected_s": 2.5}, {"sampler": "old"}, {"sha256": "other"}):
+            self.assertIsNone(self.saved(passed(self.sha, **changes) | {"sha256": self.sha}), changes)
+        self.approved("s", version=2)
+        self.assertIsNone(self.saved(good))
+        (self.cfg["data"] / "voiceover.json").write_text(json.dumps(
+            {"takes": {"s": {"version": 1, "plan": {"voice": {"seconds": 3.0}}}}}))
+        self.assertEqual(self.saved(good), good)
+
+    def test_an_export_without_an_approved_length_is_held(self):
+        with patch("ingest.probe", return_value={"duration_s": 3}), patch("locker_room._sample", return_value=True):
+            for length in (None, 0, float("nan")):
+                problems, binding = room.finished(self.cfg, self.file, length)
+                self.assertEqual((problems[0].qa_code, binding), ("coverage", None), length)
             problems, binding = room.finished(self.cfg, self.file, 3.0)
-        check = autoedit.qa_evidence(self.cfg["data"] / "drafts" / "s" / new, {"problems": []}, self.file, self.sha,
-                                     binding)
-        self.saved(new, check)
-        self.assertEqual((problems, logbook.export_check(self.cfg, "s", 1)), ([], check))
-        # earlier code reads only the old name, which the new check never writes
-        (self.cfg["data"] / "drafts" / "s" / legacy).unlink()
-        off = dict(self.cfg, broll={})
-        self.assertIsNone(logbook.export_check(off, "s", 1))
+        self.assertEqual((problems, binding["interval"], binding["expected_s"]), ([], [0.0, 3.0], 3.0))
 
+
+class UnchangedBehaviour(Base):
     def test_rule_off_is_unchanged(self):
         self.cfg["broll"] = {}
         self.assertEqual(logbook.check_name(self.cfg, "-c2", 3), "export-check-c2-v3.json")
-        self.saved("export-check-v1.json", {"problems": []})
+        d = self.cfg["data"] / "drafts" / "s"
+        d.mkdir(parents=True)
+        (d / "export-check-v1.json").write_text(json.dumps({"problems": []}))
         self.assertEqual(logbook.export_check(self.cfg, "s", 1), {"problems": []})
         self.assertEqual(room.finished(self.cfg, self.file, 3.0), ([], None))
 
@@ -78,26 +96,29 @@ class Evidence(Base):
         self.assertNotEqual(on, off)
 
 
-class Exports(Base):
+class BoundExports(Base):
     def reuse(self, verdict):
         made = {"output": str(self.file), "sha256": self.sha, "check": {"problems": [], "sha256": self.sha},
                 "res": {"status": "ready", "meta": {}, "expected_s": 3.0}}
         with patch("ingest.probe", return_value={"duration_s": 3}), patch("locker_room._sample", **verdict):
             return autoedit.reuse_render(self.cfg, "s", {"version": 1}, made, self.root / "ready")
 
-    def test_reuse(self):
+    def test_reused_export_is_bound_and_reports_its_numbers(self):
         for verdict, code in (({"return_value": False}, "exclusion"), ({"return_value": None}, "unknown"),
-                              ({"side_effect": frame_coverage.QAError("short")}, "coverage")):
+                              ({"side_effect": frame_coverage.QAError("short", qa_facts={"decoded_s": 2.0})},
+                               "coverage")):
             with self.assertRaises(frame_coverage.QAError) as caught:
                 self.reuse(verdict)
             self.assertEqual(caught.exception.qa_code, code)
+            self.assertEqual(caught.exception.qa_facts, {"decoded_s": 2.0} if code == "coverage" else {})
             self.assertFalse((self.root / "ready").exists())
             self.assertIsNone(logbook.export_check(self.cfg, "s", 1))
             (self.cfg["data"] / "locker-room-checks.json").unlink(missing_ok=True)
         self.reuse({"return_value": True})
+        self.approved("s")
         self.assertEqual(logbook.export_check(self.cfg, "s", 1)["locker"]["sampler"], frame_coverage.SAMPLER)
 
-    def test_script_export(self):
+    def test_script_export_is_bound_to_its_approved_length(self):
         plan = {"scenes": [], "version": 1, "mode": "full_take", "title": "A"}
         man = {"path": str(self.file), "filename": "a.mov", "duration_s": 3.0, "transcript": {"words": []}}
         ran = subprocess.CompletedProcess([], 0, "", "")
@@ -105,10 +126,11 @@ class Exports(Base):
         def render(cfg, job, props, out, **kw):
             out.write_bytes(b"synthetic export")
 
-        def run(verdict):
+        def run(verdict, short=()):
             with patch("autoedit.RENDER", self.root / "render"), patch("autoedit.cut", return_value=3.0), \
                     patch("autoedit.broll_shots", return_value=([], 0, 0, [], 3.0)), patch("autoedit.run", return_value=ran), \
-                    patch("autoedit.render", side_effect=render), patch("autoedit.clips_cover", return_value=[]), \
+                    patch("autoedit.render", side_effect=render), \
+                    patch("autoedit.clips_cover", return_value=list(short)), \
                     patch("autoedit.checked_export", return_value={"problems": []}), \
                     patch("ingest.probe", return_value={"duration_s": 3}), patch("locker_room._sample", **verdict):
                 (self.root / "render" / "src").mkdir(parents=True, exist_ok=True)
@@ -122,13 +144,32 @@ class Exports(Base):
         self.assertEqual(len(list(self.cfg["out"].glob("*(FAILED QA).mp4"))), 1)
         (self.cfg["data"] / "locker-room-checks.json").unlink(missing_ok=True)
         res = run({"return_value": True})
+        self.approved("src_s")
         got = logbook.export_check(self.cfg, "src_s", 1)
         self.assertEqual((got["locker"]["expected_s"], got["sha256"]),
                          (3.0, autoedit.file_sha256(Path(res["output"]))))
 
-    def test_voiceover_export(self):
-        take = {"id": "vo_abcdef", "version": 1, "local": str(self.root / "take" / "r.m4a")}
-        (self.root / "take").mkdir()
+    def test_changed_bytes_and_short_clips_carry_a_code(self):
+        for call in (lambda: autoedit.qa_evidence(self.root / "c.json", {"problems": []}, self.file, "0" * 64),
+                     lambda: self.short_clip_render()):
+            with self.assertRaises(frame_coverage.QAError) as caught:
+                call()
+            self.assertEqual(caught.exception.qa_code, "unknown")
+
+    def short_clip_render(self):
+        plan = {"scenes": [], "version": 1, "mode": "full_take", "title": "A"}
+        man = {"path": str(self.file), "filename": "a.mov", "duration_s": 3.0, "transcript": {"words": []}}
+        (self.root / "render" / "src").mkdir(parents=True, exist_ok=True)
+        (self.root / "render" / "src" / "Short.tsx").write_text("x")
+        with patch("autoedit.RENDER", self.root / "render"), patch("autoedit.cut", return_value=3.0), \
+                patch("autoedit.broll_shots", return_value=([], 0, 0, [], 3.0)), \
+                patch("autoedit.run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                patch("autoedit.clips_cover", return_value=["c.mov has 1 s of picture"]):
+            autoedit.render_plan(self.cfg, "src_s", man, plan, False, None)
+
+    def test_voiceover_export_is_bound_to_its_read(self):
+        take = {"id": "vo_abcdef", "version": 1, "local": str(self.root / "voiceover" / "vo_abcdef" / "r.m4a")}
+        (self.root / "voiceover" / "vo_abcdef").mkdir(parents=True)
         plan = {"title": "B", "hash": "h", "voice": {"from": 0, "to": 3, "seconds": 3.0},
                 "take": {"narration": "n.wav"}, "captions": [], "overlay": {"title": "B", "label": None},
                 "timeline": [{"clip": "c.mov", "in": 0, "out": 3, "from": 0, "to": 3}]}
@@ -148,11 +189,12 @@ class Exports(Base):
         with self.assertRaises(frame_coverage.QAError) as caught:
             run({"side_effect": frame_coverage.QAError("incomplete frame coverage")})
         self.assertEqual(caught.exception.qa_code, "coverage")
-        self.assertEqual(list((self.root / "take").glob("export-check*")), [])
+        self.assertEqual(list((self.root / "voiceover" / "vo_abcdef").glob("export-check*")), [])
         (self.cfg["data"] / "locker-room-checks.json").unlink(missing_ok=True)
         out = run({"return_value": True})
-        saved = json.loads((self.root / "take" / logbook.check_name(self.cfg, "", 1)).read_text())
-        self.assertTrue(room.bound(saved))
+        (self.cfg["data"] / "voiceover.json").write_text(json.dumps(
+            {"takes": {"vo_abcdef": {"version": 1, "plan": {"voice": {"seconds": 3.0}}}}}))
+        saved = logbook.export_check(self.cfg, "vo_abcdef", 1)
         self.assertEqual(saved["sha256"], autoedit.file_sha256(out))
 
 
