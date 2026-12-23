@@ -68,6 +68,10 @@ class StoreError(Exception):
     pass
 
 
+class Disabled(Exception):
+    """The switch went off: nothing more is written."""
+
+
 def enabled(cfg: dict) -> bool:
     s = cfg.get("render_diagnosis")
     return isinstance(s, dict) and s.get("enabled") is True
@@ -75,6 +79,17 @@ def enabled(cfg: dict) -> bool:
 
 def retries_enabled(cfg: dict) -> bool:
     return enabled(cfg) and cfg["render_diagnosis"].get("retries") is True
+
+
+def switch(cfg: dict) -> dict:
+    """The switches as the profile's pipeline.json has them now; off when it can't be read. A config with no profile
+    folder was built in memory and has nothing to read again."""
+    if "dir" not in cfg:
+        return cfg
+    try:
+        return {"render_diagnosis": json.loads((Path(cfg["dir"]) / "pipeline.json").read_text()).get("render_diagnosis")}
+    except (OSError, ValueError, AttributeError):
+        return {}
 
 
 def qa_code(error: BaseException) -> str | None:
@@ -104,13 +119,19 @@ def digest(*parts) -> str:
 
 
 @contextlib.contextmanager
-def store(cfg: dict):
-    """One transaction on data/render-incidents.db. A store written by another version is left alone."""
+def store(cfg: dict, fresh=None):
+    """One transaction on data/render-incidents.db. A store written by another version is left alone. The switch is read
+    before the file is touched, inside the transaction and again right before the commit; off raises Disabled."""
+    def check() -> None:
+        if not enabled(fresh() if fresh else switch(cfg)):
+            raise Disabled
+    check()
     p = cfg["data"] / STORE
     os.close(os.open(p, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
     con = sqlite3.connect(p, timeout=10, isolation_level=None)
     try:
         con.execute("begin immediate")
+        check()
         version = con.execute("pragma user_version").fetchone()[0]
         if version not in (0, SCHEMA):
             raise StoreError("unsupported incident store version")
@@ -122,6 +143,7 @@ def store(cfg: dict):
             con.execute("insert into counter values (0)")
             con.execute(f"pragma user_version = {SCHEMA}")
         yield con
+        check()  # otherwise everything above is rolled back
         con.execute("commit")
     finally:
         if con.in_transaction:
@@ -207,6 +229,8 @@ def _note(cfg: dict, job: str, revision: int, plan: dict, klass: str, evidence: 
             inputs = None  # nothing to compare with later: never retried
         with store(cfg) as db:
             return _record(cfg, db, job, int(revision), artifact_of(plan), klass, evidence, (now or clock())[0], inputs)
+    except Disabled:
+        return None
     except Exception as e:  # noqa: BLE001  (diagnosis never changes what happens to a render)
         print(f"render diagnosis unavailable ({type(e).__name__})")
         return None
@@ -292,6 +316,8 @@ def render_verified(cfg: dict, source: str, job: str, revision: int, plan: dict,
                 _put(con, rec)
                 closed += 1
         return closed
+    except Disabled:
+        return 0
     except Exception as e:  # noqa: BLE001  (unproven: the incident stays open)
         print(f"render diagnosis couldn't verify the render ({type(e).__name__})")
         return 0
@@ -392,12 +418,16 @@ def ownership_clear(cfg: dict, rec: dict) -> bool:
     o = _owner_record(cfg, raw)
     if o is None:
         return False
-    if o["execution"] == rec["authority"]["execution"]:
-        return True  # the very run this incident was recorded from
     gone = _gone(o)
     if gone is None:
         return False
-    return _unlocked(cfg) if gone else o["job"] != rec["job"]
+    if gone:
+        return _unlocked(cfg)  # a lock held now isn't that record's: it can't be explained
+    lock = lock_identity(cfg)
+    same_lock = lock is not None and lock == o.get("lock")
+    if o["execution"] == rec["authority"]["execution"]:
+        return same_lock  # the very run this incident was recorded from, still holding its own lock
+    return o["job"] != rec["job"] and (same_lock or _unlocked(cfg))
 
 
 @contextlib.contextmanager
@@ -412,13 +442,15 @@ def owned(cfg: dict, job: str, revision: int, plan: dict):
                 seq = _next(con)
             run = {"execution": uuid.uuid4().hex, "seq": seq, "started": time.time(),
                    "prior": _prior(_evidence(cfg, job.split("#")[0], plan))}
+        except Disabled:
+            run = None
         except Exception as e:  # noqa: BLE001  (unrecorded: nothing closes and nothing is called stalled)
             print(f"render diagnosis unavailable ({type(e).__name__})")
     if run:
         try:
             lock = lock_identity(cfg)
             process = lock and process_identity(os.getpid())
-            if process:
+            if process and enabled(switch(cfg)):
                 rec = {"pipeline": cfg["name"], "job": job, "revision": int(revision), "artifact": artifact_of(plan),
                        "pid": os.getpid(), "process": process, "execution": run["execution"], "lock": lock,
                        "started": run["started"]}
@@ -455,11 +487,11 @@ def checkpoint(cfg: dict) -> tuple[dict, dict] | None:
     return o, {"execution": o["execution"], "stage": stage, "done": done, "total": total}
 
 
-def observe(cfg: dict, now: tuple) -> None:
+def observe(cfg: dict, now: tuple, fresh=None) -> None:
     """A frame count unchanged for two expected intervals is checked once. A heartbeat alone proves no progress."""
     wall, up = now[0], now[1]
     got = checkpoint(cfg)
-    with store(cfg) as con:
+    with store(cfg, fresh) as con:
         if not got:
             con.execute("delete from progress")
             return
@@ -499,15 +531,15 @@ def _used_today(con, now: tuple) -> int:
                        (now[0], DAY_S, now[2], DAY_S)).fetchone()[0]
 
 
-def _finish(cfg: dict, rec: dict, effect: str, outcome: str, note: str, retry: dict | None = None) -> None:
-    with store(cfg) as con:
+def _finish(cfg: dict, fresh, rec: dict, effect: str, outcome: str, note: str, retry: dict | None = None) -> None:
+    with store(cfg, fresh) as con:
         con.execute("update claims set outcome = ? where effect = ?", (outcome, effect))
         cur = _get(con, rec["id"])
         cur.update(note=note, retry=None if cur["drifted"] else retry)
         _put(con, cur)
 
 
-def _run(cfg: dict, rec: dict, effect: str, now: tuple, reader, again: bool) -> None:
+def _run(cfg: dict, fresh, rec: dict, effect: str, now: tuple, reader, again: bool) -> None:
     retry = None
     try:
         note, outcome = reader(cfg, rec), "read"
@@ -515,7 +547,7 @@ def _run(cfg: dict, rec: dict, effect: str, now: tuple, reader, again: bool) -> 
         note, outcome = "the local record couldn't be read", "failed"
         if not again and transient(e):
             retry = {"wall": now[0], "up": now[1]}
-    _finish(cfg, rec, effect, outcome, note, retry)
+    _finish(cfg, fresh, rec, effect, outcome, note, retry)
 
 
 def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
@@ -523,12 +555,12 @@ def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
     approval, against what was recorded first) are checked again. Nothing of production's is read for one that isn't
     due."""
     wall, up = now[0], now[1]
-    with store(cfg) as con:
+    with store(cfg, fresh) as con:
         waiting = [r for r in _open(con) if r["retry"]]
     for rec in waiting:
         since = rec["retry"]
         if wall < since["wall"] or up < since["up"]:  # a clock change or restart: wait the whole delay again
-            with store(cfg) as con:
+            with store(cfg, fresh) as con:
                 cur = _get(con, rec["id"])
                 cur["retry"] = {"wall": wall, "up": up}
                 _put(con, cur)
@@ -536,7 +568,7 @@ def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
         if wall - since["wall"] < DELAY_S or up - since["up"] < DELAY_S:
             continue
         effect = "retry:" + digest(cfg["name"], rec["job"], rec["revision"], rec["artifact"])
-        with store(cfg) as con:
+        with store(cfg, fresh) as con:
             if not retries_enabled(fresh()):
                 return False
             rec, why = _get(con, rec["id"]), ""
@@ -554,35 +586,43 @@ def _retry(cfg: dict, now: tuple, reader, fresh) -> bool:
                 _put(con, cur)
                 continue
         try:
-            with store(cfg) as con:
+            with store(cfg, fresh) as con:
                 rec = _get(con, rec["id"])
             same = (not rec["drifted"] and ownership_clear(cfg, rec)
                     and fingerprint(cfg, rec["job"]) == rec["authority"]["inputs"])
+        except Disabled:
+            raise
         except Exception:  # noqa: BLE001  (spent: it isn't tried a third time)
-            _finish(cfg, rec, effect, "failed", "the inputs couldn't be rechecked; the retry is spent")
+            _finish(cfg, fresh, rec, effect, "failed", "the inputs couldn't be rechecked; the retry is spent")
             return True
         if not same:
-            _finish(cfg, rec, effect, "skipped", DRIFTED)
+            _finish(cfg, fresh, rec, effect, "skipped", DRIFTED)
         elif not retries_enabled(fresh()):
-            _finish(cfg, rec, effect, "skipped", "not retried: switched off")
+            _finish(cfg, fresh, rec, effect, "skipped", "not retried: switched off")
         else:
-            _run(cfg, rec, effect, now, reader, again=True)
+            _run(cfg, fresh, rec, effect, now, reader, again=True)
         return True
     return False
 
 
 def cycle(cfg: dict, now: tuple | None = None, reader=None, fresh=None) -> None:
-    """One pass, run by watch.sh. fresh: the profile as it is now, read again right before any read is run."""
+    """One pass, run by watch.sh. fresh: the switches as they are now, read again before every read and write."""
     if not enabled(cfg):
         return
-    now, reader = now or clock(), reader or inspect
-    fresh = fresh or (lambda: common.pipeline(cfg["name"], create=False))
-    observe(cfg, now)
+    fresh = fresh or (lambda: switch(cfg))
+    try:
+        _pass(cfg, now or clock(), reader or inspect, fresh)
+    except Disabled:
+        return
+
+
+def _pass(cfg: dict, now: tuple, reader, fresh) -> None:
+    if not enabled(fresh()):
+        return
+    observe(cfg, now, fresh)
     if retries_enabled(cfg) and _retry(cfg, now, reader, fresh):
         return
-    with store(cfg) as con:
-        if not enabled(fresh()):
-            return
+    with store(cfg, fresh) as con:
         for rec in _open(con):
             effect = "inspect:" + rec["id"]
             if _claim(con, effect, "inspect", now):
@@ -590,7 +630,7 @@ def cycle(cfg: dict, now: tuple | None = None, reader=None, fresh=None) -> None:
         else:
             return
     if enabled(fresh()):
-        _run(cfg, rec, effect, now, reader, again=False)
+        _run(cfg, fresh, rec, effect, now, reader, again=False)
 
 
 def view(cfg: dict) -> list[dict]:
@@ -626,12 +666,15 @@ def acknowledge(cfg: dict, ident: str, now: float | None = None) -> bool:
     """The named owner has the handoff. The incident and its hold stay open."""
     if not enabled(cfg):
         return False
-    with store(cfg) as con:
-        rec = _get(con, ident)
-        if not rec or rec["state"] != "open":
-            return False
-        rec["acknowledged"] = time.time() if now is None else now
-        _put(con, rec)
+    try:
+        with store(cfg) as con:
+            rec = _get(con, ident)
+            if not rec or rec["state"] != "open":
+                return False
+            rec["acknowledged"] = time.time() if now is None else now
+            _put(con, rec)
+    except Disabled:
+        return False
     return True
 
 

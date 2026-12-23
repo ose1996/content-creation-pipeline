@@ -23,6 +23,7 @@ import script  # noqa: E402
 import test_production_review as tprv  # noqa: E402  (module only: its test classes aren't collected here)
 
 NOW = (1_000_000.0, 5_000.0, 7_000.0)  # wall, awake, since boot
+REAL_IDENTITY = ri.process_identity
 
 
 def at(seconds: float, wall: float = 0) -> tuple:
@@ -42,6 +43,12 @@ def busy(*_):
     raise OSError(errno.EDEADLK, "Resource deadlock avoided")
 
 
+def enable(cfg: dict) -> None:
+    """Turn diagnosis on in a loaded profile: in memory and in its pipeline.json, which is read again before writing."""
+    cfg["render_diagnosis"] = {"enabled": True}
+    (Path(cfg["dir"]) / "pipeline.json").write_text(json.dumps({"render_diagnosis": {"enabled": True}}))
+
+
 class Records(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory()
@@ -49,6 +56,10 @@ class Records(unittest.TestCase):
         self.root = Path(t.name).resolve()
         data = self.root / "workspace" / "t" / "data"
         data.mkdir(parents=True)
+        # `ps` may be refused where tests run: a fixed identity per process number stands in for it
+        identity = mock.patch.object(ri, "process_identity", lambda pid: f"started {pid}")
+        identity.start()
+        self.addCleanup(identity.stop)
         self.cfg = {"name": "t", "data": data, "env": {}, "people": {"creator": "Ose", "reviewer": "Dot"},
                     "render_diagnosis": {"enabled": True, "retries": True}}
         con = self.db()
@@ -144,7 +155,7 @@ class Incidents(Records):
 
 class LiveRenderHold(tprv.Review):
     def test_a_structured_failure_holds_once_and_is_recorded(self):
-        self.w.cfg["render_diagnosis"] = {"enabled": True}
+        enable(self.w.cfg)
         self.carded("L2")
         self.w.approve(self.w.card(tprv.LIFT), prop=False)
         render = mock.Mock(side_effect=Failed("the check could not finish", code="coverage"))
@@ -294,10 +305,11 @@ class BoundedRetry(Records):
         ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
         self.run_at(0, fresh=lambda: off)
         self.assertEqual((self.reader.call_count, self.claims("inspect")), (0, 0))
-        self.run_at(10, fresh=mock.Mock(side_effect=[self.cfg, off]))
+        self.run_at(10, fresh=lambda: off if self.claims("inspect") else self.cfg)  # off once the claim is in
         self.assertEqual((self.reader.call_count, self.claims("inspect")), (0, 1))
         self.pending("src_b", 100)
-        self.run_at(400, fresh=mock.Mock(side_effect=[self.cfg, off]))
+        no_retries = dict(self.cfg, render_diagnosis={"enabled": True})
+        self.run_at(400, fresh=lambda: no_retries if self.claims() else self.cfg)
         self.assertEqual((self.reader.call_count, self.claims()), (0, 1))
         self.assertIn("switched off", self.note("src_b"))
 
@@ -717,7 +729,7 @@ class CardClosure(Records):
 
 class LiveClosureAfterRetry(tprv.Review):
     def test_a_refused_live_render_is_handed_off_and_closed_by_the_next_runs_pass(self):
-        self.w.cfg["render_diagnosis"] = {"enabled": True}
+        enable(self.w.cfg)
         self.carded("L2")
         self.w.approve(self.w.card(tprv.LIFT), prop=False)
         runs = []
@@ -733,6 +745,172 @@ class LiveClosureAfterRetry(tprv.Review):
             self.assertEqual([(i["job"], i["class"]) for i in ri.view(self.w.cfg)], [(key, "permission")])
             self.turn()
         self.assertEqual((len(runs), self.plan(tprv.LIFT)["status"], ri.view(self.w.cfg)), (2, "rendered", []))
+
+
+class VerifiedOwnershipForRetry(Records):
+    """The incident's own run is checked like any other: its process and its lock, or nothing is read."""
+    post, run_at, note = BoundedRetry.post, BoundedRetry.run_at, BoundedRetry.note
+    progress = OwnedStall.progress
+
+    def setUp(self):
+        super().setUp()
+        con = self.db()
+        con.execute("alter table scripts add column plan text")
+        con.commit()
+        con.close()
+        self.reader = mock.Mock(return_value="read")
+        self.post(status="pending")
+        self.lock = self.root / "workspace" / ".render.lock"
+        self.lock.mkdir()
+        self.record = self.cfg["data"] / ri.OWNER
+
+    def stalled_with_a_retry_waiting(self):
+        run = ri.owned(self.cfg, "src_a", 1, PLAN)
+        run.__enter__()
+        self.addCleanup(run.__exit__, None, None, None)
+        self.progress()
+        self.cycle(0)
+        self.cycle(700, busy)
+        self.assertEqual([i["class"] for i in ri.view(self.cfg)], ["stalled"])
+
+    def relock(self):
+        before = self.lock.stat().st_mtime_ns
+        self.lock.rmdir()
+        self.lock.mkdir()
+        os.utime(self.lock, ns=(before + 10**9, before + 10**9))
+
+    def assert_refused(self):
+        self.run_at(1100)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 1))
+        self.assertIn("approval or its owner changed", self.note())
+
+    def test_the_same_run_holding_its_own_lock_is_retried_once(self):
+        self.stalled_with_a_retry_waiting()
+        self.run_at(1100)
+        self.run_at(2000)
+        self.assertEqual((self.reader.call_count, self.claims()), (1, 1))
+
+    def test_the_same_run_under_a_replacement_lock_is_not(self):
+        self.stalled_with_a_retry_waiting()
+        self.relock()
+        self.assert_refused()
+
+    def test_a_crashed_runs_record_under_a_replacement_lock_is_not(self):
+        self.stalled_with_a_retry_waiting()
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        self.record.write_text(json.dumps(dict(json.loads(self.record.read_text()), pid=gone.pid)))
+        self.relock()
+        self.assert_refused()
+
+    def test_a_reused_process_number_is_not_the_run(self):
+        self.stalled_with_a_retry_waiting()
+        with mock.patch.object(ri, "process_identity", lambda pid: "a later start"):
+            self.assert_refused()
+
+    def test_refused_process_inspection_records_no_owner_and_allows_nothing(self):
+        for failure in ({"side_effect": PermissionError("refused")},
+                        {"return_value": mock.Mock(returncode=1, stdout="")}):
+            with mock.patch.object(ri, "process_identity", REAL_IDENTITY), \
+                    mock.patch.object(ri.subprocess, "run", **failure):
+                self.assertIsNone(ri.process_identity(os.getpid()))
+                with ri.owned(self.cfg, "src_a", 1, PLAN):
+                    self.assertFalse(self.record.exists())
+                self.assertFalse(ri.ownership_clear(self.cfg, {"job": "src_a", "authority": {"execution": None}}))
+
+
+class MissingAuthority(Records):
+    post, pending, run_at, note = BoundedRetry.post, BoundedRetry.pending, BoundedRetry.run_at, BoundedRetry.note
+
+    def setUp(self):
+        super().setUp()
+        con = self.db()
+        con.execute("alter table scripts add column plan text")
+        con.commit()
+        con.close()
+        self.reader = mock.Mock(return_value="read")
+
+    def test_no_record_of_the_post_means_no_retry(self):
+        ri.render_failed(self.cfg, "src_x", 1, {}, QAError("x"), now=at(0))
+        ri.cycle(self.cfg, now=at(0), reader=busy, fresh=lambda: self.cfg)
+        self.run_at(300)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 0))
+        self.assertIn("no record of its inputs", self.note("src_x"))
+
+    def test_an_approval_that_can_no_longer_be_read_spends_the_retry(self):
+        self.pending()
+        (self.cfg["data"] / "render-queue.json").write_text("{half")
+        self.run_at(300)
+        self.run_at(900)
+        self.assertEqual((self.reader.call_count, self.claims()), (0, 1))
+        self.assertIn("couldn't be rechecked", self.note())
+
+
+class DisabledWritesNothing(Records):
+    def setUp(self):
+        super().setUp()
+        self.post(status="pending")
+        self.on = True
+        self.off = dict(self.cfg, render_diagnosis={"enabled": False})
+        self.db_file = self.cfg["data"] / ri.STORE
+
+    def fresh(self):
+        return self.cfg if self.on else self.off
+
+    def stall_setup(self):
+        (self.root / "workspace" / ".render.lock").mkdir()
+        run = ri.owned(self.cfg, "src_a", 1, PLAN)
+        run.__enter__()
+        self.addCleanup(run.__exit__, None, None, None)
+        OwnedStall.progress(self)
+        self.cycle(0, fresh=self.fresh)
+
+    def test_off_before_a_pass_neither_observes_nor_records(self):
+        self.stall_setup()
+        before = self.db_file.read_bytes()
+        self.on = False
+        self.cycle(700, fresh=self.fresh)
+        self.assertEqual(self.db_file.read_bytes(), before)
+
+    def test_off_while_a_stall_is_being_recorded_rolls_it_back(self):
+        self.stall_setup()
+        before, real = self.db_file.read_bytes(), ri.job_row
+
+        def turn_off(cfg, job):
+            self.on = False
+            return real(cfg, job)
+        with mock.patch.object(ri, "job_row", turn_off):
+            self.cycle(700, fresh=self.fresh)
+        self.assertEqual((self.db_file.read_bytes(), ri.view(self.cfg)), (before, []))
+
+    def test_off_while_the_read_runs_leaves_its_result_unwritten(self):
+        ri.render_failed(self.cfg, "src_a", 1, {}, QAError("x"), now=at(0))
+        claimed = []
+
+        def read(*_):
+            claimed.append(self.db_file.read_bytes())
+            self.on = False
+            return "read"
+        self.cycle(0, read, self.fresh)
+        self.assertEqual([self.db_file.read_bytes()], claimed)
+
+    def test_the_profile_on_disk_is_what_counts(self):
+        profile = self.root / "profile"
+        profile.mkdir()
+        cfg = dict(self.cfg, dir=profile)
+        (self.root / "workspace" / ".render.lock").mkdir()
+        for text in (json.dumps({"render_diagnosis": {"enabled": False}}), "{half", None):
+            (profile / "pipeline.json").unlink(missing_ok=True)
+            if text:
+                (profile / "pipeline.json").write_text(text)
+            self.assertIsNone(ri.render_failed(cfg, "src_a", 1, PLAN, QAError("x")))
+            with ri.owned(cfg, "src_a", 1, PLAN) as proof:
+                self.assertIsNone(proof)
+            ri.cycle(cfg, now=NOW)
+            self.assertFalse(ri.acknowledge(cfg, "x"))
+            self.assertEqual((self.db_file.exists(), (cfg["data"] / ri.OWNER).exists()), (False, False))
+        enable(cfg)
+        self.assertTrue(ri.render_failed(cfg, "src_a", 1, PLAN, QAError("x")))
 
 
 class EnabledWatcher(unittest.TestCase):
