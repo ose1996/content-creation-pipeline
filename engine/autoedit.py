@@ -33,7 +33,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import common  # noqa: E402
+import common
+import preview_delivery  # noqa: E402
 import locker_room  # noqa: E402
 import model_policy  # noqa: E402
 from common import ROOT, pipeline  # noqa: E402
@@ -374,6 +375,15 @@ def checked_export(cfg: dict, out: Path, plan: dict, man: dict, caption_words: l
     want = [[w["w"] for w in caption_words], is_full(plan), full_start(plan), man["duration_s"], man.get("source_id"), src]
     return {**common.cached(cfg, "playback", EXPORT_V, [sha, want], play, keep=lambda v: not v["problems"]),
             "file": out.name, "sha256": sha}
+
+
+def qa_evidence(path: Path, check: dict, out: Path) -> dict:
+    """A passed check bound to the exact bytes it passed, with when it did. The same bytes keep their first time."""
+    sha = file_sha256(out)
+    old = common.read_json(path, {})
+    at = (old.get("qa_passed_at") if old.get("sha256") == sha else None) or check.get("qa_passed_at") \
+        or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return {**check, "sha256": sha, "bytes": out.stat().st_size, "qa_passed_at": at}
 
 
 RENDER_KEYS = ("title", "subtitle", "data_card", "fixes", "scenes", "drop", "cuts", "scene_times", "mode", "start_at",
@@ -820,8 +830,11 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         probs.extend(locker_room.problem(cfg, out))
     if not check.get("picture"):
         (cfg["data"] / "drafts" / sid).mkdir(parents=True, exist_ok=True)
-        (cfg["data"] / "drafts" / sid / f"export-check{('-c' + str(plan['cut'])) if plan.get('cut') else ''}"
-                                         f"-v{plan.get('version')}.json").write_text(json.dumps(check, indent=1))
+        check_p = (cfg["data"] / "drafts" / sid / f"export-check{('-c' + str(plan['cut'])) if plan.get('cut') else ''}"
+                                                  f"-v{plan.get('version')}.json")
+        if not probs:
+            check = qa_evidence(check_p, check, out)
+        check_p.write_text(json.dumps(check, indent=1))
     clear_progress()  # the export checks are done: nothing is rendering now
     if probs:  # never let a broken video reach Drive or Metricool
         bad = out.with_name(out.stem + " (FAILED QA).mp4")
@@ -829,8 +842,10 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         raise RuntimeError("QA failed: " + "; ".join(probs) + f" (kept as {bad.name})")
     # An update replaces the earlier version (only once the new render has succeeded).
     # A one-pass live highlight's earlier renders stay: a package names each of them.
-    replaced = [] if one else remove_previous(tag, out.name, cfg["out"], ready_dir,
-                                              ready_dir / NOT_FOR_RELEASE if ready_dir else None)
+    # With private preview delivery the Ready folder's copy is delivery's own upload: none is made or removed here.
+    own = preview_delivery.uploads_itself(cfg) and plan.get("approved")
+    replaced = [] if one else remove_previous(tag, out.name, cfg["out"], None if own else ready_dir,
+                                              ready_dir / NOT_FOR_RELEASE if ready_dir and not own else None)
     album = (cfg.get("photos") or {}).get("ready_album")
     imported = to_photos(out, album) if photos and album else False
 
@@ -849,7 +864,8 @@ def render_plan(cfg: dict, sid: str, man: dict, plan: dict, photos: bool, ready_
         "## Tags", f"```json\n{json.dumps(props['_meta'], indent=1)}\n```"]))
     if ready_dir:
         ready_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(out, ready_dir / out.name)
+        if not own:
+            shutil.copy2(out, ready_dir / out.name)
         shutil.copy2(rev / f"review{ctag}.md", ready_dir / (out.stem + " - check before posting.txt"))
     (rev / f"plan{ctag}.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
     res = {"status": "ready", "title": title, "output": str(out), "imported": imported, "replaced": replaced,
@@ -872,7 +888,8 @@ def reuse_render(cfg: dict, sid: str, plan: dict, made: dict, ready_dir: Path | 
     d.mkdir(parents=True, exist_ok=True)
     (d / f"export-check{ctag}-v{plan.get('version')}.json").write_text(json.dumps(made["check"], indent=1))
     (d / f"plan{ctag}.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False))
-    if ready_dir and not (ready_dir / out.name).exists():
+    own = preview_delivery.uploads_itself(cfg) and plan.get("approved")
+    if ready_dir and not own and not (ready_dir / out.name).exists():
         ready_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(out, ready_dir / out.name)
     meta = {**made["res"]["meta"], "script_version": plan.get("version"), "brief": plan.get("brief")}

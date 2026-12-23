@@ -705,7 +705,7 @@ def overview(cfg: dict, scripts: list | None, records: dict, vos: list | None, l
             latest = max(filter(None, (latest, at)), default=None)
             if pub in ("copy", "package"):
                 counts[pub] += 1
-            elif pub in ("", "draft"):
+            elif pub in ("", "draft", "preview_hold"):
                 counts["rendered"] += 1
             if pub == "package":
                 state, slot = package_state(cfg, ref, r["v"], meta)

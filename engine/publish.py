@@ -41,7 +41,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
 from common import creator, pipeline, release_rules, tz_name  # noqa: E402
 from brief import as_prompt  # noqa: E402
-from logbook import (batch_done, blocked, card_for, emit, hold_legacy, hold_package, link_preview,  # noqa: E402
+import preview_delivery  # noqa: E402
+from logbook import (batch_done, blocked, card_for, drive_id_of, emit, hold_legacy, hold_package, link_preview,  # noqa: E402
                      live_route, package_held, trouble, trouble_cleared)
 
 CLAUDE = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
@@ -147,7 +148,8 @@ DRIVE_UNREADABLE = "the Drive ready copy couldn't be read"
 NETWORK_DOWN = ("no such host", "dial tcp", "i/o timeout", "connection refused", "connection reset",
                 "network is unreachable", "TLS handshake timeout", "Temporary failure in name resolution",
                 "nodename nor servname provided")
-RETRYABLE = (DRIVE_UNREADABLE, "QA failed before Metricool: missing picture", "Resource deadlock avoided") + NETWORK_DOWN
+RETRYABLE = (DRIVE_UNREADABLE, "QA failed before Metricool: missing picture", "Resource deadlock avoided",
+             "release copy:") + NETWORK_DOWN
 
 
 def card_copy_of(cfg: dict, card: str | None, networks: list[str], exact: bool = False) -> tuple[dict | None, list[str]]:
@@ -245,7 +247,7 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     missing. The same content is never posted twice; other copy or another time is a new package. Nothing is shared by
     link and nothing goes to Metricool here. Returns whether a package was posted."""
     import notion_api
-    from logbook import blocking, changed, drive_id_of, export_check, fingerprint, is_blocked, playback, queue_update, unblocked
+    from logbook import blocking, changed, export_check, fingerprint, is_blocked, playback, queue_update, unblocked
     from release import make_package, package_blocks, slot_problem, local_time
     from script import approval_problem, plan_code
     row = con.execute("select version, status, plan, page_url, markdown from scripts where source_id = ?", (sid,)).fetchone()
@@ -268,7 +270,8 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
         return c, caps, (probs or []) + ([sp] if sp else [])
     c, caps, probs = inputs()
     if c["archived"] or c["decision"] == "Bank" or c["script_version"] != version or c["review"] == "Changes requested" \
-            or approval_problem(cfg, card, version, plan_code(sid, version, plan, row[4])):
+            or approval_problem(cfg, card, version, plan_code(sid, version, plan, row[4])) \
+            or (preview_delivery.active(cfg) and not c["publish_time"]):  # no time yet: no release-only block
         keep()  # the card's own state says to wait (or the reviewer's approval line is gone); the script check deals with it
         return False
     prev = meta.get("package") or {}
@@ -361,6 +364,27 @@ def retry_due(meta: dict, now: datetime | None = None, cfg: dict | None = None) 
     return not last or now - datetime.fromisoformat(last) >= timedelta(minutes=r["retry_gap_min"])
 
 
+WAITING = ("copy", "package", "preview_hold")  # publish records read again after copy_recheck_min
+
+
+def hold_release(cfg: dict, con: sqlite3.Connection, sid: str, title: str, card: str | None, why: str,
+                 scheduled: bool, now: str) -> None:
+    """A preview-delivery post that may not be released yet: recorded, and said once per reason only when the card
+    asks to Schedule it. A record that already names Metricool entries is left as it is."""
+    row = con.execute("select status, meta from publish where source_id = ?", (sid,)).fetchone()
+    meta = json.loads((row[1] if row else None) or "{}")
+    if meta.get("metricool"):
+        return
+    if meta.get("preview_hold") != why:
+        print(f"{sid}: release held: {why[:200]}")
+        if scheduled:
+            emit(cfg, sid, "Held", f"Release held: {title or sid}", f"The private preview is separate and stays. Before "
+                 f"this can go to Metricool: {why}", card=card, status="Open", for_="reviewer")
+    con.execute("insert or replace into publish values (?, 'preview_hold', ?, ?)",
+                (sid, now, json.dumps({"preview_hold": why, "at": now})))
+    con.commit()
+
+
 def pending(con: sqlite3.Connection, cfg: dict | None = None) -> int:
     """Drafts waiting to go to Metricool: never sent, or a failed send that is due a retry. A release package that
     production no longer routes as one (package_held) isn't waiting: nothing is done with it here."""
@@ -380,7 +404,7 @@ def pending(con: sqlite3.Connection, cfg: dict | None = None) -> int:
         if not isinstance(m, dict):
             continue  # a record that can't be read isn't sent from here
         try:
-            n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st in ("copy", "package") and copy_due(m, cfg=cfg))
+            n += st is None or (st == "failed" and retry_due(m, cfg=cfg)) or (st in WAITING and copy_due(m, cfg=cfg))
         except (ValueError, TypeError, AttributeError):
             continue  # a field that can't be read (a malformed time) isn't sent from here
     return n
@@ -631,7 +655,7 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
     failed = {sid: meta_of(sid, m) for sid, m in con.execute("select source_id, meta from publish where status = 'failed'")
               if not held_rec(sid)}
     handled -= {sid for sid, m in failed.items() if due(retry_due, sid, m)}
-    handled |= {sid for sid, m in con.execute("select source_id, meta from publish where status in ('copy', 'package')")
+    handled |= {sid for sid, m in con.execute(f"select source_id, meta from publish where status in {WAITING}")
                 if held_rec(sid) or not due(copy_due, sid, meta_of(sid, m))}  # waiting for the reviewer's copy
     handled |= unread | held
     # Other failures are not retried automatically (avoids repeat attempts every minute); redo with --only.
@@ -680,7 +704,21 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
             continue
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         try:
-            share_anyone_with_link(cfg, copy)
+            gated = preview_delivery.active(cfg)  # the private Ready original is then never shared
+            if gated:
+                gate_card = card_for(con, sid) or dmeta.get("card")
+                try:
+                    why, scheduled, private = preview_delivery.release_gate(cfg, sid, gate_card, out)
+                except Exception as e:  # noqa: BLE001  (a card that can't be read is not a failed send: next run)
+                    print(f"{sid}: release checks couldn't be read ({str(e)[-200:]}); will retry")
+                    continue
+                if not why and drive_id_of(private) != drive_id_of(link):
+                    why = "the synced Ready file isn't the verified private preview"
+                if why:
+                    hold_release(cfg, con, sid, title or "", gate_card, why, scheduled, now)
+                    continue
+            else:
+                share_anyone_with_link(cfg, copy)
             base, ctag = sid.split("#")[0], (f"-{sid.split('#')[1]}" if "#" in sid else "")
             brief = load_brief(cfg, base)
             plan_p = cfg["data"] / "drafts" / base / f"plan{ctag}.json"
@@ -715,21 +753,22 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
             probs = qa_video(copy, dmeta.get("expected_s"), still_until=dmeta.get("still_until") or 0.0)
             if probs:
                 raise RuntimeError("QA failed before Metricool: " + "; ".join(probs))
+            media = preview_delivery.release_copy(cfg, sid, out, link) if gated else link
             entries = {}  # one unpublished entry per network, each with its own copy
             try:
                 for n in networks:
-                    info = build_info(cfg, {n: caps[n]}, link, when, tz)
+                    info = build_info(cfg, {n: caps[n]}, media, when, tz)
                     entries[n] = metricool_draft(str(mc["brand_id"]), info, when.astimezone().isoformat(timespec="seconds"))
             except Exception:
                 if entries:  # keep what was created so nothing is duplicated on a retry
                     con.execute("insert or replace into publish values (?, 'failed', ?, ?)", (sid, now, json.dumps(
-                        {"captions": caps, "video": link, "metricool": entries, "partial": True})))
+                        {"captions": caps, "video": media, "metricool": entries, "partial": True})))
                     con.commit()
                 raise
             notion = link_in_notion(brief, entries)
             res = {"plannerUrl": " · ".join(f"{NET_LABEL.get(n, n)} {r['plannerUrl']}" for n, r in entries.items()),
                    "notion": notion}
-            meta = {"captions": caps, "video": link, "metricool": entries, "per_network": True, "networks": networks,
+            meta = {"captions": caps, "video": media, "metricool": entries, "per_network": True, "networks": networks,
                     "notion": notion, "brief": brief.get("page_url") if brief.get("matched") else None}
             meta["render"] = link_preview(cfg, con, sid, link)  # the render the creator must sign off on
             con.execute("insert or replace into publish values (?, 'draft', ?, ?)", (sid, now, json.dumps(meta)))

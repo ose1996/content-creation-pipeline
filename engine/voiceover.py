@@ -50,6 +50,7 @@ import locker_room  # noqa: E402
 from common import pipeline  # noqa: E402
 from ingest import FFMPEG, WHISPER, WHISPER_DIR, source_id, transcribe as whisper  # noqa: E402
 import notion_api  # noqa: E402
+import preview_delivery  # noqa: E402
 
 AUDIO_EXT = {".m4a"}
 VIDEO_EXT = {".mov", ".mp4", ".m4v"}
@@ -2030,7 +2031,7 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
                           "renders it again by itself after that fix.")
             continue
         link = None
-        if ready_dir:
+        if ready_dir and not preview_delivery.uploads_itself(cfg):
             ready_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(out, ready_dir / out.name)
             from publish import drive_link
@@ -2041,14 +2042,18 @@ def check_posted(cfg: dict, st: dict, rendering: bool, ready_dir: Path | None) -
             check = json.loads((Path(t["local"]).parent / f"export-check-v{ver}.json").read_text())
         except (OSError, json.JSONDecodeError):
             check = None
-        queue_update(cfg, plan["card"]["url"], {"Footage or edit": f"Render v{ver} · {out.name} · "
-                                                f"{link or 'Drive ready folder'} · {playback(check)} · awaiting "
-                                                f"{common.creator(cfg)}'s sign-off on this exact file before any schedule"})
+        if not preview_delivery.active(cfg):  # delivery is then the only writer of the card's link
+            queue_update(cfg, plan["card"]["url"], {"Footage or edit": f"Render v{ver} · {out.name} · "
+                         f"{link or 'Drive ready folder'} · {playback(check)} · awaiting "
+                         f"{common.creator(cfg)}'s sign-off on this exact file before any schedule"})
         t.update(status="rendered", output=str(out), link=link, rendered=now())
         log(cfg, tid, "Rendered", f"Voiceover v{ver} rendered: {out.name}",
             "Passed playback checks and the by-ear export check (captions match what's heard, ending heard in full, "
             f"voice untouched). Awaiting {common.creator(cfg)}'s sign-off on this exact file; the Publish decision is separate. "
             "Metricool drafts follow.", card=plan["card"]["url"], for_="creator", prod_status="Rendered")
+        if preview_delivery.active(cfg):
+            save(cfg, st)  # the render is on record before anything is delivered
+            preview_delivery.reconcile(cfg, only=tid)
 
 
 def draft_meta(t: dict) -> dict:
@@ -2166,6 +2171,9 @@ def render(cfg: dict, take: dict, plan: dict) -> Path:
                                  words)
         (Path(take["local"]).parent / f"export-check-v{take['version']}.json").write_text(json.dumps(check, indent=1))
         probs = check["problems"]
+        if not probs:
+            check_p = Path(take["local"]).parent / f"export-check-v{take['version']}.json"
+            check_p.write_text(json.dumps(ae.qa_evidence(check_p, check, out), indent=1))
     ae.clear_progress()  # the export checks are done: nothing is rendering now
     if probs:
         bad = out.with_name(out.stem + " (FAILED QA).mp4")

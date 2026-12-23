@@ -576,7 +576,8 @@ def link_preview(cfg: dict, con: sqlite3.Connection, ref: str, link: str | None)
     for the creator's sign-off."""
     r = render_record(cfg, con, ref, link)
     card = card_for(con, ref)
-    if card and (cfg.get("notion") or {}).get("log"):
+    import preview_delivery  # (it imports this module) when on, it alone writes the card's preview link
+    if card and (cfg.get("notion") or {}).get("log") and not preview_delivery.active(cfg):
         queue_update(cfg, card, {"Footage or edit": f"Render v{r['version']} · {r['file']} · Drive file ID "
                                  f"{r.get('drive_id') or 'unknown'} · {link or 'Drive ready folder'} · "
                                  f"{playback(export_check(cfg, ref, r['version']))}"

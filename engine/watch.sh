@@ -109,6 +109,19 @@ publish() {
   return 0
 }
 
+# Private previews (engine/preview_delivery.py, off unless the profile enables it): every run puts each finished,
+# QA-passed render on its card, before anything is published. Not in test runs (WATCH_NO_PUBLISH=1).
+preview_due=0
+if [ "${P_PREVIEW:-0}" = 1 ] && [ "$NO_PUB" != 1 ]; then
+  preview_due=$(python3 "$ROOT/engine/preview_delivery.py" "$NAME" pending 2>"$P_DATA/.preview-pending.err" | tail -1)
+  [[ "$preview_due" =~ ^[0-9]+$ ]] || preview_due=0
+fi
+preview() {
+  [ "${P_PREVIEW:-0}" = 1 ] && [ "$NO_PUB" != 1 ] || return 0
+  pv_out=$(python3 "$ROOT/engine/preview_delivery.py" "$NAME" run 2>&1); [ -z "$pv_out" ] || echo "$pv_out" >> "$LOG"
+  return 0
+}
+
 # Pre-edit scripts waiting on the reviewer: read their Notion cards every SCRIPT_CHECK_MIN.
 SCRIPT_CHECK_MIN=${SCRIPT_CHECK_MIN:-10}
 check_due=0
@@ -125,6 +138,7 @@ check_scripts() {
   r=$(echo "$chk_out" | sed -nE 's/^RENDERED=([0-9]+).*/\1/p'); v=$(echo "$chk_out" | sed -nE 's/^REVISED=([0-9]+).*/\1/p')
   h=$(echo "$chk_out" | sed -nE 's/^HELD=([0-9]+).*/\1/p')
   bk=$(echo "$chk_out" | sed -nE 's/^BANKED=([0-9]+).*/\1/p')
+  preview
   if [ "${r:-0}" -gt 0 ]; then
     notify "$P_REVIEWER approved $r script(s); rendered to Drive → $(basename "${DRIVE_OUT:-ready}")." Glass
     publish force
@@ -157,6 +171,7 @@ voiceovers() {
   echo "$vo_out" | grep -q ": blocked" && sync_due=1
   echo "$vo_out" | grep -q "plan v[0-9]* posted" && notify "Voiceover plan(s) posted on the content calendar for review." Glass && sync_due=1
   echo "$vo_out" | grep -q "Traceback" && notify "The voiceover step failed. See workspace/$NAME/data/watch.log" Basso
+  preview
   return 0
 }
 
@@ -270,10 +285,11 @@ inventory() {
 if [ ${#drive_files[@]} -eq 0 ] && [ "$photos_due" -eq 0 ]; then
   [ "$publish_pending" -gt 0 ] || [ "$revise_due" -eq 1 ] || [ "$check_due" -eq 1 ] || [ "$sync_due" -eq 1 ] \
     || [ "$transcribe_due" -gt 0 ] || [ "$script_due" -gt 0 ] || [ "$broll_due" -gt 0 ] || [ "$vo_due" -eq 1 ] \
-    || [ "$inv_due" -eq 1 ] || [ "$live_due" -eq 1 ] || exit 0
+    || [ "$inv_due" -eq 1 ] || [ "$live_due" -eq 1 ] || [ "$preview_due" -gt 0 ] || exit 0
   mkdir "$LOCK" 2>/dev/null || exit 0
   trap 'rm -rf "$LOCK"' EXIT
   transcribe_and_script
+  preview
   publish
   check_scripts
   voiceovers
@@ -315,6 +331,7 @@ if [ "$photos_due" -eq 1 ]; then
   n=$((n + photos_new))
 fi
 [ "$n" -gt 0 ] && notify "Got $n new video(s). Writing the edit script for $P_REVIEWER (~3 min each)."
+preview
 transcribe_and_script
 voiceovers
 lives

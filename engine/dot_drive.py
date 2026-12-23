@@ -48,6 +48,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _unavailable(detail: str) -> Blocked:
+    """drive-unavailable with a safe technical detail: an HTTP status and Drive's reason code, or an error's kind.
+    Never a response body, a URL, rclone's output or anything from the sign-in."""
+    e = Blocked("drive-unavailable", retry=True)
+    e.detail = detail
+    return e
+
+
+def _reason(status: int, body: bytes) -> str:
+    try:
+        reason = json.loads(body)["error"]["errors"][0]["reason"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        reason = ""
+    return f"HTTP {status}" + (f" {reason}" if re.fullmatch(r"[A-Za-z]{1,60}", str(reason)) else "")
+
+
 def http(method: str, url: str, headers: dict, data=None, timeout: int = 600):
     """(status, headers, body). Only the Drive API, and writes only to its upload endpoint."""
     if not (url.startswith(API) and method == "GET") and \
@@ -58,9 +74,13 @@ def http(method: str, url: str, headers: dict, data=None, timeout: int = 600):
         with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
             return r.status, r.headers, r.read()
     except urllib.error.HTTPError as e:
-        return e.code, {}, b""
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise Blocked("drive-unavailable", retry=True) from None
+        try:
+            body = e.read(4000)  # only its reason code is ever kept (_reason)
+        except (OSError, AttributeError):
+            body = b""
+        return e.code, {}, body
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        raise _unavailable(type(getattr(e, "reason", e)).__name__) from None
 
 
 def rclone(*args: str) -> subprocess.CompletedProcess:
@@ -71,10 +91,10 @@ def _run(*args: str) -> str:
     """rclone's output. Its errors are never shown: they can quote the configuration."""
     try:
         r = rclone(*args)
-    except (OSError, subprocess.SubprocessError):
-        raise Blocked("drive-unavailable", retry=True) from None
+    except (OSError, subprocess.SubprocessError) as e:
+        raise _unavailable(f"rclone {type(e).__name__}") from None
     if r.returncode:
-        raise Blocked("drive-unavailable", retry=True)
+        raise _unavailable(f"rclone exit {r.returncode}")
     return r.stdout or ""
 
 
@@ -205,7 +225,7 @@ class Route:
         if status == 401:
             raise Blocked("permission")
         if status == 403 or status == 429 or status >= 500:
-            raise Blocked("drive-unavailable", retry=True)
+            raise _unavailable(_reason(status, body))
         return status, got, body
 
     def _get(self, path: str) -> dict | None:
@@ -217,7 +237,7 @@ class Route:
         except ValueError:
             doc = None
         if not isinstance(doc, dict):
-            raise Blocked("drive-unavailable", retry=True)
+            raise _unavailable(_reason(status, body))
         return doc
 
     # ---------- checks ----------
@@ -339,18 +359,18 @@ class Route:
 
         body = json.dumps({"id": rec["file_id"], "name": rec["name"], "parents": [self.folder_id],
                            "mimeType": "video/mp4"}).encode()
-        status, got, _ = self._call("POST", UPLOAD + "?uploadType=resumable&supportsAllDrives=true", body,
+        status, got, reply = self._call("POST", UPLOAD + "?uploadType=resumable&supportsAllDrives=true", body,
                                     {"Content-Type": "application/json; charset=UTF-8",
                                      "X-Upload-Content-Type": "video/mp4",
                                      "X-Upload-Content-Length": str(rec["size"])}, before=boundary)
         session = got.get("Location") if status == 200 else None
         if not session or not session.startswith(UPLOAD + "?"):
-            raise Blocked("drive-unavailable", retry=True)
+            raise _unavailable(_reason(status, reply))
         with open(path, "rb") as f:
-            status, _, _ = self._call("PUT", session, f, {"Content-Type": "video/mp4",
+            status, _, reply = self._call("PUT", session, f, {"Content-Type": "video/mp4",
                                                           "Content-Length": str(rec["size"])}, before=boundary)
         if status not in (200, 201):
-            raise Blocked("drive-unavailable", retry=True)
+            raise _unavailable(_reason(status, reply))
 
     def put(self, path: Path, digest: str, name: str, cap: int, request: str | None, gate=lambda: None) -> dict:
         with _lock(self.cfg):

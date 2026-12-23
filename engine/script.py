@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import autoedit  # noqa: E402
 import model_policy  # noqa: E402
 from logbook import blocked, emit, queue_update, trouble, trouble_cleared  # noqa: E402
+import preview_delivery  # noqa: E402
 from autoedit import FFMPEG, brief_sig, db, plan_draft, render_plan, scene_times, visual_timeline  # noqa: E402
 from cuts import exercise_key, library, local_date, plan_cuts  # noqa: E402
 from common import pipeline  # noqa: E402
@@ -1665,7 +1666,7 @@ def supersede(cfg: dict, con: sqlite3.Connection, sid: str, version: int) -> Non
         con.execute("update publish set meta = ? where source_id = ?", (json.dumps(meta), sid))
     r = (json.loads(row[0] or "{}").get("render") if row else None) or {}
     card = con.execute("select page_url from scripts where source_id = ?", (sid,)).fetchone()
-    if card and card[0]:
+    if card and card[0] and not preview_delivery.active(cfg):
         queue_update(cfg, card[0].split("?")[0], {"Footage or edit": f"Render v{version} · {r.get('file') or ''} · "
                      "SUPERSEDED: changes requested, not for release. The next version is being prepared."})
     print(f"{sid}: render v{version} superseded by the change request")
@@ -2514,16 +2515,19 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 try:
                     from logbook import link_preview
                     from publish import drive_link
-                    link = drive_link(ready_dir / Path(res["output"]).name, 180)
-                    link_preview(cfg, con, sid, link)
+                    if not preview_delivery.active(cfg):  # else delivery below is the only writer of the link
+                        link = drive_link(ready_dir / Path(res["output"]).name, 180)
+                        link_preview(cfg, con, sid, link)
                 except Exception as e:  # noqa: BLE001  publish.py links it again once Drive has synced
                     print(f"{sid}: couldn't link the preview on the card yet ({str(e)[-200:]})")
             emit(cfg, sid, "Rendered", f"Rendered: {res['title']} (v{version})",
-                 f"{Path(res['output']).name} (v{version}) passed the playback and by-ear export checks and is in the "
-                 f"Drive ready folder" + (f": {link}" if link else "")
+                 f"{Path(res['output']).name} (v{version}) passed the playback and by-ear export checks and "
+                 + ("goes to its card as a private preview" if preview_delivery.active(cfg) else "is in the Drive ready folder")
+                 + (f": {link}" if link else "")
                  + (" (approved with corrections: " + json.dumps({k: ch.get(k) for k in ("title", "subtitle", "drop") if ch.get(k)},
                                                                 ensure_ascii=False)[:300] + ")" if ch.get("changed") else "")
                  + ". Metricool drafts follow.", card=page.split("?")[0], prod_status="Rendered")
+            preview_delivery.reconcile(cfg, only=sid)  # after the committed rows; off unless the profile enables it
             pub = con.execute("select status from publish where source_id = ?", (sid,)).fetchone() \
                 if con.execute("select name from sqlite_master where name='publish'").fetchone() else None
             if pub and pub[0] == "draft" and ready_dir:  # already in Metricool: swap the video in place

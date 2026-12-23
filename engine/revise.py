@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from autoedit import brief_sig  # noqa: E402
 from brief import page_key, post_brief  # noqa: E402
 import common  # noqa: E402
+import preview_delivery  # noqa: E402
 from common import pipeline  # noqa: E402
 from publish import build_info, drive_link, share_anyone_with_link, swap_media  # noqa: E402
 
@@ -38,7 +39,7 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
 
     A post carrying a release package that production no longer routes as one (logbook.package_held) is never swapped:
     nothing is shared, read, written or recorded for it, whoever asked."""
-    from logbook import card_for, emit, hold_package, package_held  # noqa: E402
+    from logbook import card_for, drive_id_of, emit, hold_package, package_held  # noqa: E402
     if package_held(cfg, con, sid):
         hold_package(cfg, con, sid, "swapped in Metricool")
         return
@@ -51,11 +52,37 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
     snap_p = cfg["data"] / "metricool-snapshot.json"
     snap = json.loads(snap_p.read_text()) if snap_p.exists() else {}
     swapped, gone, missed, problem = [], [], [], ""
+    gated = preview_delivery.active(cfg)  # the private Ready original is then never shared
+    if gated:
+        card = card_for(con, sid)
+        try:
+            why, scheduled, private = preview_delivery.release_gate(cfg, sid, card, Path(res["output"]))
+        except Exception as e:  # noqa: BLE001
+            why, scheduled, private = f"the release checks couldn't be read ({str(e)[-200:]})", False, None
+        if why:  # not a failed swap: no try is used, and it is said once per reason
+            pend = p.get("swap_pending") or {}
+            if pend.get("held") != why:
+                print(f"{sid}: Metricool swap held: {why[:200]}")
+                if scheduled:
+                    emit(cfg, sid, "Held", f"New render held for release: {res.get('title') or copy.stem}",
+                         f"Nothing in Metricool changed. Before it can be swapped in: {why}", card=card,
+                         status="Open", for_="reviewer")
+            p["swap_pending"] = {"output": res["output"], "title": res.get("title"), "tries": pend.get("tries", 0),
+                                 "held": why}
+            con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
+            con.commit()
+            return
     try:
         link = drive_link(copy, 900)
         if not link:
             raise RuntimeError("new version did not finish uploading to Drive")
-        share_anyone_with_link(cfg, copy)
+        if gated:
+            if drive_id_of(private) != drive_id_of(link):
+                raise RuntimeError("the synced Ready file isn't the verified private preview")
+            media = preview_delivery.release_copy(cfg, sid, Path(res["output"]), link)
+        else:
+            share_anyone_with_link(cfg, copy)
+            media = link
         import release
         from logbook import render_record
         want = render_record(cfg, con, sid, link)  # the exact bytes Metricool must end up with
@@ -68,10 +95,10 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
             old_media = next((u for u in [m.get("media"), m.get("plannerUrl")] if u and "static.metricool.com" in u), None)
             net_copy = None
             if net != "all" and approved.get(net):  # the new version's approved copy goes in with its video
-                info = build_info(cfg, {net: approved[net]}, link, datetime.now(), common.tz_name(cfg))
+                info = build_info(cfg, {net: approved[net]}, media, datetime.now(), common.tz_name(cfg))
                 net_copy = {"text": info.get("text") or "", "tiktok_title": (info.get("tiktokData") or {}).get("title"),
                             "youtube_title": (info.get("youtubeData") or {}).get("title")}
-            sw = swap_media(str(mc["brand_id"]), common.tz_name(cfg), link,
+            sw = swap_media(str(mc["brand_id"]), common.tz_name(cfg), media,
                             uuid=m.get("uuid"), old_media=old_media, copy=net_copy)
             if sw["status"] != "not_found":
                 m.update({k: sw.get(k) for k in ("uuid", "id", "media") if sw.get(k)})
@@ -99,7 +126,7 @@ def swap_into_metricool(cfg: dict, con: sqlite3.Connection, sid: str, res: dict,
             from logbook import link_preview  # noqa: E402
             if new_copy:  # the copy now in those drafts
                 p["captions"] = {**(p.get("captions") or {}), **{n: new_copy[n] for n in swapped if n in new_copy}}
-            p.update({"metricool": allm if p.get("per_network") else entries["all"], "video": link,
+            p.update({"metricool": allm if p.get("per_network") else entries["all"], "video": media,
                       "render": link_preview(cfg, con, sid, link),  # a changed render needs the creator's sign-off again
                       "revised_at": datetime.now(timezone.utc).isoformat(timespec="seconds")})
             con.execute("update publish set meta = ? where source_id = ?", (json.dumps(p), sid))
@@ -188,7 +215,7 @@ def main() -> None:
     rows = con.execute(
         "select d.source_id, d.meta, s.manifest from drafts d join sources s on s.id = (case when instr(d.source_id,'#') > 0 then substr(d.source_id, 1, instr(d.source_id,'#') - 1) else d.source_id end) "
         "left join publish p on p.source_id = d.source_id left join scripts sc on sc.source_id = d.source_id "
-        "where d.status = 'ready' and (p.status is null or p.status = 'draft') "
+        "where d.status = 'ready' and (p.status is null or p.status in ('draft', 'preview_hold')) "
         "and (sc.status is null or sc.status = 'rendered') and d.created_at >= ?", (since,)).fetchall()
     if a.only:
         rows = [r for r in rows if r[0] == a.only]
