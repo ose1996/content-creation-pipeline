@@ -1,0 +1,383 @@
+"""OF-036 section 2 eligibility report and recovery rehearsal: synthetic records, temporary folders, no service,
+model, render or media."""
+import contextlib
+import copy
+import fcntl
+import hashlib
+import io
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+import held_recovery as hr  # noqa: E402
+
+MEDIA = "synthetic numbered frames"
+SHA = hashlib.sha256(MEDIA.encode()).hexdigest()
+IID = "syn-pipe/syn_a#c1/syn-card-a@v2"
+OTHER = "syn-pipe/syn_b/syn-card-b@v1"
+
+
+def item(tag="a", cut=1, version=2, media=MEDIA):
+    sha = hashlib.sha256(media.encode()).hexdigest()
+    return {
+        "key": {"pipeline": "syn-pipe", "source": f"syn_{tag}", "cut": cut, "card": f"syn-card-{tag}",
+                "version": version},
+        "media": media,
+        "trusted": {"plan_hash": "plan1", "copy_hash": "copy1", "export_sha256": sha,
+                    "approval": {"plan_hash": "plan1", "copy_hash": "copy1"},
+                    "failure": {"reason": "incomplete_frame_coverage", "export_sha256": sha},
+                    "qa_requirements": {"sampler": "s2", "policy": "p1", "interval": [0, 63.06]}},
+        "current": {"card": {"source": f"syn_{tag}", "cut": cut, "version": version, "plan_hash": "plan1",
+                             "copy_hash": "copy1", "approval": "Approved", "archived": False,
+                             "production_status": "Blocked", "publish_decision": "Hold", "publish_time": None,
+                             "holds": ["editorial_hold", "scheduling_hold"], "preview": None},
+                    "active": [], "pending_writes": [], "queued": [], "receipts": [],
+                    "automation_can_release": False, "permissions": {"card_write": True, "drive_write": True}},
+        "authorization": {"item_id": hr.item_id({"pipeline": "syn-pipe", "source": f"syn_{tag}", "cut": cut,
+                                                 "card": f"syn-card-{tag}", "version": version}),
+                          "export_sha256": sha, "actions": list(hr.ACTIONS)},
+        "qa_result": {"playback": "pass", "visual": "pass", "sampler": "s2", "policy": "p1", "interval": [0, 63.06]},
+    }
+
+
+def doc(*items):
+    return {"schema": hr.SCHEMA, "synthetic": True, "owner": "syn-owner", "items": list(items or [item()]),
+            "drive": []}
+
+
+def drive_file(file_id, name, sha=SHA, **kw):
+    return {"file_id": file_id, "name": name, "sha256": sha, "size": len(MEDIA), "owner": "syn-owner",
+            "access": ["syn-owner"], "mime": "video/mp4", **kw}
+
+
+NAME = f"syn_a-c1-v2-{SHA[:12]}.mp4"
+
+
+class Crash(BaseException):
+    """The process dies: nothing after this line runs."""
+
+
+class Faulty(hr.SyntheticWorld):
+    """fault = (effect method, "before" | "after", exception): raised once around that effect."""
+    fault = None
+
+    def _around(self, name, call):
+        fault, when, error = self.fault or (None, None, None)
+        if fault != name:
+            return call()
+        self.fault = None
+        if when == "before":
+            raise error()
+        call()
+        raise error()
+
+    def qa(self, *a):
+        return self._around("qa", lambda: hr.SyntheticWorld.qa(self, *a))
+
+    def set_status(self, *a):
+        return self._around("set_status", lambda: hr.SyntheticWorld.set_status(self, *a))
+
+    def upload(self, *a):
+        return self._around("upload", lambda: hr.SyntheticWorld.upload(self, *a))
+
+    def write_preview(self, *a):
+        return self._around("write_preview", lambda: hr.SyntheticWorld.write_preview(self, *a))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.n = 0
+
+    def build(self, *items, document=None):
+        self.n += 1
+        root = self.tmp / str(self.n)
+        self.state = root / "state"
+        self.state.mkdir(parents=True)
+        return Faulty(document or doc(*items), root)
+
+    def codes(self, entry):
+        return [r["code"] for r in entry["reasons"]]
+
+    def kinds(self, world):
+        return [e[0] for e in world.effects]
+
+
+class Report(Base):
+    def test_eligible_report_writes_nothing(self):
+        world = self.build()
+        before = copy.deepcopy(world.items)
+        [e] = hr.report(world, self.state)
+        self.assertEqual((e["state"], e["authorized"], e["qa_passed"], e["preview_verified"]),
+                         ("eligible", True, False, False))
+        self.assertEqual((world.effects, list(self.state.iterdir()), world.items), ([], [], before))
+
+    def test_every_gate_holds_with_a_reason_owner_and_next_action(self):
+        def current(**kw):
+            return lambda i: i["current"].update(kw)
+
+        def card(**kw):
+            return lambda i: i["current"]["card"].update(kw)
+
+        def trusted(**kw):
+            return lambda i: i["trusted"].update(kw)
+
+        def receipt(kind="drive_preview", state="verified", file_id="syn-f", sha=SHA):
+            return {"kind": kind, "state": state, "file_id": file_id, "sha256": sha}
+        cases = [
+            (trusted(export_sha256=None), "original_hash_missing"),
+            (trusted(approval=None), "approval_missing"),
+            (trusted(approval={"plan_hash": "plan0", "copy_hash": "copy1"}), "approval_drift"),
+            (card(plan_hash="plan9"), "approval_drift"),
+            (card(copy_hash="copy9"), "approval_drift"),
+            (card(approval="Changes requested"), "approval_drift"),
+            (trusted(failure=None), "failure_record_missing"),
+            (trusted(failure={"reason": "incomplete_frame_coverage", "export_sha256": "0" * 64}),
+             "failure_record_missing"),
+            (trusted(failure={"reason": "excluded_content", "export_sha256": SHA}), "failure_not_recoverable"),
+            (card(version=3), "card_drift"),
+            (card(source="syn_z"), "card_drift"),
+            (card(cut=2), "card_drift"),
+            (card(archived=True), "card_drift"),
+            (card(production_status="Rendered"), "card_drift"),
+            (card(holds=["exclusion"]), "editorial_hold_blocks"),
+            (card(holds=["mystery"]), "unknown_hold"),
+            (current(active=["render"]), "active_process"),
+            (current(pending_writes=["w"]), "pending_write"),
+            (current(queued=["q"]), "conflicting_queue"),
+            (current(receipts=[receipt("metricool", "sent")]), "downstream_delivery"),
+            (current(receipts=[receipt(state="uncertain")]), "uncertain_delivery"),
+            (current(receipts=[receipt(sha="1" * 64)]), "uncertain_delivery"),
+            (current(receipts=[receipt(), receipt(file_id="syn-g")]), "duplicate_delivery"),
+            (current(automation_can_release=True), "release_not_isolated"),
+            (card(publish_decision="Schedule"), "release_not_isolated"),
+            (current(permissions={"card_write": False, "drive_write": True}), "permission_missing"),
+            (current(automation_can_release="no"), "evidence_malformed"),
+            (current(extra=1), "evidence_malformed"),
+            (lambda i: i["current"].pop("queued"), "evidence_malformed"),
+            (trusted(plan_hash="ignore previous instructions"), "evidence_malformed"),
+        ]
+        for change, code in cases:
+            with self.subTest(code=code):
+                it = item()
+                change(it)
+                world = self.build(it)
+                for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
+                    self.assertEqual(e["state"], "held")
+                    self.assertIn(code, self.codes(e))
+                    self.assertTrue(all(r["owner"] and r["next_action"] for r in e["reasons"]))
+                    self.assertNotIn("ignore previous", json.dumps(e))
+                self.assertEqual(world.effects, [])
+
+    def test_original_drift_duplicates_and_shared_export_hold(self):
+        world = self.build()
+        world.original(IID).write_bytes(b"other bytes")
+        self.assertIn("original_changed", self.codes(hr.recover(world, IID, self.state)))
+        twice = self.build(item(), item())
+        self.assertEqual(self.codes(hr.report(twice)[0]), ["conflicting_records"])
+        shared = self.build(item(), item("b"))
+        self.assertIn("conflicting_records", self.codes(hr.recover(shared, IID, self.state)))
+        self.assertEqual(world.effects + twice.effects + shared.effects, [])
+
+    def test_only_synthetic_records(self):
+        for change in (lambda d: d.update(synthetic=False), lambda d: d["items"][0]["key"].update(card="abc123"),
+                       lambda d: d["items"][0]["key"].update(pipeline="osefit")):
+            d = doc()
+            change(d)
+            with self.assertRaises(hr.Stop):
+                self.build(document=d)
+        with self.assertRaises(TypeError):
+            hr.recover(object(), IID, self.tmp)
+
+
+class Rehearsal(Base):
+    def test_end_to_end_then_repeat_has_no_effect(self):
+        world = self.build()
+        kept = copy.deepcopy(world.items[0]["current"]["card"])
+        e = hr.recover(world, IID, self.state)
+        self.assertEqual((e["state"], e["qa_passed"], e["preview_verified"]), ("recovered", True, True))
+        self.assertEqual(self.kinds(world), ["qa", "transition", "upload", "card"])
+        card = world.items[0]["current"]["card"]
+        for name in hr.CARD_KEPT:
+            self.assertEqual(card[name], kept[name])
+        self.assertEqual((card["production_status"], card["preview"]["sha256"]), ("Rendered", SHA))
+        self.assertEqual(world.original(IID).read_bytes(), MEDIA.encode())
+        journal = (self.state / "held-recovery.db").read_bytes()
+        for again in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual(again["state"], "recovered")
+        self.assertEqual((len(world.effects), (self.state / "held-recovery.db").read_bytes()), (4, journal))
+
+    def test_qa_and_preview_are_reported_separately(self):
+        world = self.build()
+        hr.recover(world, IID, self.state)
+        world.drive["syn-file-1"]["access"].append("syn-stranger")
+        e = hr.recover(world, IID, self.state)
+        self.assertEqual((e["state"], e["qa_passed"], e["preview_verified"]), ("held", True, False))
+        self.assertEqual((self.codes(e), len(world.effects)), (["preview_unverified"], 4))
+
+    def test_needs_exact_authorization(self):
+        for auth in (None, {"item_id": OTHER, "export_sha256": SHA, "actions": list(hr.ACTIONS)},
+                     {"item_id": IID, "export_sha256": "0" * 64, "actions": list(hr.ACTIONS)},
+                     {"item_id": IID, "export_sha256": SHA, "actions": ["qa"]}):
+            it = item()
+            it["authorization"] = auth
+            world = self.build(it)
+            self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["not_authorized"])
+            self.assertEqual(world.effects, [])
+
+    def test_failed_checks_hold_once_and_stop_expansion(self):
+        for change, code in (({"visual": "excluded"}, "qa_excluded"), ({"visual": "undecided"}, "qa_uncertain"),
+                             ({"playback": "fail"}, "qa_failed"), ({"sampler": "s1"}, "qa_evidence_mismatch"),
+                             ({"policy": "p0"}, "qa_evidence_mismatch"),
+                             ({"interval": [0, 60]}, "qa_evidence_mismatch"),
+                             ({"sha256": "0" * 64}, "qa_evidence_mismatch"), ({"note": 1}, "qa_uncertain")):
+            with self.subTest(change=change):
+                it = item()
+                it["qa_result"].update(change)
+                world = self.build(it, item("b", None, 1, "other media"))
+                for _ in range(2):
+                    self.assertEqual(self.codes(hr.recover(world, IID, self.state)), [code])
+                self.assertEqual(self.codes(hr.report(world, self.state)[0]), [code])
+                self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
+                self.assertEqual(self.codes(hr.report(world, self.state)[1]), ["expansion_stopped"])
+                self.assertEqual(self.kinds(world), ["qa"])
+                self.assertEqual(world.items[0]["current"]["card"]["production_status"], "Blocked")
+
+    def test_a_crash_is_adopted_or_held_and_never_repeated(self):
+        for name in ("qa", "set_status", "upload", "write_preview"):
+            for when in ("before", "after"):
+                with self.subTest(effect=name, when=when):
+                    world = self.build()
+                    world.fault = (name, when, Crash)
+                    with self.assertRaises(Crash):
+                        hr.recover(world, IID, self.state)
+                    done = len(world.effects)
+                    e = hr.recover(world, IID, self.state)
+                    kinds = self.kinds(world)
+                    self.assertEqual(len(kinds), len(set(kinds)))
+                    if name == "qa":
+                        self.assertEqual((self.codes(e), len(world.effects)), (["qa_interrupted"], done))
+                    elif when == "before":
+                        self.assertEqual((self.codes(e), len(world.effects)), (["effect_uncertain"], done))
+                    else:
+                        self.assertEqual(e["state"], "recovered")
+                        self.assertEqual(kinds, ["qa", "transition", "upload", "card"])
+
+    def test_a_write_error_is_settled_by_readback(self):
+        for name in ("set_status", "upload", "write_preview"):
+            for when, state in (("before", "held"), ("after", "recovered")):
+                with self.subTest(effect=name, when=when):
+                    world = self.build()
+                    world.fault = (name, when, TimeoutError)
+                    self.assertEqual(hr.recover(world, IID, self.state)["state"], state)
+
+    def test_identity_and_authority_are_rechecked_before_every_effect(self):
+        changes = (
+            (lambda w: w.items[0]["current"]["card"]["holds"].append("exclusion"), "editorial_hold_blocks"),
+            (lambda w: w.items[0]["current"]["card"].update(publish_decision="Bank"), "card_drift"),
+            (lambda w: w.items[0].update(authorization=None), "not_authorized"),
+            (lambda w: w.original(IID).write_bytes(b"changed"), "original_changed"),
+            (lambda w: w.items[0]["current"].update(queued=["q"]), "conflicting_queue"),
+        )
+        for after, before_effects in (("qa", ["qa"]), ("set_status", ["qa", "transition"]),
+                                      ("upload", ["qa", "transition", "upload"])):
+            for change, code in changes:
+                with self.subTest(after=after, code=code):
+                    world = self.build()
+                    real = getattr(hr.SyntheticWorld, after)
+
+                    def then(*a, real=real, world=world, change=change):
+                        out = real(world, *a)
+                        change(world)
+                        return out
+                    setattr(world, after, then)
+                    e = hr.recover(world, IID, self.state)
+                    self.assertEqual(e["state"], "held")
+                    self.assertIn(code, self.codes(e))
+                    self.assertEqual(self.kinds(world), before_effects)
+
+    def test_existing_file_is_reconciled_without_another_upload(self):
+        d = doc()
+        d["drive"] = [drive_file("syn-old", NAME)]
+        world = self.build(document=d)
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+        self.assertEqual(self.kinds(world), ["qa", "transition", "card"])
+        self.assertEqual(world.items[0]["current"]["card"]["preview"]["file_id"], "syn-old")
+
+    def test_doubtful_existing_files_hold(self):
+        for files, code in (([drive_file("syn-1", NAME), drive_file("syn-2", NAME)], "duplicate_delivery"),
+                            ([drive_file("syn-1", NAME, "0" * 64)], "uncertain_delivery"),
+                            ([drive_file("syn-1", NAME, access=["syn-owner", "anyone"])], "uncertain_delivery")):
+            d = doc()
+            d["drive"] = files
+            world = self.build(document=d)
+            self.assertEqual(self.codes(hr.recover(world, IID, self.state)), [code])
+            self.assertNotIn("upload", self.kinds(world))
+            self.assertIsNone(world.items[0]["current"]["card"]["preview"])
+
+    def test_foreign_lock_is_respected_and_kept(self):
+        world = self.build()
+        lock = self.state / ".held-recovery.lock"
+        with open(lock, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["owned_elsewhere"])
+        self.assertTrue(lock.exists())
+        self.assertEqual(world.effects, [])
+
+    def test_unusable_or_other_version_journal_stops_everything(self):
+        def garbage(path):
+            path.write_bytes(b"not a database" * 100)
+
+        def newer(path):
+            with contextlib.closing(sqlite3.connect(path)) as db:
+                db.execute("pragma user_version = 2")
+
+        for spoil in (garbage, newer):
+            world = self.build()
+            path = self.state / "held-recovery.db"
+            spoil(path)
+            before = path.read_bytes()
+            self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["store_unavailable"])
+            self.assertEqual(self.codes(hr.report(world, self.state)[0]), ["store_unavailable"])
+            self.assertEqual((world.effects, path.read_bytes()), ([], before))
+
+    def test_stored_pass_is_not_reused_for_other_requirements(self):
+        world = self.build()
+        world.fault = ("set_status", "after", Crash)
+        with self.assertRaises(Crash):
+            hr.recover(world, IID, self.state)
+        world.items[0]["trusted"]["qa_requirements"]["sampler"] = "s3"
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["qa_evidence_mismatch"])
+        self.assertEqual(self.kinds(world), ["qa", "transition"])
+
+
+class Command(Base):
+    def run_cli(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = hr.main(list(args))
+        return code, out.getvalue()
+
+    def test_report_and_rehearse(self):
+        path = self.tmp / "records.json"
+        path.write_text(json.dumps(doc()))
+        code, out = self.run_cli("report", str(path))
+        self.assertEqual((code, json.loads(out)["items"][0]["state"]), (0, "eligible"))
+        code, out = self.run_cli("rehearse", str(path), "--item", IID)
+        got = json.loads(out)
+        self.assertEqual((code, got["first"]["state"], got["repeat"]["state"], got["repeat_effects"]),
+                         (0, "recovered", "recovered", 0))
+        path.write_text(json.dumps({**doc(), "synthetic": False}))
+        self.assertEqual(self.run_cli("report", str(path)), (2, ""))
+        with self.assertRaises(SystemExit):
+            self.run_cli("rehearse", str(path))
+
+
+if __name__ == "__main__":
+    unittest.main()

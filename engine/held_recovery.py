@@ -1,0 +1,705 @@
+"""OF-036 section 2: held-render eligibility report and recovery rehearsal (docs/held-recovery.md).
+
+Synthetic records only. There is no live adapter here: no Notion, Drive, rclone, Metricool, model or renderer call,
+nothing imports this module at run time, and a record that isn't marked synthetic is refused. A live recovery needs its
+own authorization and adapter.
+
+Usage: engine/held_recovery.py report <records.json>
+       engine/held_recovery.py rehearse <records.json> --item <item id>"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import copy
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+
+SCHEMA = "held-recovery/1"
+JOURNAL_V = 1
+RECOVERABLE = ("incomplete_frame_coverage",)  # every other failure needs its own evidence and scope
+ACTIONS = ("qa", "transition", "upload", "card")
+KEPT_HOLDS = ("editorial_hold", "scheduling_hold")  # left as they are; they don't stop a private preview
+DOT_HOLDS = ("exclusion", "editorial_conflict")
+CARD_KEPT = ("publish_decision", "publish_time", "holds", "plan_hash", "copy_hash", "approval")
+READY = "Ready for review"
+
+# reason -> (who is responsible, the next action). Nothing from a record is ever repeated in a report.
+REASONS = {
+    "evidence_malformed": ("engineering", "Fix the record; it doesn't have the exact expected structure."),
+    "evidence_unavailable": ("engineering", "Make the missing record readable, then inspect again."),
+    "conflicting_records": ("engineering", "Reconcile the trusted records that disagree."),
+    "original_hash_missing": ("production", "Don't reuse the file. A fresh render needs its own authorization."),
+    "approval_missing": ("Dot", "Don't reuse the file. Approve the plan and copy, then authorize a fresh render."),
+    "approval_drift": ("Dot", "Confirm which plan, copy and version are approved."),
+    "failure_record_missing": ("engineering", "Find the recorded failure for these exact bytes."),
+    "failure_not_recoverable": ("engineering", "Diagnose this failure separately, with its own evidence and scope."),
+    "original_changed": ("engineering", "Keep the file and evidence; find out what changed the original."),
+    "card_drift": ("Dot", "Confirm the card's source, cut and version."),
+    "editorial_hold_blocks": ("Dot", "Decide the exclusion or editorial conflict; the hold stays."),
+    "unknown_hold": ("engineering", "Identify the hold before anything changes."),
+    "active_process": ("production", "Wait for the process to finish. Don't remove its lock."),
+    "pending_write": ("production", "Let the pending writes settle, then inspect again."),
+    "conflicting_queue": ("production", "Reconcile the queued work for this card."),
+    "downstream_delivery": ("Ose", "Something was already delivered downstream; decide how to handle it."),
+    "uncertain_delivery": ("engineering", "Reconcile the delivery by its stable ID. Don't send again."),
+    "duplicate_delivery": ("engineering", "Reconcile the duplicate files by ID. Delete nothing without authorization."),
+    "release_not_isolated": ("Ose", "Isolate the item from ordinary release automation first."),
+    "permission_missing": ("Ose", "Decide whether to grant the missing write permission."),
+    "not_authorized": ("Ose", "Authorize recovery of this exact item and file, or leave it held."),
+    "owned_elsewhere": ("production", "Another recovery holds the lock. Wait for it."),
+    "store_unavailable": ("engineering", "Restore the recovery journal. Nothing is done without it."),
+    "expansion_stopped": ("engineering", "Resolve the unfinished recovery before starting another item."),
+    "qa_failed": ("engineering", "Keep the hold; examine the failed check."),
+    "qa_excluded": ("Dot", "The visual check excluded the file; decide on the material."),
+    "qa_uncertain": ("engineering", "The check couldn't decide. Keep the hold; don't run it again unasked."),
+    "qa_interrupted": ("engineering", "A check started and left no result. It counts as spent."),
+    "qa_evidence_mismatch": ("engineering", "The pass isn't bound to these bytes, interval, policy and sampler."),
+    "effect_uncertain": ("engineering", "Reconcile by stable ID. Don't repeat the write."),
+    "preview_unverified": ("engineering", "Check the private file and the card by ID."),
+}
+_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+
+
+class Stop(Exception):
+    def __init__(self, *codes: str):
+        super().__init__(", ".join(codes))
+        self.codes = list(dict.fromkeys(codes))
+
+
+# ---------- strict structures ----------
+
+def _need(ok: bool) -> None:
+    if not ok:
+        raise Stop("evidence_malformed")
+
+
+def _keys(value, names: str) -> dict:
+    _need(isinstance(value, dict) and set(value) == set(names.split()))
+    return value
+
+
+def _ident(value) -> str:
+    _need(isinstance(value, str) and bool(_ID.match(value)))
+    return value
+
+
+def _sha(value) -> str:
+    _need(isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value)))
+    return value
+
+
+def _num(value) -> bool:
+    return type(value) in (int, float) and 0 <= value < 1e9
+
+
+def _list(value) -> list:
+    _need(isinstance(value, list))
+    return value
+
+
+def _interval(value) -> None:
+    _need(len(_list(value)) == 2 and all(map(_num, value)) and value[0] < value[1])
+
+
+def item_id(key: dict) -> str:
+    cut = "" if key["cut"] is None else f"#c{key['cut']}"
+    return f"{key['pipeline']}/{key['source']}{cut}/{key['card']}@v{key['version']}"
+
+
+def check_key(key) -> dict:
+    _keys(key, "pipeline source cut card version")
+    for name, prefix in (("pipeline", "syn"), ("source", "syn_"), ("card", "syn-card-")):
+        _need(_ident(key[name]).startswith(prefix))  # synthetic identities only
+    _need(key["cut"] is None or (type(key["cut"]) is int and key["cut"] > 0))
+    _need(type(key["version"]) is int and key["version"] > 0)
+    return key
+
+
+def check_trusted(t) -> dict:
+    _keys(t, "plan_hash copy_hash export_sha256 approval failure qa_requirements")
+    _ident(t["plan_hash"]), _ident(t["copy_hash"])
+    if t["export_sha256"] is not None:
+        _sha(t["export_sha256"])
+    if t["approval"] is not None:
+        _keys(t["approval"], "plan_hash copy_hash")
+        _ident(t["approval"]["plan_hash"]), _ident(t["approval"]["copy_hash"])
+    if t["failure"] is not None:
+        _keys(t["failure"], "reason export_sha256")
+        _ident(t["failure"]["reason"]), _sha(t["failure"]["export_sha256"])
+    q = _keys(t["qa_requirements"], "sampler policy interval")
+    _ident(q["sampler"]), _ident(q["policy"]), _interval(q["interval"])
+    return t
+
+
+def check_current(c) -> dict:
+    _keys(c, "card active pending_writes queued receipts automation_can_release permissions")
+    card = _keys(c["card"], "source cut version plan_hash copy_hash approval archived production_status "
+                            "publish_decision publish_time holds preview")
+    _ident(card["source"]), _ident(card["plan_hash"]), _ident(card["copy_hash"])
+    _need(card["cut"] is None or type(card["cut"]) is int)
+    _need(type(card["version"]) is int and type(card["archived"]) is bool)
+    for name in ("approval", "production_status", "publish_decision"):
+        _need(isinstance(card[name], str))
+    _need(card["publish_time"] is None or isinstance(card["publish_time"], str))
+    for h in _list(card["holds"]):
+        _ident(h)
+    if card["preview"] is not None:
+        p = _keys(card["preview"], "status file_id sha256 version qa link")
+        _need(all(isinstance(p[k], str) for k in ("status", "file_id", "sha256", "qa", "link")))
+        _need(type(p["version"]) is int)
+    for name in ("active", "pending_writes", "queued"):
+        _list(c[name])
+    for r in _list(c["receipts"]):
+        _keys(r, "kind state file_id sha256")
+        _need(r["kind"] in ("metricool", "publish", "release", "drive_preview"))
+        _need(r["state"] in ("sent", "verified", "uncertain"))
+        _ident(r["file_id"]), _sha(r["sha256"])
+    _need(type(c["automation_can_release"]) is bool)
+    p = _keys(c["permissions"], "card_write drive_write")
+    _need(all(type(v) is bool for v in p.values()))
+    return c
+
+
+def check_qa(r) -> dict:
+    _keys(r, "sha256 playback visual sampler policy interval")
+    _sha(r["sha256"]), _ident(r["sampler"]), _ident(r["policy"]), _interval(r["interval"])
+    _need(r["playback"] in ("pass", "fail", "unknown") and r["visual"] in ("pass", "excluded", "undecided"))
+    return r
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ---------- the only world there is: a synthetic one ----------
+
+class SyntheticWorld:
+    """Stand-in for the trusted ledgers, Notion, Drive and the playback and visual checks, built from one synthetic
+    records document. Every outside effect of the rehearsal lands here and is counted in .effects."""
+
+    def __init__(self, doc: dict, root: Path):
+        _keys(doc, "schema synthetic owner items drive")
+        _need(doc["schema"] == SCHEMA and doc["synthetic"] is True)
+        self.owner = _ident(doc["owner"])
+        self.items = copy.deepcopy(_list(doc["items"]))
+        self.drive = {}
+        for f in _list(doc["drive"]):
+            _keys(f, "file_id name sha256 size owner access mime")
+            self.drive[_ident(f["file_id"])] = copy.deepcopy(f)
+        self.effects: list[tuple] = []
+        self.ids = 0
+        originals = Path(root) / "originals"
+        originals.mkdir(parents=True, exist_ok=True)
+        self.paths = []
+        for n, it in enumerate(self.items):
+            _keys(it, "key media trusted current authorization qa_result")
+            check_key(it["key"])
+            _need(isinstance(it["media"], str))
+            path = originals / f"{n}.mp4"
+            path.write_bytes(it["media"].encode())
+            self.paths.append(path)
+
+    def ids_listed(self) -> list[str]:
+        return list(dict.fromkeys(item_id(i["key"]) for i in self.items))
+
+    def _index(self, iid: str) -> int:
+        found = [n for n, i in enumerate(self.items) if item_id(i["key"]) == iid]
+        if not found:
+            raise Stop("evidence_unavailable")
+        if len(found) > 1:
+            raise Stop("conflicting_records")
+        return found[0]
+
+    def _item(self, iid: str) -> dict:
+        return self.items[self._index(iid)]
+
+    # reads
+    def key(self, iid):
+        return copy.deepcopy(self._item(iid)["key"])
+
+    def trusted(self, iid):
+        return copy.deepcopy(self._item(iid)["trusted"])
+
+    def shares_export(self, iid) -> bool:
+        """Another item's trusted record claims the same card or the same export bytes."""
+        me = self._item(iid)
+        sha = me["trusted"].get("export_sha256")
+        return any(i is not me and (i["key"]["card"] == me["key"]["card"]
+                                    or (sha and i["trusted"].get("export_sha256") == sha)) for i in self.items)
+
+    def observe(self, iid):
+        return copy.deepcopy(self._item(iid)["current"])
+
+    def original(self, iid) -> Path:
+        return self.paths[self._index(iid)]
+
+    def authorization(self, iid):
+        return copy.deepcopy(self._item(iid)["authorization"])
+
+    def preview_meta(self, file_id):
+        return copy.deepcopy(self.drive.get(file_id))
+
+    def find_previews(self, name):
+        return [copy.deepcopy(f) for f in self.drive.values() if f["name"] == name]
+
+    def new_id(self) -> str:
+        self.ids += 1
+        return f"syn-file-{self.ids}"
+
+    def qa(self, iid, path: Path):
+        self.effects.append(("qa", iid))
+        r = copy.deepcopy(self._item(iid)["qa_result"])
+        return {**r, "sha256": file_sha256(path)} if isinstance(r, dict) and "sha256" not in r else r
+
+    # effects
+    def set_status(self, iid, status: str) -> None:
+        self.effects.append(("transition", iid))
+        self._item(iid)["current"]["card"]["production_status"] = status
+
+    def upload(self, file_id: str, name: str, path: Path) -> None:
+        self.effects.append(("upload", file_id))
+        if file_id in self.drive:
+            raise ValueError("that ID exists")
+        self.drive[file_id] = {"file_id": file_id, "name": name, "sha256": file_sha256(path),
+                               "size": path.stat().st_size, "owner": self.owner, "access": [self.owner],
+                               "mime": "video/mp4"}
+
+    def write_preview(self, iid, preview: dict) -> None:
+        self.effects.append(("card", iid))
+        self._item(iid)["current"]["card"]["preview"] = copy.deepcopy(preview)
+
+
+# ---------- eligibility (reads only) ----------
+
+def _read(call, check=None):
+    try:
+        value = call()
+        return check(value) if check else value
+    except Stop:
+        raise
+    except Exception as e:  # noqa: BLE001  (unreadable is a reason, its text is never repeated)
+        raise Stop("evidence_unavailable") from e
+
+
+def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict]:
+    """(key, trusted, current), or Stop with every reason found. steps: this item's journal, which says how far a
+    recovery already got (and so what the card may show)."""
+    key = _read(lambda: world.key(iid), check_key)
+    t = _read(lambda: world.trusted(iid), check_trusted)
+    c = _read(lambda: world.observe(iid), check_current)
+    card, why = c["card"], []
+    if _read(lambda: world.shares_export(iid)):
+        why.append("conflicting_records")
+    sha = t["export_sha256"]
+    if sha is None:
+        why.append("original_hash_missing")
+    if t["approval"] is None:
+        why.append("approval_missing")
+    elif (t["approval"]["plan_hash"], t["approval"]["copy_hash"]) != (t["plan_hash"], t["copy_hash"]):
+        why.append("approval_drift")
+    if (card["plan_hash"], card["copy_hash"], card["approval"]) != (t["plan_hash"], t["copy_hash"], "Approved"):
+        why.append("approval_drift")
+    failure = t["failure"]
+    if failure is None or (sha and failure["export_sha256"] != sha):
+        why.append("failure_record_missing")
+    elif failure["reason"] not in RECOVERABLE:
+        why.append("failure_not_recoverable")
+    if sha and _read(lambda: file_sha256(world.original(iid))) != sha:
+        why.append("original_changed")
+    if card["archived"] or (card["source"], card["cut"], card["version"]) != (key["source"], key["cut"], key["version"]):
+        why.append("card_drift")
+    moved = steps.get("transition", {}).get("state")
+    allowed = {None: ("Blocked",), "claimed": ("Blocked", "Rendered"), "done": ("Rendered",)}[moved]
+    if card["production_status"] not in allowed:
+        why.append("card_drift")
+    baseline = steps.get("qa", {}).get("evidence", {}).get("baseline")
+    if baseline and baseline != {k: card[k] for k in CARD_KEPT}:
+        why.append("card_drift")
+    for hold in card["holds"]:
+        if hold in DOT_HOLDS:
+            why.append("editorial_hold_blocks")
+        elif hold not in KEPT_HOLDS:
+            why.append("unknown_hold")
+    for name, code in (("active", "active_process"), ("pending_writes", "pending_write"),
+                       ("queued", "conflicting_queue")):
+        if c[name]:
+            why.append(code)
+    previews = [r for r in c["receipts"] if r["kind"] == "drive_preview"]
+    if any(r["kind"] != "drive_preview" for r in c["receipts"]):
+        why.append("downstream_delivery")
+    if any(r["state"] != "verified" or r["sha256"] != sha for r in previews):
+        why.append("uncertain_delivery")
+    if len({r["file_id"] for r in previews}) > 1:
+        why.append("duplicate_delivery")
+    shown = card["preview"]
+    if shown and (shown["sha256"] != sha or shown["version"] != key["version"]):
+        why.append("uncertain_delivery")
+    if c["automation_can_release"] or card["publish_decision"] == "Schedule":
+        why.append("release_not_isolated")
+    if not all(c["permissions"].values()):
+        why.append("permission_missing")
+    if why:
+        raise Stop(*why)
+    return key, t, c
+
+
+def _authorized(world, iid: str, sha: str) -> bool:
+    a = _read(lambda: world.authorization(iid))
+    if a is None:
+        return False
+    _keys(a, "item_id export_sha256 actions")
+    return a["item_id"] == iid and a["export_sha256"] == sha \
+        and sorted(map(_ident, _list(a["actions"]))) == sorted(ACTIONS)
+
+
+# ---------- journal ----------
+
+def _journal(state: Path, write: bool):
+    """The effect journal, or None when reading and there is none. One row per (item, step), claimed before the step."""
+    path = Path(state) / "held-recovery.db"
+    try:
+        if not write:
+            if not path.exists():
+                return None
+            db = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        else:
+            db = sqlite3.connect(path, isolation_level=None)
+            db.execute("pragma synchronous = full")
+        version = db.execute("pragma user_version").fetchone()[0]
+        tables = db.execute("select count(*) from sqlite_master where type = 'table'").fetchone()[0]
+        if write and version == 0 and not tables:
+            db.executescript("begin immediate; create table effects (item text, step text, state text not null, "
+                             f"evidence text not null, primary key (item, step)); pragma user_version = {JOURNAL_V}; "
+                             "commit;")
+        elif version != JOURNAL_V:  # another version's journal is never read as this one's, or rewritten
+            raise Stop("store_unavailable")
+        db.execute("select item, step, state, evidence from effects limit 1")
+        return db
+    except (sqlite3.Error, OSError) as e:
+        raise Stop("store_unavailable") from e
+
+
+def _steps(db, iid: str) -> dict:
+    if db is None:
+        return {}
+    try:
+        rows = db.execute("select step, state, evidence from effects where item = ?", (iid,)).fetchall()
+        steps = {s: {"state": st, "evidence": json.loads(ev)} for s, st, ev in rows}
+        if not all(s in ACTIONS and v["state"] in ("claimed", "done", "failed") and isinstance(v["evidence"], dict)
+                   for s, v in steps.items()):
+            raise ValueError("unknown journal row")
+        return steps
+    except (sqlite3.Error, ValueError) as e:
+        raise Stop("store_unavailable") from e
+
+
+def _record(db, iid: str, step: str, state: str, evidence: dict, new: bool = False) -> None:
+    text = json.dumps(evidence, sort_keys=True)
+    try:
+        if new:  # the primary key makes a second claim impossible
+            db.execute("insert into effects (item, step, state, evidence) values (?, ?, ?, ?)", (iid, step, state, text))
+        else:
+            db.execute("update effects set state = ?, evidence = ? where item = ? and step = ?", (state, text, iid, step))
+    except sqlite3.Error as e:
+        raise Stop("store_unavailable") from e
+
+
+@contextlib.contextmanager
+def _owned(state: Path):
+    """Exclusive ownership. The lock file is never removed; the lock goes with its process."""
+    try:
+        f = open(Path(state) / ".held-recovery.lock", "a")
+    except OSError as e:
+        raise Stop("store_unavailable") from e
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise Stop("owned_elsewhere") from e
+        yield
+
+
+# ---------- the report ----------
+
+def _entry(iid: str, state: str, codes=(), qa: bool = False, preview: bool = False, **extra) -> dict:
+    return {"item": iid, "state": state, "qa_passed": qa, "preview_verified": preview,
+            "reasons": [{"code": c, "owner": REASONS[c][0], "next_action": REASONS[c][1]} for c in codes], **extra}
+
+
+def _wanted(world, iid: str, key: dict, sha: str, file_id: str) -> dict:
+    return {"status": READY, "file_id": file_id, "sha256": sha, "version": key["version"], "qa": "passed",
+            "link": f"synthetic://drive/{file_id}"}
+
+
+def _file_ok(world, file_id: str, sha: str, size: int) -> bool:
+    f = _read(lambda: world.preview_meta(file_id))
+    return bool(f) and (f.get("file_id"), f.get("sha256"), f.get("size"), f.get("owner"), f.get("access"),
+                        f.get("mime")) == (file_id, sha, size, world.owner, [world.owner], "video/mp4")
+
+
+def _verified(world, iid: str, key: dict, t: dict, steps: dict) -> bool:
+    """A fresh readback of the private file and the card. A journal row alone proves nothing."""
+    file_id = steps["upload"]["evidence"]["file_id"]
+    c = _read(lambda: world.observe(iid), check_current)
+    size = _read(lambda: world.original(iid).stat().st_size)
+    return _file_ok(world, file_id, t["export_sha256"], size) \
+        and c["card"]["preview"] == _wanted(world, iid, key, t["export_sha256"], file_id)
+
+
+def _finished(world, iid: str, steps: dict) -> dict:
+    """The report entry of a recovery whose last step is recorded. Reads only."""
+    try:
+        key, t, _ = _evaluate(world, iid, steps)
+        if not _verified(world, iid, key, t, steps):
+            raise Stop("preview_unverified")
+    except Stop as e:
+        return _entry(iid, "held", e.codes, qa=True)
+    return _entry(iid, "recovered", qa=True, preview=True)
+
+
+def _unfinished(db, iid: str) -> None:
+    """A recovery of another item that started and didn't finish stops any expansion."""
+    if db is None:
+        return
+    try:
+        others = db.execute("select 1 from effects where item != ? and item not in "
+                            "(select item from effects where step = 'card' and state = 'done')", (iid,)).fetchone()
+    except sqlite3.Error as e:
+        raise Stop("store_unavailable") from e
+    if others:
+        raise Stop("expansion_stopped")
+
+
+def report(world, state: Path | None = None) -> list[dict]:
+    """Every listed item's eligibility. Writes nothing: no journal, lock, staging copy, check or card."""
+    out = []
+    for iid in world.ids_listed():
+        steps: dict = {}
+        try:
+            db = _journal(state, write=False) if state else None
+            try:
+                steps = _steps(db, iid)
+                if steps.get("card", {}).get("state") != "done":
+                    _unfinished(db, iid)
+            finally:
+                if db is not None:
+                    db.close()
+            if steps.get("card", {}).get("state") == "done":
+                out.append(_finished(world, iid, steps))
+                continue
+            _, t, _ = _evaluate(world, iid, steps)
+            qa = steps.get("qa", {})
+            if qa.get("state") == "failed":
+                code = qa["evidence"].get("code")
+                raise Stop(code if code in REASONS else "store_unavailable")
+            if qa.get("state") == "claimed":
+                raise Stop("qa_interrupted")
+            if any(v["state"] != "done" for v in steps.values()):
+                raise Stop("effect_uncertain")
+            out.append(_entry(iid, "eligible", authorized=_authorized(world, iid, t["export_sha256"])))
+        except Stop as e:
+            out.append(_entry(iid, "held", e.codes, qa=steps.get("qa", {}).get("state") == "done"))
+    return out
+
+
+# ---------- the rehearsal ----------
+
+def _staged(world, iid: str, state: Path, sha: str) -> Path:
+    """A verified copy to check and deliver; the original is only ever read."""
+    folder = Path(state) / "staging"
+    path = folder / f"{sha}.mp4"
+    try:
+        folder.mkdir(exist_ok=True)
+        if not path.is_file() or file_sha256(path) != sha:
+            tmp = folder / f"{sha}.{os.getpid()}.tmp"
+            tmp.write_bytes(world.original(iid).read_bytes())
+            os.replace(tmp, path)
+        if file_sha256(path) != sha:
+            raise Stop("original_changed")
+    except OSError as e:
+        raise Stop("evidence_unavailable") from e
+    return path
+
+
+def _qa_bound(evidence: dict, t: dict) -> bool:
+    want = {**t["qa_requirements"], "sha256": t["export_sha256"], "playback": "pass", "visual": "pass"}
+    return evidence.get("result") == want
+
+
+def recover(world, iid: str, state: Path) -> dict:
+    """Recover one named item, at most once per step. There is no bulk form. Every step is claimed in the journal
+    before it runs; a claim found unfinished is adopted only when the world shows exactly its result, else held."""
+    if not isinstance(world, SyntheticWorld):
+        raise TypeError("only a synthetic world can be rehearsed")
+    steps: dict = {}
+    try:
+        with _owned(state):
+            db = _journal(state, write=True)
+            try:
+                steps = _steps(db, iid)
+                if steps.get("card", {}).get("state") == "done":
+                    return _finished(world, iid, steps)
+                _run(world, iid, Path(state), db, steps)
+                return _finished(world, iid, _steps(db, iid))
+            finally:
+                db.close()
+    except Stop as e:
+        return _entry(iid, "held", e.codes, qa=steps.get("qa", {}).get("state") == "done")
+
+
+def _run(world, iid: str, state: Path, db, steps: dict) -> None:
+    _unfinished(db, iid)
+
+    def gate() -> tuple[dict, dict, dict]:
+        """Identity, records, holds and authority as they are right now: before every effect."""
+        key, t, c = _evaluate(world, iid, steps)
+        if not _authorized(world, iid, t["export_sha256"]):
+            raise Stop("not_authorized")
+        return key, t, c
+
+    def claim(step: str, evidence: dict) -> None:
+        _record(db, iid, step, "claimed", evidence, new=True)
+        steps[step] = {"state": "claimed", "evidence": evidence}
+
+    def settle(step: str, state_: str, evidence: dict) -> None:
+        _record(db, iid, step, state_, evidence)
+        steps[step] = {"state": state_, "evidence": evidence}
+
+    def attempt(effect) -> None:
+        """An error from a write doesn't say whether it landed; the readback that follows decides."""
+        with contextlib.suppress(Exception):
+            effect()
+
+    key, t, c = gate()
+    sha = t["export_sha256"]
+    staged = _staged(world, iid, state, sha)
+
+    # 1. every playback and visual check, on the staging copy
+    qa = steps.get("qa")
+    if qa is None:
+        key, t, c = gate()
+        baseline = {k: c["card"][k] for k in CARD_KEPT}
+        claim("qa", {"baseline": baseline})
+        try:
+            result = _read(lambda: world.qa(iid, staged), check_qa)
+        except Stop:
+            settle("qa", "failed", {"baseline": baseline, "code": "qa_uncertain"})
+            raise Stop("qa_uncertain")
+        code = None
+        if result["visual"] == "excluded":
+            code = "qa_excluded"
+        elif result["playback"] == "fail":
+            code = "qa_failed"
+        elif result["playback"] != "pass" or result["visual"] != "pass":
+            code = "qa_uncertain"
+        elif not _qa_bound({"result": result}, t) or file_sha256(staged) != sha:
+            code = "qa_evidence_mismatch"
+        if code:
+            settle("qa", "failed", {"baseline": baseline, "code": code})
+            raise Stop(code)
+        settle("qa", "done", {"baseline": baseline, "result": result})
+    elif qa["state"] == "claimed":
+        raise Stop("qa_interrupted")
+    elif qa["state"] == "failed":
+        code = qa["evidence"].get("code")
+        raise Stop(code if code in REASONS else "store_unavailable")
+    if not _qa_bound(steps["qa"]["evidence"], t):  # other bytes, interval, policy or sampler: never reused
+        raise Stop("qa_evidence_mismatch")
+
+    # 2. the guarded state transition
+    step = steps.get("transition")
+    if step is None:
+        gate()
+        claim("transition", {})
+        attempt(lambda: world.set_status(iid, "Rendered"))
+    if steps["transition"]["state"] != "done":
+        if _read(lambda: world.observe(iid), check_current)["card"]["production_status"] != "Rendered":
+            raise Stop("effect_uncertain")
+        settle("transition", "done", {})
+
+    # 3. one private file, under an ID saved before the upload
+    size = staged.stat().st_size
+    name = f"{key['source']}-c{key['cut'] or 0}-v{key['version']}-{sha[:12]}.mp4"
+    step = steps.get("upload")
+    if step is None:
+        _, _, c = gate()
+        receipts = {r["file_id"] for r in c["receipts"] if r["kind"] == "drive_preview"}
+        if c["card"]["preview"]:
+            receipts.add(c["card"]["preview"]["file_id"])
+        same = _read(lambda: world.find_previews(name))
+        if len(same) > 1 or len(receipts | {f["file_id"] for f in same}) > 1:
+            raise Stop("duplicate_delivery")
+        existing = receipts | {f["file_id"] for f in same}
+        if existing:  # reconcile what is there; never upload beside it
+            file_id = existing.pop()
+            if not _file_ok(world, file_id, sha, size):
+                raise Stop("uncertain_delivery")
+            claim("upload", {"file_id": file_id})
+        else:
+            file_id = _read(world.new_id)
+            claim("upload", {"file_id": file_id})
+            attempt(lambda: world.upload(file_id, name, staged))
+    file_id = steps["upload"]["evidence"].get("file_id")
+    if not isinstance(file_id, str):
+        raise Stop("store_unavailable")
+    if not _file_ok(world, file_id, sha, size):
+        raise Stop("effect_uncertain" if steps["upload"]["state"] != "done" else "preview_unverified")
+    if steps["upload"]["state"] != "done":
+        settle("upload", "done", {"file_id": file_id})
+
+    # 4. the card: only the preview fields
+    want = _wanted(world, iid, key, sha, file_id)
+    step = steps.get("card")
+    if step is None:
+        _, _, c = gate()
+        claim("card", {})
+        if c["card"]["preview"] != want:
+            attempt(lambda: world.write_preview(iid, want))
+    _, _, c = _evaluate(world, iid, steps)  # holds, decision, time and copy are as they were
+    if c["card"]["preview"] != want:
+        raise Stop("effect_uncertain")
+    settle("card", "done", {})
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=("report", "rehearse"))
+    ap.add_argument("records", type=Path)
+    ap.add_argument("--item")
+    a = ap.parse_args(argv)
+    if (a.command == "rehearse") != bool(a.item):
+        ap.error("rehearse takes exactly one --item; report takes none")
+    with tempfile.TemporaryDirectory(prefix="held-recovery-") as tmp:  # nothing outlives the rehearsal
+        state = Path(tmp) / "state"
+        state.mkdir()
+        try:
+            doc = json.loads(a.records.read_text())
+            world = SyntheticWorld(doc, Path(tmp))
+            if a.command == "report":
+                out = {"synthetic": True, "items": report(world)}
+            else:
+                first = recover(world, a.item, state)
+                before = len(world.effects)
+                again = recover(world, a.item, state)
+                out = {"synthetic": True, "first": first, "repeat": again,
+                       "repeat_effects": len(world.effects) - before}
+        except (OSError, ValueError, Stop):
+            print("the records can't be read as synthetic held-recovery records", file=sys.stderr)
+            return 2
+    print(json.dumps(out, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,53 @@
+# Held render recovery (OF-036 section 2)
+
+An offline eligibility report and rehearsal for a render held by the incomplete-frame-coverage failure. Code:
+`engine/held_recovery.py`. It works on synthetic records only. It has no Notion, Drive, rclone, Metricool, model or
+renderer adapter, nothing imports it at run time, and it recovers nothing real.
+
+    engine/held_recovery.py report <records.json>
+    engine/held_recovery.py rehearse <records.json> --item <item id>
+
+`report` writes nothing. `rehearse` takes exactly one item, runs it twice against the synthetic records in a temporary
+folder that is removed afterwards, and prints both results and the number of effects the repeat made (expected: 0).
+
+## Records
+`{"schema": "held-recovery/1", "synthetic": true, "owner", "drive": [files], "items": [...]}`. Each item has `key`
+(pipeline, source, cut, card, version), `media` (text that stands for the original export), `trusted`, `current`,
+`authorization` and `qa_result`. The pipeline starts `syn`, the source `syn_` and the card `syn-card-`. Objects must
+have exactly the expected keys and types; anything else is held. `tests/test_held_recovery.py` has a complete example.
+
+The item id is `pipeline/source#cN/card@vN` (`#cN` is left out without a cut).
+
+## Eligibility
+An item is eligible only when all of these hold. Otherwise it stays held, with each reason, who is responsible and the
+next action.
+
+- The trusted record has the original export's hash, an approval of this plan and copy, and an
+  `incomplete_frame_coverage` failure for those exact bytes. The original still has that hash.
+- The card is this source, cut and version, with that plan and copy, Approved, not archived and still Blocked.
+- No other record claims the same card or export.
+- No active process, pending write, queued card work, downstream receipt, uncertain or duplicate delivery.
+- Publish decision isn't Schedule and ordinary automation can't release the item.
+- Both write permissions are present. No exclusion, editorial conflict or unknown hold. Plain editorial and scheduling
+  holds are left as they are.
+
+## Recovery
+Exclusive lock, then: verified staging copy, playback and visual checks, Blocked → Rendered, one private file, the
+card's preview fields. Records, holds, permissions and the exact authorization (item, hash, all four actions) are read
+again before each. A pass counts only for the same bytes, interval, policy and sampler. Publish decision, publish time,
+holds, plan, copy and approval must not change. The original is only read.
+
+Each step is claimed in `held-recovery.db` before it runs. A claim found unfinished is adopted only when the world
+shows exactly its result (the status, the file under its saved ID, the card fields); otherwise the item is held and the
+write isn't repeated. An interrupted or failed check is never run again. While any recovery is started and unfinished,
+no other item is started. Another journal version is neither read nor rewritten.
+
+`qa_passed` and `preview_verified` are reported separately. `recovered` needs a fresh readback of the file (ID, hash,
+size, owner, access, type) and of the card.
+
+## Limits
+- The checks, Notion and Drive are stand-ins. A passing rehearsal says nothing about a real file, account or card, and
+  it doesn't establish why any real render failed.
+- The sampler and policy versions are values in the records; nothing here ties them to `engine/locker_room.py`.
+- There is no command that releases an unfinished or failed item. That needs a person and a separately reviewed change.
+- A live adapter, live recovery and any historical item each need their own authorization.
