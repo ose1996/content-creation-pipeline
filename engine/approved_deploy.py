@@ -73,10 +73,23 @@ def jobs_path(name: str) -> Path:
     return mc.auth_dir(name) / JOBS
 
 
+def _ever_approved(name: str) -> bool:
+    """Whether the automatic store holds any approval, however old. Its jobs are the only record that it was used."""
+    if not os.path.lexists(oa.store_path(name, ea.AUTO_BOOK)):
+        return False
+    with oa._store(name, timeout=10, book=ea.AUTO_BOOK) as con:
+        return any(i["receipt"] and i["receipt"]["choice"] == "approved" for i in ea._items(con, name, auto=True))
+
+
 def init(name: str) -> None:
+    """Creates the job store only before the first approval: a lost one is never made again, since an empty one would
+    let an applied receipt run a second time."""
     folder = mc._folder(name, create=True)
     path = jobs_path(name)
     if not os.path.lexists(path):
+        if _ever_approved(name):
+            raise mc.Unavailable("approvals exist but their job store is gone; it isn't recreated, so none can run "
+                                 "again. Use the manual deployment")
         fd, tmp = tempfile.mkstemp(dir=folder, prefix=".new-", suffix=".sqlite3")  # 0600 from creation
         os.close(fd)
         try:
@@ -274,21 +287,25 @@ def merge_safe(root: Path, branch: str, paths: list) -> None:
             raise Blocked("An affected file is hidden from Git's own checks.")
 
 
-def preflight(root: Path, job: dict, item: dict) -> None:
+def _exact(root: Path, job: dict, item: dict) -> None:
     bound = item["evidence"]["bound"]
     checkout, branch = json.loads(item["target"])
     if checkout != str(root) or (branch, bound["base"], item["revision"], bound["paths"]) != (
             job["branch"], job["base"], job["candidate"], job["paths"]):
         raise Blocked("The request is for another checkout or differs from what was approved.")
+
+
+def preflight(root: Path, job: dict, item: dict) -> None:
+    _exact(root, job, item)
     try:
-        if ea.checkout_facts(root, branch, job["base"], job["candidate"]) != job["paths"]:
+        if ea.checkout_facts(root, job["branch"], job["base"], job["candidate"]) != job["paths"]:
             raise Blocked("The changed paths differ from what was approved.")
         failed = ea.auto_problem(root, job["base"], job["candidate"])
     except mc.Unavailable as e:
         raise Blocked(f"The checkout can't take it: {e}.") from None
     if failed:
         raise Blocked(f"The lead has to release this one: {failed}.")
-    merge_safe(root, branch, job["paths"])
+    merge_safe(root, job["branch"], job["paths"])
 
 
 def _ready(root: Path) -> None:
@@ -328,6 +345,28 @@ def _marker(root: Path, name: str, job: dict, state: str) -> None:
                               "candidate": job["candidate"], "branch": job["branch"], "paths": job["paths"]})
 
 
+def _verified(root: Path, paths: list) -> bool:
+    """The recorded paths are the same in the current HEAD, the index and the worktree."""
+    try:
+        return guard.matches_head(root, paths)
+    except (guard.GuardError, OSError):
+        return False
+
+
+def _settle_record(root: Path, name: str) -> None:
+    """A guard record left "applying" with no applying job: the run ended before the job was marked (so Git never
+    started) or after it was finished. It is cleared only against a verified checkout; otherwise it becomes "mixed"."""
+    marker = guard.read_marker(root)
+    if not marker or marker["state"] != "applying" or marker.get("pipeline") != name:
+        return
+    if any(j["job"] == marker.get("job") and j["state"] == "applying" for j in jobs(name)):
+        return  # reading that job back settles it
+    if _verified(root, marker["paths"]):
+        guard.clear_marker(root)
+    else:
+        guard.write_marker(root, {**marker, "state": "mixed"})
+
+
 def _finish(root: Path, name: str, job: dict, now: float, recovered: bool) -> None:
     """Record what an applying job actually did. It is never tried again."""
     got = _state(root, job)
@@ -365,14 +404,20 @@ def _execute(root: Path, name: str, job: dict, lock: int, clock) -> None:
         return end("waiting", str(e))
     except Blocked as e:
         return end("blocked", str(e))
+    _marker(root, name, job, "applying")  # first: the Watcher is paused before the job can ever read "applying"
     if not _move(name, job["job"], "applying", clock(), {"reason": ""}, ("intent", "waiting")):
-        return
-    _marker(root, name, job, "applying")
-    try:  # again, immediately before the merge
+        return _settle_record(root, name)
+    try:  # the checkout again, then the authority once more: the checks take time and nothing may change unseen
         preflight(root, job, authority(name, job, clock()))
+        _exact(root, job, authority(name, job, clock()))
     except Blocked as e:
-        _move(name, job["job"], "blocked", clock(), {"reason": str(e)}, ("applying",))
-        guard.clear_marker(root)
+        clean = _verified(root, job["paths"])
+        if not clean:
+            _marker(root, name, job, "mixed")
+        _move(name, job["job"], "blocked", clock(), {"reason": str(e), "next": MANUAL if clean else NEXT["mixed"]},
+              ("applying",))
+        if clean:
+            guard.clear_marker(root)
         return
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         fast_forward(root, job["candidate"], lock)
@@ -390,9 +435,10 @@ def run(name: str, clock=time.time, wait: float = WAIT_S) -> None:
         with contextlib.suppress(mc.Unavailable):  # an unreadable store must not stop an applying job being settled
             _derive(name, clock())
     todo = [j for j in jobs(name) if j["state"] not in FINAL]
-    if not todo:
-        return
     root = oa.canonical_root()
+    left = os.path.lexists(root.joinpath(*guard.FOLDER, "state.json"))
+    if not todo and not left:
+        return
     with guard.exclusive(root, wait) as lock:
         if lock is None:
             for job in todo:
@@ -403,6 +449,7 @@ def run(name: str, clock=time.time, wait: float = WAIT_S) -> None:
                 else:
                     _move(name, job["job"], "waiting", clock(), {"reason": reason}, ("intent", "waiting"))
             return
+        _settle_record(root, name)
         for job in [j for j in jobs(name) if j["state"] == "applying"]:  # settled whatever the switch says now
             _finish(root, name, job, clock(), recovered=True)
         for job in [j for j in jobs(name) if j["state"] in ("intent", "waiting")]:

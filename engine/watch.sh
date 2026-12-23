@@ -28,7 +28,7 @@ GUARD_LOCK="$ROOT/workspace/.deploy-guard/lock"
 [ -f "$GUARD_LOCK" ] || python3 -I "$GUARD" prepare || exit 1
 exec 9<"$GUARD_LOCK" || exit 1
 python3 -I "$GUARD" shared 9 || exit 0
-eval"$(python3 "$ROOT/engine/common.py" shell "$NAME")" || exit 2
+eval "$(python3 "$ROOT/engine/common.py" shell "$NAME")" || exit 2
 LOG="$P_DATA/watch.log"
 touch "$P_DATA/.beat-watch"  # alive: the status page and the health monitor read its age
 # status page data (workspace/<name>/status-data.js): read-only, a fraction of a second, every minute. Not in the

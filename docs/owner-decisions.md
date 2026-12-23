@@ -285,7 +285,10 @@ before the merge. A decided request is never renewed.
 
 **Jobs.** One per receipt: `waiting` (a Watcher run, render or Git operation; tried again until expiry), `applying`,
 `applied`, `blocked` or `present` (the checkout already had the commit; the worker didn't apply it). `blocked` is final
-for that receipt: queue the manual deployment instead. `applying` is written before Git starts and never retried. After
+for that receipt: queue the manual deployment instead. The guard record is written first, then `applying`, both before
+Git starts; `applying` is never retried. The checkout and then the authority are checked once more in between. A guard
+record left without an `applying` job is cleared by the worker only when its paths match `HEAD`, else it becomes
+`mixed`. After
 an interruption the worker reads the checkout back: at the commit with matching files it records `applied` (recovered),
 otherwise `blocked`. An applied job stays applied after a rollback.
 
@@ -301,6 +304,13 @@ keep the lock and leave jobs waiting.
 owner's authorization. The next run resumes by itself once they match. An `applying` record is settled by the worker's
 next run; if the job was removed, run `approved_deploy.py run <pipeline>` or reinstall it first. The worker never rolls
 back.
+
+**The job store** is created only while the automatic store holds no approval, so install (step 3) before the first
+request is queued. If it is lost after any approval it is not recreated: automatic deployment stays unavailable for that
+pipeline, and the manual route still works.
+
+**Declines** are final across both kinds: a commit declined on a checkout and branch can't then be queued as the other
+kind. Approvals never carry across.
 
 **Activation**, each step separately authorized by the owner:
 

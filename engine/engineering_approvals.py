@@ -558,6 +558,18 @@ def _said(fields: dict) -> dict:
     return {k: oa._text(fields.get(k), k) for k in ("synopsis", "limits")}
 
 
+def _not_declined_as_other_kind(name: str, target: str, revision: str, auto: bool) -> None:
+    """A declined deployment of this commit on this checkout and branch is final for the other kind too. Only a decline
+    is read across: no approval ever carries over. An unreadable store refuses."""
+    other = BOOK if auto else AUTO_BOOK
+    if not os.path.lexists(oa.store_path(name, other)):
+        return
+    with oa._store(name, book=other) as con:
+        items = _items(con, name, not auto)
+    if any(_declined(i) and (i["action"], i["target"], i["revision"]) == ("deploy", target, revision) for i in items):
+        raise mc.Unavailable("the owner declined deploying this commit; that is final for both kinds of request")
+
+
 def _submit(name: str, action: str, target: str, revision: str, bound: dict, said: dict, plan: str | None, lead: dict,
             now: float, auto: bool = False) -> dict:
     """One request per action, target and revision. A deployment's changed base or review replaces it with a linked one
@@ -573,6 +585,8 @@ def _submit(name: str, action: str, target: str, revision: str, bound: dict, sai
                        and (action == "scope" or i["target"] == target)), None)
         if closed:
             return {"id": closed["id"], "revision": revision, "result": "declined"}
+        if action == "deploy":
+            _not_declined_as_other_kind(name, target, revision, auto)
         chain = sorted((i for i in items if (i["action"], i["target"], i["revision"]) == (action, target, revision)),
                        key=lambda i: i["generation"])
         head = chain[-1] if chain else None

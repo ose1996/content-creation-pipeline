@@ -105,6 +105,17 @@ class Cycles(Temp):
         self.assertRaises(guard.GuardError, guard.folder, self.root)
 
 
+class Startup(Temp):
+    def test_the_watchers_own_opening_lines_load_the_profile_settings(self):
+        """watch.sh up to its first use of the settings, with a stand-in for common.py: nothing else exists here."""
+        head = (ROOT / "engine" / "watch.sh").read_text().split('LOG="$P_DATA/watch.log"')[0]
+        (self.root / "engine" / "watch.sh").write_text(head + 'echo "loaded $P_DATA"\n')
+        (self.root / "engine" / "common.py").write_text('import sys\nprint(f"P_DATA=synthetic-{sys.argv[2]}")\n')
+        done = subprocess.run(["/bin/bash", str(self.root / "engine" / "watch.sh"), "p"], capture_output=True, text=True,
+                              env={"HOME": str(self.root), "PATH": "/usr/bin:/bin"}, timeout=30)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "loaded synthetic-p\n", ""))
+
+
 class Records(Temp):
     def setUp(self):
         super().setUp()

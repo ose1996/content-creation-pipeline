@@ -325,6 +325,117 @@ class Interrupted(Fixture):
         self.assertEqual(guard.paused(self.repo), "")
 
 
+class NoReplay(Fixture):
+    def test_a_lost_job_store_is_never_recreated_after_an_approval(self):
+        self.approved()
+        self.run_worker()
+        self.assert_job("applied")
+        self.git("reset", "-q", "--hard", self.base)
+        ad.jobs_path("p").unlink()
+        self.assertRaisesRegex(mc.Unavailable, "isn't recreated", ad.init, "p")
+        self.assertRaisesRegex(mc.Unavailable, "isn't initialized", self.run_worker)
+        self.assertFalse(ad.jobs_path("p").exists())
+        self.assertEqual(self.head(), self.base)
+
+    def test_it_can_still_be_set_up_before_the_first_approval(self):
+        ad.jobs_path("p").unlink()
+        self.queue()  # a request nobody has approved holds nothing to replay
+        ad.init("p")
+        self.assertEqual(ad.jobs("p"), [])
+
+
+class Declines(Fixture):
+    def test_a_manual_decline_closes_the_automatic_kind(self):
+        self.approve(self.deploy(candidate=self.candidate)["id"], "declined")
+        self.assertRaisesRegex(mc.Unavailable, "final for both", self.queue)
+        self.assertEqual(ea.auto_listing("p", self.now), [])
+
+    def test_an_automatic_decline_closes_the_manual_kind(self):
+        self.decide(self.queue()["id"], "declined")
+        self.assertRaisesRegex(mc.Unavailable, "final for both", self.deploy, candidate=self.candidate)
+        self.assertEqual(ea.listing("p", self.now), [])
+        self.assertEqual(self.scope()["result"], "submitted")
+
+
+class CrashWindows(Fixture):
+    def crash_before_applying(self):
+        self.approved()
+        real = ad._move
+
+        def move(name, job, kind, *args):
+            if kind == "applying":
+                raise KeyboardInterrupt
+            return real(name, job, kind, *args)
+
+        with mock.patch.object(ad, "_move", move), self.assertRaises(KeyboardInterrupt):
+            self.run_worker()
+        self.assertEqual((self.job()["state"], guard.read_marker(self.repo)["state"]), ("intent", "applying"))
+        self.assertTrue(guard.paused(self.repo))
+
+    def test_a_record_written_before_the_job_was_marked_is_cleared_once_verified(self):
+        self.crash_before_applying()
+        self.run_worker()
+        self.assert_job("applied")
+        self.assertIsNone(guard.read_marker(self.repo))
+
+    def test_that_record_stays_as_mixed_over_a_changed_path(self):
+        self.crash_before_applying()
+        self.write("engine/status.py", "local edit\n")
+        self.run_worker()
+        self.assert_job("waiting", "needs recovery")
+        self.assertEqual(guard.read_marker(self.repo)["state"], "mixed")
+        self.git("checkout", "-q", "--", "engine/status.py")
+        self.run_worker()
+        self.assert_job("applied")
+
+    def test_a_record_left_after_the_job_finished_is_cleared(self):
+        self.approved()
+        with mock.patch.object(guard, "clear_marker", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_worker()
+        self.assertEqual((self.job()["state"], guard.read_marker(self.repo)["state"]), ("applied", "applying"))
+        self.run_worker()
+        self.assertIsNone(guard.read_marker(self.repo))
+        self.assert_job("applied")
+
+
+class SecondCheck(Fixture):
+    def during(self, before=None, after=None):
+        """Run the worker with a change around its second preflight, the one after "applying"."""
+        self.approved()
+        real, calls = ad.preflight, []
+
+        def preflight(*args):
+            calls.append(1)
+            if len(calls) == 2 and before:
+                before()
+            real(*args)
+            if len(calls) == 2 and after:
+                after()
+
+        with mock.patch.object(ad, "preflight", preflight), mock.patch.object(ad, "fast_forward") as merge:
+            self.run_worker()
+        merge.assert_not_called()
+        self.assertEqual(len(calls), 2)
+
+    def test_switched_off_while_the_checkout_was_being_checked(self):
+        self.during(after=lambda: self.cfg["dashboard"].update(automatic_deploy_enabled=False))
+        self.assert_job("blocked", "off")
+        self.assertIsNone(guard.read_marker(self.repo))
+
+    def test_a_new_handoff_while_the_checkout_was_being_checked(self):
+        self.during(after=lambda: self.handoff("handoff-0002"))
+        self.assert_job("blocked", "taken over")
+        self.assertIsNone(guard.read_marker(self.repo))
+
+    def test_a_dirty_path_found_then_keeps_the_watcher_paused(self):
+        self.during(before=lambda: self.write("engine/status.py", "local edit\n"))
+        self.assert_job("blocked", "in the way")
+        self.assertEqual((guard.paused(self.repo), self.job()["next"]), (guard.PAUSED["mixed"], ad.NEXT["mixed"]))
+        self.git("checkout", "-q", "--", "engine/status.py")
+        self.assertEqual(guard.paused(self.repo), "")
+
+
 class Probe(Fixture):
     def test_the_probe_records_only_whether_the_pinned_checkpoint_could_be_read(self):
         self.assertFalse(ad.probed("p"))
