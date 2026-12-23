@@ -369,6 +369,50 @@ class Gates(Library):
             dr.run(self.cfg)
         self.untouched()
 
+    def test_a_change_while_evidence_is_read_adds_nothing(self):
+        real = cl.evidence
+        for change in (lambda r: self.cfg["dot_requests"].update(operations=[]), lambda r: r.update(For="Ose"),
+                       lambda r: r.update(Details=r["Details"].replace("Reason: r", "Reason: other"))):
+            self.cfg["dot_requests"]["operations"] = list(cl.OPERATIONS)
+            pid = self.fresh()
+            dr.intake(self.cfg, [self.notion.add(pid=pid, entry="Dot request: creative-pattern-review",
+                                                 details="\n".join(self.CHOICE))])
+
+            def slow(cfg, change=change, pid=pid):
+                got = real(cfg)
+                change(self.notion.rows[pid])
+                return got
+
+            with mock.patch.object(cl, "evidence", slow):
+                dr.run(self.cfg)
+            self.untouched()
+            self.notion.rows[pid]["Status"] = "Done"  # out of the way of the next case
+
+    def test_a_replay_asks_for_no_new_authorization(self):
+        f = {"Pattern": "P1", "Action": "reuse", "Version": "1", "Reason": "r"}
+        asked = mock.Mock()
+        for _ in range(2):
+            cl.record(self.cfg, f, ROW, "a", "Dot", "", asked)
+        asked.assert_called_once_with()
+
+    def test_a_legacy_row_seen_naming_a_creative_operation_never_goes_back(self):
+        for listed, edit in (([], dict(Entry="Dot request: creative-patterns", Details="")),
+                             (list(cl.OPERATIONS), dict(Details="Dot request: creative-patterns\njunk")),
+                             ([], dict(Details="Dot request: creative-patterns", Status="Waiting"))):
+            self.cfg["dot_requests"]["operations"] = [*dr.OPERATIONS, *listed]
+            pid = self.fresh()
+            dr.intake(self.cfg, [self.notion.add(pid=pid)])  # "facts" with no source: a question, row still Open
+            dr.run(self.cfg)
+            row = self.notion.rows[pid]
+            row.update(edit)
+            dr.run(self.cfg, now=dr.now_s() + 3600)
+            wrote = len(self.notion.writes)
+            row.update(Entry="Dot request: facts", Details="Source: L2", Status="Open", For="Production")
+            dr.run(self.cfg, now=dr.now_s() + 7200)
+            (rec,) = [r for r in dr.records(self.cfg) if r["row"] == pid]
+            self.assertEqual((rec["creative"], rec["state"], len(self.notion.writes)), (True, "held", wrote), edit)
+            self.assertNotIn("Recorded facts", row["Reply"])
+
     def test_a_queued_answer_is_held_once_the_operation_is_withdrawn(self):
         self.notion.fail = ["refused"]
         self.send("creative-patterns")

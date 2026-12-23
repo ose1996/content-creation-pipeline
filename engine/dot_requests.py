@@ -491,9 +491,17 @@ def opted(cfg: dict, pid: str, row: dict) -> bool:
     return since is not None and made is not None and made >= since
 
 
+def pin_creative(cfg: dict, rec: dict, row: dict) -> None:
+    """A row once seen naming a creative operation, listed or not, well formed or not, stays creative: it can't be
+    edited back into another kind of request."""
+    if family(cfg, row):
+        rec["creative"] = True
+
+
 def refusal(cfg: dict, rec: dict, row: dict) -> tuple[str, str] | None:
     """Why this row may not be worked on or delivered to now; None when it may. Checked before every piece of work
     and every write, retries included. "closed": the request is over. "held": it waits for its authorization."""
+    pin_creative(cfg, rec, row)
     if not channel(cfg) or row["parent"] != channel(cfg):
         return "held", "The row isn't in the authorized channel"
     if row["gone"] or row["status"] == "Done":
@@ -575,6 +583,7 @@ def confirmed_by_reviewer(cfg: dict, rec: dict, row: dict) -> bool:
 def observe(cfg: dict, con: sqlite3.Connection, rec: dict, row: dict) -> None:
     """A row as it reads now. Changed content is a new revision: earlier history stays, unsent words are dropped."""
     rec["polled"] = stamp()
+    pin_creative(cfg, rec, row)  # every path below saves the record
     pr = rec.get("pending_reply")
     if standing_rec(rec) and pr and pr.get("verify") and pr["op"] in row["reply"] and standing(cfg) is not None \
             and row["parent"] == channel(cfg) and row["who"] == standing(cfg)["reviewer"]:
@@ -945,16 +954,19 @@ def creative_answer(cfg: dict, rec: dict) -> None:
     edit, render, schedule or publication."""
     rec["creative"] = True
     got = rec["params"].get("creative") or {}
-    cfg = live(cfg)  # the profile and the row as they are right before anything is read or added
-    row = read_row(cfg, rec["row"])
-    if refusal(cfg, rec, row) or digest(row) != rec["digest"]:
-        raise Changed()
+
+    def authorize():  # the profile and the row as they are at the moment of adding; the reply has its own check
+        now = live(cfg)
+        row = read_row(now, rec["row"])
+        if refusal(now, rec, row) or digest(row) != rec["digest"]:
+            raise Changed()
+
     try:
         if rec["kind"] == creative_library.READ:
             text, said = creative_library.read(cfg, got), f"Answered: {rec['kind']}"
         else:
             v, added = creative_library.record(cfg, got, rec["row"], f"{rec['id']}.r{rec['revision']}",
-                                               common.reviewer(cfg), stamp())
+                                               common.reviewer(cfg), stamp(), authorize)
             said = f"Recorded {v['id']} version {v['version']}"
             refs = ", ".join(creative_library.cited(x) for x in v["evidence_refs"]) or "none"
             text = (f"{'Recorded' if added else 'Already recorded; nothing added:'} pattern {v['id']} version "
@@ -1195,8 +1207,8 @@ def work(cfg: dict, con: sqlite3.Connection, rec: dict, now: float) -> None:
                 rec["next_try"] = stamp(now + 60 * POLL_MIN)
             changed = before != (rec["state"], rec["result"])
             save(con, rec, rec["state"] if changed else None, rec["result"])
-        if rec["pending_reply"] and send(cfg, rec):
-            save(con, rec, "replied")
+        if rec["pending_reply"]:  # saved either way: a refused send may have pinned the row
+            save(con, rec, "replied" if send(cfg, rec) else None)
     except Changed:
         save(con, rec, "changed before delivery")
     except Busy:

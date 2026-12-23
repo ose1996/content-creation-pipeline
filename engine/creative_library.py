@@ -533,9 +533,11 @@ def _replayed(rows: dict, row: str, payload: str) -> dict | None:
     return v
 
 
-def record(cfg: dict, f: dict, row: str, request: str, by: str, at: str) -> tuple[dict, bool]:
+def record(cfg: dict, f: dict, row: str, request: str, by: str, at: str,
+           authorize=lambda: None) -> tuple[dict, bool]:
     """Append one version: (the version, whether it was added now). A replay of the row's own choice is answered from
-    the store alone, before any evidence is read. The current version is checked in the appending transaction."""
+    the store alone, before any evidence is read. The current version is checked in the appending transaction, and
+    authorize() is asked there, after every slow read and wait, right before adding: whatever it raises rolls back."""
     missing = [k for k in ("Pattern", "Action", "Version", "Reason") if k not in f]
     if missing:
         raise Refused(f"Add these lines: {', '.join(f'{k}:' for k in missing)}")
@@ -575,6 +577,7 @@ def record(cfg: dict, f: dict, row: str, request: str, by: str, at: str) -> tupl
         if done:
             return done, False
         current, new = build(patterns.get(pid, []))
+        authorize()
         if current and pid not in patterns:  # keep the snapshot's version beside the ones that follow it
             con.execute("insert into versions values (?, ?, null, null, ?)",
                         (pid, current["version"], json.dumps(current, ensure_ascii=False)))
