@@ -380,9 +380,16 @@ class FullTakeView(unittest.TestCase):
         self.assertIsNone(script.full_take_mismatch(plan, {"duration_s": 63.03}))
         self.assertIn("planned length", script.full_take_mismatch(dict(plan, duration_s=63.0), {"duration_s": 63.0}))
         self.assertIn("source length", script.full_take_mismatch(plan, {"duration_s": 62.5}))
-        for man in ({}, {"duration_s": None}, {"duration_s": "63"}, {"duration_s": 0}):
-            with self.subTest(man=man), self.assertRaisesRegex(RuntimeError, "can't verify"):
+        nan = float("nan")
+        for man in ({}, {"duration_s": None}, {"duration_s": "63"}, {"duration_s": 0}, {"duration_s": nan},
+                    {"duration_s": True}, {"duration_s": float("inf")}):
+            with self.subTest(man=man), self.assertRaisesRegex(RuntimeError, "can't verify.*manifest"):
                 script.full_take_mismatch(plan, man)
+        for change in ({"duration_s": None}, {"duration_s": nan}, {"duration_s": "58"}, {"source": None},
+                       {"source": {}}, {"source": {"duration_s": nan}}, {"source": {"duration_s": False}},
+                       {"start_at": nan}, {"start_at": -1.0}, {"start_at": "5"}, {"start_at": 63.0}):
+            with self.subTest(change=change), self.assertRaisesRegex(RuntimeError, "can't verify.*the plan"):
+                script.full_take_mismatch(dict(plan, **change), {"duration_s": 63.0})
 
 
 if __name__ == "__main__":

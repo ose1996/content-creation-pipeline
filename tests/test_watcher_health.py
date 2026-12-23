@@ -139,10 +139,11 @@ class HeldSummary(Records):
     def record(self, *holds):
         """(ref, outbox file or None): a recorded block and, if any, its log row."""
         data = self.cfg["data"]
-        (data / "blocked.json").write_text(json.dumps({ref: {"entry": f"Not rendered: {ref}"} for ref, _ in holds}))
+        block = {"card": "c", "at": "2026-12-22T10:00:00+00:00"}
+        (data / "blocked.json").write_text(json.dumps({ref: dict(block, entry=f"Not rendered: {ref}") for ref, _ in holds}))
         for name in ("outbox.jsonl", "outbox-sent.jsonl"):
-            (data / name).write_text("".join(json.dumps({"ref": ref, "type": "Blocked", "entry": f"Not rendered: {ref}",
-                                                         "for": "Dot"}) + "\n" for ref, f in holds if f == name))
+            (data / name).write_text("".join(json.dumps(dict(block, ref=ref, type="Blocked", entry=f"Not rendered: {ref}",
+                                                             **{"for": "Dot"})) + "\n" for ref, f in holds if f == name))
 
     def incident(self):
         return next(i for i in health.snapshot(self.cfg)["incidents"] if i["key"].startswith("failure:"))
@@ -152,17 +153,40 @@ class HeldSummary(Records):
         self.assertEqual(self.repeat(self.line()), [])
         i = self.incident()
         self.assertEqual((i["needs"], i["owner"], self.sent), (False, "Dot", []))
-        self.assertIn("Sent in the Production log; next: Dot.", i["message"])
+        self.assertIn("Sent in the Production log to Dot. Next: Dot.", i["message"])
 
     def test_an_unsent_or_unrecorded_hold_is_said_first(self):
         self.record(("a", "outbox.jsonl"), ("b", None))
         self.repeat(self.line())
         i = self.incident()
         self.assertEqual(i["owner"], "Production")
-        self.assertIn("1 hold(s) NOT SENT yet (queued); 1 hold(s) with NO DELIVERY RECORD", i["message"])
+        self.assertIn("1 hold(s) NOT SENT yet (queued for Dot). 1 hold(s) with NO DELIVERY RECORD", i["message"])
+        self.assertIn("Next: Production.", i["message"])
         self.record()
         self.check(1960)
         self.assertIn("NO ROUTE RECORDED", self.incident()["message"])
+
+    def test_only_this_blocks_own_row_proves_delivery(self):
+        self.record(("a", "outbox-sent.jsonl"))
+        data = self.cfg["data"]
+        self.assertEqual(health.delivered_to(health.holds(self.cfg)[0]), "Dot")
+        sent = json.loads((data / "outbox-sent.jsonl").read_text())
+        for change in ({"at": "2026-12-20T10:00:00+00:00"}, {"card": "other"}):  # an earlier block, the same title
+            (data / "outbox-sent.jsonl").write_text(json.dumps(dict(sent, **change)) + "\n")
+            self.assertEqual((health.holds(self.cfg)[0]["delivery"], health.held_route(self.cfg)[0]), (None, "Production"))
+        (data / "outbox-sent.jsonl").write_text(json.dumps(sent) + "\n{half a li")
+        self.assertEqual(health.holds(self.cfg)[0]["delivery"], "sent")  # its own row is still there
+        (data / "outbox.jsonl").write_text("{half a li")  # a damaged queue may hold a newer unsent one
+        self.assertEqual(health.holds(self.cfg)[0]["delivery"], "unknown")
+        (data / "blocked.json").write_text(json.dumps({"a": "damaged"}))
+        self.assertIsNone(health.holds(self.cfg))
+
+    def test_a_sentence_too_long_to_be_recorded_whole_is_an_ordinary_failure(self):
+        name = "R" * 86
+        self.cfg["people"]["reviewer"] = name
+        whole = health.normalized(self.line().replace("Dot", name))
+        self.assertEqual(len(whole), 200)  # capped storage can't tell this from anything that follows it
+        self.assertFalse(health.held_summary(self.cfg, whole))
 
     def test_anything_added_and_real_failures_still_alert(self):
         for n, message in enumerate((self.line() + " Rendering an approved script failed.",

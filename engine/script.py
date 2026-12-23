@@ -799,18 +799,42 @@ def bare_full_take(plan: dict) -> bool:
     return plan.get("mode") == "full_take" and not plan.get("scenes")
 
 
+def full_take_answer(v) -> bool:
+    """Whether a reading of an approval note of a bare full take is whole: a verdict and the list of what can't be done,
+    and with a change the values the change is made from. Anything less (a cut-off reply) is no answer."""
+    def texts(x) -> bool:
+        return isinstance(x, list) and all(isinstance(i, str) for i in x)
+    if not (isinstance(v, dict) and isinstance(v.get("changed"), bool) and texts(v.get("unsupported"))):
+        return False
+    if not v["changed"]:
+        return True
+    lines = v.get("data_card_lines", 0)
+    return bool(isinstance(v.get("title"), str) and v["title"].strip() and "subtitle" in v
+                and isinstance(v["subtitle"], (str, type(None))) and (lines is None or texts(lines))
+                and isinstance(v.get("drop"), list) and isinstance(v.get("caption_fixes", []), list)
+                and isinstance(v.get("copy"), (dict, type(None))))
+
+
 def full_take_mismatch(plan: dict, man: dict) -> str | None:
     """Why the render wouldn't be the clip the card shows: the recording on this Mac isn't the length the plan was
-    made from. None when they agree. Raises when the manifest can't say how long the recording is."""
-    from autoedit import full_start
-    length = man.get("duration_s")
-    if isinstance(length, bool) or not isinstance(length, (int, float)) or not 0 < length < float("inf"):
-        raise RuntimeError("can't verify the clip's length: its manifest gives no duration")
+    made from. None when they agree. Raises when either can't say: a missing or unusable number proves nothing."""
+    def seconds(value, what: str, zero: bool = False) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < float("inf") \
+                or not (value or zero):
+            raise RuntimeError(f"can't verify the clip's length: {what} is missing or invalid")
+        return float(value)
+    length = seconds(man.get("duration_s"), "the manifest's duration")
+    source = plan.get("source")
+    of_source = seconds(source.get("duration_s") if isinstance(source, dict) else None, "the plan's source duration")
+    planned = seconds(plan.get("duration_s"), "the planned duration")
+    start = seconds(plan["start_at"] if plan.get("start_at") is not None else 0.0, "the plan's start", zero=True)
+    if start >= length:
+        raise RuntimeError("can't verify the clip's length: the plan's start is missing or invalid (past the end)")
     out = []
-    for what, want, got in (("the plan's source length", (plan.get("source") or {}).get("duration_s"), length),
-                            ("the planned length", plan.get("duration_s"), length - full_start(plan))):
-        if want is not None and abs(float(want) - got) > FRAME_S + 1e-6:
-            out.append(f"{what} is {float(want):.2f} s, but the recording gives {got:.2f} s")
+    for what, want, got in (("the plan's source length", of_source, length),
+                            ("the planned length", planned, length - start)):
+        if abs(want - got) > FRAME_S + 1e-6:
+            out.append(f"{what} is {want:.2f} s, but the recording gives {got:.2f} s")
     return "; ".join(out) or None
 
 
@@ -2078,17 +2102,21 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
     review, ver = notion_api.prop(pg, "Pre-edit review"), (notion_api.prop(pg, "Script version") or "").strip()
     comments = [[c["id"], c["text"]] for c in notion_api.human_comments(cfg, pg["id"])]
     quick = common.digest([pg.get("last_edited_time"), comments, [x.get("text") for x in replies], version, status, review, ver], 24)
-    # a bare full take held after approval by a reading that didn't know what a full take renders: read once more
-    again = bool(st.get("done")) and status == "pending" and bare_full_take(plan) and \
-        (common.read_json(cfg["data"] / "blocked.json", {}).get(key) or {}).get("entry") == \
-        f"Not rendered after approval: {plan.get('title')} v{version}"[:180]
+    # a bare full take held after approval by a reading that didn't know what a full take renders: read once more, and
+    # only from a record that is up to date with the card (so a finished reading never costs another look)
+    def reading_of(sig) -> str:
+        return common.digest([key, version, sig, FULL_TAKE_CONTEXT], 24)
+    held = common.read_json(cfg["data"] / "blocked.json", {}).get(key) or {}
+    again = bool(st.get("done") and st.get("sig")) and status == "pending" and bare_full_take(plan) \
+        and st.get("quick") == quick and st.get("full_take_read") != reading_of(st.get("sig")) \
+        and (held.get("entry"), held.get("card")) == (f"Not rendered after approval: {plan.get('title')} v{version}"[:180],
+                                                      url)
     if not again and st.get("done") and st.get("settled") and st.get("quick") == quick:
         return None
     settled = notion_api.settled(pg.get("last_edited_time"))
     code = plan_code(key, version, plan, md)
     now_ = live_card(cfg, pg, md, version, replies, answered, code=code)
-    reading = common.digest([key, version, now_["sig"], FULL_TAKE_CONTEXT], 24)
-    again = again and st.get("sig") == now_["sig"] and st.get("full_take_read") != reading  # a changed card: as ever
+    again = again and st.get("sig") == now_["sig"]  # a changed card goes the usual way
     if not again and st.get("done") and st.get("sig") == now_["sig"]:
         st.update(quick=quick, settled=settled)
         return None
@@ -2179,14 +2207,14 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
         asked = "\n".join(x for x in (text, ("Lines edited on the card:\n" + edits) if edits else "") if x)
         if review == "Approved":
             bare = bare_full_take(plan)
-            usable = (lambda v: isinstance(v, dict) and isinstance(v.get("changed"), bool)) if bare else bool
+            usable = full_take_answer if bare else bool
             got = ask_once(cfg, "approval note", RECONCILE_PROMPT.format(
                 plan=json.dumps(revision_view(plan, asked), ensure_ascii=False), section=edits or "(no lines edited)",
                 notes=text), keep=usable)
             if bare:
                 if not usable(got):  # not an answer: nothing renders on it, and the usual retry asks again
                     raise RuntimeError("the reading of the approval note gave no usable answer")
-                st["full_take_read"] = reading
+                st["full_take_read"] = reading_of(now_["sig"])
             nxt = apply_changes(plan, got, words, cfg=cfg) if got.get("changed") else nxt
             if bare and not got.get("changed") and got.get("unsupported"):  # never dropped because nothing "changed"
                 nxt["unsupported"] = [str(x) for x in as_list(got["unsupported"]) if str(x).strip()]

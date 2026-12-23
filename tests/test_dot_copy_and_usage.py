@@ -179,6 +179,14 @@ del ReleaseTest  # only the subclass runs here
 
 
 
+def reading(**changed) -> dict:
+    """A whole reading: nothing changed and nothing impossible, unless said."""
+    if changed.pop("changes", False):
+        return {"changed": True, "title": tpr.LIFT, "subtitle": None, "data_card_lines": None, "drop": [],
+                "caption_fixes": [], "copy": None, "unsupported": [], **changed}
+    return {"changed": False, "unsupported": [], **changed}
+
+
 class HeldFullTake(tpr.Review):
     """A lift-only clip held after approval by a reading that didn't know what a full take renders gets one more."""
 
@@ -187,12 +195,14 @@ class HeldFullTake(tpr.Review):
         self.carded("L2")
         self.pid = self.w.card(tpr.LIFT)
         self.w.notion.comment(self.pid, "Keep the gym sound.")
-        self.answer({"changed": True, "unsupported": ["the whole recording"]})
+        self.answer(reading(unsupported=["the whole recording"]))
         self.w.approve(self.pid, prop=False)
         self.turn()
         self.assertEqual((self.calls(), self.renders()), (1, 0))
+        self.turn()  # the block's own card update is read, so the saved record is up to date
+        self.assertEqual(self.calls(), 0)
         self.key = self.plan(tpr.LIFT)["key"]
-        self.answer({"changed": False})
+        self.answer(reading())
 
     def answer(self, value):
         self.w.model.say["reconcile"] = lambda p: value
@@ -206,9 +216,10 @@ class HeldFullTake(tpr.Review):
     def cards(self) -> dict:
         return json.loads((self.w.cfg["data"] / "live-cards.json").read_text())
 
-    def held_by_the_old_engine(self):
+    def held_by_the_old_engine(self, **saved):
         st = self.cards()
         del st[self.key]["full_take_read"]
+        st[self.key].update(saved)
         (self.w.cfg["data"] / "live-cards.json").write_text(json.dumps(st))
         # the old prompt didn't describe a full take, so its cached answer isn't an answer to the new one
         (self.w.cfg["data"] / "derived-cache.json").unlink(missing_ok=True)
@@ -224,27 +235,48 @@ class HeldFullTake(tpr.Review):
         self.turn()
         self.assertEqual(self.calls(), 0)
 
-    def test_still_unsupported_keeps_the_hold_and_asks_only_once(self):
-        for answer in ({"changed": False, "unsupported": ["a slow motion ending"]},
-                       {"changed": True, "scene_times": [{"scene": 1, "start_at": 2.0}]}):  # another range
+    def test_still_unsupported_keeps_the_hold_and_costs_no_later_read(self):
+        for answer in (reading(unsupported=["a slow motion ending"]),
+                       reading(changes=True, scene_times=[{"scene": 1, "start_at": 2.0}])):  # another range
             with self.subTest(answer=answer):
                 self.held_by_the_old_engine()
                 self.answer(answer)
                 self.turn()
+                if not self.calls():  # the last hold's card update was read first
+                    self.turn()
                 self.assertEqual((self.calls(), self.renders(), self.plan(tpr.LIFT)["status"]), (1, 0, "pending"))
+                self.assertIn("full_take_read", self.cards()[self.key])
                 self.turn()
-                self.assertEqual(self.calls(), 0)
+                with mock.patch.object(script, "live_card", wraps=script.live_card) as read:
+                    self.turn()
+                self.assertEqual((self.calls(), read.call_count), (0, 0))
 
-    def test_a_failed_or_unusable_reading_saves_nothing_and_is_retried(self):
-        self.held_by_the_old_engine()
-        for answer in (RuntimeError("the model is away"), {"note": "no verdict"}):
-            self.answer(answer)
-            self.turn()
-            self.assertEqual((self.calls(), self.renders()), (1, 0))
-            self.assertNotIn("full_take_read", self.cards()[self.key])
-        self.answer({"changed": False})
+    def test_a_stale_record_is_brought_up_to_date_before_any_reading(self):
+        self.held_by_the_old_engine(quick="stale")
+        self.turn()
+        self.assertEqual((self.calls(), self.renders()), (0, 0))
         self.turn()
         self.assertEqual((self.calls(), self.renders()), (1, 1))
+
+    def test_a_failed_cut_off_or_malformed_answer_saves_nothing_and_holds(self):
+        self.held_by_the_old_engine()
+        for answer in (RuntimeError("the model is away"), {"note": "no verdict"}, {"changed": False},
+                       {"changed": False, "unsupported": None}, {"changed": "no", "unsupported": []},
+                       {"changed": True, "unsupported": []}, reading(changes=True, drop=None)):
+            with self.subTest(answer=answer):
+                self.answer(answer)
+                self.turn()
+                self.assertEqual((self.calls(), self.renders()), (1, 0))
+                self.assertNotIn("full_take_read", self.cards()[self.key])
+        self.answer(reading())
+        self.turn()
+        self.assertEqual((self.calls(), self.renders()), (1, 1))
+
+    def test_a_noted_change_becomes_a_new_version_and_is_not_rendered(self):
+        self.held_by_the_old_engine()
+        self.answer(reading(changes=True, title="Curls, Start To Finish"))
+        self.turn()
+        self.assertEqual((self.renders(), self.plan("Curls, Start To Finish")["version"]), (0, 2))
 
     def test_another_hold_or_a_rendered_clip_is_never_read_again(self):
         blocked = self.w.cfg["data"] / "blocked.json"

@@ -144,60 +144,78 @@ def normalized(message: str) -> str:
 
 
 def held_summary(cfg: dict, text: str) -> bool:
-    """Whether a recorded failure is exactly the held-scripts aggregate. Anything added to it is a failure as before."""
-    return text == normalized(HELD_SUMMARY.format(n=0, who=common.reviewer(cfg)))
+    """Whether a recorded failure is exactly the whole held-scripts aggregate. Anything added to it is a failure as
+    before. A sentence too long to be recorded whole can't be told from one with more after it: an ordinary failure."""
+    whole = re.sub(r"\d+", "#", HELD_SUMMARY.format(n=0, who=common.reviewer(cfg)))
+    return len(whole) < 200 and text == whole
 
 
 def holds(cfg: dict) -> list[dict] | None:
-    """What production has recorded as blocked (data/blocked.json), each with who its log row was addressed to and
-    whether that row went out ("sent", "queued", or None: no record of it). None: the record can't be read."""
+    """What production has recorded as blocked (data/blocked.json). Each has the log row of this very block (the same
+    post, headline, card and time, so an earlier block's row never counts): who it was addressed to and whether it went
+    out ("sent", "queued", None: no record of it, or "unknown": the log records can't all be read). None: the block
+    record itself can't be read."""
     try:
         st = json.loads((cfg["data"] / "blocked.json").read_text())
     except FileNotFoundError:
         return []
     except (OSError, ValueError):
         return None
-    if not isinstance(st, dict):
+    if not isinstance(st, dict) or not all(isinstance(b, dict) and isinstance(b.get("entry"), str) for b in st.values()):
         return None
-    rows = {}
+    rows, damaged = {}, set()
     for name, state_ in (("outbox-sent.jsonl", "sent"), ("outbox.jsonl", "queued")):  # still queued wins
         try:
             lines = (cfg["data"] / name).read_text().splitlines()
+        except FileNotFoundError:
+            continue
         except (OSError, ValueError):
+            damaged.add(state_)
             continue
         for line in lines:
             try:
                 r = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(r, dict) and r.get("type") == "Blocked":
-                rows[(str(r.get("ref")), str(r.get("entry")))] = (r, state_)
+                if r.get("type") == "Blocked":
+                    rows[tuple(str(r.get(k)) for k in ("ref", "entry", "card", "at"))] = (r, state_)
+            except (ValueError, AttributeError):
+                if line.strip():
+                    damaged.add(state_)
     out = []
     for ref, b in st.items():
-        if not isinstance(b, dict):
-            continue
-        row, state_ = rows.get((ref, str(b.get("entry"))), ({}, None))
-        out.append({"ref": ref, "entry": str(b.get("entry") or ""), "at": b.get("at"), "for": row.get("for"),
+        row, state_ = rows.get((ref, b["entry"], str(b.get("card")), str(b.get("at"))), ({}, None))
+        if "queued" in damaged or (state_ is None and damaged):
+            state_ = "unknown"
+        to = row.get("for")
+        out.append({"ref": ref, "entry": b["entry"], "at": b.get("at"), "for": to if isinstance(to, str) else None,
                     "delivery": state_, "details": str(row.get("details") or "")})
     return out
 
 
+def delivered_to(hold: dict) -> str | None:
+    """Who is proven to have been sent this block, or None: then production still has to get it to them."""
+    return hold["for"] if hold["delivery"] == "sent" and hold["for"] else None
+
+
 def held_route(cfg: dict) -> tuple[str, str]:
     """(who acts next on the held scripts, one sentence saying so) from the recorded blocks and their log rows.
-    A hold that wasn't sent, or has no record, is said first: nobody is assumed to be handling it."""
+    Anything not proven sent is said first and stays with Production: nobody is assumed to be handling it."""
     recorded = holds(cfg)
     found = [h for h in recorded or [] if not h["entry"].startswith("Stuck:")]
     if not found:
         return "Production", ("NO ROUTE RECORDED: no hold reason or delivery can be read here, so nobody is confirmed "
                               "to be handling it. Next: Production checks the Production log.")
-    sent = sorted({str(h["for"]) for h in found if h["delivery"] == "sent" and h["for"]})
-    queued = sum(h["delivery"] == "queued" for h in found)
-    unknown = sum(h["delivery"] is None or (h["delivery"] == "sent" and not h["for"]) for h in found)
-    warn = ([f"{queued} hold(s) NOT SENT yet (queued)"] if queued else []) + (
-        [f"{unknown} hold(s) with NO DELIVERY RECORD"] if unknown else [])
-    who = " and ".join(sent) or "Production"
-    said = f"Sent in the Production log; next: {who}." if sent else "Next: Production gets the reason delivered."
-    return "Production" if warn else who, (f"{'; '.join(warn)}. " if warn else "") + said
+    sent = sorted({delivered_to(h) for h in found if delivered_to(h)})
+    warn = []
+    queued = [h for h in found if h["delivery"] == "queued"]
+    if queued:
+        to = " and ".join(sorted({h["for"] for h in queued if h["for"]})) or "an unrecorded addressee"
+        warn.append(f"{len(queued)} hold(s) NOT SENT yet (queued for {to})")
+    unknown = sum(not delivered_to(h) and h["delivery"] != "queued" for h in found)
+    if unknown:
+        warn.append(f"{unknown} hold(s) with NO DELIVERY RECORD that can be confirmed")
+    who = "Production" if warn else " and ".join(sent)
+    said = [*warn, *([f"Sent in the Production log to {' and '.join(sent)}"] if sent else []), f"Next: {who}"]
+    return who, ". ".join(said) + "."
 
 
 def trouble_items(cfg: dict) -> list[dict]:

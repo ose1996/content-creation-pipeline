@@ -18,6 +18,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
@@ -174,7 +175,8 @@ def voiceovers(d: Path) -> list[dict]:
                      "title": m.get("card_title") or "(no card)", "file": t["original"],
                      "status": label.format(v=t.get("version") or "", why=why, who=WHO["reviewer"]), "tone": tone,
                      "updated": local(t.get("rendered") or t.get("posted") or t.get("checked") or t.get("received")),
-                     "card": m.get("card") or "", "_at": t.get("received") or ""})
+                     "card": m.get("card") or "", "_at": t.get("received") or "",
+                     "_state": t["status"], "_rendered": t.get("rendered") or ""})
     rows.sort(key=lambda r: r.pop("_at"), reverse=True)
     return rows
 
@@ -564,23 +566,87 @@ def usage_by_task() -> dict | None:
         return None
 
 
+# a recorded block's headline (its start) → the only words the page says for it
+HEADLINES = (
+    ("Not rendered after approval", "Not rendered after approval: the approval asks for something production can't do"),
+    ("Not rendered, the clip's length", "Not rendered: the clip's length doesn't match its plan"),
+    ("Approved but not rendered", "Approved but not rendered: the opener is held"),
+    ("Not approved for rendering yet", "Waiting for the approval line"),
+    ("Post copy incomplete", "Post copy incomplete"), ("Changes requested, but none given", "Changes requested, none written"),
+    ("Nothing to change found", "Nothing to change found in the request"),
+    ("Bank or change?", "Unclear whether to bank or change"), ("Bank not applied", "Bank not applied"),
+    ("Render failed", "Render failed"), ("The format can't be used", "The chosen format can't be used"),
+    ("The card holds something", "The card holds something unexpected"),
+    ("The card of", "The card can't be matched to its plan"), ("Two instructions conflict", "Two instructions conflict"),
+    ("No release package yet", "No release package yet"), ("Release package held", "Release package held"),
+    ("Live highlight held", "Held for reconciliation in Metricool"), ("No plan yet", "No plan yet"),
+    ("No script written", "No script written"), ("Not sent to Metricool", "Not sent to Metricool"),
+    ("New render not in Metricool", "New render not in Metricool"),
+    ("Changed after it was queued", "Changed after it was queued"),
+    ("Automatic release stopped", "Automatic release stopped"), ("No automatic release", "No automatic release"),
+    ("No hand-off", "No hand-off"), ("Signed off, but", "Signed off, but not scheduled"))
+NETWORKS = {"tiktok": "TikTok", "youtube": "YouTube", "instagram": "Instagram"}
+
+
+def headline(entry: str) -> str | None:
+    return next((said for start, said in HEADLINES if entry.startswith(start)), None)
+
+
 def recorded_reason(h: dict) -> str:
-    """A recorded block in plain words: its headline and the reason on its log row. Never raw errors, links or paths."""
-    head = h["entry"].split(":", 1)[0]
-    why = h["details"].split("\nTo unblock:")[0]
-    if head.startswith("Render failed") or re.search(r"Last error|Traceback|Error:", why):
-        why = ""  # the row holds a tool's own words: they stay in the log
-    why = re.sub(r"https?://\S+|(?<!\w)/(?:[\w.~-]+/)+\S*", "…", " ".join(why.split()))
-    return f"{head}: {why[:220]}" if why else head
+    """A recorded block in the page's own words: a known headline and known reasons found on its log row. Nothing from
+    the row or the entry is copied, so no error text, path, link or credential can reach the page."""
+    head = headline(h["entry"])
+    if not head:
+        return "Held: see the Production log"
+    text = h["details"].split("\nTo unblock:")[0]
+    why = []
+    if not head.startswith("Render failed"):
+        for net, fields in re.findall(r"(?i)\bhas no (tiktok|youtube|instagram) ((?:title|text|description)"
+                                      r"(?: or (?:title|text|description))*)", text):
+            why.append(f"{NETWORKS[net.lower()]} {fields.lower()} missing")
+        for said, pattern in (("a platform title is too long", r"title is \d+ characters"),
+                              ("the card has no Publish time", r"(?i)card has no Publish time"),
+                              ("the Publish time needs fixing", r"(?i)Publish time \(|happens twice|doesn't exist in"),
+                              ("no passed playback check", r"no passed playback check"),
+                              ("approval line needed", r"(?i)isn't approved for rendering|approval line")):
+            if re.search(pattern, text):
+                why.append(said)
+    return f"{head} ({'; '.join(dict.fromkeys(why))})" if why else head
 
 
-def publish_slot(meta: dict) -> str:
+def package_state(cfg: dict, ref: str, version, meta: dict) -> tuple[str, str]:
+    """A release package record as it stands: ("none" | "invalid" | "passed" | "current", its publish time). Current only
+    for exactly this post and version, an intact digest, a real time, under the profile's release rules of now."""
     pk = meta.get("package")
-    return local(pk.get("slot")) if isinstance(pk, dict) and isinstance(pk.get("slot"), str) else ""
+    if pk is None:
+        return "none", ""
+    try:
+        if (meta.get("render") or {}).get("superseded") or pk["ref"] != ref or pk["version"] != version \
+                or pk["digest"] != common.digest({k: v for k, v in pk.items() if k != "digest"}) \
+                or pk.get("signoff") != common.signoff_policy(cfg) or pk.get("release") != common.release_mode(cfg):
+            return "invalid", ""
+        slot = datetime.strptime(pk["slot"], "%Y-%m-%dT%H:%M")
+        passed = slot.replace(tzinfo=ZoneInfo(pk["timezone"])) <= datetime.now(timezone.utc)
+    except Exception:  # noqa: BLE001  (a record that can't be checked is never current)
+        return "invalid", ""
+    return ("passed" if passed else "current"), local(pk["slot"])
 
 
-def overview(cfg: dict, scripts: list | None, pubs: dict, vos: list | None, lives_: list | None, queued: set,
-             board_: dict) -> dict:
+def moment(value) -> datetime | None:
+    try:
+        d = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return d.astimezone()
+    except ValueError:
+        return None
+
+
+VO_REASONS = {"blocked": "Voiceover held", "held": "Voiceover held", "failed": "The recording couldn't be read",
+              "unmatched": "No card matched the recording", "ambiguous": "More than one card fits the recording",
+              "incomplete": "The recording doesn't end with the sign-off"}
+
+
+def overview(cfg: dict, scripts: list | None, records: dict, vos: list | None, lives_: list | None,
+             queued: set | None, board_: dict) -> dict:
     """The first screen: what needs the owner, what waits on the reviewer, what is ready or held and why. From local
     records only; anything that can't be read is None ("unknown"), never zero. It decides and changes nothing."""
     import watcher_health
@@ -589,59 +655,72 @@ def overview(cfg: dict, scripts: list | None, pubs: dict, vos: list | None, live
     mine = [x for x in board_["items"] if x["bucket"] == "needs"]
     recorded = watcher_health.holds(cfg)
     held = {h["ref"]: h for h in recorded or [] if not h["entry"].startswith("Stuck:")}
-    titles = {r["id"]: r["title"] for r in scripts or []} | {r["id"]: r["title"] for r in vos or []}
-    actions, seen = [], set()
+    posts = {r["id"]: dict(r, state=r["status"], kind="post") for r in scripts or []}
+    for r in vos or []:  # one row a source ID
+        posts.setdefault(r["id"], {"id": r["id"], "v": r["v"], "title": r["title"], "state": r["_state"], "note": "",
+                                   "updated": r["_rendered"], "kind": "voiceover"})
+    actions, seen, proven = [], set(), 0
 
     def act(ref, title, who, why, note=""):
         if ref not in seen:
             seen.add(ref)
             actions.append({"id": ref, "title": str(title)[:140], "who": who, "why": why, "note": note})
 
-    status_of = {r["id"]: r for r in scripts or []}
     for ref, h in held.items():
-        note = {"sent": "sent in the Production log", "queued": "NOT SENT yet (queued)"}.get(
-            h["delivery"], "NO DELIVERY RECORD")
-        pub, meta = pubs.get(ref, ("", {}))
-        if pub == "package" and not publish_slot(meta):
+        to = watcher_health.delivered_to(h)
+        proven += to == dot
+        intended = f", for {h['for']}" if h["for"] else ""
+        note = f"sent in the Production log to {to}" if to else {
+            "queued": f"NOT SENT yet (queued{intended})", "unknown": "DELIVERY CAN'T BE CONFIRMED: log records unreadable"
+        }.get(h["delivery"], "NO DELIVERY RECORD")
+        pub, meta = records.get(ref, ("", {}))
+        if pub == "package" and package_state(cfg, ref, posts.get(ref, {}).get("v"), meta)[0] not in ("current",
+                                                                                                      "passed"):
             note += " · publish time unknown"
-        title = titles.get(ref) or h["entry"].split(":", 1)[-1].strip()
-        act(ref, title, h["for"] or "Unknown", recorded_reason(h), note)
-    counts = {"reviews": 0, "queued": 0, "rendered": 0, "copy": 0, "package": 0, "scheduled": 0, "published": 0}
-    latest = ""
-    for r in scripts or []:
-        ref, st = r["id"], r["status"]
-        pub, meta = pubs.get(ref, ("", {}))
-        if st == "pending":
-            if ref in queued:
+        title = posts.get(ref, {}).get("title") or (
+            h["entry"].split(":", 1)[-1].strip() if headline(h["entry"]) else "") or "Item without a recorded title"
+        act(ref, title, to or "Production", recorded_reason(h), note)
+    counts = dict.fromkeys(("reviews", "queued", "rendered", "copy", "package", "scheduled", "published"), 0)
+    latest = None
+    for ref, r in posts.items():
+        st, title = r["state"], r["title"]
+        pub, meta = records.get(ref, ("", {}))
+        if pub in ("scheduled", "published"):
+            counts[pub] += 1
+        if st in ("pending", "posted"):
+            if queued is not None and ref in queued:
                 counts["queued"] += 1
             elif ref not in held:
                 counts["reviews"] += 1
-        elif st == "held" and not r["note"].startswith("banked") and ref not in held:
-            act(ref, r["title"], "Unknown", "Held: no reason recorded here")
         elif st == "rendered":
-            latest = max(latest, r["updated"])
-            counts[pub if pub in ("copy", "package", "scheduled", "published") else "rendered"] += 1
+            at = moment(r["updated"]) if r["updated"] else None
+            latest = max(filter(None, (latest, at)), default=None)
+            if pub in ("copy", "package"):
+                counts[pub] += 1
+            elif pub in ("", "draft"):
+                counts["rendered"] += 1
             if pub == "package":
-                slot = publish_slot(meta)
-                if isinstance(meta.get("package"), dict):
-                    act(ref, r["title"], dot, "Release package waiting for sign-off",
-                        f"publish time {slot}" if slot else "publish time unknown")
+                state, slot = package_state(cfg, ref, r["v"], meta)
+                if state == "current":
+                    who = str((meta["package"].get("signoff") or {}).get("final") or ose)
+                    act(ref, title, who, "Release package posted: no release recorded yet", f"publish time {slot}")
+                elif state == "passed":
+                    act(ref, title, "Production", "The release package's publish time has passed", f"was {slot}")
+                elif state == "none":
+                    act(ref, title, "Unknown", "Release package not made yet: publish time unknown", "no reason recorded")
                 else:
-                    act(ref, r["title"], "Unknown", "Release package pending: publish time unknown",
-                        "no reason recorded")
+                    act(ref, title, "Unknown", "The release package record can't be verified", "publish time unknown")
             elif pub == "copy":
-                act(ref, r["title"], dot, "Rendered: waiting for post copy")
+                act(ref, title, dot, "Rendered: waiting for post copy")
             elif pub == "failed":
-                act(ref, r["title"], "Production", "Rendered, but not in Metricool")
-    for r in vos or []:
-        if r["id"] in queued:
-            counts["queued"] += 1
-        elif r["_waiting"] and r["id"] not in held:
-            counts["reviews"] += 1
-        elif r["tone"] == "bad":
-            act(r["id"], r["title"], "See the log", r["status"])
-    waiting_dot = sum(a["who"] == dot for a in actions)
-    actions.sort(key=lambda a: (a["who"] != ose, "NOT" not in a["note"] and "NO " not in a["note"], a["who"] != dot))
+                act(ref, title, "Production", "Rendered, but not in Metricool")
+            elif pub == "gone":
+                act(ref, title, "Unknown", "Removed from Metricool", "see the Production log")
+        elif r["kind"] == "voiceover" and st in VO_REASONS:
+            act(ref, title, "Production", VO_REASONS[st], "see the Production log")
+        elif r["kind"] == "post" and st == "held" and not r["note"].startswith("banked"):
+            act(ref, title, "Unknown", "Held: no reason recorded here")
+    actions.sort(key=lambda a: (a["who"] != ose, not a["note"].startswith(("NOT", "NO ", "DELIVERY")), a["who"] != dot))
     bank = None
     live_records = common.read_json(cfg["data"] / "live.json", {}).get("lives")
     if isinstance(live_records, dict) and isinstance(board_["baseline"], dict):
@@ -653,17 +732,22 @@ def overview(cfg: dict, scripts: list | None, pubs: dict, vos: list | None, live
             limit = int(live.rules(cfg)["max_candidates"])
         except Exception:  # noqa: BLE001
             limit = None
-    unreadable = [what for what, value in (("Posts", scripts), ("Voiceovers", vos), ("Lives", lives_),
-                                           ("Recorded holds", recorded)) if value is None]
+    unreadable = [what for what, bad in (
+        ("Posts", scripts is None), ("Voiceovers", vos is None), ("Lives", lives_ is None),
+        ("Recorded holds", recorded is None), ("Render queue", queued is None),
+        ("Log delivery records", any(h["delivery"] == "unknown" for h in held.values()))) if bad]
     known = scripts is not None and vos is not None
+    ready = {k: (counts[k] if known else None) for k in ("queued", "rendered", "copy", "package", "scheduled", "published")}
+    if queued is None:
+        ready["queued"] = None
     return {"ose": ose, "dot": dot,
             "needs": {"count": len(mine) if mine or states.get("Production log read") == "ok" else None,
                       "items": [str(x["title"])[:140] for x in mine[:3]]},
-            "waiting": {"reviews": counts["reviews"] if known else None,
+            "waiting": {"reviews": counts["reviews"] if known and queued is not None else None,
                         "candidates": None if lives_ is None else sum(1 for x in lives_ for c in x["candidates"] if c["open"]),
-                        "holds": waiting_dot if known and recorded is not None else None},
-            "ready": dict({k: (counts[k] if known else None) for k in
-                           ("queued", "rendered", "copy", "package", "scheduled", "published")}, latest=local(latest)),
+                        "holds": proven if recorded is not None and not any(
+                            h["delivery"] == "unknown" for h in held.values()) else None},
+            "ready": dict(ready, latest=local(latest.isoformat()) if latest else ""),
             "work": {"heartbeat": states.get("Watcher heartbeat", "unavailable"),
                      "trouble": sum(x["bucket"] == "trouble" for x in board_["items"])},
             "actions": actions[:8], "more": max(0, len(actions) - 8), "unreadable": unreadable,
@@ -684,33 +768,36 @@ def data(cfg: dict) -> dict:
     db = d / "studio.db"
     scripts, records = None, {}  # scripts None: the posts can't be read, which is never "none waiting"
     if db.exists():
-        con = sqlite3.connect(db)
-        scripts = []
-        if con.execute("select name from sqlite_master where name='publish'").fetchone():
-            for sid, st, meta in con.execute("select source_id, status, meta from publish"):
+        try:
+            con = sqlite3.connect(db)
+            scripts = []
+            if con.execute("select name from sqlite_master where name='publish'").fetchone():
+                for sid, st, meta in con.execute("select source_id, status, meta from publish"):
+                    try:
+                        meta = json.loads(meta or "{}")
+                    except ValueError:
+                        meta = None
+                    records[sid] = (st, meta if isinstance(meta, dict) else {"package": False})  # damaged: unverifiable
+            pubs = {k: v[0] for k, v in records.items()}
+            outs = dict(con.execute("select source_id, output from drafts where output is not null").fetchall())
+            today = datetime.now().astimezone().isoformat()[:10]
+            for sid, v, st, page, plan_s, upd, note in con.execute(
+                    "select source_id, version, status, page_url, plan, updated_at, note from scripts "
+                    "where status != 'superseded' order by updated_at desc"):
+                label, tone = plain(st, note, v, pubs.get(sid))
                 try:
-                    meta = json.loads(meta or "{}")
-                except ValueError:
-                    meta = {}
-                records[sid] = (st, meta if isinstance(meta, dict) else {})
-        pubs = {k: v[0] for k, v in records.items()}
-        outs = dict(con.execute("select source_id, output from drafts where output is not null").fetchall())
-        today = datetime.now().astimezone().isoformat()[:10]
-        for sid, v, st, page, plan_s, upd, note in con.execute(
-                "select source_id, version, status, page_url, plan, updated_at, note from scripts "
-                "where status != 'superseded' order by updated_at desc"):
-            label, tone = plain(st, note, v, pubs.get(sid))
-            try:
-                title = json.loads(plan_s or "{}").get("title") or sid
-            except (ValueError, AttributeError):
-                title = sid
-            scripts.append({"id": sid, "v": v, "status": st, "note": note or "", "title": title, "updated": upd or ""})
-            if tone == "off" and (upd or "") < today:
-                continue  # banked or finished before today: off the board
-            out["posts"].append({"id": sid, "v": v, "_waiting": st == "pending", "title": title, "status": label, "tone": tone,
-                                 "file": (outs.get(sid) or "").rsplit("/", 1)[-1] if st == "rendered" else "",
-                                 "updated": local(upd), "card": (page or "").split("?")[0]})
-        con.close()
+                    title = json.loads(plan_s or "{}").get("title") or sid
+                except (ValueError, AttributeError):
+                    title = sid
+                scripts.append({"id": sid, "v": v, "status": st, "note": note or "", "title": title, "updated": upd or ""})
+                if tone == "off" and (upd or "") < today:
+                    continue  # banked or finished before today: off the board
+                out["posts"].append({"id": sid, "v": v, "_waiting": st == "pending", "title": title, "status": label, "tone": tone,
+                                     "file": (outs.get(sid) or "").rsplit("/", 1)[-1] if st == "rendered" else "",
+                                     "updated": local(upd), "card": (page or "").split("?")[0]})
+            con.close()
+        except (sqlite3.Error, ValueError, TypeError, OSError):
+            scripts, records, out["posts"] = None, {}, []
     unread = set()
     for key, read in (("voiceovers", lambda: voiceovers(d)), ("lives", lambda: lives(d, cfg))):
         try:
@@ -719,11 +806,16 @@ def data(cfg: dict) -> dict:
             out[key] = []
             unread.add(key)
     pr, rows = out["progress"], out["posts"] + out["voiceovers"]
-    queued = approved(d, rows)
+    try:
+        queued, queue_read = approved(d, rows), True
+    except Exception:  # noqa: BLE001
+        queued, queue_read = set(), False
+    out["unread"] = sorted(unread | ({"posts"} if scripts is None else set()))
     if dashboard_on(cfg):
         out["board"] = board(cfg, out["posts"], out["lives"], now)
         out["overview"] = overview(cfg, scripts, records, None if "voiceovers" in unread else out["voiceovers"],
-                                   None if "lives" in unread else out["lives"], queued, out["board"])
+                                   None if "lives" in unread else out["lives"], queued if queue_read else None,
+                                   out["board"])
         held = set(out["overview"].pop("held"))
         for row in out["posts"]:
             if row["id"] in held and row["_waiting"] and row["id"] not in queued:
@@ -742,22 +834,33 @@ def data(cfg: dict) -> dict:
             row.update(status="Rendering" + (f" v{row['v']}" if row.get("v") else ""), tone="wait")  # rendering now
         elif row["id"] in queued:  # approved, not rendering yet
             row.update(status="Waiting in Render Queue" + (f" (v{row['v']})" if row.get("v") else ""), tone="wait")
-        row.pop("_waiting", None), row.pop("_approved", None)
+        for private in ("_waiting", "_approved", "_state", "_rendered"):
+            row.pop(private, None)
     from common import usage_summary
-    out["usage"] = dict(usage_summary(), by_task=usage_by_task())
+    try:
+        out["usage"] = dict(usage_summary(), by_task=usage_by_task())
+    except Exception:  # noqa: BLE001
+        out["usage"] = None
     od = d.parent / "out"
     if od.is_dir():
         out["ready"] = [{"file": p.name, "min": int((now - p.stat().st_mtime) // 60)}
                         for p in sorted(od.glob("*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)[:8]]
     lp = d / "broll-library.json"
     if lp.exists():
-        clips = [c for c in json.loads(lp.read_text()).get("clips", []) if not c.get("archived")]
-        out["broll"] = [{"file": c["file"], "what": c.get("exercise") or c.get("outfit") or "?",
-                         "usable": len(c["segments"] or []) if "segments" in c else None} for c in clips[-8:][::-1]]
+        try:
+            clips = [c for c in json.loads(lp.read_text()).get("clips", []) if not c.get("archived")]
+            out["broll"] = [{"file": c["file"], "what": c.get("exercise") or c.get("outfit") or "?",
+                             "usable": len(c["segments"] or []) if "segments" in c else None} for c in clips[-8:][::-1]]
+        except Exception:  # noqa: BLE001
+            out["unread"].append("broll")
     if log.exists():
-        with open(log, "rb") as fh:
-            fh.seek(max(0, log.stat().st_size - 60000))
-            lines = fh.read().decode("utf-8", "replace").splitlines()[1:]
+        try:
+            with open(log, "rb") as fh:
+                fh.seek(max(0, log.stat().st_size - 60000))
+                lines = fh.read().decode("utf-8", "replace").splitlines()[1:]
+        except OSError:
+            lines = []
+            out["unread"].append("activity")
         for ln in reversed(lines):
             ln = ln.strip()
             if not ln or re.match(r"^[A-Z_]+=\d+$", ln) or not KEEP.search(ln):
@@ -809,6 +912,8 @@ ul{list-style:none;margin:0;padding:0}small,.mute{color:var(--mute);font-size:13
 .acts b{font-size:14px}.acts .by{font-size:13px;font-weight:600;color:var(--cob)}.acts span.why{grid-column:1/-1;font-size:13px}
 .acts small{grid-column:1/-1}
 #o-bank{margin:0;padding:10px 16px}
+.apps{background:var(--card);border:2px solid var(--bad);border-radius:12px;padding:8px 16px;font-weight:600}
+.apps a{margin-left:12px}
 #board h2{font-size:22px}
 button,input{font:inherit;color:inherit;border:1px solid var(--line);background:var(--card);border-radius:8px;min-height:32px;padding:4px 12px}
 button{cursor:pointer}button:hover{border-color:var(--cob);color:var(--cob)}button:active{background:var(--zone)}
@@ -855,7 +960,7 @@ th{font-size:12px;color:var(--mute);font-weight:600;border-bottom-color:var(--li
 .three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px;align-items:start}.three li{margin-bottom:7px}.three h2{font-size:16px}
 @media(max-width:1100px){.over{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:980px){.three{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:700px){.over{grid-template-columns:minmax(0,1fr)}.card a{display:inline-flex;align-items:center;min-height:44px}main{padding:12px;gap:12px}header{padding:12px}.panel{padding:14px}button,input,#filters button{min-height:44px}.search{max-width:none}
+@media(max-width:700px){.over{grid-template-columns:minmax(0,1fr)}.card a,.apps a{display:inline-flex;align-items:center;min-height:44px}main{padding:12px;gap:12px}header{padding:12px}.panel{padding:14px}button,input,#filters button{min-height:44px}.search{max-width:none}
 thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid var(--rule)}td{border:0;padding:1px 0}td:empty{display:none}
 td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summary{min-height:44px}
 .cand td{padding-left:12px}.cand td:first-child{padding-left:12px}
@@ -868,6 +973,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 <header><div><div class=brand><svg width=34 height=30 viewBox="0 0 34 30" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><rect x=2 y=3 width=30 height=20 rx=4 /><path d="M7 13h4l3-6 5 12 3-6h5M12 27h10"/></svg><h1 id=title>Watcher status</h1></div><p id=upd>Loading…</p></div></header>
 <div id=alarm role=alert hidden></div>
 <main>
+<div class=apps id=apps role=status hidden></div>
 <div class="over solo" id=over>
 <section class=card id=o-c1 hidden><h2 id=o-needsh tabindex=-1>Needs you</h2><div id=o-needs></div></section>
 <section class=card id=o-c2 hidden><h2 id=o-waith tabindex=-1>Waiting on the reviewer</h2><div id=o-wait></div></section>
@@ -1159,23 +1265,23 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     if (!o) return;
     const n = v => isNum(v) ? v : "unknown", plural = (v, one, many) => v === 1 ? one : many;
     const lines = list => `<ul>${list.filter(Boolean).map((x, i) => `<li data-k="l${i}">${x}</li>`).join("")}</ul>`;
-    const approval = (a, what) => !a ? "" : (a.problem || !isNum(a.pending) ? `${what}: count unavailable`
-      : a.pending ? `<b>${a.pending} ${what.toLowerCase().replace(/s$/, a.pending === 1 ? "" : "s")} waiting</b>` : `${what}: none waiting`) +
-      (a.link ? " · " + link(a.link, "Open approvals", settingsPage) : "");
-    const pending = [d.engineering, d.approvals].reduce((s, a) => s + (a && isNum(a.pending) ? a.pending : 0), 0);
-    const mine = o.needs.count;
+    const waits = [d.engineering, d.approvals].filter(Boolean);
+    const pending = waits.reduce((s, a) => s + (!a.problem && isNum(a.pending) ? a.pending : 0), 0);
+    const mine = o.needs.count, all = isNum(mine) && waits.every(a => !a.problem && isNum(a.pending));
+    const known = (isNum(mine) ? mine : 0) + pending;
     text("o-needsh", "Needs " + o.ose);
-    $("o-c1").className = "card" + (mine || pending ? " hot" : "");
-    put("o-needs", `<p><span class=num>${isNum(mine) ? mine + pending : "unknown"}</span>` +
-      `${mine === 0 && !pending ? "nothing recorded for you" : ""}</p>` + lines([
+    $("o-c1").className = "card" + (known ? " hot" : "");
+    put("o-needs", `<p><span class=num>${all ? known : known ? "at least " + known : "unknown"}</span>` +
+      `${all && !known ? "nothing recorded for you" : ""}</p>` + lines([
         !isNum(mine) ? "Decisions: the Production log read is not current" : "",
-        ...o.needs.items.map(esc), approval(d.engineering, "Engineering approvals"), approval(d.approvals, "Skill approvals")]));
+        pending ? `${pending} ${plural(pending, "approval", "approvals")}, shown at the top` : "",
+        ...o.needs.items.map(esc), all ? "" : "Not every source of your decisions can be read"]));
     const w = o.waiting;
     text("o-waith", "Waiting on " + o.dot);
     put("o-wait", `<p><span class=num>${[w.reviews, w.candidates, w.holds].every(isNum) ? w.reviews + w.candidates + w.holds : "unknown"}</span></p>` +
       lines([`${n(w.reviews)} ${plural(w.reviews, "script", "scripts")} to review`,
         `${n(w.candidates)} open live ${plural(w.candidates, "candidate", "candidates")} (listed lives)`,
-        `${n(w.holds)} held or waiting ${plural(w.holds, "item", "items")} addressed to ${esc(o.dot)}`]));
+        `${n(w.holds)} held ${plural(w.holds, "item", "items")} sent to ${esc(o.dot)}`]));
     const r = o.ready, some = (v, label) => v === 0 ? "" : `${n(v)} ${label}`;
     const none = ["queued", "rendered", "copy", "package", "scheduled", "published"].every(k => r[k] === 0);
     put("o-ready", lines(none ? ["Nothing rendered or queued"] : [some(r.queued, "approved, in the render queue"),
@@ -1200,7 +1306,18 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
       (isNum(o.limit) ? ` — each new live proposes at most ${o.limit} candidates` : ""));
   };
 
+  const topApprovals = d => {
+    const list = [[d.engineering, "engineering"], [d.approvals, "skill"]].filter(([a]) => a);
+    const bad = a => a.problem || !isNum(a.pending);
+    const show = list.filter(([a]) => bad(a) || a.pending > 0);
+    $("apps").hidden = !show.length;
+    const link_ = (show.find(([a]) => a.link) || [{}])[0].link;
+    put("apps", !show.length ? "" : "Approvals: " + show.map(([a, what]) => bad(a) ? `${what} count unavailable`
+      : `${a.pending} ${what} waiting for you`).join(" · ") + (link_ ? link(link_, "Open approvals", settingsPage) : ""));
+  };
+
   const render = d => {
+    topApprovals(d);
     showBoard(d.board);
     overview(d);
     models(d.models);
@@ -1222,14 +1339,15 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
     put("beat", (d.beat || []).map((b, i) => `<li data-k="b${i}"><b>${esc(b.what)}</b><span>${isNum(b.min) ? ago(b.min + el) : "time unknown"}</span></li>`).join(""));
     const under = (p, key) => prog(p) ? `<tr${key("p:" + p.id)}><td colspan=4>${bar(pr.pct, pr.label, "Render progress")}</td></tr>` : "";
     const none = what => `<tr><td colspan=4>${what}</td></tr>`;
+    const lost = k => (d.unread || []).includes(k);
     const status = p => `<span class="st ${esc(p.tone)}">${esc(p.status)}</span>`;
     let key = keys();
     put("posts", (d.posts || []).map(p => `<tr${key(p.id + "/" + p.v)}><td>${esc(p.title)}</td><td>${status(p)}` +
       (p.file ? `<div class=file>${esc(p.file)}</div>` : "") + `</td><td class=n>${esc(p.updated)}</td><td>${link(p.card, "card")}</td></tr>` +
-      under(p, key)).join("") || none("No posts recorded."));
+      under(p, key)).join("") || none(lost("posts") ? "Posts can't be read." : "No posts recorded."));
     key = keys();
     put("vo", (d.voiceovers || []).map(p => `<tr${key(p.id)}><td>${esc(p.title)}<div class=file>${esc(p.file)}</div></td><td>${status(p)}</td>` +
-      `<td class=n>${esc(p.updated)}</td><td>${link(p.card, "card")}</td></tr>` + under(p, key)).join("") || none("No voiceovers recorded."));
+      `<td class=n>${esc(p.updated)}</td><td>${link(p.card, "card")}</td></tr>` + under(p, key)).join("") || none(lost("voiceovers") ? "Voiceovers can't be read." : "No voiceovers recorded."));
     key = keys();
     put("lives", (d.lives || []).map(p => `<tr${key(p.id)}><td>${esc(p.title)}</td><td>${status(p)}</td><td class=n>${esc(p.updated)}</td>` +
       `<td>${link(p.review, "review")}</td></tr>` +
@@ -1238,7 +1356,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
         `<td><span class="st ${c.open ? "wait" : "ok"}">${esc(c.decision)}</span></td><td></td>` +
         `<td>${c.card ? link(c.card, "card") : link(c.row, "row")}</td></tr>`).join("") +
       (p.banked ? `<tr class=cand${key("b:" + p.id)}><td colspan=4><small>${esc(p.banked)} more moment(s) banked by production, with reasons in Live candidates</small></td></tr>` : "")
-    ).join("") || none("No livestreams recorded."));
+    ).join("") || none(lost("lives") ? "Lives can't be read." : "No livestreams recorded."));
     [["s-posts", d.posts], ["s-vo", d.voiceovers], ["s-live", d.lives]].forEach(([i, rows]) =>
       $(i).className = (rows || []).length ? "panel" : "panel none");
     key = keys();

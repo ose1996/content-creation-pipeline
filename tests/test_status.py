@@ -550,10 +550,11 @@ class Overview(Records):
         con.execute("insert into publish values ('sent', 'published', '', '{}')")
         con.commit()
         con.close()
-        (data / "blocked.json").write_text(json.dumps({"blocked": {"entry": "Not rendered after approval: blocked v1"}}))
-        (data / "outbox-sent.jsonl").write_text(json.dumps({
-            "ref": "blocked", "type": "Blocked", "entry": "Not rendered after approval: blocked v1", "for": "Dot",
-            "details": "Asks for slow motion, see https://x.test/a and /Users/me/private.mp4\nTo unblock: say."}) + "\n")
+        block = {"entry": "Not rendered after approval: blocked v1", "card": None, "at": "2026-12-21T11:00:00+00:00"}
+        (data / "blocked.json").write_text(json.dumps({"blocked": block}))
+        (data / "outbox-sent.jsonl").write_text(json.dumps(dict(block, ref="blocked", type="Blocked", **{
+            "for": "Dot", "details": "The card's \"Approved post copy\" has no tiktok title. token=sk-SECRET at "
+                                     "https://x.test/a and /Users/me/private.mp4"})) + "\n")
         (data / "live.json").write_text(json.dumps({"lives": {}}))
         logbook.beat(self.cfg, "watch")
 
@@ -566,15 +567,101 @@ class Overview(Records):
                          {"package": 1, "published": 1, "rendered": 0})
         rows = {a["id"]: a for a in o["actions"]}
         self.assertEqual(sorted(rows), ["blocked", "package"])
-        self.assertEqual((rows["blocked"]["who"], rows["blocked"]["note"]), ("Dot", "sent in the Production log"))
-        self.assertEqual(rows["blocked"]["why"], "Not rendered after approval: Asks for slow motion, see … and …")
-        self.assertEqual(rows["package"]["why"], "Release package pending: publish time unknown")
+        self.assertEqual((rows["blocked"]["who"], rows["blocked"]["note"]), ("Dot", "sent in the Production log to Dot"))
+        self.assertEqual(rows["blocked"]["why"], "Not rendered after approval: the approval asks for something "
+                                                 "production can't do (TikTok title missing)")
+        for private in ("SECRET", "x.test", "private.mp4"):
+            self.assertNotIn(private, json.dumps(out))
+        self.assertEqual(rows["package"]["why"], "Release package not made yet: publish time unknown")
         self.assertIsNone(o["needs"]["count"], "no current log read: not a zero")
         self.assertEqual(o["limit"], 3)
         self.assertEqual(o["work"]["heartbeat"], "ok")
         self.assertIn("Held at review", next(p["status"] for p in out["posts"] if p["id"] == "blocked"))
         logbook.beat(self.cfg, "inbox-read")
         self.assertEqual(status.data(self.cfg)["overview"]["needs"]["count"], 0)
+
+    def test_a_package_counts_as_current_only_when_exact(self):
+        self.records()
+        base = {"ref": "package", "version": 1, "slot": "2099-01-02T09:30", "timezone": "America/New_York"}
+
+        def row(pk):
+            con = sqlite3.connect(self.cfg["data"] / "studio.db")
+            con.execute("update publish set meta = ? where source_id = 'package'", (json.dumps({"package": pk}),))
+            con.commit()
+            con.close()
+            return next(a for a in status.data(self.cfg)["overview"]["actions"] if a["id"] == "package")
+
+        def sealed(**more):
+            pk = dict(base, **more)
+            return dict(pk, digest=common.digest(pk))
+        got = row(sealed())
+        self.assertEqual((got["who"], got["why"]), ("Ose", "Release package posted: no release recorded yet"))
+        self.assertIn("Jan 2", got["note"])
+        for pk in (sealed(version=2), sealed(ref="other"), sealed(slot="soon"), dict(sealed(), digest="0" * 64),
+                   sealed(signoff={"final": "Dot"}), "damaged"):
+            with self.subTest(pk=pk):
+                self.assertEqual(row(pk)["why"], "The release package record can't be verified")
+        self.assertIn("has passed", row(sealed(slot="2020-01-02T09:30"))["why"])
+
+    def test_voiceovers_count_once_with_their_own_records(self):
+        self.records()
+        takes = {f"vo_{n}": {"status": st, "original": f"{n}.m4a", "version": 1, "why": "raw secret words",
+                             "rendered": "2026-12-22T09:00:00+00:00" if st == "rendered" else None}
+                 for n, st in (("done", "rendered"), ("live", "rendered"), ("review", "posted"), ("lost", "unmatched"))}
+        (self.cfg["data"] / "voiceover.json").write_text(json.dumps({"takes": takes}))
+        con = sqlite3.connect(self.cfg["data"] / "studio.db")
+        con.execute("insert into publish values ('vo_live', 'scheduled', '', '{}')")
+        con.commit()
+        con.close()
+        o = status.data(self.cfg)["overview"]
+        self.assertEqual((o["ready"]["rendered"], o["ready"]["scheduled"], o["waiting"]["reviews"]), (1, 1, 2))
+        self.assertIn("Dec 22", o["ready"]["latest"])
+        lost = next(a for a in o["actions"] if a["id"] == "vo_lost")
+        self.assertNotIn("secret", json.dumps(lost))
+
+    def test_unproven_delivery_is_productions_and_not_waiting_on_the_reviewer(self):
+        self.records()
+        data = self.cfg["data"]
+        (data / "outbox-sent.jsonl").rename(data / "outbox.jsonl")
+        o = status.data(self.cfg)["overview"]
+        row = next(a for a in o["actions"] if a["id"] == "blocked")
+        self.assertEqual((row["who"], row["note"]), ("Production", "NOT SENT yet (queued, for Dot)"))
+        self.assertEqual(o["waiting"]["holds"], 0)
+        (data / "outbox.jsonl").write_text("{half")
+        o = status.data(self.cfg)["overview"]
+        self.assertIsNone(o["waiting"]["holds"])
+        self.assertIn("Log delivery records", o["unreadable"])
+
+    def test_damaged_database_and_queue_are_unknown_and_the_page_is_still_written(self):
+        self.records()
+        (self.cfg["data"] / "studio.db").write_text("not a database")
+        (self.cfg["data"] / "render-queue.json").write_text("[1]")
+        (self.cfg["data"] / "broll-library.json").write_text("{")
+        out = status.data(self.cfg)
+        self.assertIn("posts", out["unread"])
+        self.assertIsNone(out["overview"]["ready"]["published"])
+        self.assertIsNone(out["overview"]["waiting"]["reviews"])
+
+    @unittest.skipUnless(NODE, "node is needed to run the page's script")
+    def test_approvals_lead_the_page_until_every_count_is_known_zero(self):
+        link = "file:///x/open.html"
+        cases = [({"pending": 2, "problem": None, "link": link}, {"pending": 0, "problem": None, "link": link}),
+                 ({"pending": None, "problem": "unavailable", "link": link}, None),
+                 ({"pending": 0, "problem": None, "link": link}, None)]
+        d = status.data(self.cfg)
+        body = "".join(f"window.showStatus({json.dumps(dict(d, engineering=e, approvals=a))});\n"
+                       f"const r{i} = [els.apps.hidden, els.apps.innerHTML, els['o-needs'].innerHTML];\n"
+                       for i, (e, a) in enumerate(cases))
+        two, lost, none = run_page(self, body + "console.log(JSON.stringify([r0, r1, r2]));")
+        self.assertEqual(two[0], False)
+        self.assertIn("2 engineering waiting for you", two[1])
+        self.assertNotIn("skill", two[1])
+        self.assertIn(link, two[1])
+        self.assertIn("engineering count unavailable", lost[1])
+        self.assertIn("unknown", lost[2])
+        self.assertNotIn("nothing recorded", lost[2])
+        self.assertEqual(none[0], True)
+        self.assertLess(status.PAGE.index("id=apps"), status.PAGE.index("id=over"))
 
     def test_missing_or_damaged_records_are_unknown(self):
         (self.cfg["data"] / "blocked.json").write_text("{")

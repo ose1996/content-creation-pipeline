@@ -779,8 +779,20 @@ class Inventory(unittest.TestCase):
 
     def test_only_the_listed_python_builds_a_cli_command_and_no_script_launches_it(self):
         root = Path(__file__).resolve().parent.parent
-        exe = {(stem, fn) for stem, tree in self.trees() for fn, n in self.walk(tree)
-               if isinstance(n, ast.Constant) and isinstance(n.value, str) and re.search(r"(^|/)claude$", n.value)}
+        def role_names(stem, tree):
+            """The two places "claude" names a role or a model family, not a command: only these very nodes."""
+            for fn, n in self.walk(tree):
+                if (stem, fn) == ("owner_approvals", "<module>") and isinstance(n, ast.Assign) \
+                        and [getattr(t, "id", None) for t in n.targets] == ["SESSION_VARIABLE"]:
+                    yield from n.value.keys
+                if (stem, fn) == ("engineering_approvals", "queue_deploy") and isinstance(n, ast.Call) \
+                        and isinstance(n.func, ast.Attribute) and n.func.attr == "startswith":
+                    yield from n.args
+        exe = set()
+        for stem, tree in self.trees():
+            roles = set(map(id, role_names(stem, tree)))
+            exe |= {(stem, fn) for fn, n in self.walk(tree) if id(n) not in roles and isinstance(n, ast.Constant)
+                    and isinstance(n.value, str) and re.search(r"(^|/)claude$", n.value)}
         self.assertEqual(exe, {("autoedit", "<module>"), ("autoedit", "direct"), ("brief", "<module>"),
                                ("publish", "<module>"), ("model_policy", "cli_version")})
         files = [p for pattern in ("*.sh", "engine/**/*.sh", "render/src/**/*.[jt]s*", "render/*.[jt]s*",
