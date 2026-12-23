@@ -323,6 +323,7 @@ def _age(since: float | None, now: float) -> int | None:
 
 def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
     """Who acts next, from local records only. Fixed words for failures: no raw errors, media or transcripts."""
+    import creative_library
     import dot_cleanup
     import dot_drive
     import dot_requests
@@ -356,7 +357,7 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
         done = dot_requests.seconds(r.get("done_at"))
         stuck = (r.get("unsent") or r.get("unread")) and r["tries"] >= r.get("max_tries", 0)
         items.append({"id": r["id"], "bucket": "trouble" if stuck else bucket.get(r["state"], "trouble"),
-                      "title": f"{r['id']}: {r['kind'] if r['kind'] in dot_requests.OPERATIONS else 'request'}"
+                      "title": f"{r['id']}: {r['kind'] if r['kind'] in (*dot_requests.OPERATIONS, *creative_library.OPERATIONS) else 'request'}"
                                + (" (standing)" if r.get("standing") else ""),
                       "owner": owners.get(r["owner"], "Production"), "next": r["next_action"], "result": r["result"],
                       "age": _age(dot_requests.seconds(r.get("received")), done or now),
@@ -902,8 +903,8 @@ header>div{max-width:1280px;margin:0 auto;display:flex;flex-wrap:wrap;align-item
 .brand{display:flex;align-items:center;gap:12px}.brand svg{flex:none}
 h1{margin:0;font-size:24px;letter-spacing:-.02em;line-height:1.2}header p{margin:0;color:#dfe6ff;font-size:13px}
 h2{font-size:19px;margin:0 0 10px;letter-spacing:-.015em;line-height:1.25}h3{font-size:14px;margin:0}
-main{max-width:1320px;margin:0 auto;padding:20px 20px 40px;display:grid;grid-template-columns:minmax(0,1fr);gap:24px}
-.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px}
+main{max-width:1320px;margin:0 auto;padding:20px 20px 40px;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 20px}
 #alarm{background:var(--bad);color:var(--page);padding:10px 20px;font-weight:600}
 ul{list-style:none;margin:0;padding:0}small,.mute{color:var(--mute);font-size:13px}p{margin:8px 0 0}
 .nowp{background:var(--zone)}.beat{margin-top:8px}
@@ -912,11 +913,11 @@ ul{list-style:none;margin:0;padding:0}small,.mute{color:var(--mute);font-size:13
 .dot{width:10px;height:10px;border-radius:50%;background:var(--cob);animation:p 1.4s infinite}@keyframes p{50%{opacity:.3}}
 .beat li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;font-size:13px}.beat span{color:var(--mute);text-align:right}
 .over{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;align-items:stretch}.over.solo{grid-template-columns:minmax(0,1fr)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}.card h2,#s-why h2{font-size:15px;margin-bottom:6px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 16px}.card h2,#s-why h2{font-size:15px;margin-bottom:6px}
 .card li{margin-top:4px;font-size:13px}.num{font-size:30px;font-weight:700;letter-spacing:-.02em;line-height:1.15;margin-right:8px}
 .card.hot{border-color:var(--bad);border-width:2px}
 .acts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(440px,100%),1fr));gap:0 28px}
-.acts li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;padding:8px 0;border-bottom:1px solid var(--rule);align-content:start}
+.acts li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;padding:6px 0;border-bottom:1px solid var(--rule);align-content:start}
 .acts b{font-size:14px}.acts .by{font-size:13px;font-weight:600;color:var(--cob)}.acts span.why{grid-column:1/-1;font-size:13px}
 .acts small{grid-column:1/-1}
 #o-bank{margin:0;padding:10px 16px}
@@ -968,7 +969,7 @@ th{font-size:12px;color:var(--mute);font-weight:600;border-bottom-color:var(--li
 .three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:32px;align-items:start}.three li{margin-bottom:7px}.three h2{font-size:16px}
 @media(max-width:1100px){.over{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:980px){.three{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:700px){.over{grid-template-columns:minmax(0,1fr)}.card a,.apps a{display:inline-flex;align-items:center;min-height:44px}main{padding:12px;gap:12px}header{padding:12px}.panel{padding:14px}button,input,#filters button{min-height:44px}.search{max-width:none}
+@media(max-width:700px){.over{grid-template-columns:repeat(2,minmax(0,1fr))}.over.solo,#o-c3,.nowp{grid-column:1/-1}.over.solo{grid-template-columns:minmax(0,1fr)}.card{padding:10px 12px}.card a,.apps a{display:inline-flex;align-items:center;min-height:44px}.apps a{margin-left:0}main{padding:12px;gap:12px}header{padding:12px}.panel{padding:14px}button,input,#filters button{min-height:44px}.search{max-width:none}
 thead{display:none}tbody tr{display:grid;padding:8px 0;border-bottom:1px solid var(--rule)}td{border:0;padding:1px 0}td:empty{display:none}
 td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summary{min-height:44px}
 .cand td{padding-left:12px}.cand td:first-child{padding-left:12px}
@@ -977,6 +978,7 @@ td a{display:inline-flex;align-items:center;min-height:44px;min-width:44px}summa
 .q{grid-template-columns:minmax(0,1fr)}.sum{grid-template-columns:minmax(0,1fr)}.who{grid-column:1;grid-row:auto;text-align:left}.who b{display:inline;margin-right:6px}
 .open{padding:0 0 4px 16px;text-align:left}.open a{display:inline-flex;align-items:center;min-height:44px;min-width:88px}}
 @media(prefers-reduced-motion:reduce){.dot{animation:none}.bar i{transition:none}}
+@media(max-width:359px){.over{grid-template-columns:minmax(0,1fr)}}
 </style></head><body>
 <header><div><div class=brand><svg width=34 height=30 viewBox="0 0 34 30" fill=none stroke=currentColor stroke-width=2 stroke-linecap=round stroke-linejoin=round aria-hidden=true><rect x=2 y=3 width=30 height=20 rx=4 /><path d="M7 13h4l3-6 5 12 3-6h5M12 27h10"/></svg><h1 id=title>Watcher status</h1></div><p id=upd>Loading…</p></div></header>
 <div id=alarm role=alert hidden></div>

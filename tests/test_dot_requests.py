@@ -112,6 +112,14 @@ class Intake(Base):
         self.assertEqual(dr.run(self.cfg), 0)
         self.assertFalse((self.cfg["data"] / "dot-requests.db").exists())
 
+    def test_the_creative_library_is_off_unless_listed(self):
+        self.assertEqual(dr.creative(self.cfg), ())
+        row = self.notion.add(entry="Dot request: creative-patterns", details="Pattern: P1", reply="Dot request: facts")
+        self.assertEqual(dr.intake(self.cfg, [row]), [])  # left alone, and never passed to another step
+        dr.run(self.cfg)
+        self.assertEqual((dr.records(self.cfg), self.notion.writes), ([], []))
+        self.assertFalse((self.cfg["data"] / "creative-learning").exists())
+
     def test_free_text_is_left_to_the_other_steps_but_unqualified_requests_are_not(self):
         r = self.notion.add(entry="Please publish the pull-up clip")
         self.assertEqual(dr.intake(self.cfg, [r]), [r])
