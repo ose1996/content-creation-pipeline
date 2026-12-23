@@ -52,9 +52,14 @@ longer verifies and records that moved during verification hold the item for goo
 doesn't clear it. A malformed Drive record holds every item evaluated while it is there.
 
 Before the first read of an evaluation, `rehearse` writes an `observation_incomplete` hold, and removes it only after
-every record has been read and validated and its findings persisted. A crash, a failed read or an invalid record leaves
-it, so each of those holds the item for good, also a read that failed only once. Ordinary eligibility holds found by a
-complete observation, such as a missing permission, can still clear.
+every record has been read and validated, every check made and the findings persisted. A crash, a failed read or an
+invalid record leaves it, so each of those holds the item for good, also a read that failed only once. Ordinary
+eligibility holds found by a complete observation of an unfinished item, such as a missing permission, can still clear.
+
+The readback after the status change, the upload and the card write is one of those checks: a result that isn't there
+(`effect_uncertain`) holds for good and isn't adopted if it appears later. A completed recovery is verified under one
+mark covering both observations, needs exactly the recorded preview and its private file, and keeps every failure, so
+repairing what it lost doesn't make it `recovered` again.
 
 ## Recovery
 Exclusive lock, then: verified staging copy, playback and visual checks, Blocked → Rendered, one private file, the

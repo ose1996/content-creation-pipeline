@@ -1507,7 +1507,7 @@ class EighthReviewHold(Base):
 
     def test_unusable_holds_or_an_earlier_version_stop_everything(self):
         for n, statement in enumerate(("drop table holds", "insert into holds values ('%s', 'nonsense')" % IID,
-                                       "pragma user_version = 7")):
+                                       "pragma user_version = 8")):
             with self.subTest(case=n):
                 world = self.build()
                 hr._journal(self.state, write=True).close()
@@ -1643,6 +1643,155 @@ class NinthReviewHold(Base):
         self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["permission_missing"])
         with contextlib.closing(sqlite3.connect(self.state / "held-recovery.db")) as db:
             self.assertEqual(db.execute("select code from holds").fetchall(), [])
+
+
+class TenthReviewHold(Base):
+    """The finding of the independent review of a784d1f: no check happens after the observation mark is cleared."""
+
+    def recovered(self):
+        world = self.build(item(), item("b", None, 1, "other media"))
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+        del world.effects[:]
+        return world, copy.deepcopy((world.items[0], world.drive))
+
+    def stays_held(self, world, saved, code):
+        world.__dict__.pop("observe", None)
+        world.__dict__.pop("listing", None)
+        world.items[0], world.drive = copy.deepcopy(saved)
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual((e["state"], e["preview_verified"]), ("held", False))
+            self.assertIn(code, self.codes(e))
+        for e in (hr.recover(world, OTHER, self.state), hr.report(world, self.state)[1]):
+            self.assertEqual(self.codes(e), ["expansion_stopped"])
+        self.assertEqual(world.effects, [])
+
+    def card(self, world):
+        return world.items[0]["current"]["card"]
+
+    def losses(self):
+        def permission(w):
+            w.items[0]["current"]["permissions"]["drive_write"] = False
+
+        def requirements(w):
+            w.items[0]["trusted"]["qa_requirements"]["policy"] = "syn-policy-9"
+        return {"preview gone": lambda w: self.card(w).update(preview=None),
+                "file gone": lambda w: w.drive.clear(),
+                "original changed": lambda w: w.items[0]["trusted"].update(export_sha256="0" * 64),
+                "permission lost": permission,
+                "requirements changed": requirements,
+                "status back": lambda w: self.card(w).update(production_status="Blocked")}
+
+    def test_a_completed_recovery_that_failed_once_stays_held(self):
+        for name, lose in self.losses().items():
+            with self.subTest(lost=name):
+                world, saved = self.recovered()
+                lose(world)
+                self.assertEqual(hr.recover(world, IID, self.state)["state"], "held")
+                self.stays_held(world, saved, "preview_unverified")
+
+    def test_original_file_changed_then_restored(self):
+        world, saved = self.recovered()
+        world.original(IID).write_bytes(b"changed")
+        self.assertIn("original_changed", self.codes(hr.recover(world, IID, self.state)))
+        world.original(IID).write_bytes(MEDIA.encode())
+        self.stays_held(world, saved, "preview_unverified")
+
+    def second_observation(self, world, change):
+        """change applies from the second look of a verification on."""
+        n = [0]
+
+        def observe(iid):
+            if iid == IID:
+                n[0] += 1
+                if n[0] == 2:
+                    change(world)
+            return hr.SyntheticWorld.observe(world, iid)
+        world.observe = observe
+
+    def test_missing_preview_survives_an_interrupted_second_observation(self):
+        def crash(_):
+            raise Crash()
+
+        def unreadable(_):
+            raise OSError("unreadable")
+
+        def permission(world):
+            world.items[0]["current"]["permissions"]["drive_write"] = False
+        for name, interrupt in (("crash", crash), ("read failure", unreadable), ("permission lost", permission)):
+            with self.subTest(second=name):
+                world, saved = self.recovered()
+                self.card(world)["preview"] = None
+                self.second_observation(world, interrupt)
+                if interrupt is crash:
+                    with self.assertRaises(Crash):
+                        hr.recover(world, IID, self.state)
+                else:
+                    self.assertEqual(hr.recover(world, IID, self.state)["state"], "held")
+                self.stays_held(world, saved, "preview_unverified")
+
+    def test_crash_at_any_read_of_a_verification_that_saw_the_preview_missing(self):
+        for name in ("observe", "listing"):
+            for k in (0, 1):
+                with self.subTest(read=name, look=k):
+                    world, saved = self.recovered()
+                    self.card(world)["preview"] = None
+                    n = [0]
+
+                    def crash(*a, world=world, n=n, k=k, real=getattr(hr.SyntheticWorld, name)):
+                        if n[0] == k:
+                            raise Crash()
+                        n[0] += 1
+                        return real(world, *a)
+                    setattr(world, name, crash)
+                    with self.assertRaises(Crash):
+                        hr.recover(world, IID, self.state)
+                    self.stays_held(world, saved, "observation_incomplete")
+
+    def test_a_change_between_looks_survives_a_failing_second_look(self):
+        def change(world):
+            self.card(world)["publish_time"] = "2031-01-01T00:00:00Z"
+            world.items[0]["current"]["permissions"]["drive_write"] = False
+        world, saved = self.recovered()
+        self.second_observation(world, change)
+        self.assertIn("state_changed", self.codes(hr.recover(world, IID, self.state)))
+        self.stays_held(world, saved, "state_changed")
+
+    def test_a_readback_that_showed_no_result_is_not_adopted_later(self):
+        for effect, sent in (("set_status", ["qa", "transition"]), ("upload", ["qa", "transition", "upload"]),
+                             ("write_preview", ["qa", "transition", "upload", "card"])):
+            for crash in (False, True):
+                with self.subTest(effect=effect, crash_at_next_read=crash):
+                    world = self.build()
+                    pending = []
+
+                    def lands_late(*a, world=world, effect=effect, pending=pending, crash=crash):
+                        world.effects.append((
+                            {"set_status": "transition", "write_preview": "card"}.get(effect, effect), a[0]))
+                        pending.append(a)
+
+                        def observe(iid, permissions=world.items[0]["current"]["permissions"]):
+                            del world.observe
+                            permissions["drive_write"] = False  # and something else fails at the readback
+                            return hr.SyntheticWorld.observe(world, iid)
+                        world.observe = observe
+                    setattr(world, effect, lands_late)
+                    self.assertIn("effect_uncertain", self.codes(hr.recover(world, IID, self.state)))
+                    self.assertEqual(self.kinds(world), sent)
+                    world.__dict__.pop(effect)
+                    world.items[0]["current"]["permissions"]["drive_write"] = True
+                    getattr(hr.SyntheticWorld, effect)(world, *pending[0])  # the write lands after all
+                    del world.effects[:]
+                    if crash:
+                        def stop(*_):
+                            raise Crash()
+                        world.observe = stop
+                        with self.assertRaises(Crash):
+                            hr.recover(world, IID, self.state)
+                        del world.observe
+                    e = hr.recover(world, IID, self.state)
+                    self.assertEqual(e["state"], "held")
+                    self.assertIn("effect_uncertain", self.codes(e))
+                    self.assertEqual(world.effects, [])
 
 
 class Command(Base):

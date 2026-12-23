@@ -22,12 +22,13 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 8  # 8: an observation that never completed is a durable hold
+JOURNAL_V = 9  # 9: readbacks and completed verifications that failed are durable holds
 DOWNSTREAM = ("metricool", "publish", "release")
 LINK = "synthetic://drive/"
 # seen once, these hold the item for good: a later tidy read can't show what the doubtful one meant
 DURABLE = ("evidence_malformed", "conflicting_records", "uncertain_delivery", "duplicate_delivery",
-           "downstream_delivery", "preview_unverified", "state_changed", "observation_incomplete")
+           "downstream_delivery", "preview_unverified", "state_changed", "observation_incomplete",
+           "effect_uncertain")
 MARKER = ".held-recovery.initialized"
 RECOVERABLE = ("incomplete_frame_coverage",)  # every other failure needs its own evidence and scope
 ACTIONS = ("qa", "transition", "upload", "card")  # what an authorization names
@@ -510,26 +511,41 @@ def _observe(world, iid: str, seen: _Seen) -> tuple:
     return got["trusted"], got["card"], got["listing"], known
 
 
-def _evaluate(world, iid: str, steps: dict, seen: _Seen) -> tuple[dict, dict, dict, dict]:
-    """One observation, judged. A sentinel hold is written before the first read and removed only once everything has
-    been read, validated and what it showed persisted. A crash, a failed read or an invalid record leaves it."""
+def _evaluate(world, iid: str, steps: dict, seen: _Seen, expect=None, looks: int = 1) -> tuple:
+    """Observe and judge, inside one sentinel hold. It is written before the first read and removed only once every
+    look has been read and validated, every check made and every finding persisted. A crash, a failed read or an
+    invalid record leaves it. expect: the readback an effect needs. looks: 2 to verify a completed recovery, whose
+    observations must also match and whose every failure is kept."""
     mine = seen.begin(iid)
-    try:
-        observed = _collect(world, iid, seen)
-    except Stop as e:
-        if "store_unavailable" in e.codes:  # nothing more can be read from it or kept
-            raise
-        seen.hold(iid, e.codes)
-        raise Stop(*e.codes, *seen.holds(iid)) from e
-    try:
-        result = _judge(world, iid, steps, observed)
-    except Stop as e:
-        seen.hold(iid, e.codes)
-        seen.end(iid, mine)
-        raise Stop(*e.codes, *seen.holds(iid)) from e
+    completed = steps.get("card", {}).get("state") == "done"
+    why, snapshots, result = [], [], None
+
+    def found(codes) -> None:
+        if completed and codes and not set(codes) & set(DURABLE):  # it verified once: losing that is never forgotten
+            codes = [*codes, "preview_unverified"]
+        seen.hold(iid, codes)
+        why.extend(codes)
+
+    for _ in range(looks):
+        try:
+            observed = _collect(world, iid, seen)
+        except Stop as e:
+            if "store_unavailable" in e.codes:  # nothing more can be read from it or kept
+                raise
+            found(e.codes)
+            raise Stop(*why, *seen.holds(iid)) from e
+        if completed:
+            saved = steps["upload"]["evidence"]["file_id"]
+            snapshots.append((observed["t"], observed["c"], observed["files"].get(saved)))
+        try:
+            result = _judge(world, iid, steps, observed, expect)
+        except Stop as e:
+            found(e.codes)
+    if any(one != snapshots[0] for one in snapshots):
+        found(["state_changed"])
     seen.end(iid, mine)
-    if held := seen.holds(iid):
-        raise Stop(*held)
+    if why or seen.holds(iid):
+        raise Stop(*why, *seen.holds(iid))
     return result
 
 
@@ -550,7 +566,7 @@ def _collect(world, iid: str, seen: _Seen) -> dict:
             "original": original, "size": size}
 
 
-def _judge(world, iid: str, steps: dict, observed: dict) -> tuple[dict, dict, dict, dict]:
+def _judge(world, iid: str, steps: dict, observed: dict, expect=None) -> tuple[dict, dict, dict, dict]:
     """(key, trusted, current, files), or Stop with every reason found. Reads nothing. steps: this item's journal,
     which says how far a recovery already got (and so what the card may show)."""
     key, t, c, files, others, known = (observed[k] for k in ("key", "t", "c", "files", "others", "known"))
@@ -600,8 +616,17 @@ def _judge(world, iid: str, steps: dict, observed: dict) -> tuple[dict, dict, di
     if len({r["file_id"] for r in previews}) > 1:
         why.append("duplicate_delivery")
     shown = card["preview"]
-    if shown and shown != _wanted(world, iid, key, sha, shown["file_id"]):  # a link elsewhere is conflicting evidence
-        why.append("preview_unverified" if steps.get("card", {}).get("state") == "done" else "uncertain_delivery")
+    elsewhere = shown and shown != _wanted(world, iid, key, sha, shown["file_id"])
+    if steps.get("card", {}).get("state") == "done":  # exactly the recorded preview and its private file
+        done = steps["card"]["evidence"]
+        if elsewhere or shown != done:
+            why.append("preview_unverified")
+        f = files.get(done["file_id"])
+        if f is None or (f["sha256"], f["owner"], f["access"], f["mime"]) \
+                != (done["sha256"], world.owner, [world.owner], "video/mp4"):
+            why.append("preview_unverified")
+    elif elsewhere:  # a link elsewhere is conflicting evidence
+        why.append("uncertain_delivery")
     if sha and "original_changed" not in why:  # before anything moves, not only when it is time to upload
         upload = steps.get("upload", {})
         saved, delivered = upload.get("evidence", {}).get("file_id"), upload.get("state") == "done"
@@ -623,6 +648,8 @@ def _judge(world, iid: str, steps: dict, observed: dict) -> tuple[dict, dict, di
         why.append("release_not_isolated")
     if not all(c["permissions"].values()):
         why.append("permission_missing")
+    if expect and (code := expect(key, t, c, files)):
+        why.append(code)
     if why:
         raise Stop(*why)
     return key, t, c, files
@@ -795,15 +822,7 @@ def _file_ok(files: dict, owner: str, file_id: str, sha: str, size: int) -> bool
 def _verify(world, iid: str, steps: dict, seen: _Seen) -> None:
     """A journal row alone proves nothing. Everything is read and judged twice; the second, complete observation must
     pass every gate, match the first, and itself show the delivered file and the card's preview."""
-    file_id = steps["upload"]["evidence"]["file_id"]
-    _, t_before, c_before, files_before = _evaluate(world, iid, steps, seen)
-    key, t, c, files = _evaluate(world, iid, steps, seen)
-    size = _read(lambda: world.original(iid).stat().st_size)
-    if not _file_ok(files, world.owner, file_id, t["export_sha256"], size) \
-            or c["card"]["preview"] != _wanted(world, iid, key, t["export_sha256"], file_id):
-        raise Stop("preview_unverified")
-    if (t, c, files.get(file_id)) != (t_before, c_before, files_before.get(file_id)):
-        raise Stop("state_changed")
+    _evaluate(world, iid, steps, seen, looks=2)
 
 
 def _qa_current(world, iid: str, steps: dict) -> bool:
@@ -1044,9 +1063,8 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
         send("transition", {}, lambda *_: attempt(lambda: world.set_status(iid, "Rendered")),
              still=lambda now: now["card"]["production_status"] == "Blocked")
     if steps["transition"]["state"] != "done":
-        _, _, now, _ = _evaluate(world, iid, steps, seen)
-        if now["card"]["production_status"] != "Rendered":
-            raise Stop("effect_uncertain")
+        _evaluate(world, iid, steps, seen, expect=lambda _k, _t, now, _f:
+                  None if now["card"]["production_status"] == "Rendered" else "effect_uncertain")
         settle("transition", "done", {})
 
     # 3. one private file, under an ID saved before the upload
@@ -1079,9 +1097,9 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
                     attempt(lambda: world.upload(file_id, name, data))
             send("upload", {"file_id": file_id}, create)
     file_id = steps["upload"]["evidence"]["file_id"]
-    _, _, _, now_files = _evaluate(world, iid, steps, seen)
-    if not _file_ok(now_files, world.owner, file_id, sha, size):
-        raise Stop("effect_uncertain" if steps["upload"]["state"] != "done" else "preview_unverified")
+    missing = "effect_uncertain" if steps["upload"]["state"] != "done" else "preview_unverified"
+    _evaluate(world, iid, steps, seen, expect=lambda _k, _t, _c, now:
+              None if _file_ok(now, world.owner, file_id, sha, size) else missing)
     if steps["upload"]["state"] != "done":
         settle("upload", "done", {"file_id": file_id})
 
@@ -1095,9 +1113,8 @@ def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
             if now["card"]["preview"] != want:
                 attempt(lambda: world.write_preview(iid, want))
         send("card", want, write)
-    _, _, c, _ = _evaluate(world, iid, steps, seen)  # holds, decision, time and copy are as they were
-    if c["card"]["preview"] != want:
-        raise Stop("effect_uncertain")
+    _evaluate(world, iid, steps, seen, expect=lambda _k, _t, now, _f:  # holds, decision, time and copy as they were
+              None if now["card"]["preview"] == want else "effect_uncertain")
     settle("card", "done", want)
 
 
