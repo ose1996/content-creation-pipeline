@@ -25,6 +25,54 @@ The first word is the profile's reviewer name (`people.reviewer`), so another pr
 
 Only these fields are read. Other text is never interpreted and a request row never reaches a model. Asking to publish, schedule, approve, share, release, delete or bank is refused and handed to the creator. Reconsideration changes nothing and revives nothing.
 
+## Creative library
+
+A private record of the reviewer's creative hypotheses and the outcomes behind them. Off unless `creative-patterns` (read) or `creative-pattern-review` (record) is listed in `operations`. Production stores and shows records; the reviewer decides what they say. It scores nothing, calls no model, and never changes a card, post copy, edit plan, render, schedule or publication.
+
+The Entry is exactly `<reviewer> request: <operation>`. Details hold only `Key: value` lines, one line each, at most 800 characters. A later field line in Reply corrects one. Any other line in Details, a repeated or empty field, or a hidden character gets a question on the row.
+
+Read (the list; one pattern, or an earlier version of it; one evidence record):
+
+```
+Entry:   Dot request: creative-patterns
+Details: (empty for the list)
+         Pattern: <ID>            optionally with Version: <n>
+         Evidence: <source ID>@<version>      (instead of Pattern)
+```
+
+Record:
+
+```
+Entry:   Dot request: creative-pattern-review
+Details: Pattern: <ID>
+         Action: propose | revise | reuse | observe | retire
+         Version: <the current version; 0 to propose>
+         Reason: <why>
+         Hypothesis: <text>
+         Audience: <text>
+         Format: <text>
+         Confidence: low | medium | high
+         Evidence: <source ID>@<version>, <source ID>@<version>
+```
+
+| Action | Needs, besides Pattern, Action, Version, Reason | Status after |
+| --- | --- | --- |
+| `propose` | a new ID; Hypothesis, Audience, Format; Evidence or `Untested: yes` | proposed |
+| `revise` | at least one text field; Evidence or `Untested: yes` | proposed |
+| `reuse` / `observe` | nothing more; Evidence replaces the current references | reuse / observe |
+| `retire` | nothing more | retired |
+
+Optional text fields for `propose` and `revise`: `Suggestion`, `Confounders`, `Checks`, `Cost`. Fields left out keep their current value.
+
+- A reference is `<source ID>@<render version>`, optionally `:<first 12+ characters of the plan SHA-256>`. One that isn't in the evidence is refused.
+- With no cited outcomes (`Untested: yes`, or records without metrics) a version is labeled untested, and Confidence is left out. Otherwise `propose` and `revise` need Confidence. Nothing is ever labeled verified performance: windows and view counts differ.
+- `Version` must be the current one, so a stale choice is refused rather than applied. The same row saying the same thing again adds nothing.
+- Every version is kept. The row is answered once and marked Done; a further choice is a new row.
+
+**Files**, in the pipeline's ignored data folder, `workspace/<name>/data/creative-learning/`: reviewed evidence snapshots named `initial-review-YYYY-MM-DD.json` (schema 1: `retrieved_at`, `records`, `patterns`, `limits`; read only, at most 20 files of 2 MB) and `patterns.db` (only added to). When snapshots repeat a record, the latest retrieval counts. A stored pattern takes precedence over the same ID in a snapshot. A malformed, oversized or linked snapshot blocks the request as an error. No request can name a file or path.
+
+Like every request here, a row can't prove who wrote it (the shared Notion account).
+
 ## Set up
 
 ```json

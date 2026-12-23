@@ -8,6 +8,7 @@ schedules, approves, banks or changes sharing. Free text is never interpreted: o
 nothing in a row reaches a model. <reviewer> is the profile's reviewer name (people.reviewer).
 
     <reviewer> request: facts | references | reconsider | playback | confirm-playback
+    <reviewer> request: creative-patterns | creative-pattern-review   (only when listed in "operations")
     Source: <approved recording ID or alias>
     Candidate: <candidate ID>
     Ref: <post or take ID>
@@ -33,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import common  # noqa: E402
+import creative_library  # noqa: E402
 import logbook  # noqa: E402
 
 OPERATIONS = ("facts", "references", "reconsider", "playback")
@@ -107,6 +109,11 @@ def settings(cfg: dict) -> dict:
 
 def enabled(cfg: dict) -> bool:
     return settings(cfg).get("enabled") is True
+
+
+def creative(cfg: dict) -> tuple[str, ...]:
+    """The creative-library operations this profile lists. Unlisted, their names mean nothing here."""
+    return tuple(x for x in creative_library.OPERATIONS if x in (settings(cfg).get("operations") or []))
 
 
 def standing(cfg: dict) -> dict | None:
@@ -437,7 +444,22 @@ def parse(cfg: dict, row: dict, pid: str | None = None) -> dict:
     if pid and standing_row(cfg, pid, row):
         strict(cfg, row, out)
         out["standing"] = True
+    kind = request_kind(cfg, row) if request_kind(cfg, row) in creative(cfg) else out["kind"]
+    if kind in creative(cfg):
+        creative_fields(cfg, row, kind, out)
     return out
+
+
+def creative_fields(cfg: dict, row: dict, kind: str, out: dict) -> None:
+    """A creative-library request is read exactly or not at all, like a standing one: only its own field lines."""
+    got, bad = creative_library.fields(kind, row["details"], row["reply_user"], marker(cfg))
+    want = f"{common.reviewer(cfg)} request: {kind}"
+    if row["entry"].strip(" ") != want:
+        bad.insert(0, f"The Entry must be exactly \"{want}\"")
+    if not all(plain(row[k]) for k in ("entry", "details", "reply_user")):
+        bad.append("The row can't hold tabs, carriage returns or hidden characters")
+    out.update(kind=kind, source=None, candidate=None, ref=None, interval=None, confirm=False, problems=bad,
+               creative=got)
 
 
 def opted(cfg: dict, pid: str, row: dict) -> bool:
@@ -460,6 +482,8 @@ def refusal(cfg: dict, rec: dict, row: dict) -> tuple[str, str] | None:
         return "closed", "Withdrawn: the request line was removed"
     if row["status"] != "Open":
         return "held", "The row isn't Open"
+    if rec.get("creative") and rec.get("kind") in creative_library.OPERATIONS and rec["kind"] not in creative(cfg):
+        return "held", "The creative library operation is no longer listed"
     if standing_rec(rec) or standing_row(cfg, rec["row"], row):
         # Standing mode never falls back to the fixed path: if it is off or changed, the request waits.
         s = standing(cfg)
@@ -820,11 +844,12 @@ def outcome(rec: dict, state: str, owner: str, next_action: str) -> None:
     rec.update(state=state, owner=owner, next_action=next_action, next_try=None)
 
 
-def reply(cfg: dict, rec: dict, text: str, to: str, status: str = "Open", verify: dict | None = None) -> None:
+def reply(cfg: dict, rec: dict, text: str, to: str, status: str = "Open", verify: dict | None = None,
+          limit: int = 1700) -> None:
     """Queue words for the request's own row (sent by send()). verify: a delivery to check again right before."""
     rec["replies"] += 1
     who = {"dot": common.reviewer(cfg), "ose": common.creator(cfg), "production": "Production"}[to]
-    rec["pending_reply"] = {"op": f"[{rec['id']}.r{rec['revision']}.{rec['replies']}]", "text": text[:1700],
+    rec["pending_reply"] = {"op": f"[{rec['id']}.r{rec['revision']}.{rec['replies']}]", "text": text[:limit],
                             "for": who, "status": status, **({"verify": verify} if verify else {})}
 
 
@@ -850,13 +875,17 @@ def answer(cfg: dict, rec: dict, con: sqlite3.Connection | None = None) -> None:
     if kind in OUTSIDE:
         block(cfg, rec, "outside")
         return
-    if kind not in OPERATIONS or p["problems"]:
+    known = (*OPERATIONS, *creative(cfg))
+    if kind not in known or p["problems"]:
         wrong = "; ".join(p["problems"]) or (f"\"{common.reviewer(cfg)} request\" must be one of: "
-                                           f"{', '.join(OPERATIONS)}")
+                                           f"{', '.join(known)}")
         ask(cfg, rec, f"I need one detail: {wrong}.")
         return
     if kind not in (settings(cfg).get("operations") or []):
         block(cfg, rec, "outside")
+        return
+    if kind in creative(cfg):
+        creative_answer(cfg, rec)
         return
     try:
         if kind == "playback":
@@ -869,6 +898,31 @@ def answer(cfg: dict, rec: dict, con: sqlite3.Connection | None = None) -> None:
     rec.update(result=f"Answered: {kind}", done_at=stamp(), blocker=None)
     outcome(rec, "done", "none", "none")
     reply(cfg, rec, text, "dot", "Done")
+
+
+def creative_answer(cfg: dict, rec: dict) -> None:
+    """Read the private creative library, or add the reviewer's own version to it. Nothing else changes: no card, copy,
+    edit, render, schedule or publication."""
+    rec["creative"] = True
+    got = rec["params"].get("creative") or {}
+    try:
+        if rec["kind"] == creative_library.READ:
+            text, said = creative_library.read(cfg, got), f"Answered: {rec['kind']}"
+        else:
+            v, added = creative_library.record(cfg, got, rec["row"], f"{rec['id']}.r{rec['revision']}",
+                                               common.reviewer(cfg), stamp())
+            said = f"Recorded {v['id']} version {v['version']}"
+            text = (f"{'Recorded' if added else 'Already recorded; nothing added:'} pattern {v['id']} version "
+                    f"{v['version']} ({v['action']}) · status {v['status']} · confidence {v['confidence']}.\n"
+                    f"Basis: {v['basis']}. Nothing else was changed.")
+    except creative_library.Refused as e:
+        ask(cfg, rec, str(e))
+        return
+    except creative_library.Unreadable:
+        raise Blocked("error") from None
+    rec.update(result=said, done_at=stamp(), blocker=None)
+    outcome(rec, "done", "none", "none")
+    reply(cfg, rec, text, "dot", "Done", limit=12000)
 
 
 def ask(cfg: dict, rec: dict, question: str) -> None:
