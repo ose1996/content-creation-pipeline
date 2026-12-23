@@ -1322,10 +1322,12 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
 def metricool(cfg: dict, con: sqlite3.Connection, snap: dict) -> dict:
     mc = cfg["metricool"]
     tz = common.tz_name(cfg)
-    posts = routine_planner.read(cfg, job(cfg, "planner-read", cycle(cfg, "metricool")), lambda: read_planner(cfg, 60))
+    failures = []
+    posts = routine_planner.read(cfg, job(cfg, "planner-read", cycle(cfg, "metricool")), lambda: read_planner(cfg, 60), failures)
     if posts is None:
-        print("metricool: could not read the planner; will retry")
-        trouble(cfg, "metricool", "reading the Metricool planner", "the planner couldn't be read",
+        reason = failures[-1] if failures else "unknown"
+        print(f"metricool: could not read the planner ({reason}); will retry")
+        trouble(cfg, "metricool", "reading the Metricool planner", f"planner verification: {reason}",
                 contact_class="technical")
         return snap
     trouble_cleared(cfg, "metricool", "reading the Metricool planner")

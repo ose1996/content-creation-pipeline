@@ -308,6 +308,21 @@ class Board(Records):
         self.cfg["dashboard"]["enabled"] = False
         self.assertNotIn("board", status.data(self.cfg))
 
+    def test_planner_trouble_shows_a_verified_reason_without_raw_error_text(self):
+        path = self.cfg["data"] / "trouble.json"
+        for reason, heading, detail in (("not_scoped", "read-only scope verification", "permitted read-only tool"),
+                                        ("cli_unsupported", "model catalog verification", "isn't in the model catalog"),
+                                        ("secret-value", "could not be verified", "")):
+            path.write_text(json.dumps({"metricool|reading the Metricool planner": {
+                "first": "2026-12-01T00:00:00+00:00", "tries": 1,
+                "last_error": f"planner verification: {reason}"}}))
+            rows = [x for x in status.data(self.cfg)["board"]["items"] if x["id"].startswith("trouble-metricool")]
+            self.assertEqual(len(rows), 1)
+            self.assertIn(heading, rows[0]["title"])
+            self.assertIn(detail, rows[0]["result"])
+            self.assertEqual(rows[0]["bucket"], "trouble")
+            self.assertNotIn("secret-value", json.dumps(rows))
+
     def test_board_sorts_by_who_acts_and_omits_raw_errors(self):
         watcher_health.decisions(self.cfg, [{"url": "https://app.notion.com/p/" + ROW, "For": "Ose",
                                              "Entry": "<img src=x>"}])

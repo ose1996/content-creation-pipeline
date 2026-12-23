@@ -240,9 +240,18 @@ def trouble_items(cfg: dict) -> list[dict]:
     for k, v in (t.items() if isinstance(t, dict) else []):
         if not isinstance(v, dict):
             continue
-        category = dot_requests.classify(RuntimeError(str(v.get("last_error") or "")))
+        error = str(v.get("last_error") or "")
+        detail = ""
+        if k == "metricool|reading the Metricool planner":
+            from routine_planner import FAILURE_MESSAGES
+            reason = error.removeprefix("planner verification: ")
+            category = {"cli_unsupported": "planner-version", "not_scoped": "planner-scope",
+                        "wrong_scope": "planner-scope", "unexpected_tool_use": "planner-scope"}.get(reason, "planner-read")
+            detail = FAILURE_MESSAGES.get(reason, "")
+        else:
+            category = dot_requests.classify(RuntimeError(error))
         out.append({"key": k, "what": k.split("|", 1)[-1][:100], "category": category, "tries": v.get("tries"),
-                    "since": dot_requests.seconds(v.get("first"))})
+                    "since": dot_requests.seconds(v.get("first")), **({"detail": detail} if detail else {})})
     return out
 
 

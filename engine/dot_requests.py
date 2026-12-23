@@ -82,6 +82,12 @@ BLOCKERS = {
     "delivery-unconfirmed": ("technical", "The reply on the row couldn't be confirmed", "production reads it back "
                              "and tries again"),
     "stale": ("technical", "The Production log couldn't be read", "production reads it again"),
+    "planner-version": ("technical", "Installed Claude Code version needs model catalog verification",
+                        "Production verifies the installed version before retrying"),
+    "planner-scope": ("technical", "Metricool planner read failed its read-only scope verification",
+                      "Production checks the connection's tool and permission scope"),
+    "planner-read": ("technical", "Metricool planner read could not be verified",
+                     "Production retries the verified read"),
     "error": ("technical", "A step failed for an unclassified reason", "the technical queue checks the watcher log"),
 }
 

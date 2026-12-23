@@ -410,7 +410,7 @@ def board(cfg: dict, posts: list[dict], lives_: list[dict], now: float) -> dict:
         who, why, step = dot_requests.BLOCKERS[t["category"]]
         plain_item("trouble-" + t["key"], "needs" if who == "ose" else "trouble", f"{t['what']}: {why}",
                    ose if who == "ose" else "Technical queue", step, t["since"],
-                   alert=True, system=True)
+                   result=t.get("detail", ""), alert=True, system=True)
 
     stale_min = watcher_health.rules(cfg)["heartbeat_stale_min"]
     logbook.beat(cfg, "dashboard")

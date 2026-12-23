@@ -110,11 +110,11 @@ and use tools, per Anthropic's model pages under `platform.claude.com/docs/en/mo
 
 - Sonnet 5.6: observed on the verified planner read (2026-12-22); not yet on another task.
 - Opus 5.6: seen in engineering sessions only.
-- Haiku 4.5: listed by the installed Claude Code, never observed.
-- Haiku 5.5: not in the installed catalog, so not offered.
+- Haiku 4.5: observed on the verified planner read (2026-12-22).
+- Haiku 5.5: not one of the approved selectable models.
 
 The CLI's version comes from its versioned install path, else `claude --version` once per process (no model request).
-Only versions in `model_policy.CLI_CATALOG` (2.1.353) take an explicit model; after an update, explicit choices are held
+Only versions in `model_policy.CLI_CATALOG` (2.1.353 and 2.1.357) take an explicit model; after an update, explicit choices are held
 until the new version is added. A default (no model) isn't affected.
 
 ## For callers

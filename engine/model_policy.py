@@ -39,7 +39,8 @@ import common
 FLAG = "model_settings_enabled"
 MODELS = ("claude-sonnet-5-6", "claude-opus-5-6", "claude-haiku-4-5-20251001")  # exact IDs only: no alias or variant
 # The models each Claude Code version's own catalog lists. A version that isn't here holds every explicit choice.
-CLI_CATALOG = {"2.1.353": MODELS}
+# 2.1.357 installed catalog contains the same three approved exact model IDs.
+CLI_CATALOG = {"2.1.353": MODELS, "2.1.357": MODELS}
 PLANNER = "verified-planner-read"
 BUSY_S = 0.5
 MAX_TIMEOUT_S = 3600  # a marked call's longest timeout; model calls here use 300 to 1200 s

@@ -113,6 +113,18 @@ class SyncAttribution(Temp):
         self.assertNotEqual(a["job_id"], c["job_id"])
         self.assertEqual(common._ATTEMPT.get(), {})
 
+    def test_actual_planner_verification_failure_is_retained_for_technical_trouble(self):
+        def fail(cfg, action, ordinary, failures):
+            failures.append("not_scoped")
+            return None
+        trouble = mock.Mock()
+        self.patch(sync.routine_planner, "read", fail)
+        self.patch(sync, "trouble", trouble)
+        snap = {"prior": {}}
+        self.assertIs(sync.metricool(self.cfg, self.con, snap), snap)
+        trouble.assert_called_once_with(self.cfg, "metricool", "reading the Metricool planner",
+                                        "planner verification: not_scoped", contact_class="technical")
+
     def test_the_context_ends_when_the_call_raises(self):
         self.patch(sync, "read_planner", mock.Mock(side_effect=RuntimeError))
         with self.assertRaises(RuntimeError):
@@ -422,7 +434,9 @@ class VerifiedRead(PlannerStubs):
                  (none, "no_read"), (twice, "unexpected_tool_use")]
         for n, (shape, why) in enumerate(cases):
             self.shape = shape
-            self.assertIsNone(self.read(f"j-{n}"), why)
+            failures = []
+            self.assertIsNone(routine_planner.read(self.cfg, f"j-{n}", self.ordinary, failures), why)
+            self.assertEqual(failures, [why])
             self.assertEqual(self.receipts()[f"j-{n}"]["reason"], why)
         self.assertEqual(len(self.commands), len(cases))
         self.ordinary.assert_not_called()
@@ -535,6 +549,22 @@ class ManualChoice(PlannerStubs):
             return con.execute("select reason from hold").fetchall()
         finally:
             con.close()
+
+    def test_installed_catalog_update_keeps_selected_model_and_reports_an_unknown_version(self):
+        model_policy.initialize(self.cfg)
+        self.choose(HAIKU)
+        exe = self.dir / "claude" / "versions" / "2.1.357"
+        exe.write_text("")
+        self.patch(supervised, "common_claude", lambda: str(exe))
+        failures = []
+        self.assertEqual(list(routine_planner.read(self.cfg, "j-new", self.ordinary, failures)), ["u-1"])
+        self.assertEqual((self.models(), failures), ([HAIKU], []))
+        other = exe.with_name("2.1.999")
+        other.write_text("")
+        self.patch(supervised, "common_claude", lambda: str(other))
+        self.assertIsNone(routine_planner.read(self.cfg, "j-unknown", self.ordinary, failures))
+        self.assertEqual(failures, ["cli_unsupported"])
+        self.assertEqual(self.models(), [HAIKU])
 
     def test_the_marker_is_claimed_before_the_launch_and_removed_after_the_receipt(self):
         model_policy.initialize(self.cfg)

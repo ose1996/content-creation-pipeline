@@ -40,17 +40,33 @@ TABLE = """create table if not exists planner_read (
 STATES = ("PENDING", "PUBLISHED", "AWAITING_CONFIRMATION")  # the provider statuses the engine and its fixtures know
 
 
-def read(cfg: dict, action: str | None, ordinary) -> dict | None:
+FAILURE_MESSAGES = {**supervised.REASONS, **model_policy.REASONS,
+                    "not_scoped": "The planner session was outside its permitted read-only tool or permission scope",
+                    "ordinary_read_failed": "The ordinary planner read returned no answer",
+                    "invalid_limits": "The verified planner read's limits are invalid",
+                    "invalid_model": "The configured planner model is invalid",
+                    "receipt_claim": "The planner read receipt could not be claimed",
+                    "receipt_write": "The planner read receipt could not be saved",
+                    "model_mismatch": "The actual model could not be verified",
+                    "over_budget": "The planner read exceeded its configured budget",
+                    "answer_check": "The planner answer failed verification"}
+
+
+def read(cfg: dict, action: str | None, ordinary, failures: list[str] | None = None) -> dict | None:
     """The planner's entries by uuid, or None when unreadable. action: the stable opaque ID of this due run (None:
-    there is none, so a verified read isn't launched). ordinary(): the read as it has always been made."""
+    there is none, so a verified read isn't launched). ordinary(): the read as it has always been made. failures:
+    optional, receives the fixed reason code if no verified answer is available."""
     section = cfg.get("routine_planner")
     on = section.get("verified_read", False) if isinstance(section, dict) else None
     if on is not True:
         if section is not None and on is not False:
             print("metricool: routine_planner.verified_read isn't true or false; reading the planner as usual")
         with common.attempt_context(task=TASK, job_id=action):
-            return ordinary()
-    posts = _verified(cfg, section, action)
+            posts = ordinary()
+        if posts is None and failures is not None:
+            failures.append("ordinary_read_failed")
+        return posts
+    posts = _verified(cfg, section, action, failures)
     if posts is None:
         common.tally("planner reads failed")
     return posts
@@ -65,33 +81,38 @@ def _limits(section: dict) -> str | None:
     return f"{cents // 100}.{cents % 100:02d}"
 
 
-def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
+def _verified(cfg: dict, section: dict, action: str | None, failures: list[str] | None = None) -> dict | None:
+    def fail(reason: str):
+        if failures is not None:
+            failures.append(reason)
+        return None
+
     budget = _limits(section)
     if not budget:
         print(f"metricool: routine_planner needs max_cost (whole US cents, 1 to {MAX_CENTS}) and max_quota 1 for a "
               "verified read; no call")
-        return None
+        return fail("invalid_limits")
     model = section.get("model")
     if not (isinstance(model, str) and model in MODELS):
         print(f"metricool: routine_planner.model must be one of {', '.join(MODELS)} for a verified read; no call")
-        return None
+        return fail("invalid_model")
     why = supervised.server_problem(cfg)
     if why:
         print(f"metricool: {supervised.REASONS[why]}")
-        return None
+        return fail(why)
     pin = None
     if model_policy.enabled(cfg) is not False:  # off: model stays the profile's, with no store or version check
         try:  # before the claim: a held choice uses up no receipt
             pin = model_policy.resolve(cfg, model_policy.PLANNER, supervised.common_claude(), baseline=model)
         except model_policy.ModelPolicyHold as e:
             print(f"metricool: {e}; no call")
-            return None
+            return fail(e.reason)
         model = pin.model  # fixed for this run, whatever is saved meanwhile
     receipts = cfg["data"].resolve() / RECEIPTS
     if not _claim(receipts, action, model, pin.selection_revision if pin else None):
         print("metricool: this run's planner read was already started, has no ID or its receipt can't be stored; "
               "no call")
-        return None
+        return fail("receipt_claim")
     want = {"brandId": cfg["metricool"]["brand_id"], "timezone": common.tz_name(cfg),
             "fromDate": planner_day(-PLANNER_LOOKBACK_DAYS), "toDate": planner_day(DAYS_AHEAD)}
     token = None
@@ -101,7 +122,7 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
         except model_policy.ModelPolicyHold as e:
             print(f"metricool: {e}; no call")
             _finish(receipts, action, e.reason, None, None, None)  # unsaved, it stays started: no call either way
-            return None
+            return fail(e.reason)
     t0 = time.monotonic()
     common.tally("planner reads (model)")  # an attempt, however it ends: not evidence that anything was spent
     with common.attempt_context(task=TASK, job_id=action):
@@ -132,11 +153,12 @@ def _verified(cfg: dict, section: dict, action: str | None) -> dict | None:
               f"metricool: the model hold couldn't be saved ({model_policy.REASONS[problem]})")
     if not _finish(receipts, action, why, actual, latency_ms, cost):
         print("metricool: the planner read's receipt couldn't be saved, so the read isn't used")
-        return None
+        return fail("receipt_write")
     if pin and ended and not problem:  # only now that the receipt is saved; never in a finally
         _clear(pin, token)
     if why:
         print(f"metricool: the verified planner read failed ({why})")
+        return fail(why)
     return posts
 
 
