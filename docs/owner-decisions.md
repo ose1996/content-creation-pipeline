@@ -311,6 +311,10 @@ pipeline, and the manual route still works.
 
 **Declines** are final across both kinds: a commit declined on a checkout and branch can't then be queued as the other
 kind. Approvals never carry across.
+A later decline counts too, when both kinds were already queued: the other request reads as held and can't be decided,
+`show` refuses it and the worker records `blocked`. An existing but unreadable other store does the same. Each store is
+read briefly and alone. A decline recorded after the last check, with Git already starting, undoes nothing, and an
+`applied` record stays. The status page's pending count may still include a held request.
 
 **Activation**, each step separately authorized by the owner:
 

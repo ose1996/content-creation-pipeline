@@ -353,7 +353,7 @@ def _item(con, profile: str, pid: str, auto: bool = False) -> dict | None:
         events = oa._events(con, pid)
         oa._require(events and events[0]["kind"] == "submitted")
         binding = oa._binding([e for e in events if e["kind"] in oa.BINDING_KINDS][-1])
-        item = {"id": pid, "store": mode, "action": action, "target": target, "revision": revision,
+        item = {"id": pid, "profile": profile, "store": mode, "action": action, "target": target, "revision": revision,
                 "generation": generation, "supersedes": supersedes, "evidence": evidence,
                 "evidence_digest": evidence_digest, "created": created, "events": events, "binding": binding,
                 "handoff": binding["handoff"]}
@@ -386,6 +386,7 @@ def problem(item: dict) -> str:
         bound = item["evidence"]["bound"]
         if checkout_facts(root, branch, bound["base"], item["revision"]) != bound["paths"]:
             return "the changed paths differ"
+        _deployment_not_declined(item)  # last: the other kind's store is read as late as possible
         return ""
     except mc.Unavailable as e:
         return str(e)
@@ -570,6 +571,11 @@ def _not_declined_as_other_kind(name: str, target: str, revision: str, auto: boo
         raise mc.Unavailable("the owner declined deploying this commit; that is final for both kinds of request")
 
 
+def _deployment_not_declined(item: dict) -> None:
+    """A later decline of the same deployment in the other kind holds this one, queued or approved before it or not."""
+    _not_declined_as_other_kind(item["profile"], item["target"], item["revision"], item["store"] == AUTO_MODE)
+
+
 def _submit(name: str, action: str, target: str, revision: str, bound: dict, said: dict, plan: str | None, lead: dict,
             now: float, auto: bool = False) -> dict:
     """One request per action, target and revision. A deployment's changed base or review replaces it with a linked one
@@ -689,6 +695,8 @@ def show(name: str, pid: str, lead: dict, clock, on) -> dict:
         state, why = effective(item, lead, now, lambda _: failed)
         if state != "approved" or item["receipt"]["choice"] != "approved":
             raise mc.Unavailable(f"not approved now ({state}): {why}")
+        if item["action"] == "deploy":  # again, immediately before the lead acts
+            _deployment_not_declined(item)
     out = {"state": state, "id": pid, "action": item["action"], "revision": item["revision"],
            "allows": ALLOWS[item["action"]], "decided_at": item["receipt"]["at"],
            "authenticated": oa.auth_method(item["receipt"])}

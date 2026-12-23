@@ -200,7 +200,8 @@ def _derive(name: str, now: float) -> None:
 
 def authority(name: str, job: dict, now: float) -> dict:
     """The switch, the stored receipt, the recorded lead, the trusted checkpoint and the selector all still say this
-    exact thing may be applied → the proposal. Nothing is renewed, and no session variable is read."""
+    exact thing may be applied, and no manual request for it was declined → the proposal. Nothing is renewed, and no
+    session variable is read."""
     cfg = mc.load_profile(name)
     if not ea.auto_enabled(cfg):
         raise Blocked("Automatic deployment is off for this pipeline.")
@@ -232,6 +233,10 @@ def authority(name: str, job: dict, now: float) -> dict:
         raise Blocked("Another lead or handoff has taken over since this was queued.")
     if lead != {"role": role, "session": session, "handoff": handoff}:
         raise Blocked("The recorded lead no longer matches the checkpoint.")
+    try:  # last, with no store held: the automatic store is closed before the manual one is read
+        ea._deployment_not_declined(item)
+    except mc.Unavailable as e:
+        raise Blocked(f"The manual requests don't allow it: {e}.") from None
     return item
 
 

@@ -357,6 +357,85 @@ class Declines(Fixture):
         self.assertEqual(self.scope()["result"], "submitted")
 
 
+class LaterDeclines(Fixture):
+    """Both kinds queued before either is decided."""
+
+    def both(self):
+        return self.queue()["id"], self.deploy(candidate=self.candidate)["id"]
+
+    def refused(self, approve, pid):
+        with self.assertRaisesRegex(oa.Conflict, "final for both"):
+            approve(pid)
+
+    def test_a_manual_decline_after_the_automatic_approval_blocks_the_worker(self):
+        auto, manual = self.both()
+        self.decide(auto)
+        self.approve(manual, "declined")
+        item = ea.auto_listing("p", self.now)[0]
+        self.assertEqual(item["state"], "held")
+        self.assertIn("final for both", item["why"])
+        self.run_worker()
+        self.assert_job("blocked", "final for both")
+
+    def test_an_automatic_decline_after_the_manual_approval_holds_show(self):
+        auto, manual = self.both()
+        self.approve(manual)
+        self.assertEqual(self.show_id(manual)["state"], "approved")
+        self.decide(auto, "declined")
+        self.assertEqual(self.state(manual), "held")
+        self.held(manual, "final for both")
+
+    def test_a_pending_counterpart_cannot_be_approved_afterwards(self):
+        auto, manual = self.both()
+        self.approve(manual, "declined")
+        self.refused(self.decide, auto)
+        self.run_worker()
+        self.assertEqual((ad.jobs("p"), self.head()), ([], self.base))
+
+    def test_nor_the_manual_one_after_an_automatic_decline(self):
+        auto, manual = self.both()
+        self.decide(auto, "declined")
+        self.refused(self.approve, manual)
+
+    def test_a_decline_during_the_final_checks_stops_the_merge(self):
+        auto, manual = self.both()
+        self.decide(auto)
+        real, calls = ad.preflight, []
+
+        def preflight(*args):
+            real(*args)
+            calls.append(1)
+            if len(calls) == 2:
+                self.approve(manual, "declined")
+
+        with mock.patch.object(ad, "preflight", preflight):
+            self.run_worker()
+        self.assert_job("blocked", "final for both")
+        self.assertIsNone(guard.read_marker(self.repo))
+
+    def test_an_unreadable_other_store_holds_and_blocks(self):
+        auto, manual = self.both()
+        self.decide(auto)
+        self.approve(manual)
+        kept = oa.store_path("p", ea.BOOK).read_bytes()
+        oa.store_path("p", ea.BOOK).write_bytes(b"not a store")
+        self.assertEqual(ea.auto_listing("p", self.now)[0]["state"], "held")
+        self.run_worker()
+        self.assert_job("blocked", "manual requests don't allow it")
+        oa.store_path("p", ea.BOOK).write_bytes(kept)
+        oa.store_path("p", ea.AUTO_BOOK).write_bytes(b"not a store")
+        self.held(manual, "approvals store")
+
+    def test_a_decline_after_a_rollback_leaves_the_applied_record(self):
+        auto, manual = self.both()
+        self.decide(auto)
+        self.run_worker()
+        self.git("reset", "-q", "--hard", self.base)
+        self.approve(manual, "declined")
+        self.run_worker()
+        self.assert_job("applied", head=self.base)
+
+
 class CrashWindows(Fixture):
     def crash_before_applying(self):
         self.approved()
