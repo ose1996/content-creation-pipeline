@@ -320,7 +320,7 @@ def voiceover_draft(con: sqlite3.Connection, ref: str) -> dict | None:
 def voiceover_problems(cfg: dict, ref: str, render: dict, vd: dict) -> list[str]:
     """The voiceover's own render record must be exactly the render in Metricool, and its playback check passed."""
     import voiceover
-    from logbook import export_check, fingerprint
+    from logbook import export_check, fingerprint, sha_problem
     v, f = render.get("version"), render.get("file")
     out = []
     cur = Path(vd.get("output") or "")
@@ -340,6 +340,8 @@ def voiceover_problems(cfg: dict, ref: str, render: dict, vd: dict) -> list[str]
         out.append(f"no playback check on record for render v{v}")
     elif chk.get("problems"):
         out.append("render v" + str(v) + " failed its playback check: " + "; ".join(chk["problems"])[:200])
+    elif why := sha_problem(cfg, ref, v, render.get("sha256")):  # a pass of other bytes doesn't count
+        out.append(why)
     return out
 
 
@@ -529,7 +531,7 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
     "when": dt, "spacing": {...} when a closely related post is too near on a platform}, or "held" with nothing read
     or written when the post carries a release package that production no longer routes as one (logbook.package_held:
     a package is only ever released by release_package)."""
-    from logbook import package_held, render_record
+    from logbook import package_held, render_record, sha_problem
     if package_held(cfg, con, ref, meta):
         return {"state": "held", "problems": [], "nets": {}, "when": None}
     problems: list[str] = []
@@ -626,6 +628,13 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
     if bad:  # preflight: nothing is written unless every entry passes
         problems += [f"{n}: {why}" for n, why in bad.items()]
         return res
+
+    def unproven() -> str | None:  # the playback evidence for exactly the released bytes, read fresh
+        return sha_problem(cfg, ref, render.get("version"), render.get("sha256"))
+    todo = [n for n, (state, _) in plan.items() if state == "todo"]
+    if todo and (why := unproven()):  # entries already queued are only confirmed; nothing new goes out
+        problems.append(why)
+        return res
     # Editorial spacing between related posts; a profile can exempt voiceovers (voiceover.release.skip_spacing)
     skip = vd and ((cfg.get("voiceover") or {}).get("release") or {}).get("skip_spacing")
     sp = {"sig": "", "matches": []} if skip else spacing_check(cfg, con, ref, ents, posts, when, meta, compare)
@@ -635,9 +644,13 @@ def release(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, d: dict
                      f"topic {m['verdict']}: {m['why']}" for m in sp["matches"]]
         return res
     media = {n: posts[str(e["uuid"])]["media"] for n, e in ents.items()}
-    for n, (state, _) in plan.items():
-        if state == "todo":
-            schedule(cfg, str(ents[n]["uuid"]), when, only_if_draft=True)
+    for i, n in enumerate(todo):
+        if why := unproven():  # again right before each write
+            problems.append(f"{n}: right before scheduling it, {why}")
+            if not i:
+                return res
+            break
+        schedule(cfg, str(ents[n]["uuid"]), when, only_if_draft=True)
     after = planner(cfg) or {}
     for n, e in ents.items():  # read back: queued at the approved time, same video, same copy
         p = after.get(str(e["uuid"]))
@@ -1327,13 +1340,16 @@ RECORD_CHANGED = ("production's record of this post changed while it was being r
 
 
 def package_asset_problems(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict) -> list[str]:
-    """[] when the finished file on this Mac is exactly the package's (name and SHA-256) and the Drive file with its ID
-    holds those bytes (drive_check); otherwise why not."""
+    """[] when the finished file on this Mac is exactly the package's (name and SHA-256), its playback check passed for
+    those bytes, and the Drive file with its ID holds them (drive_check); otherwise why not."""
     from autoedit import file_sha256
+    from logbook import sha_problem
     out = Path((con.execute("select output from drafts where source_id = ?", (ref,)).fetchone() or [""])[0] or "")
     common.tally("media hashes")
     if out.name != pk["file"] or not out.is_file() or file_sha256(out) != pk["sha256"]:
         return [f"the finished file on this Mac isn't the package's {pk['file']} (SHA-256 {pk['sha256'][:12]}…)"]
+    if why := sha_problem(cfg, ref, pk.get("version"), pk["sha256"]):
+        return [why]
     dp = drive_check(cfg, pk)
     return [dp] if dp else []
 

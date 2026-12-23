@@ -35,11 +35,13 @@ Verdicts cached by the earlier sampler are not read. Each range that is asked ab
 
 ## Saved evidence, upgrade and rollback
 
-With the rule on, a passed export check carries `locker: {sampler, policy, sha256, expected_s, interval}` and is saved as `export-check…-v<N>.frames2.json`. `interval` is `[0, checked length]`. `logbook.export_check` returns a pass only if this is a whole-export interval and `expected_s` equals production's own approved length for that version (the voiceover take's plan, or the script draft). With the rule off, names and contents are unchanged.
+With the rule on, a passed export check carries `locker: {sampler, policy, sha256, expected_s, interval, picture_s}` and is saved as `export-check…-v<N>.frames2.json`. `picture_s` is where the verified frame timing says the picture ends; `interval` is `[0, checked length]`. `logbook.export_check` returns a pass only if `picture_s` is within 0.5 s of `expected_s`, the interval ends between 0.02 s before and 0.25 s after `picture_s`, and `expected_s` equals production's own approved length for that version (the voiceover take's plan, or the script draft). Without a valid approved length, `finished()` inspects nothing: no visual call, no cached verdict. With the rule off, names and contents are unchanged.
 
-Asked fresh at each release step in `publish.py` and `preview_delivery.py`: package posting (also for an unchanged file), sharing by link, before each Metricool send, and the private-preview gate.
+Asked fresh at each release step, for exactly the released bytes (`logbook.sha_problem`, or `evidence_problem` for a file):
 
-**Not covered:** `engine/release.py` schedules entries already in Metricool and releases stored packages (including the automatic and supervised routes) without asking for this evidence, apart from its voiceover record check. It needs `logbook.evidence_problem()` at those points before this change is released.
+- `publish.py` and `preview_delivery.py`: package posting (also for an unchanged file), sharing by link, before each Metricool send, and the private-preview gate. An unreadable Drive copy is still reported and retried as unreadable.
+- `release.release()`: before anything when an entry is still a draft, and again before each schedule. Entries already queued as approved are only confirmed. The voiceover record check also compares the pass's SHA-256 with the released bytes.
+- Stored packages (`release.package_asset_problems`, used by the adapter, automatic and supervised routes): before the first write and before each later one. A supervised handoff already delivered is also blocked if its bytes have no current pass.
 
 - New code accepts a pass only with this sampler, this policy and the same bytes. A render in flight, or a delivered preview not yet released, that has only an earlier check is held at its next delivery or release step. Nothing rechecks or releases it automatically.
 - Earlier code reads only the old file name, so after a rollback it finds no new pass. It also computes different keys for cached verdicts and reusable renders.

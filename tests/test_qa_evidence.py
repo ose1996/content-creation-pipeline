@@ -21,7 +21,7 @@ ON = {"locker_room_exclusion": True}
 
 def passed(sha, **changes):
     locker = {"sampler": frame_coverage.SAMPLER, "policy": room.VERSION, "sha256": sha, "expected_s": 3.0,
-              "interval": [0.0, 3.0], **changes}
+              "interval": [0.0, 3.0], "picture_s": 3.0, **changes}
     return {"problems": [], "sha256": sha, "locker": {k: v for k, v in locker.items() if v is not None}}
 
 
@@ -37,6 +37,9 @@ class Base(unittest.TestCase):
         self.file = self.root / "out" / "a.mp4"
         self.file.write_bytes(b"synthetic export")
         self.sha = autoedit.file_sha256(self.file)
+        ends = patch.object(frame_coverage.Coverage, "picture_s", lambda self: 3.0)  # nothing here is a real video
+        ends.start()
+        self.addCleanup(ends.stop)
 
     def approved(self, ref, seconds=3.0, version=1):
         con = sqlite3.connect(self.cfg["data"] / "studio.db")
@@ -196,6 +199,28 @@ class BoundExports(Base):
             {"takes": {"vo_abcdef": {"version": 1, "plan": {"voice": {"seconds": 3.0}}}}}))
         saved = logbook.export_check(self.cfg, "vo_abcdef", 1)
         self.assertEqual(saved["sha256"], autoedit.file_sha256(out))
+
+
+class Eligibility(Base):
+    def test_no_approved_length_means_nothing_is_inspected(self):
+        with patch("locker_room.inspect", side_effect=AssertionError("inspected")):
+            for length in (None, 0, -1, True, float("nan"), float("inf"), "3"):
+                problems, binding = room.finished(self.cfg, self.file, length)
+                self.assertEqual((problems[0].qa_code, binding), ("coverage", None), length)
+        self.assertFalse((self.cfg["data"] / "locker-room-checks.json").exists())
+
+    def test_a_length_near_the_approved_one_is_not_the_checked_endpoint(self):
+        def bound(**changes):
+            return room.bound(passed(self.sha, **changes), 3.0)
+        self.assertTrue(bound())
+        for changes in ({"interval": [0.0, 2.5]}, {"picture_s": None}, {"interval": [0.0, 3.4]},
+                        {"picture_s": 2.4, "interval": [0.0, 2.4]}):
+            self.assertFalse(bound(**changes), changes)
+
+    def test_an_unreadable_file_says_so(self):
+        why = logbook.evidence_problem(self.cfg, "s", self.root / "out" / "gone.mp4", 1)
+        self.assertIn("couldn't be read", why)
+        self.assertNotIn("no passed playback check", why)
 
 
 if __name__ == "__main__":

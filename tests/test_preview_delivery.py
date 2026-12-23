@@ -57,7 +57,7 @@ def old_modules() -> tuple:
 
 def current_pass(**changes) -> dict:
     locker = {"sampler": locker_room.SAMPLER, "policy": locker_room.VERSION, "sha256": SHA, "expected_s": 3.0,
-              "interval": [0.0, 3.0], **changes}
+              "interval": [0.0, 3.0], "picture_s": 3.0, **changes}
     return {"problems": [], "sha256": SHA, "qa_passed_at": "2026-12-23T10:00:00+00:00",
             "locker": {k: v for k, v in locker.items() if v is not None}}
 

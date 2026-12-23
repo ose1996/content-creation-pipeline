@@ -607,11 +607,29 @@ def approved_length(cfg: dict, ref: str, version) -> float | None:
         return None
 
 
-def evidence_problem(cfg: dict, ref: str, path: Path, version=None) -> str | None:
-    """Asked at a release boundary, fresh each time: why these bytes may not go on. None when the locker-room rule is
-    off or a current pass names exactly them."""
+def sha_problem(cfg: dict, ref: str, version, sha: str | None) -> str | None:
+    """Asked at a release boundary, fresh each time: why the bytes with this SHA-256 may not go on. None when the
+    locker-room rule is off or a current pass names exactly them."""
     if not locker_room.enabled(cfg):
         return None
+    try:
+        check = export_check(cfg, ref, version)
+        if sha and check and check.get("problems") == [] and check.get("sha256") == sha:
+            return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return (f"there is no passed playback check for exactly this file and its approved length "
+            f"(render v{version})")
+
+
+def evidence_problem(cfg: dict, ref: str, path: Path, version=None) -> str | None:
+    """sha_problem() for a file on disk (version: by default the one production's records name)."""
+    if not locker_room.enabled(cfg):
+        return None
+    try:
+        sha = fingerprint(path)["sha256"]
+    except OSError as e:
+        return f"{path.name} couldn't be read, so it can't be matched to its playback check ({e.strerror or e})"
     try:
         if version is None:
             con = sqlite3.connect(cfg["data"] / "studio.db")
@@ -619,13 +637,9 @@ def evidence_problem(cfg: dict, ref: str, path: Path, version=None) -> str | Non
                 version = render_of(con, ref)["version"]
             finally:
                 con.close()
-        check = export_check(cfg, ref, version)
-        if check and check.get("problems") == [] and fingerprint(path)["sha256"] == check.get("sha256"):
-            return None
     except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, AttributeError):
-        pass
-    return (f"there is no passed playback check for exactly this file and its approved length "
-            f"(render v{version})")
+        version = None
+    return sha_problem(cfg, ref, version, sha)
 
 
 def file_problem(cfg: dict, path: Path) -> str | None:

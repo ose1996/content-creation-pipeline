@@ -728,7 +728,10 @@ def run(cfg: dict, a: argparse.Namespace) -> None:
 
             def cleared(path: Path = copy) -> None:  # the locker-room evidence, read fresh at every boundary
                 from logbook import evidence_problem
-                if why := evidence_problem(cfg, sid, path):
+                why = evidence_problem(cfg, sid, path)
+                if why and (bad := drive_copy_problem(path, out)) and bad.startswith(DRIVE_UNREADABLE):
+                    raise RuntimeError(bad)  # an unreadable copy is retried, not reported as unchecked
+                if why:
                     raise preview_delivery.ReleaseHeld(why)
             if gated:
                 try:

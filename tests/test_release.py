@@ -1,16 +1,22 @@
 """Release checks against fixture data only: Notion, Metricool and Drive are stubbed; nothing live is read or written.
 Run: python3 -m unittest discover tests"""
 import copy
+import hashlib
 import json
 import sqlite3
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import locker_room  # noqa: E402
+import logbook  # noqa: E402
 import notion_api  # noqa: E402
 import release  # noqa: E402
+from test_production_release import Post  # noqa: E402  (a base with no tests of its own)
 
 WHEN = "2099-01-02T18:00:00.000-05:00"
 FILE, DID, SHA = "2099-01-01_why-rack-pulls_abc1c2.mp4", "1sEYfmZDdYEIFvhKcMm145bnDRCe6h_Cs", "a" * 64
@@ -182,6 +188,108 @@ class ReleaseTest(unittest.TestCase):
         r = self.run_release("2000-01-01T18:00:00.000-05:00")
         self.assertEqual(r["state"], "expired")
         self.assertEqual(self.f.writes, [])
+
+
+def evidence(data: Path, ref: str, version: int, sha: str, **changes) -> Path:
+    """A current playback pass for these bytes, as the render saves it."""
+    base, _, cut = ref.partition("#")
+    f = data / "drafts" / base / logbook.check_name({"broll": {"locker_room_exclusion": True}},
+                                                    f"-{cut}" if cut else "", version)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    locker = {"sampler": locker_room.SAMPLER, "policy": locker_room.VERSION, "sha256": sha, "expected_s": 3.0,
+              "interval": [0.0, 3.0], "picture_s": 3.0, **changes}
+    f.write_text(json.dumps({"problems": [], "sha256": sha, "locker": locker}))
+    return f
+
+
+class ReleaseEvidence(unittest.TestCase):
+    """With the locker-room rule on, only bytes with a current playback pass are released."""
+
+    def setUp(self):
+        ReleaseTest.setUp(self)
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.data = Path(t.name) / "data"
+        self.data.mkdir()
+        self.cfg = {**CFG, "data": self.data, "broll": {"locker_room_exclusion": True}}
+        db = sqlite3.connect(self.data / "studio.db")
+        db.execute("create table drafts (source_id text primary key, meta text)")
+        db.execute("insert into drafts values ('ref', ?)", (json.dumps({"expected_s": 3.0, "version": 2}),))
+        db.commit()
+        db.close()
+
+    def go(self, schedule=None):
+        return release.release(self.cfg, self.con, "ref", "https://app.notion.com/p/" + "1" * 32,
+                               {"date:Publish time:start": WHEN}, self.meta, planner=self.f.planner,
+                               schedule=schedule or self.f.schedule)
+
+    def refused(self):
+        res = self.go()
+        self.assertEqual((res["state"], self.f.writes), ("blocked", []))
+        self.assertIn("playback check", " ".join(res["problems"]))
+
+    def test_drafted_entries_need_a_pass_of_the_released_bytes(self):
+        self.refused()
+        evidence(self.data, "ref", 2, "b" * 64)
+        self.refused()
+        evidence(self.data, "ref", 2, SHA)
+        self.assertEqual((self.go()["state"], self.f.writes), ("scheduled", ["u-tt", "u-yt"]))
+
+    def test_asked_again_before_each_write(self):
+        saved = evidence(self.data, "ref", 2, SHA)
+
+        def once(*a, **k):
+            saved.unlink()
+            return self.f.schedule(*a, **k)
+        res = self.go(once)
+        self.assertEqual((res["state"], self.f.writes), ("partial", ["u-tt"]))
+        self.assertIn("right before scheduling it", " ".join(res["problems"]))
+
+    def test_entries_already_queued_are_only_confirmed(self):
+        for p in self.f.posts.values():
+            p.update(draft=False, date="2099-01-02T18:00:00")
+        res = self.go()
+        self.assertEqual((res["state"], self.f.writes), ("scheduled", []))
+
+    def test_a_voiceover_pass_must_name_the_released_bytes(self):
+        render = {"version": 2, "file": FILE, "sha256": SHA}
+        (self.data / "voiceover.json").write_text(json.dumps({"takes": {"ref": {
+            "status": "rendered", "version": 2, "output": FILE, "plan": {"voice": {"seconds": 3.0}}}}}))
+        vd = {"version": 2, "output": str(self.data / FILE)}
+        evidence(self.data, "ref", 2, "b" * 64)
+        self.assertIn("playback check", " ".join(release.voiceover_problems(self.cfg, "ref", render, vd)))
+        evidence(self.data, "ref", 2, SHA)
+        self.assertEqual(release.voiceover_problems(self.cfg, "ref", render, vd), [])
+
+    def test_a_stored_package_needs_a_pass_of_its_bytes(self):
+        out = self.data / FILE
+        out.write_bytes(b"package bytes")
+        sha = hashlib.sha256(b"package bytes").hexdigest()
+        self.con.execute("create table drafts (source_id text, output text)")
+        self.con.execute("insert into drafts values ('ref', ?)", (str(out),))
+        pk = {"version": 2, "file": FILE, "sha256": sha}
+        self.assertIn("playback check", " ".join(release.package_asset_problems(self.cfg, self.con, "ref", pk)))
+        evidence(self.data, "ref", 2, sha)
+        self.assertEqual(release.package_asset_problems(self.cfg, self.con, "ref", pk), [])
+
+
+class PackageEvidence(Post):
+    def test_a_signed_package_from_before_the_rule_writes_nothing_without_a_pass(self):
+        pk = self.signed()
+        self.w.cfg.setdefault("broll", {})["locker_room_exclusion"] = True
+        self.planner.calls.clear()
+        self.turn(self.sync)
+        self.assertEqual(self.planner.calls, [])
+        self.assertIn("playback check", self.log("Held")[-1]["details"])
+        con = sqlite3.connect(self.w.cfg["data"] / "studio.db")
+        meta = json.loads(con.execute("select meta from drafts where source_id = ?", (self.key,)).fetchone()[0] or "{}")
+        meta.update(expected_s=3.0, version=pk["version"])
+        con.execute("update drafts set meta = ? where source_id = ?", (json.dumps(meta), self.key))
+        con.commit()
+        con.close()
+        evidence(self.w.cfg["data"], self.key, pk["version"], pk["sha256"])
+        self.turn(self.sync)
+        self.assertTrue([c for c in self.planner.calls if "create" in str(c)], self.planner.calls)
 
 
 if __name__ == "__main__":

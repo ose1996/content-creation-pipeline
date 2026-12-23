@@ -271,6 +271,10 @@ class Coverage:
             self.line = Timeline(self.ffmpeg, self.path)
             self.sheets = plan(self.line, self.start, self.end, self.expected_s, self.whole)
 
+    def picture_s(self) -> float | None:
+        """Where the verified picture ends; None when nothing was verified."""
+        return float(self.line.video_end) if self.line else None
+
     def _window(self, at: float) -> int:
         return round((exact(at) - self.start) / WINDOW_S)
 
@@ -281,6 +285,13 @@ class Coverage:
         self._planned()
         self.close()
         self.folder = tempfile.TemporaryDirectory(prefix="sheets-")
+        try:
+            self.cards = self._draw(begun, before)
+        except BaseException:
+            self.close()
+            raise
+
+    def _draw(self, begun: float, before: tuple) -> list[tuple]:
         cards = []
         for n, samples in enumerate(self.sheets):
             if time.monotonic() - begun > PREPARE_S:
@@ -293,7 +304,7 @@ class Coverage:
             cards.append((out, len(samples)))
         if _identity(self.path) != before:
             raise QAError("frame coverage: the file changed during the check")
-        self.cards = cards
+        return cards
 
     def card(self, at: float) -> tuple[Path | None, int]:
         """(the contact sheet, how many pictures) of the window starting at `at`; (None, 0) if it holds no picture."""

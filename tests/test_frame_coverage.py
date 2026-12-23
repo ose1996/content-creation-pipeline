@@ -331,5 +331,28 @@ class Hardening(Case):
             self.assertEqual(caught.exception.qa_facts, want)
 
 
+class BoundEndpoint(Case):
+    def test_a_finished_export_records_where_its_picture_ends(self):
+        cfg = {"data": self.dir, "broll": {"locker_room_exclusion": True}}
+        path = self.file("a.mp4", 90)
+        with patch("ingest.FFMPEG", FF), patch("publish.run_claude", return_value=json.dumps(ALLOW)) as ask:
+            first = room.finished(cfg, path, 3.0)
+            again = room.finished(cfg, path, 3.0)  # from the cached verdict, with the same endpoint
+        self.assertEqual(first, again)
+        self.assertEqual(first[0], [])
+        self.assertEqual((first[1]["picture_s"], first[1]["interval"]), (3.0, [0.0, 3.0]))
+        ask.assert_called_once()
+
+    def test_a_failed_preparation_leaves_no_sheet_folder(self):
+        cov = fc.Coverage(FF, self.file("a.mp4", 30), 0.0, 1.0)
+        made = []
+        with patch.object(fc, "contact_sheet", side_effect=lambda ff, p, n, out: made.append(out) or (_ for _ in ()).throw(
+                fc.QAError("no sheet"))):
+            with self.assertRaises(fc.QAError):
+                cov.prepare()
+        self.assertFalse(made[0].parent.exists())
+        self.assertIsNone(cov.folder)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -121,7 +121,9 @@ def inspect(cfg, path, start=0.0, end=None, expected_s=None, known=None):
         identity = [str(path.resolve()), *before, sha, start, end, expected_s, whole, VERSION, SAMPLER]
         key = f"locker-{SAMPLER}:" + common.digest(identity, 48)
         store = cfg["data"] / "locker-room-checks.json"
-        result = common.read_json(store, {}).get(key)
+        saved = common.read_json(store, {}).get(key)
+        result = saved.get("ok") if isinstance(saved, dict) else None
+        picture = saved.get("picture_s") if isinstance(saved, dict) else None
         if type(result) is not bool:
             coverage = None if still else frame_coverage.Coverage(FFMPEG, path, start, end, expected_s, whole)
             at = start
@@ -135,9 +137,12 @@ def inspect(cfg, path, start=0.0, end=None, expected_s=None, known=None):
                 return None, UNKNOWN, UNDECIDED
             if _identity(path) != before or _sha256(path) != sha:
                 return None, UNKNOWN, COVERAGE
+            # where the verified timing says the picture of a whole file ends
+            picture = coverage.picture_s() if result and whole else None
             seen = common.read_json(store, {})
-            seen[key] = result
+            seen[key] = {"ok": result, "picture_s": picture}
             common.write_json(store, seen)
+        known["picture_s"] = picture
         return (True, "", None) if result else (False, EXCLUDE, EXCLUSION)
     except Exception as exc:
         known["qa_facts"] = getattr(exc, "qa_facts", {})
@@ -164,21 +169,28 @@ def _length(x) -> bool:
 
 def finished(cfg, path, expected_s=None):
     """(problems, what a pass is bound to) for a finished export. The binding goes into its QA evidence; it is None
-    when the rule is off or the file didn't pass. Without an approved cut length nothing passes."""
+    when the rule is off or the file didn't pass. Without an approved cut length nothing is inspected."""
     if not enabled(cfg):
         return [], None
+
+    def held(why, code, facts=None):
+        reason = Reason(why)
+        reason.qa_code, reason.qa_facts = code, facts or {}
+        return [reason], None
+    if not _length(expected_s):  # before any visual call or cached verdict
+        return held(f"{UNKNOWN} (there is no approved cut length to check the export against)", COVERAGE)
     path = Path(path)
     sha = _sha256(path) if path.is_file() else None
     known: dict = {}
     ok, why, code = inspect(cfg, path, expected_s=expected_s, known=known)
-    if ok is True and not _length(expected_s):
-        ok, why, code = None, f"{UNKNOWN} (there is no approved cut length to check the export against)", COVERAGE
     if ok is not True:
-        reason = Reason(why)
-        reason.qa_code, reason.qa_facts = code, known.get("qa_facts") or {}
-        return [reason], None
-    return [], {"sampler": SAMPLER, "policy": VERSION, "sha256": sha, "expected_s": float(expected_s),
-                "interval": [0.0, known.get("end")]}
+        return held(why, code, known.get("qa_facts"))
+    binding = {"sampler": SAMPLER, "policy": VERSION, "sha256": sha, "expected_s": float(expected_s),
+               "interval": [0.0, known.get("end")], "picture_s": known.get("picture_s")}
+    if not bound({"sha256": sha, "locker": binding}, float(expected_s)):
+        return held(f"{UNKNOWN} (the checked stretch isn't the whole export of the approved length)", COVERAGE,
+                    frame_coverage.facts(expected_s=expected_s, decoded_s=binding["picture_s"]))
+    return [], binding
 
 
 def problem(cfg, path, expected_s=None):
@@ -187,13 +199,16 @@ def problem(cfg, path, expected_s=None):
 
 def bound(check, approved_s=None) -> bool:
     """A saved pass of a whole export, made under this sampler and policy for the bytes it names, tied to an approved
-    length (approved_s: production's own record of it, which it must equal)."""
+    length (approved_s: production's own record of it, which it must equal). The checked interval must reach the
+    export's own verified picture end (picture_s): a length near the approved one isn't enough."""
     got = (check or {}).get("locker")
     if not isinstance(got, dict):
         return False
     sha, want, span = check.get("sha256"), got.get("expected_s"), got.get("interval")
+    picture = got.get("picture_s")
     return ((got.get("sampler"), got.get("policy")) == (SAMPLER, VERSION) and bool(sha) and got.get("sha256") == sha
             and _length(want) and isinstance(span, list) and len(span) == 2 and span[0] == 0 and _length(span[1])
-            # the picture is within LENGTH_S of the cut, and sound may carry the file TAIL_S past the picture
-            and abs(span[1] - want) <= float(frame_coverage.LENGTH_S + frame_coverage.TAIL_S)
+            # the picture is within LENGTH_S of the cut; the check ran to it, or up to TAIL_S past it for sound
+            and _length(picture) and abs(picture - want) <= float(frame_coverage.LENGTH_S)
+            and -float(frame_coverage.ROUNDING_S) <= span[1] - picture <= float(frame_coverage.TAIL_S)
             and (approved_s is None or (_length(approved_s) and abs(want - approved_s) < 0.001)))

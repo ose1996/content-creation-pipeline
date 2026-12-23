@@ -65,7 +65,7 @@ class LockerRoom(unittest.TestCase):
         ready = self.folder / "ready"
         with patch("ingest.probe", return_value={"duration_s": 3}), patch("locker_room._sample", return_value=False):
             with self.assertRaisesRegex(RuntimeError, room.EXCLUDE):
-                autoedit.reuse_render(self.cfg, "id", {}, {"output": str(self.file)}, ready)
+                autoedit.reuse_render(self.cfg, "id", {}, {"output": str(self.file), "res": {"expected_s": 3.0}}, ready)
         self.assertFalse(ready.exists())
         self.assertEqual(self.file.read_bytes(), b"synthetic")
 
