@@ -500,7 +500,8 @@ class SecondReviewHold(Base):
                 d["items"][0]["current"]["card"]["preview"] = {**good, field: value}
                 world = self.build(document=d)
                 for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
-                    self.assertEqual((e["state"], self.codes(e)), ("held", ["uncertain_delivery"]))
+                    want = ["uncertain_delivery"] + (["duplicate_delivery"] if field == "link" else [])
+                    self.assertEqual((e["state"], self.codes(e)), ("held", want))  # a second link is a second file
                 self.assertEqual(world.effects, [])
                 self.assertEqual(world.items[0]["current"]["card"]["preview"][field], value)
 
@@ -509,7 +510,8 @@ class SecondReviewHold(Base):
         hr.recover(world, IID, self.state)
         world.items[0]["current"]["card"]["preview"]["link"] = "synthetic://drive/syn-other"
         e = hr.recover(world, IID, self.state)
-        self.assertEqual((e["state"], self.codes(e), len(world.effects)), ("held", ["preview_unverified"], 4))
+        self.assertEqual((e["state"], len(world.effects)), ("held", 4))
+        self.assertIn("preview_unverified", self.codes(e))
 
     def test_completion_that_no_longer_verifies_stops_expansion(self):
         changes = {
@@ -655,7 +657,8 @@ class ThirdReviewHold(Base):
         self.assertEqual(self.kinds(world), sent)
         world.items[0], world.drive = saved["item"], saved["drive"]  # the cause goes away; the step stays spent
         # a file that was observed and is now gone still holds the item
-        after = ["duplicate_delivery", "uncertain_delivery"] if code == "duplicate_delivery" else ["not_sent"]
+        after = {"duplicate_delivery": ["duplicate_delivery", "uncertain_delivery"],
+                 "downstream_delivery": ["downstream_delivery"]}.get(code, ["not_sent"])
         for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
             self.assertEqual((e["state"], e["qa_passed"], self.codes(e)), ("held", qa, after))
         self.assertEqual(self.kinds(world), sent)
@@ -1125,7 +1128,8 @@ class SixthReviewHold(Base):
                 self.assertIn(code, self.codes(e))
                 self.assertFalse((self.state / "staging").exists())
                 world.items[0] = saved
-                self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["not_sent"])
+                spent = code if code == "downstream_delivery" else "not_sent"
+                self.assertEqual(self.codes(hr.recover(world, IID, self.state)), [spent])
                 self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
                 self.assertEqual(world.effects, [])
 
@@ -1288,11 +1292,11 @@ class SeventhReviewHold(Base):
                 spoil(world)
                 self.assertEqual(hr.recover(world, IID, self.state)["state"], "held")
                 later = self.restarted()
-                self.assertEqual(self.codes(hr.recover(later, IID, self.state)), ["uncertain_delivery"])
+                self.assertIn("uncertain_delivery", self.codes(hr.recover(later, IID, self.state)))
                 self.assertEqual(later.effects, [])
-                back = self.restarted(drive_file("syn-old", NAME))  # the very same file returns: it is adopted
-                self.assertEqual(hr.recover(back, IID, self.state)["state"], "recovered")
-                self.assertNotIn("upload", self.kinds(back))
+                back = self.restarted(drive_file("syn-old", NAME))  # even the very same file returning
+                self.assertEqual(hr.recover(back, IID, self.state)["state"], "held")
+                self.assertEqual(back.effects, [])
 
     def test_a_report_remembers_nothing_and_writes_nothing(self):
         world = self.build()
@@ -1305,6 +1309,194 @@ class SeventhReviewHold(Base):
     def test_unusable_observations_or_an_earlier_version_stop_everything(self):
         for n, statement in enumerate(("drop table seen", "insert into seen values ('%s', 'a b')" % IID,
                                        "pragma user_version = 5")):
+            with self.subTest(case=n):
+                world = self.build()
+                hr._journal(self.state, write=True).close()
+                with contextlib.closing(sqlite3.connect(self.state / "held-recovery.db")) as db:
+                    db.execute(statement)
+                    db.commit()
+                for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                    self.assertEqual(self.codes(e), ["store_unavailable"])
+                self.assertEqual(world.effects, [])
+
+
+class EighthReviewHold(Base):
+    """The findings of the independent review of e2ad3c7: one observation point, and doubt that stays."""
+
+    def restarted(self, *files):
+        self.n += 1
+        d = doc()
+        d["drive"] = list(files)
+        return Faulty(d, self.tmp / f"restart{self.n}")
+
+    def receipt(self, kind="drive_preview", file_id="syn-r"):
+        return {"kind": kind, "state": "verified", "file_id": file_id, "sha256": SHA}
+
+    def preview(self, file_id="syn-r"):
+        return {"status": hr.READY, "file_id": file_id, "sha256": SHA, "version": 2, "qa": "passed",
+                "link": f"synthetic://drive/{file_id}"}
+
+    def assert_held_after_restart(self, *codes):
+        later = self.restarted()
+        for e in (hr.recover(later, IID, self.state), hr.report(later, self.state)[0]):
+            self.assertEqual(e["state"], "held")
+            for code in codes:
+                self.assertIn(code, self.codes(e))
+        self.assertEqual((later.effects, later.drive), ([], {}))
+
+    def test_identity_in_an_invalid_card_is_kept_before_validation(self):
+        def card(**kw):
+            return lambda c: c["card"].update(kw)
+        with_receipt = lambda c: c["receipts"].append(self.receipt())  # noqa: E731
+        shapes = {
+            "unrelated card field": (with_receipt, card(publish_decision="bank")),
+            "missing section": (with_receipt, lambda c: c.pop("queued")),
+            "receipts not a list": (lambda c: c.update(receipts=self.receipt()),),
+            "receipt half written": (lambda c: c.update(receipts=[{"file_id": "syn-r"}]),),
+            "preview half written": (card(preview={"file_id": "syn-r"}),),
+            "link alone": (card(preview={"link": "synthetic://drive/syn-r"}),),
+            "card not a mapping": (with_receipt, lambda c: c.update(card="gone")),
+        }
+        for name, changes in shapes.items():
+            with self.subTest(shape=name):
+                world = self.build()
+                for change in changes:
+                    change(world.items[0]["current"])
+                self.assertIn("evidence_malformed", self.codes(hr.recover(world, IID, self.state)))
+                self.assertEqual(world.effects, [])
+                self.assert_held_after_restart("evidence_malformed", "uncertain_delivery")
+
+    def test_identity_is_kept_when_the_item_key_is_invalid(self):
+        world = self.build()
+        world.items[0]["current"]["receipts"].append(self.receipt())
+        world.drive["syn-f"] = drive_file("syn-f", NAME)
+        world.items[0]["key"]["extra"] = 1
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["evidence_malformed"])
+        self.assertEqual(world.effects, [])
+        self.assert_held_after_restart("evidence_malformed", "uncertain_delivery", "duplicate_delivery")
+
+    def seen_once(self, world, what):
+        """what is visible to the next look only."""
+        saved = (copy.deepcopy(world.items[0]["current"]), copy.deepcopy(world.drive))
+        current = world.items[0]["current"]
+        if what == "receipt":
+            current["receipts"].append(self.receipt())
+        elif what == "preview":
+            current["card"]["preview"] = self.preview()
+        else:
+            world.drive["syn-r"] = drive_file("syn-r", "elsewhere.mp4")
+
+        def observe(iid):
+            look = hr.SyntheticWorld.observe(world, iid)
+            del world.observe
+            world.items[0]["current"]["receipts"] = saved[0]["receipts"]
+            world.items[0]["current"]["card"]["preview"] = saved[0]["card"]["preview"]
+            world.drive.pop("syn-r", None)
+            return look
+        world.observe = observe
+
+    def test_identity_seen_only_at_a_readback_is_kept(self):
+        for effect, sent in (("set_status", ["qa", "transition"]), ("upload", ["qa", "transition", "upload"])):
+            for what in ("receipt", "preview", "file"):
+                with self.subTest(after=effect, what=what):
+                    world = self.build()
+
+                    def then(*a, world=world, what=what, real=getattr(hr.SyntheticWorld, effect)):
+                        out = real(world, *a)
+                        self.seen_once(world, what)
+                        return out
+                    setattr(world, effect, then)
+                    self.assertEqual(hr.recover(world, IID, self.state)["state"], "held")
+                    self.assertEqual(self.kinds(world), sent)
+                    self.assert_held_after_restart("uncertain_delivery")
+
+    def test_identity_seen_at_any_single_read_is_kept_across_restart(self):
+        counter = self.build()
+        looks = []
+
+        def count(iid):
+            looks.append(iid)
+            return hr.SyntheticWorld.observe(counter, iid)
+        counter.observe = count
+        self.assertEqual(hr.recover(counter, IID, self.state)["state"], "recovered")
+        self.assertGreater(len(looks), 8)
+        for k in range(len(looks)):
+            for what in ("receipt", "file"):
+                with self.subTest(look=k, what=what):
+                    world = self.build()
+                    n = [0]
+
+                    def observe(iid, world=world, n=n, k=k, what=what):
+                        current = world.items[0]["current"]
+                        before = copy.deepcopy(current["receipts"])
+                        if n[0] == k and what == "receipt":
+                            current["receipts"].append(self.receipt())
+                        look = hr.SyntheticWorld.observe(world, iid)
+                        current["receipts"] = before
+                        n[0] += 1
+                        return look
+                    world.observe = observe
+                    if what == "file":
+                        real = hr.SyntheticWorld.listing
+
+                        def listing(world=world, n=n, k=k, real=real):
+                            extra = [drive_file("syn-r", "elsewhere.mp4")] if n[0] == k else []
+                            return real(world) + extra
+                        world.listing = listing
+                    self.assertEqual(hr.recover(world, IID, self.state)["state"], "held")
+                    uploads = self.kinds(world).count("upload")
+                    self.assertLessEqual(uploads, 1)
+                    later = self.restarted(*world.drive.values())
+                    later.items = copy.deepcopy(world.items)
+                    e = hr.recover(later, IID, self.state)
+                    self.assertEqual(e["state"], "held")
+                    self.assertIn("uncertain_delivery", self.codes(e))
+                    self.assertEqual(later.effects, [])
+
+    def test_partial_drive_record_is_kept(self):
+        for bad in ({"file_id": "syn-r", "name": NAME}, {"file_id": "syn-r", "sha256": SHA.upper()}):
+            with self.subTest(bad=sorted(bad)):
+                world = self.build()
+                world.drive["syn-r"] = bad
+                self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["evidence_malformed"])
+                self.assert_held_after_restart("evidence_malformed", "uncertain_delivery")
+
+    def test_unreadable_trusted_hash_still_keeps_a_file_named_for_the_item(self):
+        world = self.build()
+        world.drive["syn-r"] = drive_file("syn-r", NAME)
+        world.items[0]["trusted"] = None
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["evidence_malformed"])
+        self.assert_held_after_restart("uncertain_delivery")
+
+    def test_doubt_stays_after_the_data_is_tidied(self):
+        def card(**kw):
+            return lambda w: w.items[0]["current"]["card"].update(kw)
+        for code, spoil in (
+                ("evidence_malformed", card(publish_decision="bank")),
+                ("downstream_delivery",
+                 lambda w: w.items[0]["current"]["receipts"].append(self.receipt("metricool"))),
+                ("uncertain_delivery", card(preview=self.preview(PID) | {"qa": "failed"}))):
+            with self.subTest(code=code):
+                world = self.build()
+                tidy = copy.deepcopy(world.items[0])
+                spoil(world)
+                self.assertIn(code, self.codes(hr.recover(world, IID, self.state)))
+                world.items[0] = tidy
+                for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                    self.assertEqual(e["state"], "held")
+                    self.assertIn(code, self.codes(e))
+                self.assertEqual(world.effects, [])
+
+    def test_a_plain_hold_is_not_made_durable(self):
+        world = self.build()
+        world.items[0]["current"]["permissions"]["drive_write"] = False
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["permission_missing"])
+        world.items[0]["current"]["permissions"]["drive_write"] = True
+        self.assertEqual(hr.recover(world, IID, self.state)["state"], "recovered")
+
+    def test_unusable_holds_or_an_earlier_version_stop_everything(self):
+        for n, statement in enumerate(("drop table holds", "insert into holds values ('%s', 'nonsense')" % IID,
+                                       "pragma user_version = 6")):
             with self.subTest(case=n):
                 world = self.build()
                 hr._journal(self.state, write=True).close()

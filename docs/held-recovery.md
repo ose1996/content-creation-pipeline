@@ -39,10 +39,17 @@ next action.
   holds are left as they are.
 
 ## Observed files
-Every Drive ID that a receipt, the card or a search shows for an item is written to the journal before that look is
-judged, also when the run then holds. From then on that file must still be there and unchanged: if it disappears, or
+The card and Drive are read in one place. Every Drive ID that can be made out there, in a receipt, a preview, a link or
+a matching file, even in partial or invalid data, is written to the journal before anything is validated, also when the
+run then holds. From then on that file must still be there and unchanged: if it disappears, or
 another file stands in for it, the item is held and nothing is uploaded, across restarts. `report` writes nothing, so a
 file only `report` has seen is not remembered.
+
+## Durable holds
+Malformed or conflicting records, uncertain or duplicate delivery, an observed downstream delivery, a preview that no
+longer verifies and records that moved during verification hold the item for good in that journal. Repairing the data
+doesn't clear it. An unreadable record holds that run only. A malformed Drive record holds every item evaluated while it
+is there.
 
 ## Recovery
 Exclusive lock, then: verified staging copy, playback and visual checks, Blocked → Rendered, one private file, the
