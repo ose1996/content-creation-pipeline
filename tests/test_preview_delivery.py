@@ -811,6 +811,13 @@ class InFlightAcrossTheChange(LockerEvidence):
         before.reconcile(self.cfg)
         self.assertEqual((self.drive.uploads, self.status()), (0, "Delivery failed"))
 
+    def test_a_delivered_preview_is_left_alone_by_the_upgrade(self):
+        pd.reconcile(self.cfg)
+        before = (len(self.notion.writes), self.drive.uploads)
+        self.cfg["broll"] = {"locker_room_exclusion": True}
+        pd.reconcile(self.cfg)
+        self.assertEqual((len(self.notion.writes), self.drive.uploads), before)
+
 
 class ReleaseBoundaries(LockerEvidence):
     eligible = Release.eligible
