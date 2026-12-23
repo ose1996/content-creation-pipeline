@@ -305,7 +305,11 @@ def package_post(cfg: dict, con: sqlite3.Connection, sid: str, title: str, out: 
     def build(c, caps) -> dict:
         return make_package(cfg, sid, render, nets, caps, f"{local_time(cfg, c['publish_time']):%Y-%m-%dT%H:%M}")
     pk = build(c, caps)
-    if pk["digest"] == prev.get("digest"):
+    def content(p: dict) -> dict:
+        return {k: v for k, v in p.items() if k not in ("post", "digest")}
+    # turning single_post_instruction on or off alone never issues a package again
+    if pk["digest"] == prev.get("digest") or (prev and content(pk) == content(prev)
+                                              and pk.get("post") != prev.get("post")):
         keep()
         return False
     c, caps, probs = inputs()  # again, right before it is written down

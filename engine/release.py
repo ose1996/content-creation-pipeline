@@ -898,9 +898,11 @@ def make_package(cfg: dict, ref: str, render: dict, nets: list[str], copy: dict,
     """render: {"version", "file", "drive_id", "sha256", "md5", "link"}; slot: planner-local, to the minute."""
     pol = common.signoff_policy(cfg)  # only a delegated profile's packages carry one: the default package is unchanged
     mode = common.release_mode(cfg)  # only an automatic-release profile's packages carry one (OF-007)
+    post = common.post_mode(cfg)  # only a single-instruction profile's new packages carry one
     pk = {"ref": ref, **{k: render.get(k) for k in ("version", "file", "drive_id", "sha256", "md5", "link")},
           "networks": sorted(nets), "copy": {n: copy[n] for n in sorted(nets)}, "slot": slot, "timezone": tz_of(cfg),
-          **({"signoff": pol} if pol else {}), **({"release": mode} if mode else {})}
+          **({"signoff": pol} if pol else {}), **({"release": mode} if mode else {}),
+          **({"post": post} if post else {})}
     return {**pk, "digest": common.digest(pk)}
 
 
@@ -915,17 +917,24 @@ def package_line(cfg: dict, pk: dict) -> str:
             f"{pk['drive_id']} · package {pk['digest'][:12]}")
 
 
+def post_line(cfg: dict, pk: dict) -> str:
+    """The one exact instruction that posts a single-instruction package: the whole package ID, so it fits no other."""
+    return f"{pk['signoff']['final']} post {pk['digest']}"
+
+
 def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> list[dict]:
     """The package as it stands on the card. The copy and the sign-off line are quotes under a top-level heading, so
     nothing production writes here is ever read as approved copy or as a sign-off."""
     from publish import NET_LABEL
     when, pol = datetime.fromisoformat(pk["slot"]).replace(tzinfo=ZoneInfo(pk["timezone"])), pk.get("signoff")
+    one = pk.get("post") == common.ONE_INSTRUCTION
 
     def b(t, text):
         return {"object": "block", "type": t, t: {"rich_text": notion_api.rt(text)}}
     out = [b("heading_1", f"Release package v{pk['version']} · {pk['digest'][:12]}"),
            b("paragraph", f"For {pol['final'] if pol else common.creator(cfg)}: this is exactly what would go out. If the "
-                          "video, any copy or the time changes, a new package is made and needs a new sign-off."
+                          "video, any copy or the time changes, a new package is made and needs a new "
+                          + ("posting instruction." if one else "sign-off.")
                           + (f" Replaces package {replaces}." if replaces else "")),
            b("bulleted_list_item", f"Private preview (not shared by link): {pk['link']}"),
            b("bulleted_list_item", f"File: {pk['file']} · Drive file ID {pk['drive_id']} · SHA-256 {pk['sha256']}"),
@@ -933,12 +942,19 @@ def package_blocks(cfg: dict, pk: dict, checks: str, replaces: str | None) -> li
            b("bulleted_list_item", f"Goes out: {when:%a %b %d %Y, %I:%M %p %Z} ({pk['timezone']}) on "
                                    + ", ".join(NET_LABEL.get(n, n) for n in pk["networks"]))]
     if pk.get("release") == common.AUTOMATIC:
-        out.append(b("bulleted_list_item", AUTO_WORDING))
+        out.append(b("bulleted_list_item", ONE_WORDING if one else AUTO_WORDING))
     for n in pk["networks"]:
         c = pk["copy"][n]
         out.append(b("heading_2", f"Copy for {NET_LABEL.get(n, n)}, as approved"))
         out += [b("quote", f"{k.capitalize()}: {', '.join(v) if isinstance(v, list) else v}")
                 for k in ("title", "text", "description", "tags") if (v := c.get(k))]
+    if one:
+        how = (f"To post this exact package, {pol['final']} gives this one instruction: type the line below, alone, as "
+               "ordinary text under the heading \"Founder sign-off\" on this card, from the Notion account shared with "
+               f"{pol['for']} (Notion shows only that shared account, never who typed it). Type it at least a minute "
+               "after this package appears. No other approval or release line is needed. Publish decision Schedule picks "
+               "the slot and platforms above; Hold, Bank or a change request still stops it.")
+        return out + [b("heading_2", "To post"), b("paragraph", how), b("quote", post_line(cfg, pk))]
     how = (f"{pol['final']} types both lines under the heading \"Founder sign-off\" on this card, from the Notion account "
            f"shared with {pol['for']} (Notion shows only that shared account, never who typed them): the first is the final "
            "sign-off of this exact package, the second authorizes its release." if pol else
@@ -954,6 +970,13 @@ AUTO_WORDING = ("Automatic release: once this package is signed off, its release
                 "as anyone with the link can view, and schedules one Metricool entry per platform to publish at the time "
                 "above. Nobody schedules it by hand. Production tries once, never retries, moves or deletes anything, and "
                 "leaves anything unclear for a person to reconcile.")
+
+
+ONE_WORDING = ("Automatic release: once the one posting instruction below is given for this package and the Publish "
+               "decision is Schedule, production itself copies this exact file to a new Google Drive folder, shares only "
+               "that copy as anyone with the link can view, and schedules one Metricool entry per platform to publish at "
+               "the time above. Nobody schedules it by hand. Production sends each entry once, moves or deletes nothing, "
+               "and leaves anything unclear for a person to reconcile.")
 
 
 def release_line(cfg: dict, pk: dict) -> str:
@@ -1036,6 +1059,62 @@ def package_display_problem(cfg: dict, top: list[dict], pk: dict, view: dict | N
     return None, top[i]
 
 
+def post_instruction(cfg: dict, pk: dict, top: list[dict], heading: dict, uid: str, seen: dict | None) -> str | None:
+    """None if the one posting instruction for this very package stands in the sign-off section: the whole text of one
+    ordinary top-level block, plain, written and last edited by the shared account, and created in a later minute than
+    the package's heading. Toggles and anything nested aren't looked into; comments are never read. Raises NotionError
+    when production's own account can't be read, since its words could then pass for an instruction."""
+    bot = notion_api.bot_id(cfg)
+    if not bot:
+        raise notion_api.NotionError("production's own Notion account couldn't be read")
+    if common.notion_uuid(bot) == common.notion_uuid(uid) or bot == uid:
+        return ("the configured account is production's own integration account, so its writing can't be told from an "
+                "instruction: set production_review.identities to the shared account")
+    cmd, d12 = post_line(cfg, pk), pk["digest"][:12]
+    fix = f"Type exactly this, alone, as ordinary text under \"Founder sign-off\": {cmd}"
+    heads = [i for i, b in enumerate(top) if b.get("type") in notion_api.HEADINGS
+             and norm(notion_api.block_text(b)).lower().rstrip(":") == "founder sign-off"]
+    if not heads:
+        return f"no posting instruction for this package yet (the card has no \"Founder sign-off\" heading). {fix}"
+    if len(heads) > 1:
+        return f"the card needs exactly one \"Founder sign-off\" heading (it has {len(heads)}). {fix}"
+    head = top[heads[0]]
+    if head.get("has_children") or (head.get(head["type"]) or {}).get("is_toggleable"):
+        return f"\"Founder sign-off\" is a toggle, where no instruction counts: make it an ordinary heading. {fix}"
+    body = []
+    for b in top[heads[0] + 1:]:
+        if b.get("type") in notion_api.HEADINGS and notion_api.HEADINGS[b["type"]] <= notion_api.HEADINGS[head["type"]]:
+            break
+        body.append(b)
+    named = [b for b in body if d12 in _raw(b)]
+    if not named:
+        return f"no posting instruction for this package yet. {fix}"
+    if len(named) > 1:
+        return (f"{len(named)} lines under \"Founder sign-off\" name package {d12}: delete all of them and type the "
+                f"instruction once. {fix}")
+    b = named[0]
+    rich = (b.get(b.get("type")) or {}).get("rich_text") or []
+    styled = any(x.get("type") not in (None, "text") or x.get("href") or (x.get("text") or {}).get("link")
+                 or any((x.get("annotations") or {}).get(k) for k in ("strikethrough", "code")) for x in rich)
+    if b.get("type") not in notion_api.TEXT_BLOCKS or b.get("has_children") or styled or _raw(b).strip() != cmd:
+        return (f"the line naming package {d12} isn't exactly the instruction as plain ordinary text (no quote, code, "
+                f"strikethrough, link, toggle, extra or nested words): delete it. {fix}")
+    if not notion_api.by_person(b, uid):
+        return ("the posting instruction wasn't written and last edited by the shared Notion account (another or an "
+                f"unknown author): delete it. {fix}")
+    made, posted = _when(b.get("created_time")), _when(heading.get("created_time"))
+    if made is None or posted is None:
+        return f"Notion doesn't say when the instruction or this package was written. Delete the line. {fix}"
+    if made < posted:
+        return f"the posting instruction was written before this package was put on the card: delete it. {fix}"
+    if made == posted:
+        return ("waiting: the instruction and this package carry the same minute, so Notion can't show which came first. "
+                f"Delete the line. {fix}")
+    if seen is not None:
+        seen["posting instruction"] = [str(b.get("id"))]
+    return None
+
+
 def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None, seen: dict | None = None) -> str | None:
     """None if the package stands on the card exactly as it was put there (package_display_problem), and the creator's
     exact sign-off line for this very package and the line authorizing its release both stand in the sign-off section,
@@ -1047,6 +1126,14 @@ def package_signoff(cfg: dict, card_url: str, pk: dict, view: dict | None = None
     the shared account (identities.creator and .reviewer the same id), and any other line naming this package fails."""
     who, uid, pol = common.creator(cfg), common.identity(cfg, "creator"), pk.get("signoff")
     top = notion_api.children(cfg, notion_api.page_id(card_url))
+    if pk.get("post"):  # one instruction instead of the two lines
+        if not pol or not uid or uid != common.identity(cfg, "reviewer"):
+            return ("production_review.identities.creator and .reviewer aren't one shared Notion account, so no posting "
+                    "instruction can be verified")
+        shown, heading = package_display_problem(cfg, top, pk, view)
+        if shown:
+            return shown + ". No instruction counts while the card shows anything other than the package production posted"
+        return post_instruction(cfg, pk, top, heading, uid, seen)
     blocks = notion_api.section_blocks(cfg, card_url, "Founder sign-off", top)
     if blocks is None:
         return "the card has no \"Founder sign-off\" section"
@@ -1096,6 +1183,13 @@ MODE_CHANGED = ("this package was made for another way of release than the profi
                 "automatic_release changed), so no sign-off of it counts: a new package is made for a new sign-off")
 
 
+SINGLE_OFF = ("this package was made for one posting instruction, and production_review.single_post_instruction is no "
+              "longer on and valid, so nothing posts it: turn the option back on, or change the card so a new package is "
+              "made")
+READ_FAILED = "couldn't read the card"  # how every failed card read begins
+READ_WAIT = READ_FAILED + " directly from Notion, so nothing is sent; production tries again by itself"
+
+
 def stored_record(con: sqlite3.Connection, ref: str) -> tuple[str | None, dict | None]:
     """(its text, its contents) of the post's publish record as it stands on disk now; (None, None) when there is none or
     it can't be read. Read on this connection without starting anything, so it sees what other connections committed."""
@@ -1130,7 +1224,7 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
     be read stop it first, before the card or anything else is read, and it says those checks weren't made."""
     from publish import package_copy
     from script import approval_problem, plan_code
-    bad_ids = common.identity_problems(cfg) + common.delegation_problems(cfg)
+    bad_ids = common.identity_problems(cfg) + common.delegation_problems(cfg) + common.single_problems(cfg)
     if bad_ids:
         return [UNCHECKED + "; ".join(bad_ids)]
     pk, out = meta["package"], []
@@ -1138,6 +1232,8 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
         return [POLICY_CHANGED]
     if pk.get("release") != common.release_mode(cfg):  # made for another way of release: its sign-off doesn't carry over
         return [MODE_CHANGED]
+    if pk.get("post") and pk["post"] != common.post_mode(cfg):  # an older two-line package keeps its own rule
+        return [SINGLE_OFF]
     gone = stored_problem(con, ref, pk)  # the record as it stands on disk now, never the copy this run started from
     if gone:
         return [gone]
@@ -1180,6 +1276,10 @@ def package_problems(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str
         out += [so] if so else []
     except notion_api.NotionError as e:
         out.append(f"couldn't read the card directly from Notion ({str(e)[:200]})")
+    if common.api_only(cfg) and any(x.startswith(READ_FAILED) for x in out):
+        # the same words for one outage, so it is reported once; Notion's answer (it varies) goes to the watcher's log
+        print(f"{ref}: " + "; ".join(x for x in out if x.startswith(READ_FAILED))[:300])
+        out = [READ_WAIT] + [x for x in out if not x.startswith(READ_FAILED)]
     lead, when = common.release_rules(cfg)["min_lead_min"], datetime.fromisoformat(pk["slot"])
     if when <= datetime.now(ZoneInfo(tz_of(cfg))).replace(tzinfo=None) + timedelta(minutes=lead):
         out.append(f"{EXPIRED} {when:%a %b %d %I:%M %p} has passed or is under {lead:g} minutes away")

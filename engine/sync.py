@@ -1018,6 +1018,7 @@ def log_rows(cfg: dict, requests: bool = False) -> list[dict]:
                                "sorts": [{"timestamp": "created_time", "direction": "ascending"}]}):
         if p.get("archived") or p.get("in_trash"):
             continue
+        notion_api.require_props(cfg, p, ("Entry", "Details", "For", "Ref", "Reply", "Status", "Type", "Who", "Card"))
         r = {k: v if isinstance(v := notion_api.prop(p, k), str) else None
              for k in ("Entry", "Details", "For", "Ref", "Reply", "Status", "Type", "Who")}
         r["Card"] = ["https://app.notion.com/p/" + x["id"].replace("-", "")
@@ -1053,6 +1054,7 @@ def read_views(cfg: dict) -> dict:
                               {"filter": {"property": "Publish decision", "select": {"is_not_empty": True}}}):
         if p.get("archived") or p.get("in_trash"):
             continue
+        notion_api.require_props(cfg, p, ("Name", "Publish decision", "Publish time", "Production status"))
         when = notion_api.prop(p, "Publish time") or {}
         decisions.append({"Name": text(p, "Name"), "Publish decision": text(p, "Publish decision"),
                           "Production status": text(p, "Production status"),
@@ -1126,7 +1128,10 @@ def inbox(cfg: dict, con: sqlite3.Connection, snap: dict) -> None:
     try:
         res = read_views(cfg)
     except Exception as e:  # noqa: BLE001  (the API can't read them now: read the views through Claude as before)
-        print(f"log: Notion API read failed ({str(e)[:150]}); reading the views through Claude")
+        res = {"error": f"Notion API read failed: {str(e)[:150]}"} if common.api_only(cfg) else None
+        if res is None:
+            print(f"log: Notion API read failed ({str(e)[:150]}); reading the views through Claude")
+    if res is None:
         with common.attempt_context(task="notion-read-fallback",
                                     job_id=job(cfg, "notion-read", cycle(cfg, "inbox"))):
             res = json_in(run_claude(READ_PROMPT.format(log_view=cfg["notion"]["log_open_view"],

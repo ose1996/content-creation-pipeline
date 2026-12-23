@@ -377,7 +377,8 @@ def prior_problems(cfg: dict, con: sqlite3.Connection, ref: str, pk: dict, meta:
            for x in (meta.get("release") or {}).values()):
         return ["an earlier release of this post is on record, so production releases nothing for it automatically: a "
                 "person checks Metricool and schedules it by hand"]
-    if con.execute("select count(*) from auto_release where ref = ? and package != ?", (ref, pk["digest"])).fetchone()[0]:
+    if con.execute("select count(*) from auto_release where ref = ? and package != ? "
+                   "and state != 'waiting'", (ref, pk["digest"])).fetchone()[0]:
         return ["an automatic release of another package of this post is on record, so production releases nothing more "
                 "for it automatically: a person checks Metricool and schedules it by hand"]
     return []
@@ -420,7 +421,9 @@ def run(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
         con.execute(TABLE)
         con.commit()
         row = _row(con, pk["digest"])
-        if row:
+        # "waiting": a single-instruction release whose card couldn't be read before anything was copied or sent
+        waiting = bool(row and row["state"] == "waiting" and pk.get("post"))
+        if row and not waiting:
             return earlier(res, meta, pk, row)
         problems += prior_problems(cfg, con, ref, pk, meta)
     except sqlite3.Error:
@@ -454,6 +457,10 @@ def run(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
                 if text != base[0] or release.stored_problem(con, ref, pk, now):
                     con.rollback()
                     return False
+            if claim and waiting:  # taken up again, by one run only
+                n = con.execute("update auto_release set state = ?, owner = ?, detail = ?, updated = ? where package = ? "
+                                "and state = 'waiting'", (state, owner, detail, stamp(), pk["digest"])).rowcount
+            elif claim:
                 con.execute("insert into auto_release (package, ref, state, owner, detail, at, updated) values "
                             "(?, ?, ?, ?, ?, ?, ?)", (pk["digest"], ref, state, owner, detail, stamp(), stamp()))
                 n = 1
@@ -492,6 +499,11 @@ def run(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
             meta.update(per_network=True, networks=pk["networks"])
         return res
 
+    if pk.get("post"):  # the instruction, Schedule, holds and package once more, immediately before the claim
+        why = gate()
+        if why:
+            problems.extend(why)
+            return res
     if not write("open", "claimed", claim=True):  # durable before anything: of two runs only one ever claims it
         problems.append(f"{release.RECORD_CHANGED}, or another run claimed this automatic release first")
         return res
@@ -500,6 +512,9 @@ def run(cfg: dict, con: sqlite3.Connection, ref: str, card_url: str, meta: dict,
     if why:
         return stop([why])
     why = gate()  # the read is slow: everything again after it
+    if why and pk.get("post") and any(x.startswith(release.READ_FAILED) for x in why) and write("waiting", "claimed"):
+        problems.extend(why)  # nothing copied or sent: the claim is kept, and a later run takes it up
+        return res
     if why:
         return stop(["after the planner read, this no longer holds: " + "; ".join(why)])
     folder = f"{FOLDER}/{secrets.token_hex(16)}"

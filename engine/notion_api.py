@@ -142,10 +142,36 @@ def prop(page: dict, name: str):
     return p.get(t)
 
 
+def complete(cfg: dict, r) -> dict:
+    """A list answer as read. For publishing reads that must be complete (common.api_only), an answer that doesn't say in
+    a known shape whether there is more is a failure, never an empty or finished list."""
+    import common
+    if common.api_only(cfg):
+        rows, more = (r.get("results"), r.get("has_more")) if isinstance(r, dict) else (None, None)
+        if not (isinstance(rows, list) and all(isinstance(x, dict) for x in rows) and type(more) is bool
+                and (not more or (isinstance(r.get("next_cursor"), str) and r["next_cursor"]))):
+            raise NotionError("Notion answered a list in an unknown or incomplete shape")
+    return r
+
+
+def require_props(cfg: dict, page, names: tuple) -> None:
+    """For publishing reads (common.api_only): a page without one of the named properties (renamed or removed), or with
+    only part of a relation, is a failed read, never an empty value."""
+    import common
+    if not common.api_only(cfg):
+        return
+    props = page.get("properties") if isinstance(page, dict) else None
+    for name in names:
+        p = props.get(name) if isinstance(props, dict) else None
+        if not (isinstance(p, dict) and p.get("type") in p) or p.get("has_more"):
+            raise NotionError(f"the property \"{name}\" is missing or incomplete")
+
+
 def children(cfg: dict, block: str) -> list:
     out, cursor = [], None
     while True:
-        r = get(cfg, f"blocks/{block}/children?page_size=100" + (f"&start_cursor={cursor}" if cursor else ""))
+        r = complete(cfg, get(cfg, f"blocks/{block}/children?page_size=100"
+                              + (f"&start_cursor={cursor}" if cursor else "")))
         out += r.get("results") or []
         if not r.get("has_more"):
             return out
@@ -297,7 +323,9 @@ def version_notes(cfg: dict, page: str, version: int, top: list | None = None) -
 
 def card(cfg: dict, url: str) -> dict:
     """What release depends on, read straight from the card."""
-    return card_of(get(cfg, f"pages/{page_id(url)}"))
+    p = get(cfg, f"pages/{page_id(url)}")
+    require_props(cfg, p, ("Publish decision", "Publish time", "Script version", "Pre-edit review"))
+    return card_of(p)
 
 
 def card_of(p: dict) -> dict:
@@ -334,7 +362,7 @@ def query(cfg: dict, database: str, body: dict | None = None) -> list:
     out, cursor = [], None
     while True:
         b = dict(body or {}, page_size=100, **({"start_cursor": cursor} if cursor else {}))
-        r = get(cfg, f"databases/{page_id(database)}/query", b)
+        r = complete(cfg, get(cfg, f"databases/{page_id(database)}/query", b))
         out += r.get("results") or []
         if not r.get("has_more"):
             return out
@@ -384,7 +412,8 @@ def human_comments(cfg: dict, page: str) -> list[dict]:
     new text and time."""
     out, cursor = [], None
     while True:
-        r = get(cfg, f"comments?block_id={page_id(page)}&page_size=100" + (f"&start_cursor={cursor}" if cursor else ""))
+        r = complete(cfg, get(cfg, f"comments?block_id={page_id(page)}&page_size=100"
+                              + (f"&start_cursor={cursor}" if cursor else "")))
         out += r.get("results") or []
         if not r.get("has_more"):
             break

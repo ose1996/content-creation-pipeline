@@ -389,6 +389,37 @@ def tz_name(cfg: dict | None) -> str:
     return ((cfg or {}).get("metricool") or {}).get("timezone") or "UTC"
 
 
+SINGLE = "single_post_instruction"
+ONE_INSTRUCTION = "one_instruction"  # a package's "post" when one instruction releases it (part of its digest)
+
+
+def _single(cfg):
+    pr = cfg.get("production_review") if isinstance(cfg, dict) else None
+    return pr.get(SINGLE) if isinstance(pr, dict) else None
+
+
+def api_only(cfg) -> bool:
+    """Publishing reads use the Notion API alone, completely or not at all: single_post_instruction is set to anything but
+    false (a malformed value too, so it never loosens a read)."""
+    v = _single(cfg)
+    return v is not None and v is not False
+
+
+def single_problems(cfg) -> list[str]:
+    """Why production_review.single_post_instruction can't be used as set, by field name only; [] when off or valid."""
+    v, f = _single(cfg), f"production_review.{SINGLE}"
+    if v is None or v is False:
+        return []
+    if v is not True:
+        return [f"{f} isn't true or false"]
+    return [] if automatic_on(cfg) else [f"{f} needs production_review.{AUTO} on and set consistently"]
+
+
+def post_mode(cfg) -> str | None:
+    """How a new package is told to post: ONE_INSTRUCTION when the option is on and valid, else None (two lines)."""
+    return ONE_INSTRUCTION if _single(cfg) is True and automatic_on(cfg) else None
+
+
 # ---------- production review: one pass, opt-in (pipeline.json "production_review") ----------
 
 REVIEW_DEFAULTS = {  # off unless a profile sets "enabled": true; it changes live highlights only
@@ -415,6 +446,10 @@ REVIEW_DEFAULTS = {  # off unless a profile sets "enabled": true; it changes liv
                               # false, enabled true, automatic_release_profile naming this very profile and the delegated
                               # final sign-off on and valid (never a creator-only sign-off); else shut
     "automatic_release_profile": None,
+    "single_post_instruction": False,  # a NEW automatic package made with this on needs one exact posting instruction on
+                              # the shared account instead of the two sign-off lines (release.post_instruction). Only
+                              # exactly true with automatic_release on and valid; anything but absent or false also makes
+                              # the publishing reads strict: Notion API only, no model fallback
     "timezone": None,       # the timezone the review is run in; readiness() needs it to be READINESS_TIMEZONE, and
                               # the planner's (metricool.timezone) to be the same: card times are read in it
 }
@@ -625,7 +660,7 @@ def _review_problems(cfg: dict, sec: dict) -> list[str]:
             out.append(f"production_review.{k} isn't true or false")
     if modes_conflict(cfg):
         out.append(MODES_CONFLICT)
-    return out + delegation_problems(cfg) + automatic_problems(cfg)
+    return out + delegation_problems(cfg) + automatic_problems(cfg) + single_problems(cfg)
 
 
 def _mapping_problems(cfg: dict, sec: dict) -> list[str]:
