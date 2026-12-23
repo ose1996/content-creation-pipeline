@@ -26,7 +26,9 @@ next action.
   `incomplete_frame_coverage` failure for those exact bytes. The original still has that hash.
 - The card is this source, cut and version, with that plan and copy, Approved, not archived and still Blocked.
 - No other record claims the same card or export.
-- No active process, pending write, queued card work, downstream receipt, uncertain or duplicate delivery.
+- No active process, pending write, queued card work, downstream receipt, uncertain or duplicate delivery. Drive is
+  searched by name and by bytes before anything moves: a second match, other bytes or wider access holds the item.
+  Two records with one Drive ID make the records unusable.
 - Publish decision isn't Schedule and ordinary automation can't release the item.
 - Both write permissions are present. No exclusion, editorial conflict or unknown hold. Plain editorial and scheduling
   holds are left as they are.
@@ -34,13 +36,16 @@ next action.
 ## Recovery
 Exclusive lock, then: verified staging copy, playback and visual checks, Blocked → Rendered, one private file, the
 card's preview fields. Records, holds, permissions and the exact authorization (item, hash, all four actions) are read
-again before each. A pass counts only for the same bytes, interval, policy and sampler. Publish decision, publish time,
+again before each. A pass counts only for the same bytes, interval, policy and sampler, checked against the current
+requirements at every step and every later inspection. The staging copy is hashed again before upload, and only the
+hashed bytes are sent. Publish decision, publish time,
 holds, plan, copy and approval must not change. The original is only read.
 
 Each step is claimed in `held-recovery.db` before it runs. A claim found unfinished is adopted only when the world
 shows exactly its result (the status, the file under its saved ID, the card fields); otherwise the item is held and the
 write isn't repeated. An interrupted or failed check is never run again. While any recovery is started and unfinished,
-no other item is started. Another journal version is neither read nor rewritten.
+no other item is started. Another journal version is neither read nor rewritten. A journal whose steps are out of
+order, or whose evidence isn't exactly what its step writes, is `store_unavailable`.
 
 `qa_passed` and `preview_verified` are reported separately. `recovered` needs a fresh readback of the file (ID, hash,
 size, owner, access, type) and of the card.

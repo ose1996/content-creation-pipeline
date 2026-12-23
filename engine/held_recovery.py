@@ -61,6 +61,7 @@ REASONS = {
     "qa_uncertain": ("engineering", "The check couldn't decide. Keep the hold; don't run it again unasked."),
     "qa_interrupted": ("engineering", "A check started and left no result. It counts as spent."),
     "qa_evidence_mismatch": ("engineering", "The pass isn't bound to these bytes, interval, policy and sampler."),
+    "staged_changed": ("engineering", "The staging copy changed before upload. Nothing was sent."),
     "effect_uncertain": ("engineering", "Reconcile by stable ID. Don't repeat the write."),
     "preview_unverified": ("engineering", "Check the private file and the card by ID."),
 }
@@ -196,7 +197,9 @@ class SyntheticWorld:
         self.drive = {}
         for f in _list(doc["drive"]):
             _keys(f, "file_id name sha256 size owner access mime")
-            self.drive[_ident(f["file_id"])] = copy.deepcopy(f)
+            if _ident(f["file_id"]) in self.drive:  # neither record may hide the other
+                raise Stop("conflicting_records")
+            self.drive[f["file_id"]] = copy.deepcopy(f)
         self.effects: list[tuple] = []
         self.ids = 0
         originals = Path(root) / "originals"
@@ -250,8 +253,8 @@ class SyntheticWorld:
     def preview_meta(self, file_id):
         return copy.deepcopy(self.drive.get(file_id))
 
-    def find_previews(self, name):
-        return [copy.deepcopy(f) for f in self.drive.values() if f["name"] == name]
+    def find_previews(self, name, sha):
+        return [copy.deepcopy(f) for f in self.drive.values() if f["name"] == name or f["sha256"] == sha]
 
     def new_id(self) -> str:
         self.ids += 1
@@ -267,12 +270,12 @@ class SyntheticWorld:
         self.effects.append(("transition", iid))
         self._item(iid)["current"]["card"]["production_status"] = status
 
-    def upload(self, file_id: str, name: str, path: Path) -> None:
+    def upload(self, file_id: str, name: str, data: bytes) -> None:
         self.effects.append(("upload", file_id))
         if file_id in self.drive:
             raise ValueError("that ID exists")
-        self.drive[file_id] = {"file_id": file_id, "name": name, "sha256": file_sha256(path),
-                               "size": path.stat().st_size, "owner": self.owner, "access": [self.owner],
+        self.drive[file_id] = {"file_id": file_id, "name": name, "sha256": hashlib.sha256(data).hexdigest(),
+                               "size": len(data), "owner": self.owner, "access": [self.owner],
                                "mime": "video/mp4"}
 
     def write_preview(self, iid, preview: dict) -> None:
@@ -290,6 +293,18 @@ def _read(call, check=None):
         raise
     except Exception as e:  # noqa: BLE001  (unreadable is a reason, its text is never repeated)
         raise Stop("evidence_unavailable") from e
+
+
+def _preview_name(key: dict, sha: str) -> str:
+    return f"{key['source']}-c{key['cut'] or 0}-v{key['version']}-{sha[:12]}.mp4"
+
+
+def _existing(world, key: dict, sha: str, c: dict) -> set:
+    """Every private file the receipts, the card or a Drive search (by name or bytes) say may be this render."""
+    ids = {r["file_id"] for r in c["receipts"] if r["kind"] == "drive_preview"}
+    if c["card"]["preview"]:
+        ids.add(c["card"]["preview"]["file_id"])
+    return ids | set(_read(lambda: [_ident(f["file_id"]) for f in world.find_previews(_preview_name(key, sha), sha)]))
 
 
 def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict]:
@@ -345,6 +360,21 @@ def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict]:
     shown = card["preview"]
     if shown and (shown["sha256"] != sha or shown["version"] != key["version"]):
         why.append("uncertain_delivery")
+    if sha and "original_changed" not in why:  # before anything moves, not only when it is time to upload
+        upload = steps.get("upload", {})
+        saved, delivered = upload.get("evidence", {}).get("file_id"), upload.get("state") == "done"
+        found = _existing(world, key, sha, c)
+        if len(found | ({saved} if saved else set())) > 1:
+            why.append("duplicate_delivery")
+        size = _read(lambda: world.original(iid).stat().st_size)
+        for file_id in sorted(found):
+            if not _file_ok(world, file_id, sha, size):
+                why.append("preview_unverified" if delivered and file_id == saved else "uncertain_delivery")
+        if delivered and saved not in found:
+            why.append("preview_unverified")
+    qa = steps.get("qa", {})
+    if qa.get("state") == "done" and not _qa_bound(qa["evidence"], t):  # other requirements now: never reused
+        why.append("qa_evidence_mismatch")
     if c["automation_can_release"] or card["publish_decision"] == "Schedule":
         why.append("release_not_isolated")
     if not all(c["permissions"].values()):
@@ -390,17 +420,45 @@ def _journal(state: Path, write: bool):
         raise Stop("store_unavailable") from e
 
 
+def _check_row(step: str, state: str, ev) -> None:
+    """Exactly what this module writes for that step and state; anything else raises."""
+    if step == "qa":
+        _keys(ev, "baseline" + {"claimed": "", "done": " result", "failed": " code"}[state])
+        base = _keys(ev["baseline"], " ".join(CARD_KEPT))
+        _need(all(isinstance(base[k], str) for k in ("publish_decision", "plan_hash", "copy_hash", "approval")))
+        _need(base["publish_time"] is None or isinstance(base["publish_time"], str))
+        for hold in _list(base["holds"]):
+            _ident(hold)
+        if state == "done":
+            r = check_qa(ev["result"])
+            _need(r["playback"] == "pass" and r["visual"] == "pass")
+        elif state == "failed":
+            _need(ev["code"] in ("qa_failed", "qa_excluded", "qa_uncertain", "qa_evidence_mismatch"))
+    elif step == "upload":
+        _keys(ev, "file_id code" if state == "failed" else "file_id")
+        _ident(ev["file_id"])
+        _need(state != "failed" or ev["code"] == "staged_changed")
+    else:  # transition, card
+        _need(state != "failed")
+        _keys(ev, "")
+
+
 def _steps(db, iid: str) -> dict:
     if db is None:
         return {}
     try:
         rows = db.execute("select step, state, evidence from effects where item = ?", (iid,)).fetchall()
         steps = {s: {"state": st, "evidence": json.loads(ev)} for s, st, ev in rows}
-        if not all(s in ACTIONS and v["state"] in ("claimed", "done", "failed") and isinstance(v["evidence"], dict)
-                   for s, v in steps.items()):
-            raise ValueError("unknown journal row")
+        order = ACTIONS[:len(steps)]  # no step without every earlier one, each of them done
+        if len(rows) != len(steps) or set(steps) != set(order) \
+                or any(steps[s]["state"] != "done" for s in order[:-1]):
+            raise ValueError("impossible journal")
+        for name, row in steps.items():
+            if row["state"] not in ("claimed", "done", "failed"):
+                raise ValueError("unknown journal state")
+            _check_row(name, row["state"], row["evidence"])
         return steps
-    except (sqlite3.Error, ValueError) as e:
+    except (sqlite3.Error, ValueError, TypeError, Stop) as e:
         raise Stop("store_unavailable") from e
 
 
@@ -457,6 +515,16 @@ def _verified(world, iid: str, key: dict, t: dict, steps: dict) -> bool:
         and c["card"]["preview"] == _wanted(world, iid, key, t["export_sha256"], file_id)
 
 
+def _qa_current(world, iid: str, steps: dict) -> bool:
+    qa = steps.get("qa", {})
+    if qa.get("state") != "done":
+        return False
+    try:
+        return _qa_bound(qa["evidence"], _read(lambda: world.trusted(iid), check_trusted))
+    except Stop:
+        return False
+
+
 def _finished(world, iid: str, steps: dict) -> dict:
     """The report entry of a recovery whose last step is recorded. Reads only."""
     try:
@@ -464,7 +532,7 @@ def _finished(world, iid: str, steps: dict) -> dict:
         if not _verified(world, iid, key, t, steps):
             raise Stop("preview_unverified")
     except Stop as e:
-        return _entry(iid, "held", e.codes, qa=True)
+        return _entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps))
     return _entry(iid, "recovered", qa=True, preview=True)
 
 
@@ -473,11 +541,10 @@ def _unfinished(db, iid: str) -> None:
     if db is None:
         return
     try:
-        others = db.execute("select 1 from effects where item != ? and item not in "
-                            "(select item from effects where step = 'card' and state = 'done')", (iid,)).fetchone()
+        others = db.execute("select distinct item from effects where item != ?", (iid,)).fetchall()
     except sqlite3.Error as e:
         raise Stop("store_unavailable") from e
-    if others:
+    if [o for (o,) in others if _steps(db, o).get("card", {}).get("state") != "done"]:
         raise Stop("expansion_stopped")
 
 
@@ -505,11 +572,13 @@ def report(world, state: Path | None = None) -> list[dict]:
                 raise Stop(code if code in REASONS else "store_unavailable")
             if qa.get("state") == "claimed":
                 raise Stop("qa_interrupted")
+            if steps.get("upload", {}).get("state") == "failed":
+                raise Stop("staged_changed")
             if any(v["state"] != "done" for v in steps.values()):
                 raise Stop("effect_uncertain")
             out.append(_entry(iid, "eligible", authorized=_authorized(world, iid, t["export_sha256"])))
         except Stop as e:
-            out.append(_entry(iid, "held", e.codes, qa=steps.get("qa", {}).get("state") == "done"))
+            out.append(_entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps)))
     return out
 
 
@@ -555,7 +624,7 @@ def recover(world, iid: str, state: Path) -> dict:
             finally:
                 db.close()
     except Stop as e:
-        return _entry(iid, "held", e.codes, qa=steps.get("qa", {}).get("state") == "done")
+        return _entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps))
 
 
 def _run(world, iid: str, state: Path, db, steps: dict) -> None:
@@ -629,18 +698,14 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
         settle("transition", "done", {})
 
     # 3. one private file, under an ID saved before the upload
-    size = staged.stat().st_size
-    name = f"{key['source']}-c{key['cut'] or 0}-v{key['version']}-{sha[:12]}.mp4"
+    size = _read(lambda: world.original(iid).stat().st_size)
+    name = _preview_name(key, sha)
     step = steps.get("upload")
     if step is None:
         _, _, c = gate()
-        receipts = {r["file_id"] for r in c["receipts"] if r["kind"] == "drive_preview"}
-        if c["card"]["preview"]:
-            receipts.add(c["card"]["preview"]["file_id"])
-        same = _read(lambda: world.find_previews(name))
-        if len(same) > 1 or len(receipts | {f["file_id"] for f in same}) > 1:
+        existing = _existing(world, key, sha, c)
+        if len(existing) > 1:
             raise Stop("duplicate_delivery")
-        existing = receipts | {f["file_id"] for f in same}
         if existing:  # reconcile what is there; never upload beside it
             file_id = existing.pop()
             if not _file_ok(world, file_id, sha, size):
@@ -649,10 +714,17 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
         else:
             file_id = _read(world.new_id)
             claim("upload", {"file_id": file_id})
-            attempt(lambda: world.upload(file_id, name, staged))
-    file_id = steps["upload"]["evidence"].get("file_id")
-    if not isinstance(file_id, str):
-        raise Stop("store_unavailable")
+            try:
+                data = staged.read_bytes()
+            except OSError:
+                data = None
+            if data is None or hashlib.sha256(data).hexdigest() != sha:
+                settle("upload", "failed", {"file_id": file_id, "code": "staged_changed"})
+                raise Stop("staged_changed")
+            attempt(lambda: world.upload(file_id, name, data))
+    if steps["upload"]["state"] == "failed":
+        raise Stop("staged_changed")
+    file_id = steps["upload"]["evidence"]["file_id"]
     if not _file_ok(world, file_id, sha, size):
         raise Stop("effect_uncertain" if steps["upload"]["state"] != "done" else "preview_unverified")
     if steps["upload"]["state"] != "done":

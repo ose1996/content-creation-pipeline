@@ -357,6 +357,122 @@ class Rehearsal(Base):
         self.assertEqual(self.kinds(world), ["qa", "transition"])
 
 
+class ReviewHold(Base):
+    """The five findings of the independent review of 4224344."""
+
+    def build_drive(self, *files):
+        d = doc()
+        d["drive"] = list(files)
+        return self.build(document=d)
+
+    def stored(self, *rows):
+        with contextlib.closing(hr._journal(self.state, write=True)) as db:
+            for item_, step, state, evidence in rows:
+                text = evidence if isinstance(evidence, str) else json.dumps(evidence)
+                db.execute("insert into effects values (?, ?, ?, ?)", (item_, step, state, text))
+
+    def test_doubtful_drive_matches_hold_before_eligibility_or_any_effect(self):
+        for files, code in (
+                ([drive_file("syn-1", NAME), drive_file("syn-2", NAME)], "duplicate_delivery"),
+                ([drive_file("syn-1", NAME), drive_file("syn-2", "other.mp4")], "duplicate_delivery"),
+                ([drive_file("syn-1", NAME, "0" * 64)], "uncertain_delivery"),
+                ([drive_file("syn-1", NAME, access=["syn-owner", "anyone"])], "uncertain_delivery"),
+                ([drive_file("syn-1", "other.mp4", access=["anyone"])], "uncertain_delivery")):
+            with self.subTest(files=files):
+                world = self.build_drive(*files)
+                for e in (hr.report(world, self.state)[0], hr.recover(world, IID, self.state)):
+                    self.assertEqual((e["state"], self.codes(e)), ("held", [code]))
+                self.assertEqual(world.effects, [])
+                self.assertEqual(world.items[0]["current"]["card"]["production_status"], "Blocked")
+
+    def test_changed_requirements_stop_the_next_effect_and_a_finished_recovery(self):
+        for name, value in (("sampler", "s3"), ("policy", "p2"), ("interval", [0, 60])):
+            for after, done in (("qa", ["qa"]), ("set_status", ["qa", "transition"]),
+                                ("upload", ["qa", "transition", "upload"]),
+                                (None, ["qa", "transition", "upload", "card"])):
+                with self.subTest(name=name, after=after):
+                    world = self.build()
+
+                    def change(world=world):
+                        world.items[0]["trusted"]["qa_requirements"][name] = value
+                    if after:
+                        def then(*a, real=getattr(hr.SyntheticWorld, after), world=world, change=change):
+                            out = real(world, *a)
+                            change()
+                            return out
+                        setattr(world, after, then)
+                    first = hr.recover(world, IID, self.state)
+                    if not after:
+                        self.assertEqual(first["state"], "recovered")
+                        change()
+                    for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                        self.assertEqual((e["state"], e["qa_passed"]), ("held", False))
+                        self.assertIn("qa_evidence_mismatch", self.codes(e))
+                    self.assertEqual(self.kinds(world), done)
+
+    def test_changed_staging_copy_is_never_uploaded(self):
+        for spoil in (lambda p: p.write_bytes(b"swapped"), lambda p: p.unlink()):
+            world = self.build()
+            path = self.state / "staging" / f"{SHA}.mp4"
+
+            def new_id(world=world, path=path, spoil=spoil):
+                spoil(path)  # after the last gate, right before the upload
+                return hr.SyntheticWorld.new_id(world)
+            world.new_id = new_id
+            for e in (hr.recover(world, IID, self.state), hr.recover(world, IID, self.state),
+                      hr.report(world, self.state)[0]):
+                self.assertEqual((e["state"], self.codes(e)), ("held", ["staged_changed"]))
+            self.assertEqual((self.kinds(world), world.drive), (["qa", "transition"], {}))
+
+    def test_repeated_drive_id_is_conflicting_evidence(self):
+        for first, second in ((drive_file("syn-1", NAME, access=["anyone"]), drive_file("syn-1", NAME)),
+                              (drive_file("syn-1", NAME, "0" * 64), drive_file("syn-1", NAME)),
+                              (drive_file("syn-1", NAME), drive_file("syn-1", NAME))):
+            with self.assertRaises(hr.Stop) as caught:
+                self.build_drive(first, second)
+            self.assertEqual(caught.exception.codes, ["conflicting_records"])
+
+    def test_impossible_or_malformed_journal_is_never_success(self):
+        card = item()["current"]["card"]
+        base = {k: card[k] for k in hr.CARD_KEPT}
+        result = {**item()["qa_result"], "sha256": SHA}
+        qa = (IID, "qa", "done", {"baseline": base, "result": result})
+        move = (IID, "transition", "done", {})
+        up = (IID, "upload", "done", {"file_id": "syn-file-1"})
+        end = (IID, "card", "done", {})
+        journals = {
+            "card alone": [end],
+            "no qa": [move, up, end],
+            "gap": [qa, up, end],
+            "qa unfinished": [(IID, "qa", "claimed", {"baseline": base}), move, up, end],
+            "qa without result": [(IID, "qa", "done", {"baseline": base}), move, up, end],
+            "qa that failed": [(IID, "qa", "done", {"baseline": base, "result": {**result, "visual": "excluded"}}),
+                               move, up, end],
+            "empty baseline": [(IID, "qa", "done", {"baseline": {}, "result": result}), move, up, end],
+            "no file id": [qa, move, (IID, "upload", "done", {}), end],
+            "extra evidence": [qa, (IID, "transition", "done", {"x": 1})],
+            "not an object": [(IID, "qa", "done", "[]")],
+            "not json": [(IID, "qa", "done", "{")],
+            "unknown state": [(IID, "qa", "finished", {"baseline": base})],
+            "unknown step": [qa, (IID, "publish", "done", {})],
+        }
+        for name, rows in journals.items():
+            with self.subTest(journal=name):
+                world = self.build()
+                self.stored(*rows)
+                for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                    self.assertEqual((e["state"], e["qa_passed"], self.codes(e)),
+                                     ("held", False, ["store_unavailable"]))
+                self.assertEqual(world.effects, [])
+
+    def test_forged_finish_of_another_item_does_not_allow_expansion(self):
+        world = self.build()
+        self.stored((OTHER, "card", "done", {}))
+        for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+            self.assertEqual(self.codes(e), ["store_unavailable"])
+        self.assertEqual(world.effects, [])
+
+
 class Command(Base):
     def run_cli(self, *args):
         out = io.StringIO()
