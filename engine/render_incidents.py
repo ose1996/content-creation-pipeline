@@ -15,7 +15,6 @@ import errno
 import fcntl
 import hashlib
 import json
-import math
 import os
 import re
 import sqlite3
@@ -43,6 +42,10 @@ TRANSIENT_SQLITE = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
 JOB = re.compile(r"[A-Za-z0-9_.-]{1,80}(#[A-Za-z0-9_-]{1,20})?")
 FACTS = ("expected_samples", "decoded_samples", "expected_s", "decoded_s")  # a coverage failure's qa_facts
 ADVANCING = "progress is advancing again; waiting for the finished render"
+QA_SAID = {"coverage": "the pictures or timing couldn't be verified",
+           "exclusion": "a shot the footage rules exclude was found", "unknown": "a playback check didn't pass"}
+_NUMBER = f"(?:{'|'.join(k.replace('_', ' ') for k in FACTS)}) [0-9][0-9.e+-]*"
+QA_FIXED = re.compile(f"(?:{'|'.join(map(re.escape, QA_SAID.values()))})(?: \\({_NUMBER}(?:, {_NUMBER})*\\))?")
 DRIFTED = "not retried: the post, its approval or its owner changed"
 
 # class → (who acts next, the next step, what it blocks)
@@ -107,12 +110,46 @@ def _profile(cfg: dict) -> list | None:
     return [st.st_ino, st.st_mtime_ns, st.st_ctime_ns]
 
 
+def _attribute(error: BaseException, name: str):
+    try:
+        return getattr(error, name, None)
+    except Exception:  # noqa: BLE001  (a malformed error carries nothing)
+        return None
+
+
 def qa_code(error: BaseException) -> str | None:
     """The structured reason set where the check failed; None when there is none. Never taken from the message."""
-    v = getattr(error, "qa_code", None)
+    v = _attribute(error, "qa_code")
     if v is None:
         return None
-    return v if isinstance(v, str) and v in CODES else "unknown"
+    return next((code for code in CODES if type(v) is str and v == code), "unknown")
+
+
+def qa_numbers(error: BaseException) -> dict:
+    """The counts and timings a failed check supplied: only the listed names, only plain numbers of a sane size."""
+    facts = _attribute(error, "qa_facts")
+    if type(facts) is not dict:
+        return {}
+    return {k: facts[k] for k in FACTS if type(facts.get(k)) in (int, float) and 0 <= facts[k] <= 1e9}
+
+
+def said(error: BaseException) -> str:
+    """An error's words, for telling what kind it is. Never for a report."""
+    try:
+        return str(str(error))
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def qa_report(error: BaseException) -> str:
+    """All that is ever written about a failed playback check: fixed words for its qa_code, and its numbers."""
+    numbers = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in qa_numbers(error).items())
+    return QA_SAID[qa_code(error) or "unknown"] + (f" ({numbers})" if numbers else "")
+
+
+def qa_known(text) -> str:
+    """Stored words about a failed check, kept only when they are ones qa_report writes."""
+    return text if type(text) is str and QA_FIXED.fullmatch(text) else QA_SAID["unknown"]
 
 
 def clock() -> tuple[float, float, float]:
@@ -270,16 +307,13 @@ def render_failed(cfg: dict, job: str, revision: int, plan: dict, error: BaseExc
     """Note a render that was just held after its checks. con: the caller's own studio.db connection."""
     if not enabled(cfg):
         return None
-    facts = getattr(error, "qa_facts", None)
-    counts = {k: facts[k] for k in FACTS if isinstance(facts, dict) and type(facts.get(k)) in (int, float)
-              and math.isfinite(facts[k])}
-    return _note(cfg, job, revision, plan, qa_code(error) or "unknown", counts, con, now)
+    return _note(cfg, job, revision, plan, qa_code(error) or "unknown", qa_numbers(error), con, now)
 
 
 def hold_reason(error: BaseException) -> str | None:
     """A structured permission, budget or instruction-conflict reason; None when the error says none."""
-    v = getattr(error, "hold_code", None)
-    if isinstance(v, str) and v in HOLDS:
+    v = _attribute(error, "hold_code")
+    if type(v) is str and v in HOLDS:
         return v
     return "permission" if isinstance(error, PermissionError) else None
 

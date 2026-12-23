@@ -24,6 +24,8 @@ Turning it off stops every write and hides the incidents. Playback holds work th
 | budget | `hold_code` | the creator |
 | conflict | the card check's instruction conflict, or `hold_code` | the reviewer |
 
+The class never comes from an error message, and no failed check's message is reported: `script.py` writes fixed words for the `qa_code` ("QA failed: …") plus the four numbers, to the note, the card, the Production log and `watch.log`. The same goes for a refused reuse of a finished edit. These fixed words apply with diagnosis off too. The check's own details stay in the render evidence on this Mac.
+
 The class never comes from an error message. A coverage failure carries `qa_facts` with `expected_samples`, `decoded_samples`, `expected_s` and `decoded_s`; any that are missing are listed as not supplied.
 
 ## When a render counts as stalled

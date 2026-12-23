@@ -1642,7 +1642,8 @@ def clear_rejected(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None) -
         for f in here:
             f.rename(dest / f.name)
         moved += 1
-        why = (f"held or banked ({note[:240]})" if status == "held" else
+        stored = json.loads(con.execute("select plan from scripts where source_id = ?", (sid,)).fetchone()[0] or "{}")
+        why = (f"held or banked ({reportable_note(note, stored)[:240]})" if status == "held" else
                f"superseded: changes were requested and v{version} is the current version")
         print(f"{sid}: {Path(output).name} moved to {ready_dir.name}/{NOT_FOR_RELEASE} ({status})")
         emit(cfg, sid, "Note", f"Moved out of the ready folder: {title or sid}",
@@ -2309,12 +2310,14 @@ def live_post(cfg: dict, con: sqlite3.Connection, row: tuple, pg: dict | None, s
         with render_incidents.owned(cfg, key, version, final) as proof:
             res = render_plan(cfg, base, man, final, False, ready_dir)
     except Exception as e:  # noqa: BLE001
-        if "QA failed" not in str(e) and render_incidents.qa_code(e) is None:
+        if not qa_failure(e):
             render_incidents.render_blocked(cfg, key, version, final, e, con)
+            if render_incidents.said(e).startswith(REUSE_REFUSED):  # the caller reports what it gets: fixed words
+                raise RuntimeError(reportable(e)) from None
             raise
         con.execute("update scripts set status = 'held', note = ?, updated_at = ? where source_id = ?",
                     (qa_note(e), now(), key))
-        blocked(cfg, key, f"Render failed playback checks: {cards_title}", str(e)[-900:] + "\nNothing was shared or sent.",
+        blocked(cfg, key, f"Render failed playback checks: {cards_title}", qa_note(e) + ".\nNothing was shared or sent.",
                 card=url, unblock=f"tell {common.creator(cfg)}: the render or its checks need a fix.")
         render_incidents.render_failed(cfg, key, version, final, e, con)
         finished()
@@ -2376,6 +2379,9 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
         plan, man = json.loads(plan_s), json.loads(Path(mpath).read_text())
         base, ctag = (sid.split("#")[0], f"-{sid.split('#')[1]}") if "#" in sid else (sid, "")
         reply_f = cfg["data"] / "drafts" / base / f"reply{ctag}.txt"
+        if "qa_failed" in plan:  # a reason stored before the fixed words (the plan goes into model prompts)
+            old = plan["qa_failed"]
+            plan["qa_failed"] = {**old, "why": render_incidents.qa_known(old.get("why"))} if type(old) is dict else {}
         if status == "held":  # read again only when its card has something new (or a Production log answer)
             sig = card_sig(cfg, page)
             if sig and reply_f.exists():  # a Production log answer counts as something new, once
@@ -2498,25 +2504,25 @@ def check_scripts(cfg: dict, con: sqlite3.Connection, ready_dir: Path | None, on
                 with render_incidents.owned(cfg, sid, version, final) as proof:
                     res = render_plan(cfg, base_sid(sid), man, final, False, ready_dir)
             except Exception as e:  # noqa: BLE001
-                print(f"{sid}: FAILED render {str(e)[-300:]}")
+                print(f"{sid}: FAILED render {reportable(e)[-300:]}")  # the log is read into Production log answers
                 # a broken video (said by the check's message or its qa_code): hold it rather than re-render every check
-                if "QA failed" in str(e) or render_incidents.qa_code(e) is not None:
+                if qa_failure(e):
                     # the card as it stood at the failure: Changes requested after it counts as new (see the held read)
                     plan["held_sig"] = card_sig(cfg, page) or plan.get("held_sig")
-                    plan["qa_failed"] = {"version": version, "at": now(), "why": str(e)[-300:]}
+                    plan["qa_failed"] = {"version": version, "at": now(), "why": render_incidents.qa_report(e)}
                     con.execute("update scripts set status = 'held', note = ?, plan = ?, updated_at = ? where source_id = ?",
                                 (qa_note(e), json.dumps(plan), now(), sid))
                     con.commit()
                     blocked(cfg, sid, f"Render failed playback checks: {plan.get('title')} v{version}",
-                            str(e)[-900:] + "\nNothing was sent to Drive or Metricool.", card=page.split("?")[0],
+                            qa_note(e) + ".\nNothing was sent to Drive or Metricool.", card=page.split("?")[0],
                             for_="reviewer", unblock=f"tell {common.creator(cfg)}: production's render or its checks "
                                                      "need a fix.")
                     render_incidents.render_failed(cfg, sid, version, final, e, con)
                     continue
                 render_incidents.render_blocked(cfg, sid, version, final, e, con)
-                if render_failed_again(cfg, sid, version, str(e)) == RENDER_STUCK_AFTER:  # told once, not every try
+                if render_failed_again(cfg, sid, version, reportable(e)) == RENDER_STUCK_AFTER:  # told once, not every try
                     blocked(cfg, sid, f"Render failed {RENDER_STUCK_AFTER} times: {plan.get('title')} v{version}",
-                            str(e)[-900:] + "\nProduction keeps retrying on every card check, but the same render keeps "
+                            reportable(e)[-900:] + "\nProduction keeps retrying on every card check, but the same render keeps "
                             "failing. Nothing was sent to Drive or Metricool.", card=page.split("?")[0], for_="reviewer",
                             unblock=f"tell {common.creator(cfg)}: the render needs a fix.")
                 continue
@@ -2644,10 +2650,35 @@ def card_sig(cfg: dict, page: str | None) -> str | None:
 RENDER_STUCK_AFTER = 3
 
 
+REUSE_REFUSED = "Cannot reuse this edit"  # a finished file that no longer passes; its words follow the check's
+
+
+def qa_failure(e: BaseException) -> bool:
+    """A broken video, said by the check's qa_code or its message: held rather than re-rendered."""
+    return render_incidents.qa_code(e) is not None or "QA failed" in render_incidents.said(e)
+
+
 def qa_note(e: BaseException) -> str:
-    """A playback hold's note. It names "QA failed", which the held read and the status page go by."""
-    said = str(e)
-    return said[-500:] if "QA failed" in said else ("QA failed: " + said)[:500]
+    """A playback hold's note. It names "QA failed", which the held read and the status page go by. Never the error's
+    own words: a check's message can carry text from a file, a tool or a model."""
+    return "QA failed: " + render_incidents.qa_report(e)
+
+
+def reportable(e: BaseException) -> str:
+    """What a render failure may be logged, stored or reported as."""
+    words = render_incidents.said(e)
+    if words.startswith(REUSE_REFUSED):
+        return f"{REUSE_REFUSED}: {render_incidents.qa_report(e)}"
+    return qa_note(e) if qa_failure(e) else words
+
+
+def reportable_note(note: str, plan: dict) -> str:
+    """A held post's stored note as it may be passed on: one written before the fixed words is not repeated."""
+    if note.startswith(("banked", "blocked", "approved", "source material")):
+        return note
+    if "QA failed" not in note and not plan.get("qa_failed"):
+        return note
+    return "QA failed: " + render_incidents.qa_known(note.removeprefix("QA failed: "))
 
 
 def render_failed_again(cfg: dict, sid: str, version: int, why: str) -> int:
