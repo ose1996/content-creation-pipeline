@@ -38,6 +38,12 @@ next action.
 - Both write permissions are present. No exclusion, editorial conflict or unknown hold. Plain editorial and scheduling
   holds are left as they are.
 
+## Observed files
+Every Drive ID that a receipt, the card or a search shows for an item is written to the journal before that look is
+judged, also when the run then holds. From then on that file must still be there and unchanged: if it disappears, or
+another file stands in for it, the item is held and nothing is uploaded, across restarts. `report` writes nothing, so a
+file only `report` has seen is not remembered.
+
 ## Recovery
 Exclusive lock, then: verified staging copy, playback and visual checks, Blocked → Rendered, one private file, the
 card's preview fields. Records, holds, permissions and the exact authorization (item, hash, all four actions) are read

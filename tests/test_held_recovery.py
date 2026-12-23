@@ -654,8 +654,10 @@ class ThirdReviewHold(Base):
         self.assertIn(code, self.codes(first))
         self.assertEqual(self.kinds(world), sent)
         world.items[0], world.drive = saved["item"], saved["drive"]  # the cause goes away; the step stays spent
+        # a file that was observed and is now gone still holds the item
+        after = ["duplicate_delivery", "uncertain_delivery"] if code == "duplicate_delivery" else ["not_sent"]
         for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
-            self.assertEqual((e["state"], e["qa_passed"], self.codes(e)), ("held", qa, ["not_sent"]))
+            self.assertEqual((e["state"], e["qa_passed"], self.codes(e)), ("held", qa, after))
         self.assertEqual(self.kinds(world), sent)
 
     def test_authority_or_matches_changing_while_the_upload_id_is_made(self):
@@ -1189,6 +1191,129 @@ class SixthReviewHold(Base):
         before = path.read_bytes()
         self.assertEqual(self.codes(hr.recover(world, IID, self.state)), ["store_unavailable"])
         self.assertEqual((path.read_bytes(), len(world.effects)), (before, 4))
+
+
+class SeventhReviewHold(Base):
+    """The finding of the independent review of 44315da: an observed Drive identity is never forgotten."""
+
+    WRITES = tuple((step, state) for step in hr.STEPS for state in ("claimed", "done"))
+
+    def with_match(self, *more):
+        d = doc(item(), *more)
+        d["drive"] = [drive_file("syn-old", NAME)]
+        return self.build(document=d)
+
+    def restarted(self, *files):
+        """Another process: a new world over the same journal, with only these files in Drive."""
+        self.n += 1
+        d = doc()
+        d["drive"] = list(files)
+        return Faulty(d, self.tmp / f"restart{self.n}")
+
+    def alternate(self):
+        return drive_file("syn-alt", "elsewhere.mp4")  # the same bytes under another ID and name
+
+    def during_qa(self, world, change):
+        def qa(*a):
+            out = hr.SyntheticWorld.qa(world, *a)
+            change()
+            return out
+        world.qa = qa
+
+    def test_a_match_that_disappears_during_the_check_is_never_replaced(self):
+        world = self.with_match(item("b", None, 1, "other media"))
+        self.during_qa(world, world.drive.clear)
+        e = hr.recover(world, IID, self.state)
+        self.assertEqual((e["state"], e["qa_passed"], self.codes(e)), ("held", True, ["uncertain_delivery"]))
+        self.assertEqual((self.kinds(world), world.drive), (["qa"], {}))
+        self.assertEqual(self.codes(hr.recover(world, OTHER, self.state)), ["expansion_stopped"])
+        later = self.restarted()
+        for e in (hr.recover(later, IID, self.state), hr.report(later, self.state)[0]):
+            self.assertEqual((e["state"], self.codes(e)), ("held", ["uncertain_delivery"]))
+        self.assertEqual((later.effects, later.drive), ([], {}))
+
+    def test_another_file_with_the_same_bytes_does_not_stand_in(self):
+        world = self.with_match()
+
+        def swap():
+            world.drive.clear()
+            world.drive["syn-alt"] = self.alternate()
+        self.during_qa(world, swap)
+        both = ["duplicate_delivery", "uncertain_delivery"]
+        self.assertEqual(self.codes(hr.recover(world, IID, self.state)), both)
+        self.assertEqual((self.kinds(world), world.drive), (["qa"], {"syn-alt": self.alternate()}))
+        later = self.restarted(self.alternate())
+        for e in (hr.recover(later, IID, self.state), hr.report(later, self.state)[0]):
+            self.assertEqual((e["state"], self.codes(e)), ("held", both))
+        self.assertEqual((later.effects, later.drive), ([], {"syn-alt": self.alternate()}))
+
+    def test_disappearance_or_substitution_at_every_journal_write_and_restart(self):
+        real = hr._record
+        for write in self.WRITES:
+            for files in ((), (self.alternate(),)):
+                for crash in (False, True):
+                    with self.subTest(write=write, substitute=bool(files), crash=crash):
+                        world = self.with_match()
+
+                        def record(db, iid, step, state, evidence, new=False, world=world, write=write,
+                                   files=files, crash=crash):
+                            real(db, iid, step, state, evidence, new=new)
+                            if (step, state) == write:
+                                world.drive.clear()
+                                world.drive.update({f["file_id"]: copy.deepcopy(f) for f in files})
+                                if crash:
+                                    raise Crash()
+                        with mock.patch.object(hr, "_record", record):
+                            if crash:
+                                with self.assertRaises(Crash):
+                                    hr.recover(world, IID, self.state)
+                            else:
+                                self.assertEqual(hr.recover(world, IID, self.state)["state"], "held")
+                        later = self.restarted(*files)
+                        later.items = copy.deepcopy(world.items)  # the card and records as the first process left them
+                        for e in (hr.recover(later, IID, self.state), hr.report(later, self.state)[0]):
+                            self.assertEqual(e["state"], "held")
+                            self.assertTrue({"uncertain_delivery", "preview_unverified"} & set(self.codes(e)))
+                        self.assertNotIn("upload", self.kinds(world) + self.kinds(later))
+
+    def test_the_first_observation_is_kept_even_when_that_run_holds(self):
+        for name, spoil in (
+                ("another reason", lambda w: w.items[0]["current"]["permissions"].update(drive_write=False)),
+                ("malformed record", lambda w: w.drive["syn-old"].update(sha256=SHA.upper())),
+                ("malformed authorization", lambda w: w.items[0]["authorization"].update(actions="qa")),
+                ("malformed card", lambda w: w.items[0]["current"]["card"].update(publish_decision="bank")),
+                ("unreadable card", lambda w: w.items[0].update(current=None))):
+            with self.subTest(name):
+                world = self.with_match()
+                spoil(world)
+                self.assertEqual(hr.recover(world, IID, self.state)["state"], "held")
+                later = self.restarted()
+                self.assertEqual(self.codes(hr.recover(later, IID, self.state)), ["uncertain_delivery"])
+                self.assertEqual(later.effects, [])
+                back = self.restarted(drive_file("syn-old", NAME))  # the very same file returns: it is adopted
+                self.assertEqual(hr.recover(back, IID, self.state)["state"], "recovered")
+                self.assertNotIn("upload", self.kinds(back))
+
+    def test_a_report_remembers_nothing_and_writes_nothing(self):
+        world = self.build()
+        hr._journal(self.state, write=True).close()
+        before = (self.state / "held-recovery.db").read_bytes()
+        world.drive["syn-old"] = drive_file("syn-old", NAME)
+        self.assertEqual(hr.report(world, self.state)[0]["state"], "eligible")
+        self.assertEqual((self.state / "held-recovery.db").read_bytes(), before)
+
+    def test_unusable_observations_or_an_earlier_version_stop_everything(self):
+        for n, statement in enumerate(("drop table seen", "insert into seen values ('%s', 'a b')" % IID,
+                                       "pragma user_version = 5")):
+            with self.subTest(case=n):
+                world = self.build()
+                hr._journal(self.state, write=True).close()
+                with contextlib.closing(sqlite3.connect(self.state / "held-recovery.db")) as db:
+                    db.execute(statement)
+                    db.commit()
+                for e in (hr.recover(world, IID, self.state), hr.report(world, self.state)[0]):
+                    self.assertEqual(self.codes(e), ["store_unavailable"])
+                self.assertEqual(world.effects, [])
 
 
 class Command(Base):

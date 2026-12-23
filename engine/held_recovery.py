@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 
 SCHEMA = "held-recovery/1"
-JOURNAL_V = 5  # 5: staging can be withdrawn
+JOURNAL_V = 6  # 6: every Drive identity ever observed is kept
 MARKER = ".held-recovery.initialized"
 RECOVERABLE = ("incomplete_frame_coverage",)  # every other failure needs its own evidence and scope
 ACTIONS = ("qa", "transition", "upload", "card")  # what an authorization names
@@ -353,14 +353,56 @@ def _existing(iid: str, key: dict, sha: str, c: dict, files: dict) -> set:
     return ids | {i for i, f in files.items() if f["name"] == name or f["sha256"] == sha or i == own}
 
 
-def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict, dict]:
+class _Seen:
+    """Every Drive identity ever observed for each item. recover keeps a new one durably before going on; report only
+    reads them."""
+
+    def __init__(self, db, keep: bool):
+        self.db, self.keep = db, keep
+
+    def add(self, iid: str, ids: set) -> set:
+        """ids together with all that were observed before."""
+        if self.db is None:
+            return set(ids)
+        try:
+            known = {r[0] for r in self.db.execute("select file_id from seen where item = ?", (iid,))}
+            if not all(isinstance(v, str) and _ID.match(v) for v in known):
+                raise Stop("store_unavailable")
+            if self.keep:
+                for file_id in sorted(set(ids) - known):
+                    self.db.execute("insert into seen (item, file_id) values (?, ?)", (iid, file_id))
+        except sqlite3.Error as e:
+            raise Stop("store_unavailable") from e
+        return known | ids
+
+
+def _observe(iid: str, key: dict, sha: str | None, c: dict | None, raw, seen: _Seen) -> set:
+    """Keep what this look shows for the item before any of it is judged, a malformed record's ID included. c is None
+    while the card isn't validated yet: Drive's matches are kept whatever the card turns out to be."""
+    ids = {r["file_id"] for r in c["receipts"] if r["kind"] == "drive_preview"} if c else set()
+    if c and c["card"]["preview"]:
+        ids.add(c["card"]["preview"]["file_id"])
+    if sha and isinstance(raw, list):
+        name, own = _preview_name(key, sha), preview_id(iid, sha)
+        for f in raw:
+            file_id = f.get("file_id") if isinstance(f, dict) else None
+            if isinstance(file_id, str) and _ID.match(file_id) \
+                    and (f.get("name") == name or str(f.get("sha256")).lower() == sha or file_id == own):
+                ids.add(file_id)
+    return seen.add(iid, ids)
+
+
+def _evaluate(world, iid: str, steps: dict, seen: _Seen) -> tuple[dict, dict, dict, dict]:
     """(key, trusted, current, files), all of it validated before any of it is used, or Stop with every reason found. steps: this item's journal, which says how far a
     recovery already got (and so what the card may show)."""
     key = _read(lambda: world.key(iid), check_key)
     t = _read(lambda: world.trusted(iid), check_trusted)
+    raw = _read(world.listing)
+    _observe(iid, key, t["export_sha256"], None, raw, seen)
     c = _read(lambda: world.observe(iid), check_current)
+    known = _observe(iid, key, t["export_sha256"], c, raw, seen)
     _read(lambda: world.authorization(iid), check_authorization)
-    files = _read(world.listing, check_listing)
+    files = _read(lambda: check_listing(raw))
     others = _read(world.records, lambda all_: [(check_key(k), check_trusted(x)) for k, x in all_])
     card, why = c["card"], []
     sha = t["export_sha256"]
@@ -414,13 +456,13 @@ def _evaluate(world, iid: str, steps: dict) -> tuple[dict, dict, dict, dict]:
         upload = steps.get("upload", {})
         saved, delivered = upload.get("evidence", {}).get("file_id"), upload.get("state") == "done"
         found = _existing(iid, key, sha, c, files)
-        if len(found | ({saved} if saved else set())) > 1:
+        if len(known | found | ({saved} if saved else set())) > 1:  # a substitute counts beside what vanished
             why.append("duplicate_delivery")
         size = _read(lambda: world.original(iid).stat().st_size)
-        for file_id in sorted(found):
+        for file_id in sorted(known | found):  # anything ever observed must still be there, unchanged
             if not _file_ok(files, world.owner, file_id, sha, size):
                 why.append("preview_unverified" if delivered and file_id == saved else "uncertain_delivery")
-        if delivered and saved not in found:
+        if delivered and saved not in known | found:
             why.append("preview_unverified")
     qa = steps.get("qa", {})
     if qa.get("state") == "done" and not _qa_bound(qa["evidence"], t):  # other requirements now: never reused
@@ -466,8 +508,8 @@ def _create(path: Path) -> None:
     with contextlib.closing(sqlite3.connect(tmp, isolation_level=None)) as db:
         db.execute("pragma synchronous = full")
         db.executescript("begin immediate; create table effects (item text, step text, state text not null, "
-                         f"evidence text not null, primary key (item, step)); pragma user_version = {JOURNAL_V}; "
-                         "commit;")
+                         "evidence text not null, primary key (item, step)); create table seen (item text, "
+                         f"file_id text, primary key (item, file_id)); pragma user_version = {JOURNAL_V}; commit;")
     os.replace(tmp, path)
 
 
@@ -488,6 +530,7 @@ def _journal(state: Path, write: bool):
             if db.execute("pragma user_version").fetchone()[0] != JOURNAL_V:
                 raise Stop("store_unavailable")
             db.execute("select item, step, state, evidence from effects limit 1")
+            db.execute("select item, file_id from seen limit 1")
             if write:
                 db.execute("pragma synchronous = full")
                 _mark(Path(state))
@@ -597,12 +640,12 @@ def _file_ok(files: dict, owner: str, file_id: str, sha: str, size: int) -> bool
         == (sha, size, owner, [owner], "video/mp4")
 
 
-def _verify(world, iid: str, steps: dict) -> None:
+def _verify(world, iid: str, steps: dict, seen: _Seen) -> None:
     """A journal row alone proves nothing. Everything is read and judged twice; the second, complete observation must
     pass every gate, match the first, and itself show the delivered file and the card's preview."""
     file_id = steps["upload"]["evidence"]["file_id"]
-    _, t_before, c_before, files_before = _evaluate(world, iid, steps)
-    key, t, c, files = _evaluate(world, iid, steps)
+    _, t_before, c_before, files_before = _evaluate(world, iid, steps, seen)
+    key, t, c, files = _evaluate(world, iid, steps, seen)
     size = _read(lambda: world.original(iid).stat().st_size)
     if not _file_ok(files, world.owner, file_id, t["export_sha256"], size) \
             or c["card"]["preview"] != _wanted(world, iid, key, t["export_sha256"], file_id):
@@ -637,16 +680,16 @@ def _recorded(state: Path, iid: str) -> dict:
         return {}
 
 
-def _finished(world, iid: str, steps: dict) -> dict:
+def _finished(world, iid: str, steps: dict, seen: _Seen) -> dict:
     """The report entry of a recovery whose last step is recorded. Reads only."""
     try:
-        _verify(world, iid, steps)
+        _verify(world, iid, steps, seen)
     except Stop as e:
         return _entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps))
     return _entry(iid, "recovered", qa=True, preview=True)
 
 
-def _unfinished(world, db, iid: str) -> None:
+def _unfinished(world, db, iid: str, seen: _Seen) -> None:
     """Another item's recovery that didn't finish, or no longer verifies, stops any expansion."""
     if db is None:
         return
@@ -656,7 +699,7 @@ def _unfinished(world, db, iid: str) -> None:
         raise Stop("store_unavailable") from e
     for (other,) in others:
         steps = _steps(db, other)
-        if steps.get("card", {}).get("state") != "done" or _finished(world, other, steps)["state"] != "recovered":
+        if steps.get("card", {}).get("state") != "done" or _finished(world, other, steps, seen)["state"] != "recovered":
             raise Stop("expansion_stopped")
 
 
@@ -677,21 +720,20 @@ def report(world, state: Path | None = None) -> list[dict]:
         try:
             db = _journal(state, write=False) if state else None
             try:
-                steps = _steps(db, iid)
-                if steps.get("card", {}).get("state") != "done":
-                    _unfinished(world, db, iid)
+                steps, seen = _steps(db, iid), _Seen(db, keep=False)
+                if steps.get("card", {}).get("state") == "done":
+                    out.append(_finished(world, iid, steps, seen))
+                    continue
+                _unfinished(world, db, iid, seen)
+                _, t, _, _ = _evaluate(world, iid, steps, seen)
+                _spent(steps)
+                if any(v["state"] != "done" for name, v in steps.items() if name != "stage"):  # staging may be redone
+                    raise Stop("effect_uncertain")
+                out.append(_entry(iid, "eligible", qa=_qa_current(world, iid, steps),
+                                  authorized=_authorized(world, iid, t["export_sha256"])))
             finally:
                 if db is not None:
                     db.close()
-            if steps.get("card", {}).get("state") == "done":
-                out.append(_finished(world, iid, steps))
-                continue
-            _, t, _, _ = _evaluate(world, iid, steps)
-            _spent(steps)
-            if any(v["state"] != "done" for name, v in steps.items() if name != "stage"):  # staging may be redone
-                raise Stop("effect_uncertain")
-            out.append(_entry(iid, "eligible", qa=_qa_current(world, iid, steps),
-                              authorized=_authorized(world, iid, t["export_sha256"])))
         except Stop as e:
             out.append(_entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps)))
     return out
@@ -740,22 +782,22 @@ def recover(world, iid: str, state: Path) -> dict:
         with _owned(state):
             db = _journal(state, write=True)
             try:
-                steps = _steps(db, iid)
+                steps, seen = _steps(db, iid), _Seen(db, keep=True)
                 if steps.get("card", {}).get("state") == "done":
-                    return _finished(world, iid, steps)
-                _run(world, iid, Path(state), db, steps)
-                return _finished(world, iid, _steps(db, iid))
+                    return _finished(world, iid, steps, seen)
+                _run(world, iid, Path(state), db, steps, seen)
+                return _finished(world, iid, _steps(db, iid), seen)
             finally:
                 db.close()
     except Stop as e:
         return _entry(iid, "held", e.codes, qa=_qa_current(world, iid, steps or _recorded(state, iid)))
 
 
-def _run(world, iid: str, state: Path, db, steps: dict) -> None:
+def _run(world, iid: str, state: Path, db, steps: dict, seen: _Seen) -> None:
     def gate() -> tuple[dict, dict, dict, dict]:
         """Identity, records, holds and authority as they are right now: before every effect."""
-        _unfinished(world, db, iid)
-        key, t, c, files = _evaluate(world, iid, steps)
+        _unfinished(world, db, iid, seen)
+        key, t, c, files = _evaluate(world, iid, steps, seen)
         if not _authorized(world, iid, t["export_sha256"]):
             raise Stop("not_authorized")
         return key, t, c, files
@@ -879,7 +921,9 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
                     attempt(lambda: world.upload(file_id, name, data))
             send("upload", {"file_id": file_id}, create)
     file_id = steps["upload"]["evidence"]["file_id"]
-    if not _file_ok(_read(world.listing, check_listing), world.owner, file_id, sha, size):
+    raw = _read(world.listing)
+    _observe(iid, key, sha, None, raw, seen)
+    if not _file_ok(_read(lambda: check_listing(raw)), world.owner, file_id, sha, size):
         raise Stop("effect_uncertain" if steps["upload"]["state"] != "done" else "preview_unverified")
     if steps["upload"]["state"] != "done":
         settle("upload", "done", {"file_id": file_id})
@@ -894,7 +938,7 @@ def _run(world, iid: str, state: Path, db, steps: dict) -> None:
             if now["card"]["preview"] != want:
                 attempt(lambda: world.write_preview(iid, want))
         send("card", want, write)
-    _, _, c, _ = _evaluate(world, iid, steps)  # holds, decision, time and copy are as they were
+    _, _, c, _ = _evaluate(world, iid, steps, seen)  # holds, decision, time and copy are as they were
     if c["card"]["preview"] != want:
         raise Stop("effect_uncertain")
     settle("card", "done", want)
