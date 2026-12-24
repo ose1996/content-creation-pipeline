@@ -180,7 +180,7 @@ class Listener:
                 return
 
     def run(self) -> None:
-        log.info("listening; roles on: %s", ", ".join(self.agents) or "none")
+        log.info("listening; up to %s at once; roles on: %s", self.cfg["max_runs"], ", ".join(self.agents) or "none")
         while not self.stopping:
             try:
                 if self.con is None:

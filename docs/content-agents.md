@@ -75,7 +75,9 @@ notification only wakes the listener, which also looks on start, after a reconne
 - **The Mac stays awake** while a run is going.
 
 Roles are switched on in `~/.content-agents/agents.json`, which `cards/launcher.py` describes. Events for a role that is
-off wait until it is on. Restart the listener after a change. Logs are in `~/.content-agents/logs`: `listener.log`
+off wait until it is on. `max_runs` is how many agents may work at once (1 if it isn't set; Ose chose 3 on 2026-12-24).
+A card still has one agent at a time. Renders stay one at a time whatever the limit; phase 4 builds that queue.
+Restart the listener after a change. Logs are in `~/.content-agents/logs`: `listener.log`
 (rotated) and one file per run (the newest 300 are kept).
 
 ## Tests

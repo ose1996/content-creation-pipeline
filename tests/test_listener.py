@@ -226,10 +226,10 @@ class Limits(Base):
         self.assertEqual(self.sql("select count(*) from cards where source_id = %s", source), [(2,)])
 
     def test_one_run_at_a_time_unless_told_otherwise(self):
-        for limit in (1, 2):
+        for limit in (1, 3):
             self.roles(only=["editor"], max_runs=limit)
             self.plan(editor=["hang"])
-            for _ in range(3):
+            for _ in range(4):
                 self.pick()
             li = self.listen()
             li.step()
