@@ -1,0 +1,61 @@
+# Content agents: the punch card
+
+A second system beside the current pipeline. Agents pick, edit and review clips; Ose approves; a private Postgres
+database decides what may happen next. It does not touch the current pipeline, its data, Notion or Metricool.
+
+Built so far: **phase 1**, the punch card itself. There are no agents, no listener, no Telegram and no posting yet.
+
+## Set up
+
+Needs [Postgres.app](https://postgresapp.com) with PostgreSQL 18 in `/Applications` (2.9.7 runs on macOS 12; the app
+itself does not need to be opened), and Python 3.15.
+
+```sh
+uv venv --python 3.15 .venv && uv pip install --python .venv/bin/python -r cards/requirements.txt
+bin/cards setup
+bin/cards doctor
+```
+
+`setup` creates `~/.content-agents` (owner-only): the database, one password per role, and logs. The database listens
+on a private socket there, not on the network. Until phase 2, run `bin/cards db start` after restarting the Mac.
+
+## Use
+
+| Command | Does |
+|---|---|
+| `cards status`, `cards show 12`, `cards legend` | What every card is waiting for; one card's history; the seven steps |
+| `cards brief brief.txt` | Shows what it understood, then saves after you confirm |
+| `cards add video.mov` | Receives a video |
+| `cards approve 12`, `hold`, `drop 12 "why"`, `undo 12` | Your decisions. `--version 2` refuses if the card has moved on |
+| `cards redo 12 "what is wrong" --scope copy` | Sends it back. Scope is `edit` (default), `copy` or `both` |
+| `cards resolve 12 "feeling"` | Answers a question or unsticks a card |
+| `cards doctor` | Checks the machine |
+
+The agents' commands (`job`, `pick`, `punch`, `ask`, `decide`) do nothing without a run token.
+
+## How the rules are kept
+
+`cards/migrations/0001_punch_card.sql` holds the tables and every rule. No login can write to a table; each may only
+call its own functions, which lock the card, check the rules, and write the punch and its event together. Who is
+acting comes from the run token or the database login, never from the caller. Punches, reversals, events and briefs
+can't be edited or deleted.
+
+Where the brief left room, this is what was built:
+
+- **A copy or both redo reopens step 2.** Copy is part of step 2's proof, so the Producer punches it again with the new
+  copy. The moment stays the same, and for `copy` the finished video carries forward.
+- **A third redo from the checks or the Critic isn't recorded as a redo.** The card becomes stuck with the Producer,
+  who drops it, replaces it, or sends it on. Sending is recorded as `sent_anyway`, not as a Critic pass.
+- **Two extra events:** `copy.revised` (new copy is in; the Editor or the checks are next) and `card.stuck` (waiting for
+  the Producer or the system).
+- **A card is pinned to the brief its Producer run was started with,** which is the brief that Producer read.
+- **You can drop a card at any step,** also a stuck one. Undoing that puts it back as it was.
+- **Posting is off in the database itself** (`settings.posting_enabled`). While it is off, no post can be started.
+
+## Tests
+
+```sh
+.venv/bin/python -m unittest tests.test_cards
+```
+
+They create and delete their own server in a temporary folder.
