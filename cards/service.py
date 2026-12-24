@@ -1,0 +1,60 @@
+"""Runs the listener as a launchd LaunchAgent: it starts at login and comes back if it dies."""
+import os
+from pathlib import Path
+import plistlib
+import subprocess
+import time
+
+from . import server
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def label() -> str:
+    return os.environ.get("CARDS_LABEL") or "com.contentagents.listener"
+
+
+def _launchctl(*args) -> subprocess.CompletedProcess:
+    return subprocess.run(["/bin/launchctl", *args], capture_output=True, text=True)
+
+
+def _target() -> str:
+    return f"gui/{os.getuid()}/{label()}"
+
+
+def plist() -> dict:
+    out = str(server.home() / "logs/launchd.log")
+    return {
+        "Label": label(),
+        "ProgramArguments": [str(ROOT / ".venv/bin/python"), "-m", "cards.listener"],
+        "WorkingDirectory": str(ROOT),
+        "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8",
+                                 "PYTHONPATH": str(ROOT), "CARDS_HOME": str(server.home()), "CARDS_PORT": str(server.port())},
+        "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10, "ExitTimeOut": 20, "ProcessType": "Background",
+        "Umask": 0o077, "StandardOutPath": out, "StandardErrorPath": out,
+    }
+
+
+def loaded() -> bool:
+    return _launchctl("print", _target()).returncode == 0
+
+
+def start() -> None:
+    if loaded():
+        return
+    path = Path.home() / "Library/LaunchAgents" / f"{label()}.plist"
+    path.write_bytes(plistlib.dumps(plist()))
+    done = _launchctl("bootstrap", f"gui/{os.getuid()}", str(path))
+    if done.returncode:
+        raise SystemExit(f"launchd would not start the listener: {done.stderr.strip()}")
+
+
+def stop() -> None:
+    """Stops it now and at the next login. Running agents are ended and their work goes back in the queue."""
+    _launchctl("bootout", _target())
+    until = time.monotonic() + 25
+    while loaded() and time.monotonic() < until:
+        time.sleep(0.2)
+    if loaded():
+        raise SystemExit("The listener did not stop")
+    (Path.home() / "Library/LaunchAgents" / f"{label()}.plist").unlink(missing_ok=True)

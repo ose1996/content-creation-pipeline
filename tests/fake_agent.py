@@ -1,0 +1,74 @@
+"""A stand-in for every agent. It does what $CARDS_HOME/fake.json says, one entry per run of a role:
+{"editor": ["crash", "punch"]}. The last entry repeats. Without an entry a role punches.
+
+punch  do the job through the cards CLI, like a real agent     crash    exit with an error before punching
+hang   ignore a polite stop, with a child that does too        nothing  exit cleanly without punching
+late   do the job, then crash                                  none     (Producer) say nothing is worth posting
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+HOME = Path(os.environ["CARDS_HOME"])
+CLI = Path(__file__).resolve().parents[1] / "bin/cards"
+COPY = {"youtube": {"title": "t", "caption": "c", "hashtags": []}}
+
+
+def cards(*args) -> dict:
+    return json.loads(subprocess.run([CLI, *map(str, args)], check=True, capture_output=True, text=True).stdout)
+
+
+def mode(role: str) -> str:
+    with open(HOME / "fake.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        f = HOME / "fake.json"
+        plan = json.loads(f.read_text()) if f.exists() else {}
+        steps = plan.get(role) or ["punch"]
+        if len(steps) > 1:
+            plan[role] = steps[1:]
+            f.write_text(json.dumps(plan))
+        return steps[0]
+
+
+def work(role: str) -> None:
+    j = cards("job")
+    card, version, step = j["job"]["card"], j["job"]["version"], j["job"]["step"]
+    if role == "producer" and card is None:
+        for i in (1, 2):
+            cards("pick", "--label", f"Clip {i}", "--start", i, "--end", i + 1, "--point", "p", "--why", "w", "--copy", json.dumps(COPY))
+        return
+    if role == "producer":
+        cards("decide", card, "drop", "Not worth another try")
+        return
+    video = hashlib.sha256(f"{card} {version}".encode()).hexdigest()
+    names = ("opens", "format", "audio_present", "lengths_match", "motion", "last_word", "hash", "captions", "copy_rules")
+    proof = {"editor": {"clip_path": "/tmp/c.mp4", "video_sha256": video, "duration_s": 1, "summary": "s"},
+             "checks": {"video_sha256": video, "checks": {n: {"ok": True} for n in names}, "flagged_words": []},
+             "critic": {"scores": dict.fromkeys(("opens_strong", "one_point", "fits_brief", "captions", "ends_cleanly", "copy_matches"), 4)}}[role]
+    cards("punch", card, version, step, "pass", "--proof", json.dumps(proof), "--reason", "good")
+
+
+def main() -> None:
+    role = sys.argv[1]
+    m = mode(role)
+    print(role, m, flush=True)
+    if m == "hang":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the child inherits this
+        child = subprocess.Popen(["/bin/sleep", "300"])
+        (HOME / "hung").write_text(f"{os.getpid()} {child.pid}")
+        time.sleep(300)
+    if m in ("punch", "late"):
+        work(role)
+    if m == "none":
+        cards("done", "Nothing makes one complete point")
+    if m in ("crash", "late"):
+        sys.exit(3)
+
+
+main()

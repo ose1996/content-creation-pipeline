@@ -1,6 +1,6 @@
 """cards: the punch card from the terminal.
 
-Ose's commands use the cards_ose login. The agent commands (job, pick, punch, ask, decide) need a run token in
+Ose's commands use the cards_ose login. The agent commands (job, pick, done, punch, ask, decide) need a run token in
 CARDS_TOKEN and use the cards_agent login, which can do nothing without one.
 """
 import argparse
@@ -18,7 +18,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import server
+from . import launcher, server, service
 
 ROOT = Path(__file__).resolve().parents[1]
 STUDIO = Path(os.environ.get("CARDS_STUDIO") or ROOT.parent / "content-studio")  # the old pipeline: read, never written
@@ -89,8 +89,12 @@ def board(con) -> list[tuple]:
 def cmd_status(a) -> None:
     with ose() as con:
         rows = board(con)
-    if not rows:
+        sources = con.execute("select * from sources where failed_reason is not null or producer_done_at is null order by id").fetchall()
+    if not rows and not sources:
         print("No cards yet")
+    for s in sources:
+        group, note = ("Needs you", f"{s['failed_reason']}. Try again: cards retry {s['id']}") if s["failed_reason"] else ("Received", "Producer is next")
+        print(f"{group:<12} source {s['id']}: {Path(s['path']).name}  {note}")
     for group, c, note in rows:
         print(f"{group:<12} #{c['id']:<4}{c['label'][:20]:<21} v{c['current_version']:<3} {note}")
 
@@ -168,6 +172,12 @@ def cmd_resolve(a) -> None:
     with ose() as con:
         r = con.execute("select resolve(%s, %s) r", [a.card, a.note]).fetchone()["r"]
     print(f"Card #{r['card']} is moving again at step {r['step']}")
+
+
+def cmd_retry(a) -> None:
+    with ose() as con:
+        con.execute("select retry_source(%s)", [a.source])
+    print(f"Source {a.source} is back with the Producer")
 
 
 def parse_brief(text: str) -> dict:
@@ -259,6 +269,10 @@ def cmd_decide(a) -> None:
     agent("select producer_decide(%s, %s, %s, %s)", [a.card, a.choice, a.reason])
 
 
+def cmd_done(a) -> None:
+    agent("select producer_done(%s, %s)", [a.note])
+
+
 # ---------------------------------------------------------------- upkeep
 
 def cmd_setup(a) -> None:
@@ -269,9 +283,31 @@ def cmd_setup(a) -> None:
 
 
 def cmd_db(a) -> None:
+    if a.action == "stop" and service.loaded():
+        raise SystemExit("The listener would start it again. Run: cards listener stop")
     if a.action != "status":
         getattr(server, a.action)()
     print("Database running" if server.running() else "Database stopped")
+
+
+def beat():
+    """Seconds since the listener last reported, or None."""
+    with ose() as con:
+        row = con.execute("select extract(epoch from clock_timestamp() - beat_at) s from listener_status").fetchone()
+    return row and float(row["s"])
+
+
+def cmd_listener(a) -> None:
+    if a.action == "log":
+        path = server.home() / "logs/listener.log"
+        if not path.exists():
+            raise SystemExit("The listener has not written a log yet")
+        os.execv("/usr/bin/tail", ["tail", "-n", "40", *(["-f"] if a.follow else []), str(path)])
+    if a.action != "status":
+        if a.action == "start":
+            launcher.load()  # refuse a broken agents.json now, not in the background
+        getattr(service, a.action)()
+    print("Listener running" if service.loaded() else "Listener stopped")
 
 
 def checks():
@@ -284,6 +320,11 @@ def checks():
         with ose() as con:
             s = con.execute("select * from settings").fetchone()
         yield "Posting", True, f"POSTING_ENABLED={str(s['posting_enabled']).lower()}, AUTO_APPROVE={str(s['auto_approve']).lower()}"
+        age = beat() if not left else None
+        on = service.loaded()
+        good = on and age is not None and age < 90
+        yield "Listener", good, (f"heard from {age:.0f} s ago; roles on: {', '.join(launcher.load()['roles']) or 'none'}" if good
+                                 else "running, but not reporting. Run: cards listener log" if on else "Stopped. Run: cards listener start")
     mode = (server.home() / "secrets.json").stat().st_mode & 0o777 if (server.home() / "secrets.json").exists() else None
     yield "Secrets", mode == 0o600, "owner-only" if mode == 0o600 else "secrets.json is missing or readable by others"
     free = shutil.disk_usage(Path.home()).free / 1e9
@@ -298,7 +339,7 @@ def checks():
     except (OSError, ValueError):
         off = False
     yield "Claude updates", off, "automatic updates are off" if off else 'DISABLE_AUTOUPDATER is not "1" in ~/.claude/settings.json'
-    for name, phase in (("Listener", 2), ("Claude sign-in", 3), ("Telegram", 6), ("Metricool reads", 7)):
+    for name, phase in (("Claude sign-in", 3), ("Telegram", 6), ("Metricool reads", 7)):
         yield name, None, f"not built yet (phase {phase})"
 
 
@@ -340,6 +381,10 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("reason")
     s.add_argument("--scope", choices=["edit", "copy", "both"], default="edit")
     add("resolve", cmd_resolve, "Answer a question or unstick a card", card=True).add_argument("note")
+    add("retry", cmd_retry, "Give a source back to the Producer after it failed twice").add_argument("source", type=int)
+    s = add("listener", cmd_listener, "Start, stop or check the listener, or read its log")
+    s.add_argument("action", choices=["start", "stop", "status", "log"])
+    s.add_argument("-f", "--follow", action="store_true", help="keep showing new log lines")
     add("doctor", cmd_doctor, "Check that everything is in order")
     add("setup", cmd_setup, "Create the database or bring it up to date")
     add("db", cmd_db, "Start, stop or check the database").add_argument("action", choices=["start", "stop", "status"])
@@ -351,6 +396,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--copy", type=as_json, required=True, help="JSON")
     s.add_argument("--time", type=a_time)
     s.add_argument("--replaces", type=int, help="the card this one takes over from")
+    add("done", cmd_done, "Producer: finished with this source, also when nothing is worth posting").add_argument("note")
     s = add("punch", cmd_punch, "Agent: punch a step", card=True)
     s.add_argument("version", type=int)
     s.add_argument("step", type=int)
