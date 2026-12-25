@@ -282,7 +282,7 @@ class Tools(Base):
 
 
 class Lives(Base):
-    TEXT = {"tag": "From my live", "question": "Answering a viewer's question"}
+    TEXT = {"question": "Answering a viewer's question"}
 
     def setUp(self):
         super().setUp()
@@ -292,13 +292,13 @@ class Lives(Base):
         self.sources["1"]["kind"], self.sources["2"]["kind"] = "live", "broll"
         self.voice, self.low = [{"start": 0.8, "end": 3.4, "at": 0}], [{"start": 0.8, "end": 3.4, "at": 0, "level": 0.1}]
 
-    def test_only_a_voice_from_a_live_is_tagged(self):
+    def test_only_a_voice_from_a_live_counts(self):
         m = self.card()
-        self.assertEqual(clip.live_tag(m, self.voice), "From my live")
-        self.assertEqual(clip.live_tag(m, self.low), "")
-        self.assertEqual(clip.live_tag(m, [{**self.voice[0], "source": 2}]), "")
+        self.assertTrue(clip.from_live(m, self.voice))
+        self.assertFalse(clip.from_live(m, self.low))
+        self.assertFalse(clip.from_live(m, [{**self.voice[0], "source": 2}]))
         with mock.patch.object(profile, "load", return_value={"live": {}}):
-            self.assertEqual(clip.live_tag(m, self.voice), "")
+            self.assertFalse(clip.from_live(m, self.voice))
 
     def test_the_question_line_needs_a_question(self):
         line = "Answering a viewer\u2019s question"
@@ -415,9 +415,9 @@ class Whole(Base):
         for y, sub in ((700, 65), (770, 45)):                                    # title, then subheader
             on = [self.text(out, t, y, sub) for t in (0, 1.5, 2.7, 3.05, 3.2)]
             self.assertTrue(all(on[:4]) and not on[4], on)
-        self.assertEqual([self.text(out, t, 648, 40) for t in (0, 2.7, 3.2)], [True, True, False])        # the live line, above the title
-        media.save(Path(f"{out}.words.json"), {**heard, "titles": {**heard["titles"], "tag": ""}})
-        self.assertEqual(failing({}), {"live"})
+        self.assertEqual([self.text(out, t, 648, 40) for t in (0, 2.7, 3.2)], [False] * 3)               # nothing above the title
+        media.save(Path(f"{out}.words.json"), {**heard, "titles": {**heard["titles"], "subheader": Lives.TEXT["question"]}})
+        self.assertEqual(failing({}), {"live"})                                  # nobody asked anything
         for wrong in ({"until": 2.6}, {"subheader": ""}, {"from": 0.5}):
             media.save(Path(f"{out}.words.json"), {**heard, "titles": {**heard["titles"], **wrong}})
             self.assertEqual(failing({}), {"titles"})

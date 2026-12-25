@@ -60,7 +60,6 @@ export type ShortProps = {
   hook: {
     src: string; startFrom?: number; end: number;
     title: string; subtitle?: string; stamp?: string[];
-    tag?: string;           // small line above the title, on as long as the title (e.g. that this is from a live)
     stampSize?: number;     // px; default 40. The voiceover physique label is larger, to read on a phone
     titleFrom?: number;     // seconds: title and subtitle fade in here, with the physique, when a face leads (unset or 0: from the first frame)
     persistTitle?: boolean; // keep title + subtitle on screen for the whole video
@@ -225,9 +224,6 @@ export const Short: React.FC<ShortProps> = (p) => {
       <Sequence from={titleFrom} durationInFrames={titleFrames - titleFrom}>
         <FadeOut len={titleFrames - titleFrom} fade={0} fadeIn={titleFrom ? FADE : 0}>
         <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text, ...edge(th, 0.8) }}>
-          {p.hook.tag && <div style={{ position: "absolute", bottom: "100%", left: 0, right: 0, marginBottom: 10, fontWeight: 700, fontSize: 36, lineHeight: 1.2 }}>
-            <span style={{ background: th.accent, padding: "2px 14px", borderRadius: 8, ...edge(th, 0.4) }}>{p.hook.tag}</span>
-          </div>}
           <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
           {p.hook.subtitle && p.hook.subtitleUntil === undefined && <div style={SUBTITLE}>{p.hook.subtitle}</div>}
         </div>

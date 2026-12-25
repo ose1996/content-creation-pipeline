@@ -120,8 +120,8 @@ and the original is read-only. The checks (`cards/clip.py`) are code: sound, bla
 hashtags, cuts inside a sentence, whole sets, the physique opener's length and fade, that title and subheader stay on until that
 fade is done (his face may lead for 2 seconds; they then come in with the physique), and food talk.
 
-A clip whose voice is from a live shows a small line above its title, and its captions mention the lives. When the plan holds a viewer's
-`question`, the subheader is a fixed line saying so; without one that line is refused. Both texts are in the profile (`live`); without them nothing changes.
+A clip whose voice is from a live mentions the lives in its captions. When the plan holds a viewer's
+`question`, the subheader is a fixed line saying so; without one that line is refused. The text is in the profile (`live`); without it nothing changes.
 
 Food is only talked about in a voiceover, or while the library says he is eating or preparing a meal (`footage` of kind `meal`).
 The database refuses other food clips, and drafts refuse such lines as a voice. Code knows them by a word list, so it can miss an

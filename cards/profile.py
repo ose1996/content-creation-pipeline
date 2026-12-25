@@ -5,8 +5,8 @@
   hashtags           {"allowed": [...], "most": {"tiktok": 3, ...}}
   copy_from          {"facebook": "instagram"}: a platform that gets another one's copy
   drive              {"remote": "name", "folders": [{"path": "Lives", "kind": "live"}, ...]}
-  live               {"tag": "From my live", "question": "Answering a viewer's question"}: what a clip with a live's voice shows above its
-                     title, and its subheader when a viewer asked
+  live               {"question": "Answering a viewer's question"}: the subheader when a viewer asked. With this set, the
+                     captions of a clip with a live's voice also say that he goes live
   metricool          {"brand": 123, "timezone": "America/New_York", "since": "2026-01-01"}
 """
 import json

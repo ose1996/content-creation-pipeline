@@ -333,10 +333,9 @@ def _remotion(what: str, public: Path, props: dict, out: Path, *more) -> None:
         raise ValueError(f"the renderer failed: {(p.stderr or p.stdout)[-400:]}")
 
 
-def live_tag(m: Material, sound: list) -> str:
-    """The line above the title when the voice comes from a live. Empty for anything else, and when the profile has none."""
-    kinds = {m.video(s[0]).get("kind") for s in speech(sound)}
-    return profile.load()["live"].get("tag", "") if "live" in kinds else ""
+def from_live(m: Material, sound: list) -> bool:
+    """The voice comes from a live, and the profile has rules for that."""
+    return "live" in {m.video(s[0]).get("kind") for s in speech(sound)} and bool(profile.load()["live"])
 
 
 def question_faults(m: Material, sound: list, subheader: str) -> list[str]:
@@ -344,19 +343,19 @@ def question_faults(m: Material, sound: list, subheader: str) -> list[str]:
     line = profile.load()["live"].get("question", "")
     if not line:
         return []
-    says, asked = _plain(subheader) == _plain(line), bool(m.card.get("question")) and bool(live_tag(m, sound))
+    says, asked = _plain(subheader) == _plain(line), bool(m.card.get("question")) and from_live(m, sound)
     if asked and not says:
         return [f'a viewer asked this, so the subheader is "{line}"']
     return ["no viewer question is known for this clip, so the subheader can't say it answers one"] if says and not asked else []
 
 
-def title_look(draft_file: Path, title: str, subheader: str, tag: str, top: float, at: float, total: float, out: Path) -> None:
+def title_look(draft_file: Path, title: str, subheader: str, top: float, at: float, total: float, out: Path) -> None:
     """One picture of a draft with its title and subheader on, to place it before the slow render."""
     public = Path(f"{out}.public")
     public.mkdir()
     try:
         os.link(draft_file, public / "clip.mp4")
-        _remotion("still", public, {"durationInSeconds": total, "theme": {"titleTop": top}, "hook": {"src": "clip.mp4", "end": total, "title": title, "subtitle": subheader, "tag": tag},
+        _remotion("still", public, {"durationInSeconds": total, "theme": {"titleTop": top}, "hook": {"src": "clip.mp4", "end": total, "title": title, "subtitle": subheader},
                                     "shots": [], "words": []}, out, f"--frame={int(at * 30)}", "--image-format=jpeg")
     finally:
         shutil.rmtree(public, ignore_errors=True)
@@ -377,7 +376,6 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
     total = edit["duration"]
     captions = corrected(planned(m, edit["sound"], total), edit["caption_fixes"])
     title_starts, title_ends = title_times(m, edit)
-    tag = live_tag(m, edit["sound"])
     public = Path(f"{out}.public")
     shutil.rmtree(public, ignore_errors=True)
     public.mkdir()
@@ -387,7 +385,7 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
         os.link(f"{draft_file}.wav", public / "voice.wav")
         _remotion("render", public, {
             "durationInSeconds": total, "theme": {"titleTop": edit.get("title_top", TITLE_TOP)}, "voice": "voice.wav",
-            "hook": {"src": "clip.mp4", "end": title_ends, "titleFrom": title_starts, "title": edit["title"], "subtitle": edit["subheader"], "tag": tag},
+            "hook": {"src": "clip.mp4", "end": title_ends, "titleFrom": title_starts, "title": edit["title"], "subtitle": edit["subheader"]},
             "shots": [{"src": "clip.mp4", "at": title_ends, "startFrom": title_ends}] if title_ends < total - 0.1 else [],
             "words": [{"w": w[2], "start": w[0], "end": w[1]} for w in captions]}, part, "--concurrency=4", "--crf=20", "--color-space=bt709")
         sound = public / "heard.wav"
@@ -395,7 +393,7 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
         sha = media.sha256(part)
         media.save(Path(f"{out}.words.json"), {"sha256": sha, "duration": total, "words": media.words(sound), "sound": media.loud(sound),
                                                "captions": captions, "caption_fixes": edit["caption_fixes"],
-                                               "titles": {"title": edit["title"], "subheader": edit["subheader"], "tag": tag, "from": title_starts, "until": title_ends}})
+                                               "titles": {"title": edit["title"], "subheader": edit["subheader"], "from": title_starts, "until": title_ends}})
         part.replace(out)
         note("finished clip transcribed", sha=sha[:8])
         return sha
@@ -524,8 +522,6 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
           and shown["until"] >= until - 0.01,
           f"title and subheader on from {shown.get('from', 0):.2f} to {shown.get('until', 0):.2f} s, needed from {starts:.2f} to {until:.2f}")
     wrong = question_faults(m, edit["sound"], shown.get("subheader") or "")
-    if shown.get("tag", "") != (tag := live_tag(m, edit["sound"])):
-        wrong.append(f'the line above the title is "{shown.get("tag", "")}", it should be "{tag}"')
     check("live", not wrong, "; ".join(wrong))
     food = food_talk(m, edit["sound"], total)
     check("food", not food, "food talk that isn't from a voiceover or a meal: " + ", ".join(f"{f['at']} s {f['word']}" for f in food) if food else "")

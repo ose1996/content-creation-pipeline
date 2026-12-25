@@ -140,7 +140,7 @@ class Editor(Look):
         out = self.dir / f"title-{os.getpid()}.jpg"
         try:
             with clip.render_turn("title picture", self.dir):
-                clip.title_look(source, title, subheader, clip.live_tag(self.m, plan["sound"]), self._top(title_top), at, total, out)
+                clip.title_look(source, title, subheader, self._top(title_top), at, total, out)
             return {"text": f"the title at {title_top} px, {at} s into the clip", "image": base64.b64encode(out.read_bytes()).decode()}
         finally:
             out.unlink(missing_ok=True)
@@ -177,7 +177,7 @@ class Editor(Look):
         if (faults := clip.food_faults(self.m, spoken, written, handover["food_facts"])):
             raise ValueError("; ".join(faults))
         silent = [p for p, c in copy.items() if not re.search(r"\blives?\b", c["caption"], re.I)]
-        if silent and clip.live_tag(clip.Material(final.parent), edit.get("sound", [])):
+        if silent and clip.from_live(clip.Material(final.parent), edit.get("sound", [])):
             raise ValueError("this clip is from a live: say in one short line of the caption that he goes live. Missing for " + ", ".join(silent))
         media.save(self.dir / "submit.json", {**handover, "copy": copy})
         return "handed over. You are done."
@@ -222,7 +222,7 @@ def tools(e: Editor) -> list:
         view, clip_words,
         ("try_title", "One frame of a draft with title and subheader on it, in about 20 seconds. title_top is pixels from the top of the 1920 high frame, "
          "200 to 900; captions start at 1180. On a physique shot they may cover his face but never his torso. On any other shot they stay clear of his face "
-         "and of what it shows. A clip with a live's voice also gets a small line above the title by itself, about 55 pixels high.",
+         "and of what it shows.",
          obj({"draft": NUMBER, "title": TEXT, "subheader": TEXT, "title_top": NUMBER, "at": NUMBER}), e.try_title),
         ("finish", 'Make the finished clip from a draft: 1080x1920, title, subheader and word-by-word captions. Slow, so do it once the draft is right. '
          f'subheader: one short line under the title, at most {clip.SUBHEADER} characters. It adds something and does not give away the best line. '
