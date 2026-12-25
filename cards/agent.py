@@ -3,12 +3,14 @@
 It holds a run token, does the job, punches the card, and writes a short report for the listener ($CARDS_REPORT). Finished
 work is saved in the version's folder first, so a run that is cut off is carried on, not repeated.
 """
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
 import signal
 import sys
 
+import psycopg
 from psycopg.types.json import Jsonb
 
 from . import claude, clip, media, profile, server
@@ -27,7 +29,8 @@ class Agent:
     def ask(self, function: str, *args):
         """Call one of the database's functions with this run's token."""
         q = f"select {function}({', '.join(['%s'] * (len(args) + 1))})"
-        return self.con.execute(q, [os.environ["CARDS_TOKEN"], *(Jsonb(a) if isinstance(a, (dict, list)) else a for a in args)]).fetchone()[0]
+        fit = [Jsonb(a) if isinstance(a, (dict, list)) else Decimal(str(a)) if isinstance(a, float) else a for a in args]
+        return self.con.execute(q, [os.environ["CARDS_TOKEN"], *fit]).fetchone()[0]
 
     def write_report(self, **more) -> None:
         self.report.update({k: v for k, v in more.items() if v is not None})
@@ -156,6 +159,9 @@ class Agent:
                 if (before / name).exists():
                     old = {k: x for k, x in json.loads((before / name).read_text()).items() if k not in ("sha256", "file")}
                     t.append(f"Version {n - 1}'s {what}: {json.dumps(old, ensure_ascii=False)}")
+            for i in range(1, n - 1):                             # a note may ask for something an older version had
+                if (f := folder.parent / f"v{i}/edit.json").exists():
+                    t.append(f"Version {i}'s edit, only if the note asks for it: {json.dumps(json.loads(f.read_text()), ensure_ascii=False)}")
         saved = {f.stem: json.loads(f.read_text()) for f in sorted(folder.glob("d*.json")) if f.with_suffix(".mp4").exists()}
         if saved:
             t.append("An earlier run on this same version was cut off. Its drafts are saved, so carry on from them instead of starting over: " + json.dumps(saved))
@@ -203,7 +209,12 @@ class Agent:
         if not answer.exists():
             sys.exit("the second look ended without an answer")
         a = json.loads(answer.read_text())
-        self.ask("second_look", a["choice"], a["note"], a["start"], a["end"], a["title"])
+        try:
+            self.ask("second_look", a["choice"], a["note"], a["start"], a["end"], a["title"])
+        except psycopg.errors.RaiseException as e:                # what it wants to make is a clip already
+            if e.diag.message_detail != "same_moment":
+                raise
+            self.ask("second_look", "agree", f"{a['note']}\n(It stays here: {e.diag.message_primary})")
 
 
 def main() -> None:

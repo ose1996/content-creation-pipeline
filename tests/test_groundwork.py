@@ -146,6 +146,27 @@ class Shelf(Base):
         self.assertEqual(self.done(job), "done")
         self.assertEqual(self.next({"editor": 60})["card"], r["card"])
 
+    def test_the_second_looks_answer_goes_through_the_agents_own_code(self):
+        source = self.source()
+        self.pick(source, at=200)
+        for at, status, look, cards in ((100, "ok", "make", 2), (400, "ok", "agreed", 2)):   # the second wants what is a clip already
+            shelf = self.shelve(self.token("producer", source), start_s=at, end_s=at + 10)["shelf"]
+            job = self.next({"second_look": 60})
+            answer = {"choice": "make", "note": "Better from here", "start": at + 0.5 if at == 100 else 200.5, "end": at + 30.5 if at == 100 else 230.5, "title": "T"}
+            folder = self.home / "clips/shelf" / str(shelf)
+
+            def claude(_self, task, where, tools, env, answer=answer):
+                (where / "answer.json").write_text(json.dumps(answer))
+            with mock.patch.dict("os.environ", {"CARDS_TOKEN": job["token"]}), mock.patch.object(agent.Agent, "claude", claude):
+                a = agent.Agent()
+                self.addCleanup(a.con.close)
+                a.second_look()
+            self.assertTrue((folder / "answer.json").exists())
+            self.assertEqual(self.done(job, status), "done")
+            self.assertEqual(self.sql("select look from shelf where id = %s", shelf), [(look,)])
+            self.assertEqual(self.sql("select count(*) from cards where source_id = %s", source), [(cards,)])
+        self.assertIn("It stays here", self.sql("select look_note from shelf where id = %s", shelf)[0][0])
+
     def test_a_second_look_that_fails_leaves_it_there(self):
         shelf = self.shelve(self.token("producer", self.source()))["shelf"]
         self.assertEqual([self.done(self.next({"second_look": 60}), "crashed") for _ in range(2)], ["retry", "failed"])
@@ -327,6 +348,21 @@ class Physique(Base):
         for _ in range(3):
             self.assertEqual(self.options(self.pick()), [])
         self.assertEqual(len(self.events("checkin.needed")), before + 1)
+
+
+class Redo(Base):
+    def test_the_editor_gets_the_note_the_last_edit_and_the_older_ones(self):
+        folder = self.home / "clips-redo"
+        for v in (1, 2, 3):
+            (folder / f"v{v}").mkdir(parents=True)
+            (folder / f"v{v}/edit.json").write_text(json.dumps({"title": f"title {v}"}))
+        (folder / "v3/edit.json").unlink()
+        (folder / "v3/card.json").write_text('{"must_open_on_physique": false}')
+        c = {"id": 1, "type": "meal", "label": "l", "point": "p", "start_s": 1, "end_s": 2, "source_id": 1, "stretches": [], "answers": [],
+             "plan": PLAN, "last_redo": {"by": "ose", "scope": "edit", "reason": "Version 1 was better"}}
+        task = agent.Agent.__new__(agent.Agent).edit_task(c, {"version": 3}, folder / "v3")
+        for text in ("Version 1 was better", "Version 2's edit: ", "title 2", "Version 1's edit, only if the note asks for it", "title 1"):
+            self.assertIn(text, task)
 
 
 class Libraries(Base):

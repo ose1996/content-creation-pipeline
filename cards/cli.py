@@ -453,7 +453,7 @@ def checks():
     free = shutil.disk_usage(Path.home()).free / 1e9
     yield "Disk", free >= MIN_FREE_GB, f"{free:.0f} GB free; rendering needs {MIN_FREE_GB}"
     lock = STUDIO / "workspace/.render.lock"
-    yield "Render lock", True, "held by the old pipeline; a new render would wait" if lock.exists() else "free"
+    yield "Render lock", True, "a render is running, here or in another copy; a new one waits its turn" if lock.exists() else "free"
     render = ROOT / "render/node_modules/@remotion/compositor-darwin-x64/ffmpeg"
     yield "Renderer", render.exists(), "installed" if render.exists() else "render/node_modules is missing. See docs/content-agents.md"
     helpers = all((server.home() / "bin" / n).exists() for n in ("blend", "play"))
