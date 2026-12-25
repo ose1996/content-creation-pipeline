@@ -66,6 +66,7 @@ export type ShortProps = {
     subtitleUntil?: number; // seconds: the subtitle leaves here while the title stays (unset: as long as the title)
     stampUntil?: number;    // seconds: the stamp (e.g. height/weight on a physique opener) leaves with that shot
     stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (physique shots)
+    dates?: { text: string; from: number; to: number }[]; // then and now: the day a shot was filmed, small and plain under the subtitle, with its shot
     fadeOut?: boolean;      // the opening (shirtless) shot cross-fades into the next shot
   };
   captionsLow?: { until?: number; windows?: { from: number; to: number }[]; top: number }; // captions sit lower over close physique shots
@@ -167,6 +168,7 @@ const SUBTITLE: React.CSSProperties = { fontWeight: 600, fontSize: 42, marginTop
 
 // Shirtless/opener footage fades out (cross-fades into the next shot) over FADE frames.
 const FADE = 15;
+const DATE_FADE = 7; // half a fade: one date is gone before the next comes in
 const FadeOut: React.FC<{ len: number; fade: number; fadeIn?: number; children: React.ReactNode }> = ({ len, fade, fadeIn = 0, children }) => {
   const frame = useCurrentFrame();
   const out = fade ? interpolate(frame, [len - fade, len], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }) : 1;
@@ -253,6 +255,21 @@ export const Short: React.FC<ShortProps> = (p) => {
             </div>
             <div style={{ marginTop: 14, marginLeft: 20, marginRight: 20, fontWeight: p.hook.stampSize ? 800 : 700, fontSize: p.hook.stampSize ?? 40, lineHeight: 1.25, ...edge(th, 0.7) }}>
               <FadeOut len={w.len} fade={FADE}>{p.hook.stamp!.map((s) => <div key={s}>{s}</div>)}</FadeOut>
+            </div>
+          </div>
+        </Sequence>
+      ))}
+
+      {(p.hook.dates ?? []).map((d) => ({ d, from: Math.round(d.from * FPS), to: Math.round(d.to * FPS) })).filter((x) => x.to > x.from).map(({ d, from, to }) => (
+        <Sequence key={`date${from}`} from={from} durationInFrames={to - from}>
+          {/* under an invisible copy of the title block, like the stamp. No fade at the clip's own first and last frame */}
+          <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: "#fff" }}>
+            <div style={{ visibility: "hidden" }}>
+              <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
+              {p.hook.subtitle && <div style={SUBTITLE}>{p.hook.subtitle}</div>}
+            </div>
+            <div style={{ marginTop: 10, fontWeight: 600, fontSize: 36, lineHeight: 1.25, ...edge(th, 0.7) }}>
+              <FadeOut len={to - from} fade={to < durationInFrames ? DATE_FADE : 0} fadeIn={from ? DATE_FADE : 0}>{d.text}</FadeOut>
             </div>
           </div>
         </Sequence>

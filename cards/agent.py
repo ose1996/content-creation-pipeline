@@ -128,7 +128,9 @@ class Agent:
             had = {x.get("footage") for e in folder.parent.glob("v*/edit.json") for x in json.loads(e.read_text())["shots"]}
             physique.sort(key=lambda f: (f["footage"] not in had, f["times_used"] > 0))
         physique = physique[:6]
-        library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != "physique" or c["type"] in ("physique_checkin", "then_vs_now")]
+        library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != "physique" or c["type"] == "physique_checkin"]
+        if c["type"] == clip.THEN_NOW and not keep:               # asked for by itself, or the oldest would fall off the end of the list
+            library = self.ask("find_footage", "physique") + library
         sources = self.sources(c["stretches"], physique, library)
         for f in [*physique, *library]:                           # where a file is does not concern the agent
             for k in ("path", "content_hash", "origin"):
@@ -150,6 +152,9 @@ class Agent:
         t += [f"{name}: {plan[key]}" for name, key in (("Hook line", "hook"), ("Why someone stays", "stay"), ("Notes", "notes")) if plan.get(key)]
         if plan.get("question"):
             t.append(f"A viewer asked: {plan['question']}. The subheader says that this answers a viewer; the caption may use the question.")
+        if c["type"] == clip.THEN_NOW:
+            t.append("Then and now: the same pose from the library, the older shot first, a fade between, full screen. The day each shot was filmed is "
+                     "written under the subheader for you; place the title so that none of it is over his torso.")
         for s in c["stretches"]:
             t.append(f"Also use source {s['source_id']}, {s['start_s']} to {s['end_s']} s, for its {s['use']}. {s['note']}")
         if json.loads((folder / "card.json").read_text())["must_open_on_physique"]:

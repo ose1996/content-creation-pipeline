@@ -34,6 +34,10 @@ def setUpModule():
     films = {n: Path(temp.name) / f"{n}.mp4" for n in ("talk", "pose")}
     film(films["talk"], 12, "360x720")
     film(films["pose"], 10, "270x480", 700)
+    for day, hour in (("2026-12-06", "17"), ("2026-12-21", "22")):                   # as an iPhone writes it, exported two days later
+        films[day] = Path(temp.name) / f"{day}.mov"
+        subprocess.run([FFMPEG, "-loglevel", "error", "-i", films["pose"], "-c", "copy", "-movflags", "use_metadata_tags", "-metadata",
+                        "creation_time=2026-12-24T01:56:38Z", "-metadata", f"com.apple.quicktime.creationdate={day}T{hour}:02:33-0500", films[day]], check=True)
 
 
 def tearDownModule():
@@ -58,6 +62,16 @@ class Base(unittest.TestCase):
                                             "physique": [], "must_open_on_physique": False, "platforms": list(profile.PLATFORMS), "keep_clip": None, **more})
         self.m = clip.Material(self.dir)
         return self.m
+
+    def then_and_now(self):
+        for i, n in ((4, "2026-12-06"), (5, "2026-12-21")):
+            self.sources[str(i)] = {"path": str(films[n]), "sha256": media.sha256(films[n]), "origin": {}}
+        row = {"kind": "physique", "start_s": 0, "end_s": 10, "view": "front", "label": "", "times_used": 0, "filmed_on": "2026-12-24", "details": {}}
+        self.rows = [{**row, "footage": 40, "source": 4, "details": {"weight": 210}}, {**row, "footage": 50, "source": 5},
+                     {**row, "footage": 51, "source": 5, "view": "back"}, {**row, "footage": 20, "source": 2}]
+        self.card(type="then_vs_now", footage=self.rows)
+        self.old = {"footage": 40, "source": 4, "start": 1, "end": 4, "join_to_next": "fade"}
+        self.new = {"footage": 50, "source": 5, "start": 1, "end": 5}
 
     def physique(self):
         return self.card(must_open_on_physique=True, physique=[
@@ -144,6 +158,7 @@ class Food(Base):
     def test_food_talk_from_a_live_is_not_a_voice(self):
         self.assertEqual(self.talk(), [(1.2, "rice")])
         self.assertEqual(self.talk([{**self.voice[0], "level": 0.1}]), [])
+        media.save(self.dir / "opening.json", {})
         with self.assertRaisesRegex(ValueError, "Leave these lines out: 1.2 s rice"):
             editor_tools.Editor(self.dir).draft([{"start": 1, "end": 3.6}], self.voice, [])
         self.assertEqual(list(self.dir.glob("d1*")), [])
@@ -166,6 +181,71 @@ class Food(Base):
         self.assertEqual(faults(both), [])
         self.assertEqual(faults(both, "Rice and chicken"), ['food_facts leaves out "chicken"'])      # only in the copy
         self.assertEqual(clip.food_faults(self.m, "Three sets of rows", "Rows", []), [])
+
+
+class ThenAndNow(Base):
+    def setUp(self):
+        super().setUp()
+        self.then_and_now()
+
+    def test_the_date_is_the_cameras_own_and_belongs_to_its_shot(self):
+        self.assertEqual(clip.then_now_faults(self.m, [self.old, self.new]), [])
+        labels = clip.date_labels(self.m, [self.old, self.new])
+        self.assertEqual([d["text"] for d in labels], ["Dec 6, 2026", "Dec 21, 2026"])      # not the day of the export
+        self.assertEqual((labels[0]["from"], labels[0]["to"], labels[1]["to"]), (0, labels[1]["from"], 7))
+        self.assertAlmostEqual(labels[0]["to"], 3 + 7 / 30)
+        self.assertEqual(clip.title_times(self.m, {"shots": [self.old, self.new], "title_seconds": 1, "duration": 7}), (0, 7))
+        self.card(type="live_lift", footage=self.rows)
+        self.assertEqual((clip.date_labels(self.m, [self.old, self.new]), clip.then_now_faults(self.m, [self.old, self.new])), ([], []))
+
+    def test_only_a_real_comparison_passes(self):
+        for shots, why in (([{**self.new, "join_to_next": "fade"}, self.old], "older shot comes first"),
+                           ([{**self.old, "join_to_next": "cut"}, self.new], "must be fade"), ([self.old, {**self.new, "footage": 51}], "front physique: only one date"),
+                           ([{**self.old, "end": 2}, self.new], "too short"), ([self.old, {"source": 5, "start": 1, "end": 5}], "give its footage number"),
+                           ([{"start": 1, "end": 5}], "on two dates")):
+            self.assertIn(why, "; ".join(clip.then_now_faults(self.m, shots)))
+
+    def test_without_a_date_it_asks_and_ose_can_answer(self):
+        unknown = {"footage": 20, "source": 2, "start": 1, "end": 4, "join_to_next": "fade"}
+        e = editor_tools.Editor(self.dir)
+        media.save(self.dir / "opening.json", {})
+        with self.assertRaisesRegex(ValueError, "nobody knows when footage 20 .* cards filmed 20"):
+            e.draft([unknown, self.new], [], [])
+        self.rows[3]["details"] = {"filmed_on": "2026-12-01"}
+        self.card(type="then_vs_now", footage=self.rows)
+        self.assertEqual(clip.date_labels(self.m, [unknown, self.new])[0]["text"], "Dec 1, 2026")
+
+    def test_written_dates_and_weights_match_the_shots(self):
+        said = lambda text: clip.then_now_text_faults(self.m, [self.old, self.new], text)
+        self.assertEqual(said("December 6 to Dec 21, 210 lbs"), [])
+        self.assertEqual(len(said("Dec 22 at 205 lb")), 2)
+
+
+class Opening(Base):
+    def faults(self, sound, sets=(), shots=None, total=12):
+        sound = [dict(zip(("start", "end", "at", "level"), s)) for s in sound]
+        return [(f["at"], f["why"][-19:]) for f in clip.opening_faults(self.m, shots or [{"start": 0, "end": total}], sound, list(sets), total)]
+
+    def test_slow_starts_and_long_silences_are_found(self):
+        self.assertEqual(self.faults([(0.8, 7.5, 0)], total=7), [])                        # his own pause of 2 s
+        self.assertEqual(self.faults([(0.8, 7.5, 3)], total=10)[0], (0, "so it starts slowly"))
+        self.assertEqual(len(self.faults([(0.8, 3.4, 0), (4.8, 7.5, 6)], total=9)), 1)     # a gap the edit made
+        self.assertEqual(len(self.faults([], total=9)), 1)                                 # nothing at all
+        self.assertEqual(self.faults([(0.8, 3.4, 0), (4.8, 7.5, 20)], total=23)[0][0], 2.2)
+
+    def test_a_whole_set_holds_attention(self):
+        self.assertEqual(self.faults([(0.8, 3.4, 8)], [{"start": 0.5, "end": 8}], total=11), [])
+        self.assertEqual(len(self.faults([(0.8, 3.4, 8)], [{"start": 4, "end": 8}], total=11)), 1)    # 4 s of nothing before it
+
+    def test_no_draft_without_a_plan(self):
+        e, shots, sound = editor_tools.Editor(self.dir), [{"start": 0.8, "end": 7.5}], [{"start": 0.8, "end": 7.5, "at": 0}]
+        with self.assertRaisesRegex(ValueError, "plan the first 15 seconds"):
+            e.draft(shots, sound, [])
+        line = lambda said: {"said": said, "shown": "him"}
+        e.opening(strongest_line=line("Then push up"), why_it_matters=line("Something else entirely"), first_proof=line(""), considered="one")
+        told = e.said({"shots": shots, "sound": sound, "sets": [], "duration": 6.7})
+        self.assertIn('strongest_line: "Then push up" starts at 4.7 s, planned before 3 s', told)
+        self.assertIn('"Something else entirely" is not heard', told)
 
 
 class Tools(Base):
@@ -252,8 +332,16 @@ class Tools(Base):
                 self.assertIsNotNone(mcp.wrong(schema, {"nonsense": 1}), f"{role} {name}")
         verdict = next(t for t in seen["critic"] if t[0] == "verdict")
         good = {**example(verdict[2]), "defects": [], "tangents": []}
+        critic = {t[0]: t[3] for t in seen["critic"]}
+        for early in (critic["words"], lambda: critic["view"]([0]), lambda: verdict[3](**good)):              # the opening is judged before the rest
+            with self.assertRaisesRegex(ValueError, "judge the opening first"):
+                early()
+        with self.assertRaisesRegex(ValueError, "name the second"):
+            critic["judge_opening"](stranger="scrolls_away", at_seconds=20, why="x")
+        critic["judge_opening"](stranger="scrolls_away", at_seconds=0.5, why="Nothing happens")
         verdict[3](**good)
-        self.assertEqual(json.loads((self.dir / "verdict.json").read_text())["result"], "pass")
+        self.assertEqual(json.loads((self.dir / "verdict.json").read_text())["result"], "pass")                     # a weak opening alone never sends it back
+        self.assertEqual(json.loads((self.dir / "verdict.json").read_text())["opening"]["at_seconds"], 0.5)
         aside = {"tangents": [{"from_seconds": 20, "to_seconds": 39.5, "what": "the weather"}]}
         with self.assertRaisesRegex(ValueError, "pass has none"):
             verdict[3](**{**good, **aside})
@@ -383,6 +471,7 @@ class Whole(Base):
         self.addCleanup((Path(temp.name) / "profile.json").unlink)
         self.physique()
         e = editor_tools.Editor(self.dir)
+        media.save(self.dir / "opening.json", {k: {"said": "", "shown": ""} for k in editor_tools.OPENING})
         with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS[:4]]):
             said = e.draft([{"footage": 7, "start": 2, "end": 4.6, "join_to_next": "fade"}, {"start": 3.4, "end": 4.4}],
                            [{"start": 0.8, "end": 4.4, "at": 0}], [])
@@ -438,6 +527,25 @@ class Whole(Base):
             f.write(b"x")
         with self.assertRaisesRegex(ValueError, "changed after"):
             clip.heard(out)
+
+    def test_dates_are_drawn_with_their_shots_and_checked(self):
+        if not (media.ROOT / "render/node_modules").exists():
+            self.skipTest("the renderer is not installed")
+        self.then_and_now()
+        media.save(self.dir / "opening.json", {k: {"said": "", "shown": ""} for k in editor_tools.OPENING})
+        e = editor_tools.Editor(self.dir)
+        with mock.patch.object(media, "words", return_value=[]):
+            self.assertIn("Dec 6, 2026 from 0.0 to 3.2 s", e.draft([self.old, self.new], [{"source": 4, "start": 1, "end": 4, "at": 0, "level": 0.5}], []))
+            e.finish(1, "Then and now", "Same pose", [], 1, title_top=700)
+        out, edit = self.dir / "final-1.mp4", json.loads((self.dir / "edit.json").read_text())
+        on = [self.text(out, t, 832, 45) for t in (0, 1.5, 4, 6.9)]                   # under the subheader, also at the first and last moment
+        self.assertEqual(on, [True] * 4)
+        failing = lambda: {k: v["detail"] for k, v in clip.checks(self.m, out, edit, COPY, edit["sha256"])["checks"].items() if not v["ok"]}
+        self.assertEqual(failing(), {})
+        heard = json.loads(Path(f"{out}.words.json").read_text())
+        heard["dates"][0]["text"] = "Dec 1, 2026"
+        media.save(Path(f"{out}.words.json"), heard)
+        self.assertEqual(set(failing()), {"dates"})
 
 
 if __name__ == "__main__":

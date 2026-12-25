@@ -11,6 +11,7 @@ from .sheet import sheet
 from .source_tools import Look, show
 
 MAX_DRAFTS, MAX_FINISHED = 6, 4
+OPENING = {"strongest_line": 3, "why_it_matters": 8, "first_proof": 15}    # by when, in seconds of the clip, each has begun
 
 
 class Editor(Look):
@@ -63,12 +64,20 @@ class Editor(Look):
         if (faults := clip.opener_faults(self.m, shots)):
             raise ValueError("; ".join(faults))
 
+    def opening(self, **plan) -> str:
+        media.save(self.dir / "opening.json", plan)
+        return "saved. Now make the draft; it tells you when each line is heard."
+
     def draft(self, shots, sound, sets) -> str:
+        if not (self.dir / "opening.json").exists():
+            raise ValueError("plan the first 15 seconds with the opening tool before the first draft")
         n = (self.numbered("d") or [0])[-1] + 1
         if n > MAX_DRAFTS:
             raise ValueError("no drafts left: finish your best one or say you are stuck")
         shots = self._named(shots)
         self._opener(shots)
+        if (faults := clip.then_now_faults(self.m, shots)):
+            raise ValueError("; ".join(faults))
         for s in sound:
             self.allowed(s.get("source"), float(s["start"]), float(s["end"]))
         length = sum(round((s["end"] - s["start"]) * clip.FPS) for s in shots) / clip.FPS
@@ -85,11 +94,21 @@ class Editor(Look):
         return f"draft {n}, {edit['duration']:.2f} s. {MAX_DRAFTS - n} drafts left.\n" + self.said(edit)
 
     def said(self, edit: dict) -> str:
-        turns = []
+        turns, first = [], []
         faults = clip.cut_faults(self.m, edit["sound"], edit["duration"], turns)
+        slow = clip.opening_faults(self.m, edit["shots"], edit["sound"], edit["sets"], edit["duration"])
+        said, plan = clip.planned(self.m, edit["sound"], edit["duration"]), json.loads((self.dir / "opening.json").read_text())
+        for key, latest in OPENING.items():
+            if (line := plan[key]["said"]).strip():
+                at = clip.heard_at(said, line)
+                first.append(f'{key}: "{line}" ' + ("is not heard" if at is None else f"starts at {at:.1f} s" + (f", planned before {latest} s" if at > latest else "")))
+        dates = ", ".join(f"{d['text']} from {d['from']:.1f} to {d['to']:.1f} s" for d in clip.date_labels(self.m, edit["shots"]))
         return ("the voice says: " + show(clip.planned(self.m, edit["sound"], edit["duration"])) + "\n"
                 + ("CUTS TO FIX (the automatic checks send a clip back for these): " + "; ".join(f"{f['at']} s: {f['why']}" for f in faults) if faults
                    else "No cut lands inside a word or a sentence.")
+                + ("\nOPENING TO FIX (the automatic checks send a clip back for these): " + "; ".join(f"{f['at']} s: {f['why']}" for f in slow) if slow else "")
+                + ("\nThe opening you planned: " + "; ".join(first) if first else "")
+                + (f"\nDates under the subheader, added for you: {dates}" if dates else "")
                 + "".join(f"\nAt {t['at']} s it stops at a pause after \"{t['after']}\", where he went on with \"{t['next']}\". Keep that only if the thought is complete."
                           for t in turns))
 
@@ -120,27 +139,27 @@ class Editor(Look):
             raise ValueError(f"title_top is from {lo} to {hi}")
         return top
 
-    def _titles(self, title, subheader, sound) -> None:
+    def _titles(self, title, subheader, sound, shots=()) -> None:
         if not title.strip() or not subheader.strip():
             raise ValueError("the clip needs a title and a subheader")
         if len(subheader) > clip.SUBHEADER:
             raise ValueError(f"the subheader is one short line: at most {clip.SUBHEADER} characters, this is {len(subheader)}")
         if subheader.strip().lower() == title.strip().lower():
             raise ValueError("the subheader adds something the title doesn't say")
-        if (faults := clip.question_faults(self.m, sound, subheader)):
+        if (faults := clip.question_faults(self.m, sound, subheader) + clip.then_now_text_faults(self.m, shots, f"{title} {subheader}")):
             raise ValueError("; ".join(faults))
 
     def try_title(self, draft, title, subheader, title_top, at) -> dict:
         source = self._draft(draft)
         plan = json.loads(source.with_suffix(".json").read_text())
-        self._titles(title, subheader, plan["sound"])
+        self._titles(title, subheader, plan["sound"], plan["shots"])
         total = plan["duration"]
         if not 0 <= at < total:
             raise ValueError(f"that draft runs from 0 to {total:.2f} s")
         out = self.dir / f"title-{os.getpid()}.jpg"
         try:
             with clip.render_turn("title picture", self.dir):
-                clip.title_look(source, title, subheader, self._top(title_top), at, total, out)
+                clip.title_look(source, title, subheader, self._top(title_top), at, total, out, clip.date_labels(self.m, plan["shots"]))
             return {"text": f"the title at {title_top} px, {at} s into the clip", "image": base64.b64encode(out.read_bytes()).decode()}
         finally:
             out.unlink(missing_ok=True)
@@ -150,7 +169,7 @@ class Editor(Look):
         if n > MAX_FINISHED:
             raise ValueError("finished too many times: submit, or say you are stuck")
         edit = json.loads((self.dir / f"d{int(draft)}.json").read_text())
-        self._titles(title, subheader, edit["sound"])
+        self._titles(title, subheader, edit["sound"], edit["shots"])
         if (tangents := [p for p in parts if p["point_lands_without_it"] == "yes"]):
             raise ValueError("take out what the point doesn't need, then finish: " + "; ".join(f"{p['from']}-{p['to']} s, {p['what']}" for p in tangents))
         if not parts and clip.planned(self.m, edit["sound"], edit["duration"]):
@@ -176,10 +195,13 @@ class Editor(Look):
         spoken = " ".join(w[2] for w in clip.heard(final)["captions"])
         if (faults := clip.food_faults(self.m, spoken, written, handover["food_facts"])):
             raise ValueError("; ".join(faults))
+        if (faults := clip.then_now_text_faults(clip.Material(final.parent), edit.get("shots", []), written)):
+            raise ValueError("; ".join(faults))
         silent = [p for p, c in copy.items() if not re.search(r"\blives?\b", c["caption"], re.I)]
         if silent and clip.from_live(clip.Material(final.parent), edit.get("sound", [])):
             raise ValueError("this clip is from a live: say in one short line of the caption that he goes live. Missing for " + ", ".join(silent))
-        media.save(self.dir / "submit.json", {**handover, "copy": copy})
+        opening = self.dir / "opening.json"
+        media.save(self.dir / "submit.json", {**handover, "copy": copy, **({"opening_plan": json.loads(opening.read_text())} if opening.exists() else {})})
         return "handed over. You are done."
 
     def stuck(self, reason) -> str:
@@ -213,6 +235,10 @@ def tools(e: Editor) -> list:
          obj({"times": many(NUMBER), "source": source, "footage": NUMBER}, ["times"]), e.frames),
         ("footage", "The library: physique footage this clip may open on, and lifts, meals and other footage. Optionally only what matches some words.",
          obj({"words": TEXT}, []), e.footage),
+        ("opening", "Plan the first 15 seconds as one piece, before the first draft: 0-3 s his strongest line on the point, 3-8 s why it matters, 8-15 s "
+         "the first proof or useful detail. said: his exact words, empty if the picture does it alone; shown: what is on screen. "
+         "considered: the other openings you weighed and why this one wins. Call it again if the plan changes.",
+         obj({**{k: obj({"said": TEXT, "shown": TEXT}) for k in OPENING}, "considered": TEXT}), e.opening),
         ("draft", 'Put a version together without title or captions. Shots play one after another; "at" is seconds into the clip. The picture is silent, '
          "so list every sound you want, the shots' own sound included. level 1 = the voice, about 0.1 = low under it. A join takes no extra time "
          '(dissolve 0.27 s, fade 0.5 s). "sets": first to last rep of every set shown, in seconds of its video; empty if none. Tells you what the voice '

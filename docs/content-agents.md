@@ -45,6 +45,7 @@ each agent reads, the allowed hashtags, the Drive folders and the Metricool bran
 | `cards listener start`, `stop`, `status`, `log -f` | The background listener. `stop` lasts until you start it again |
 | `cards shelf`, `bring-back 4 "why"` | What was set aside and why; make it after all |
 | `cards footage physique`, `tag`, `lines "chest"` | The footage library; add to it; search everything that was said |
+| `cards filmed 9 2026-12-06` | Your word for the day some footage was filmed, if the camera didn't write it down |
 | `cards model critic claude-opus-5-6` | Shows or changes the model a role uses. Nothing else ever changes it |
 | `cards resume` | Try again now, after a pause |
 | `cards retry-post 12 tiktok` | Lets one failed platform be sent again, after a look that nothing is there |
@@ -122,6 +123,15 @@ fade is done (his face may lead for 2 seconds; they then come in with the physiq
 
 A clip whose voice is from a live mentions the lives in its captions. When the plan holds a viewer's
 `question`, the subheader is a fixed line saying so; without one that line is refused. The text is in the profile (`live`); without it nothing changes.
+
+A `then_vs_now` clip shows the same pose or lift from the library on two dates, older first, with a fade between. The day each shot was
+filmed is drawn under the subheader. It is the camera's own date, never the file's general one, which can be the day of an export. If
+the camera wrote none, drafts are refused and the Editor asks; `cards filmed 9 2026-12-06` saves Ose's answer. Dates and weights in the
+titles and captions must match those shots.
+
+The first 15 seconds are planned before the first draft (`opening.json`). The check `opening` refuses more than 1 second before the first
+word, 2 seconds of silence made by a cut, or 3.5 seconds of his own pause, unless a whole set or a then-and-now shot is on screen. The
+Critic judges those seconds before it can see the rest, and `cards show` prints that as advice.
 
 Food is only talked about in a voiceover, or while the library says he is eating or preparing a meal (`footage` of kind `meal`).
 The database refuses other food clips, and drafts refuse such lines as a voice. Code knows them by a word list, so it can miss an

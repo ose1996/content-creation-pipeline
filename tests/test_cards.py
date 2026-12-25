@@ -27,7 +27,8 @@ COPY = {"tiktok": {"title": "Split squats", "caption": "Keep the front heel down
         "youtube": {"title": "Split squats", "caption": "Keep the front heel down", "hashtags": []}}
 COPY2 = {**COPY, "tiktok": {**COPY["tiktok"], "caption": "Front heel stays down"}}
 CHECKS = ("opens", "format", "audio_present", "lengths_match", "motion", "last_word", "hash", "captions", "copy_rules",
-          "whole_sentences", "planned_words", "set_unbroken", "physique_fade", "titles", "food")
+          "whole_sentences", "planned_words", "set_unbroken", "physique_fade", "titles", "food",
+          "live", "dates", "opening")
 DEFECT = {"at_seconds": 3, "what": "The title covers his eyes", "smallest_fix": "Move it up"}
 PLAN = {"hook": "Keep the heel down", "stay": "It fixes a common mistake"}
 CRITERIA = ("opens_strong", "one_point", "fits_brief", "captions", "ends_cleanly", "copy_matches")
@@ -240,6 +241,12 @@ class Order(Base):
         with self.refused("bad_proof"):  # one failed check
             self.punch("checks", card, 4, "pass", proof={"video_sha256": sha("video"), "flagged_words": [],
                                                           "checks": {n: {"ok": n != "motion"} for n in CHECKS}})
+        for name in ("live", "dates", "opening"):  # each of these alone sends a clip back
+            other = self.pick()
+            self.edit(other)
+            self.punch("checks", other, 4, "redo", "edit", reason=name, proof={
+                "video_sha256": sha("video"), "flagged_words": [], "checks": {n: {"ok": n != name} for n in CHECKS}})
+            self.assertEqual(self.state(other), ("open", 3, 2))
         self.check(card)
         with self.refused("bad_proof"):  # a concern without a time, what is wrong and a fix
             self.punch("critic", card, 5, "would_send_back", proof={"defects": [{"what": "Slow"}]}, reason="x")

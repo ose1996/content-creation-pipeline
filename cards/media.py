@@ -74,6 +74,16 @@ def shape(path) -> dict:
     return {"duration": int(length[1]) * 3600 + int(length[2]) * 60 + float(length[3]), "width": w, "height": h}
 
 
+def camera_date(sha: str, path) -> str | None:
+    """The day the camera itself wrote down, where it was filmed: "2026-12-21". A file's general date can be the day it was exported and
+    is in another time zone, so it is never used. Remembered per video."""
+    f = store(sha) / "camera-date.json"
+    if not f.exists():
+        found = re.search(r"com\.apple\.quicktime\.creationdate\s*:\s*(\d{4}-\d\d-\d\d)T", about(path))
+        save(f, found and found[1])
+    return json.loads(f.read_text())
+
+
 def meta(sha: str, path) -> dict:
     f = store(sha) / "meta.json"
     if not f.exists():

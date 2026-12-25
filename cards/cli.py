@@ -4,7 +4,7 @@ Ose's commands use the cards_ose login. The agent commands (job, pick, shelve, d
 CARDS_TOKEN and use the cards_agent login, which can do nothing without one.
 """
 import argparse
-from datetime import datetime
+from datetime import date, datetime
 import json
 import os
 from pathlib import Path
@@ -152,6 +152,12 @@ def cmd_show(a) -> None:
             print("\nFood: confirm each of these before you approve")
             for f in c["food"]:
                 print(f"  {clock(f['at'])}  {f['fact']} ({f['said_or_shown']})")
+        first = con.execute("""select proof -> 'opening' o from punches where card_id = %s and version = %s and step = 5 and proof ? 'opening'
+                               order by id desc limit 1""", [a.card, c["current_version"]]).fetchone()
+        if first:
+            o = first["o"]
+            print("\nFirst 15 seconds, the Critic's view: " + ("a stranger stays" if o["stranger"] == "stays"
+                                                               else f"a stranger scrolls away at {o['at_seconds']:g} s") + f". {o['why']}")
         print("\nHistory")
         used = con.execute("""select u.*, s.path, f.label from uses u join sources s on s.id = u.source_id left join footage f on f.id = u.footage_id
                               where u.card_id = %s and u.version = %s and u.how = 'picture' order by u.used_at, u.start_s""",
@@ -287,6 +293,17 @@ def cmd_tag(a) -> None:
     with ose() as con:
         n = con.execute("select add_footage(%s, %s, %s::numeric, %s::numeric, %s, %s) n", [a.source, a.kind, a.start, a.end, a.label, a.view]).fetchone()["n"]
     print(f"Saved as footage {n}")
+
+
+def cmd_filmed(a) -> None:
+    """Ose's word for the day some footage was filmed. It is used on screen instead of the camera's own date."""
+    with ose() as con:
+        f = con.execute("select * from footage where id = %s", [a.footage]).fetchone()
+        if not f:
+            raise SystemExit(f"There is no footage {a.footage}")
+        con.execute("select add_footage(%s, %s, %s, %s, %s, %s, null, %s)", [f["source_id"], f["kind"], f["start_s"], f["end_s"], f["label"], f["view"],
+                                                                         Jsonb({**f["details"], "filmed_on": a.day.isoformat()})])
+    print(f"Footage {a.footage} was filmed on {a.day:%b} {a.day.day}, {a.day.year}")
 
 
 def cmd_lines(a) -> None:
@@ -538,6 +555,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("end")
     s.add_argument("label")
     s.add_argument("--view", choices=["front", "back", "side"])
+    s = add("filmed", cmd_filmed, "Say on which day some footage was filmed, if the camera didn't")
+    s.add_argument("footage", type=int)
+    s.add_argument("day", type=date.fromisoformat, help="like 2026-12-06")
     add("lines", cmd_lines, "Search everything that was said").add_argument("words")
     s = add("listener", cmd_listener, "Start, stop or check the listener, or read its log")
     s.add_argument("action", choices=["start", "stop", "status", "log"])

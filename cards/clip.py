@@ -8,6 +8,7 @@ One folder per version, clips/card<id>/v<n>/:
 """
 import array
 import contextlib
+from datetime import date
 import difflib
 import fcntl
 import hashlib
@@ -32,6 +33,10 @@ JOINS = {"cut": 0, "dissolve": 8, "fade": 15}  # pictures
 OPENER = (2.5, 6.0)                        # seconds a physique opener may last
 FACE_FIRST = 2.0                           # seconds his face may lead before the physique opener
 SUBHEADER = 42                             # characters that fit on one line
+THEN_NOW = "then_vs_now"
+DATED = 2.0                                # seconds a dated shot lasts at least, so its date can be read
+FIRST = 15.0                               # seconds that decide whether a stranger stays
+SLOW, GAP, OWN_PAUSE = 1.0, 2.0, 3.5       # seconds of silence there: before the first word, made by the edit, his own pause
 FOOD_TYPES = ("meal", "day_of_eating")
 FOOD = re.compile(r"\b(meals?|foods?|diet(s|ing|ary)?|calori(es?|c)|kcal|protein|carbs?|carbohydrates?|macros?|eat(s|ing|en)?|ate|breakfast|lunch|dinner|"
                   r"snack(s|ing)?|chicken|beef|turkey|salmon|tuna|fish|steak|rice|pasta|potato(es)?|oats?|oatmeal|eggs?|bread|milk|yogh?urt|cheese|"
@@ -349,13 +354,13 @@ def question_faults(m: Material, sound: list, subheader: str) -> list[str]:
     return ["no viewer question is known for this clip, so the subheader can't say it answers one"] if says and not asked else []
 
 
-def title_look(draft_file: Path, title: str, subheader: str, top: float, at: float, total: float, out: Path) -> None:
-    """One picture of a draft with its title and subheader on, to place it before the slow render."""
+def title_look(draft_file: Path, title: str, subheader: str, top: float, at: float, total: float, out: Path, dates=()) -> None:
+    """One picture of a draft with its title, subheader and any date on, to place it before the slow render."""
     public = Path(f"{out}.public")
     public.mkdir()
     try:
         os.link(draft_file, public / "clip.mp4")
-        _remotion("still", public, {"durationInSeconds": total, "theme": {"titleTop": top}, "hook": {"src": "clip.mp4", "end": total, "title": title, "subtitle": subheader},
+        _remotion("still", public, {"durationInSeconds": total, "theme": {"titleTop": top}, "hook": {"src": "clip.mp4", "end": total, "title": title, "subtitle": subheader, "dates": list(dates)},
                                     "shots": [], "words": []}, out, f"--frame={int(at * 30)}", "--image-format=jpeg")
     finally:
         shutil.rmtree(public, ignore_errors=True)
@@ -368,7 +373,8 @@ def title_times(m: Material, edit: dict) -> tuple[float, float]:
     if opener and len(face + opener) < len(edit["shots"]):
         pictures = [sum(round((s["end"] - s["start"]) * FPS) for s in some) for some in (face, face + opener)]
         return pictures[0] / FPS, (pictures[1] + JOINS["fade"]) / FPS
-    return 0, min(float(edit["title_seconds"]), edit["duration"])
+    dates = date_labels(m, edit["shots"])                       # a date stands under the subheader, so both stay as long as it does
+    return 0, min(max([float(edit["title_seconds"]), *(d["to"] for d in dates)]), edit["duration"])
 
 
 def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
@@ -376,6 +382,7 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
     total = edit["duration"]
     captions = corrected(planned(m, edit["sound"], total), edit["caption_fixes"])
     title_starts, title_ends = title_times(m, edit)
+    dates = date_labels(m, edit["shots"])
     public = Path(f"{out}.public")
     shutil.rmtree(public, ignore_errors=True)
     public.mkdir()
@@ -385,14 +392,14 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
         os.link(f"{draft_file}.wav", public / "voice.wav")
         _remotion("render", public, {
             "durationInSeconds": total, "theme": {"titleTop": edit.get("title_top", TITLE_TOP)}, "voice": "voice.wav",
-            "hook": {"src": "clip.mp4", "end": title_ends, "titleFrom": title_starts, "title": edit["title"], "subtitle": edit["subheader"]},
+            "hook": {"src": "clip.mp4", "end": title_ends, "titleFrom": title_starts, "title": edit["title"], "subtitle": edit["subheader"], "dates": dates},
             "shots": [{"src": "clip.mp4", "at": title_ends, "startFrom": title_ends}] if title_ends < total - 0.1 else [],
             "words": [{"w": w[2], "start": w[0], "end": w[1]} for w in captions]}, part, "--concurrency=4", "--crf=20", "--color-space=bt709")
         sound = public / "heard.wav"
         media.wav(part, 0, total, sound)
         sha = media.sha256(part)
         media.save(Path(f"{out}.words.json"), {"sha256": sha, "duration": total, "words": media.words(sound), "sound": media.loud(sound),
-                                               "captions": captions, "caption_fixes": edit["caption_fixes"],
+                                               "captions": captions, "caption_fixes": edit["caption_fixes"], "dates": dates,
                                                "titles": {"title": edit["title"], "subheader": edit["subheader"], "from": title_starts, "until": title_ends}})
         part.replace(out)
         note("finished clip transcribed", sha=sha[:8])
@@ -439,6 +446,140 @@ def opener_faults(m: Material, shots: list) -> list[str]:
     if any(s.get("join_to_next") != "fade" for s in [*face, opener[-1]]):
         out.append("a physique opener always fades, in from his face and out into the next shot: join_to_next must be fade")
     return out
+
+
+# ---------------------------------------------------------------- then and now: the day each shot was filmed, on the shot
+
+def timeline(shots: list) -> list[tuple[int, int]]:
+    """First and last picture of each shot in the clip. A join comes after the shot's last picture and takes the next one's first ones."""
+    out, at = [], 0
+    for s in shots:
+        n = round((s["end"] - s["start"]) * FPS)
+        out.append((at, at + n))
+        at += n
+    return out
+
+
+def _library(m: Material, shot: dict) -> dict | None:
+    return next((f for f in m.card.get("footage", []) if f["footage"] == shot.get("footage")), None) if shot.get("footage") is not None else None
+
+
+def filmed_on(m: Material, shot: dict) -> date | None:
+    """The day a library shot was filmed: the one Ose confirmed, else the camera's own. Never a guess from the file."""
+    f = _library(m, shot)
+    if not f:
+        return None
+    v = m.video(f["source"])
+    day = (f.get("details") or {}).get("filmed_on") or media.camera_date(v["sha256"], v["path"])
+    return date.fromisoformat(day) if day else None
+
+
+def date_labels(m: Material, shots: list) -> list[dict]:
+    """What the renderer writes under the subheader: [{text, from, to}]. During a join one date goes out before the next comes in."""
+    if m.card.get("type") != THEN_NOW:
+        return []
+    out, times = [], timeline(shots)
+    for i, (s, (a, b)) in enumerate(zip(shots, times)):
+        day = filmed_on(m, s)
+        if not day:
+            continue
+        joins = [JOINS[x.get("join_to_next", "cut")] // 2 for x in shots[:-1]]
+        text = f"{day:%b} {day.day}, {day.year}"
+        a, b = (a + (joins[i - 1] if i else 0)) / FPS, (b + (joins[i] if i < len(joins) else 0)) / FPS
+        if out and out[-1]["text"] == text and abs(out[-1]["to"] - a) < 0.01:
+            out[-1]["to"] = b
+        else:
+            out.append({"text": text, "from": a, "to": b})
+    return out
+
+
+def then_now_faults(m: Material, shots: list) -> list[str]:
+    """The same pose on real dates, older first, with a fade between."""
+    if m.card.get("type") != THEN_NOW:
+        return []
+    out, poses, before = [], {}, None
+    library = {f["source"] for f in m.card.get("footage", [])}
+    for i, s in enumerate(shots):
+        f = _library(m, s)
+        if not f:
+            if int(s.get("source") or m.card["source"]) in library:
+                out.append(f"shot {i + 1} is from a video in the library: give its footage number, so its date can be shown")
+            before = None
+            continue
+        day = filmed_on(m, s)
+        if not day:
+            out.append(f"nobody knows when footage {f['footage']} was filmed: the camera wrote no date in it. Say you are stuck and ask Ose for "
+                       f"the day; he saves it with: cards filmed {f['footage']} YYYY-MM-DD")
+            before = None
+            continue
+        if s["end"] - s["start"] < DATED - 0.05:
+            out.append(f"shot {i + 1} is too short to read its date: {DATED:g} s or more")
+        if before and before[1] != day and before[0].get("join_to_next") != "fade":
+            out.append(f"shot {i} fades into shot {i + 1}: join_to_next must be fade")
+        poses.setdefault((f["kind"], f.get("view")), []).append(day)
+        before = s, day
+    for (kind, view), days in poses.items():
+        name = " ".join(x for x in (view, kind) if x)
+        if days != sorted(days):
+            out.append(f"{name}: the older shot comes first")
+        if len(set(days)) < 2 and not any("nobody knows" in x for x in out):
+            out.append(f"{name}: only one date. Show the same pose or lift on two dates")
+    return out or ([] if poses else ["show the same pose or lift from the library on two dates"])
+
+
+MONTH_DAY = re.compile(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?!\d)", re.I)
+WEIGHT = re.compile(r"\b(\d{2,3}(?:\.\d)?)\s*-?\s*(?:lbs?|pounds?)\b", re.I)
+
+
+def then_now_text_faults(m: Material, shots: list, written: str) -> list[str]:
+    """Dates and weights in a written line that are not the real ones."""
+    if m.card.get("type") != THEN_NOW:
+        return []
+    days = {d for s in shots if (d := filmed_on(m, s))}
+    known = {(f"{d:%b}".lower(), d.day) for d in days}
+    weights = {float(w) for s in shots if (f := _library(m, s)) and (w := (f.get("details") or {}).get("weight"))}
+    return ([f'"{x[0]}" is not a day these shots were filmed' for x in MONTH_DAY.finditer(written) if (x[1].lower(), int(x[2])) not in known]
+            + [f'nobody confirmed "{x[0]}" for these shots' for x in WEIGHT.finditer(written) if float(x[1]) not in weights])
+
+
+# ---------------------------------------------------------------- the first 15 seconds
+
+def opening_faults(m: Material, shots: list, sound: list, sets: list, total: float) -> list[dict]:
+    """A slow start or a long silence in the first 15 seconds: [{at, why}]. A set that is shown and a then-and-now shot hold attention
+    by themselves, so silence over them is fine."""
+    main, times = m.card["source"], timeline(shots)
+    held = [(a / FPS, b / FPS) for s, (a, b) in zip(shots, times) if m.card.get("type") == THEN_NOW and _library(m, s)]
+    for x in sets:
+        for s, (a, _) in zip(shots, times):
+            if int(s.get("source") or main) == int(x.get("source") or main) and s["start"] <= x["start"] + 0.05 and s["end"] >= x["end"] - 0.05:
+                held.append((a / FPS + x["start"] - s["start"], a / FPS + x["end"] - s["start"]))
+    pieces = [(at, at + b - a) for _, a, b, at in speech(sound)]
+    said = planned(m, sound, total)
+    out, quiet = [], 0.0
+    for start, end in [*((w[0], w[1]) for w in said), (total, total)]:
+        if quiet >= min(FIRST, total):
+            break
+        alone = [(quiet, start)]                                  # the silence that nothing on screen carries
+        for a, b in held:
+            alone = [p for x, y in alone for p in ((x, min(y, a)), (max(x, b), y)) if p[1] > p[0]]
+        own = any(a <= quiet and start <= b for a, b in pieces)
+        limit = SLOW if quiet == 0 else OWN_PAUSE if own else GAP
+        if start < total or not said or total - quiet > OWN_PAUSE:
+            for a, b in alone:
+                if b - a > limit and a < FIRST:
+                    out.append({"at": round(a, 2), "why": f"nobody talks and no set is shown for {b - a:.1f} s"
+                                + (", so it starts slowly" if a == 0 else "")})
+        quiet = max(quiet, end)
+    return out
+
+
+def heard_at(said: list, line: str) -> float | None:
+    """When a line starts among the planned words."""
+    want, have = [x for w in line.split() if (x := _plain(w))][:6], [_plain(w[2]) for w in said]
+    if not want:
+        return None
+    score, i = max(((sum(a == b for a, b in zip(want, have[i:])) / len(want), -i) for i in range(len(have))), default=(0, 0))
+    return said[-i][0] if score >= 0.6 else None
 
 
 # ---------------------------------------------------------------- food: only where he eats, prepares a meal or recorded a voiceover
@@ -523,6 +664,14 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
           f"title and subheader on from {shown.get('from', 0):.2f} to {shown.get('until', 0):.2f} s, needed from {starts:.2f} to {until:.2f}")
     wrong = question_faults(m, edit["sound"], shown.get("subheader") or "")
     check("live", not wrong, "; ".join(wrong))
+    wrong = then_now_faults(m, edit["shots"]) + then_now_text_faults(m, edit["shots"], " ".join(
+        [shown.get("title") or "", shown.get("subheader") or "", *(f"{c['title']} {c['caption']}" for c in copy.values())]))
+    labels = date_labels(m, edit["shots"])
+    if j.get("dates", []) != labels:
+        wrong.append("the dates on screen are not the days these shots were filmed")
+    check("dates", not wrong, "; ".join(wrong) or ", ".join(f"{d['text']} from {d['from']:.2f} to {d['to']:.2f} s" for d in labels))
+    slow = opening_faults(m, edit["shots"], edit["sound"], edit.get("sets", []), total)
+    check("opening", not slow, "; ".join(f"{f['at']} s: {f['why']}" for f in slow))
     food = food_talk(m, edit["sound"], total)
     check("food", not food, "food talk that isn't from a voiceover or a meal: " + ", ".join(f"{f['at']} s {f['word']}" for f in food) if food else "")
     wrong = profile.copy_faults(copy)
