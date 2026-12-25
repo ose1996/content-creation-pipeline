@@ -125,7 +125,7 @@ class Agent:
         if v["version"] == 1:
             physique = [f for f in physique if not f["times_used"]] or physique
         else:                                                     # a redo keeps the shots it had, and its note may ask for any of them
-            had = {x.get("footage") for e in folder.parent.glob("v*/edit.json") for x in json.loads(e.read_text())["shots"]}
+            had = {y.get("footage") for e in folder.parent.glob("v*/edit.json") for x in json.loads(e.read_text())["shots"] for y in (x, x.get("beside") or {})}
             physique.sort(key=lambda f: (f["footage"] not in had, f["times_used"] > 0))
         physique = physique[:6]
         library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != "physique" or c["type"] == "physique_checkin"]
@@ -153,8 +153,9 @@ class Agent:
         if plan.get("question"):
             t.append(f"A viewer asked: {plan['question']}. The subheader says that this answers a viewer; the caption may use the question.")
         if c["type"] == clip.THEN_NOW:
-            t.append("Then and now: the same pose from the library, the older shot first, a fade between, full screen. The day each shot was filmed is "
-                     "written under the subheader for you; place the title so that none of it is over his torso.")
+            t.append("Then and now: his voice over a montage of dated physique shots and lifts, ending on the oldest and newest shot of the same pose beside "
+                     "each other. The day, and his height and weight where they are known for that day, are written for you. Title and subheader stay on all "
+                     "the way, so place them where they suit every shot.")
         for s in c["stretches"]:
             t.append(f"Also use source {s['source_id']}, {s['start_s']} to {s['end_s']} s, for its {s['use']}. {s['note']}")
         if json.loads((folder / "card.json").read_text())["must_open_on_physique"]:

@@ -306,6 +306,23 @@ def cmd_filmed(a) -> None:
     print(f"Footage {a.footage} was filmed on {a.day:%b} {a.day.day}, {a.day.year}")
 
 
+def cmd_measured(a) -> None:
+    """Ose's height and weight on the day some footage was filmed, for all physique footage of that day."""
+    height = re.fullmatch(r"""([4-7])\s*['′]\s*(\d|1[01])\s*["″]?""", a.height.strip()) if a.height else None
+    if not 80 <= a.weight <= 500 or (a.height and not height):
+        raise SystemExit("""Weight in pounds and height like 5'10", for example: cards measured 30 210 --height "5'10" """.strip())
+    with ose() as con:
+        rows = con.execute("""select f.*, coalesce(f.details ->> 'filmed_on', f.filmed_at::date::text) on_day from footage f where kind = 'physique'""").fetchall()
+        day = next((f["on_day"] for f in rows if f["id"] == a.footage), None)
+        if not day:
+            raise SystemExit(f"There is no physique footage {a.footage} with a date")
+        same = [f for f in rows if f["on_day"] == day]
+        for f in same:
+            con.execute("select add_footage(%s, %s, %s, %s, %s, %s, null, %s)", [f["source_id"], f["kind"], f["start_s"], f["end_s"], f["label"], f["view"],
+                        Jsonb({**f["details"], "weight": a.weight, **({"height": f"{height[1]}′{height[2]}″"} if height else {})})])
+    print(f"{day}: {a.weight:g} lb{', ' + a.height if a.height else ''}, for footage {', '.join(str(f['id']) for f in same)}")
+
+
 def cmd_lines(a) -> None:
     with ose() as con:
         for x in con.execute("""select l.*, s.path from lines l join sources s on s.id = l.source_id where l.search @@ websearch_to_tsquery('english', %s)
@@ -558,6 +575,10 @@ def parser() -> argparse.ArgumentParser:
     s = add("filmed", cmd_filmed, "Say on which day some footage was filmed, if the camera didn't")
     s.add_argument("footage", type=int)
     s.add_argument("day", type=date.fromisoformat, help="like 2026-12-06")
+    s = add("measured", cmd_measured, "Save height and weight on the day some physique footage was filmed")
+    s.add_argument("footage", type=int)
+    s.add_argument("weight", type=float, help="in pounds")
+    s.add_argument("--height", help="like 5'10")
     add("lines", cmd_lines, "Search everything that was said").add_argument("words")
     s = add("listener", cmd_listener, "Start, stop or check the listener, or read its log")
     s.add_argument("action", choices=["start", "stop", "status", "log"])
