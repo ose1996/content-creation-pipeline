@@ -91,8 +91,14 @@ def meta(sha: str, path) -> dict:
     return json.loads(f.read_text())
 
 
+def _track(text: str) -> int:
+    """Which sound track to use. A video trimmed or cropped on an iPhone names its spatial track as the main one, which this tool can't read;
+    the ordinary one is beside it."""
+    return next((i for i, kind in enumerate(re.findall(r"Stream #.*?: Audio: (\w+)", text)) if kind != "none"), 0)
+
+
 def wav(source, start, seconds, out, rate=16000) -> None:
-    ffmpeg("-ss", start, "-i", source, "-t", seconds, "-vn", "-ac", 1, "-ar", rate, "-c:a", "pcm_s16le", "-f", "wav", out)
+    ffmpeg("-ss", start, "-i", source, "-t", seconds, "-vn", "-map", f"0:a:{_track(about(source))}", "-ac", 1, "-ar", rate, "-c:a", "pcm_s16le", "-f", "wav", out)
 
 
 def pcm(path) -> array.array:

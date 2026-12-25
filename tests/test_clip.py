@@ -119,6 +119,11 @@ class Cuts(Base):
         for wrong in (("down", "then", 0.4), ("because", "so", 0.4), ("down", "but", 0.1)):
             self.assertEqual(cut(*wrong), (1, 0), wrong)
 
+    def test_the_sound_track_that_can_be_read_is_used(self):
+        line = "  Stream #0:{0}[0x{0}](und): Audio: {1} (x / 0x1), 48000 Hz"
+        for kinds, wanted in ((["aac", "none"], 0), (["none", "aac"], 1), (["pcm_s16le"], 0), ([], 0)):
+            self.assertEqual(media._track("\n".join(line.format(i + 1, k) for i, k in enumerate(kinds))), wanted, kinds)
+
     def test_low_sound_is_not_speech(self):
         self.assertEqual(clip.speech([{"start": 1, "end": 2, "at": 0, "level": 0.1}]), [])
 
