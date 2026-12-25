@@ -5,6 +5,8 @@
   hashtags           {"allowed": [...], "most": {"tiktok": 3, ...}}
   copy_from          {"facebook": "instagram"}: a platform that gets another one's copy
   drive              {"remote": "name", "folders": [{"path": "Lives", "kind": "live"}, ...]}
+  live               {"tag": "From my live", "question": "Answering a viewer's question"}: what a clip with a live's voice shows above its
+                     title, and its subheader when a viewer asked
   metricool          {"brand": 123, "timezone": "America/New_York", "since": "2026-01-01"}
 """
 import json
@@ -18,7 +20,7 @@ PLATFORMS = ("tiktok", "youtube", "instagram", "facebook")
 def load() -> dict:
     f = server.home() / "profile.json"
     p = json.loads(f.read_text()) if f.exists() else {}
-    return {"creator": "the creator", "skills": {}, "copy_from": {}, "hashtags": {}, "drive": {}, "metricool": {}, **p}
+    return {"creator": "the creator", "skills": {}, "copy_from": {}, "hashtags": {}, "live": {}, "drive": {}, "metricool": {}, **p}
 
 
 def skills(role: str) -> list[tuple[str, str, str]]:

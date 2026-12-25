@@ -138,6 +138,7 @@ class Agent:
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
             "physique": physique, "must_open_on_physique": bool(physique), "footage": library, "sources": sources,
+            "question": plan.get("question"),
             "food_allowed": any(clip.FOOD.search(a["question"]) for a in c.get("answers") or []),   # Ose was asked, and answered
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})
 
@@ -147,6 +148,8 @@ class Agent:
              f"Title idea: {c['label']}", f"Moment: {c['start_s']} to {c['end_s']} seconds in source {c['source_id']}. This is where the material is, not the cut.",
              f"Point: {c['point']}"]
         t += [f"{name}: {plan[key]}" for name, key in (("Hook line", "hook"), ("Why someone stays", "stay"), ("Notes", "notes")) if plan.get(key)]
+        if plan.get("question"):
+            t.append(f"A viewer asked: {plan['question']}. The subheader says that this answers a viewer; the caption may use the question.")
         for s in c["stretches"]:
             t.append(f"Also use source {s['source_id']}, {s['start_s']} to {s['end_s']} s, for its {s['use']}. {s['note']}")
         if json.loads((folder / "card.json").read_text())["must_open_on_physique"]:

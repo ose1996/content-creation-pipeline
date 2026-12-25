@@ -555,7 +555,7 @@ def parser() -> argparse.ArgumentParser:
     for f in ("label", "start", "end", "point", "why"):
         s.add_argument(f"--{f}", required=True)
     s.add_argument("--type", required=True, help="a video type, see: cards job")
-    s.add_argument("--plan", type=as_json, required=True, help="JSON: hook, stay, stretches, physique, physique_why, notes")
+    s.add_argument("--plan", type=as_json, required=True, help="JSON: hook, stay, stretches, physique, physique_why, question (what a viewer asked, only if he answers one), notes")
     s.add_argument("--time", type=a_time)
     s.add_argument("--replaces", type=int, help="the card this one takes over from")
     s = add("shelve", cmd_shelve, "Producer: set a moment, or a card waiting for it, aside")

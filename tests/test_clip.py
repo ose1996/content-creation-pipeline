@@ -281,6 +281,43 @@ class Tools(Base):
             self.assertEqual(profile.copy_faults(copy), ["tiktok: 2 hashtags, at most 1", "tiktok: #c is not on the list", "facebook is missing"])
 
 
+class Lives(Base):
+    TEXT = {"tag": "From my live", "question": "Answering a viewer's question"}
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(profile, "load", return_value={"live": self.TEXT, "hashtags": {}, "copy_from": {}})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.sources["1"]["kind"], self.sources["2"]["kind"] = "live", "broll"
+        self.voice, self.low = [{"start": 0.8, "end": 3.4, "at": 0}], [{"start": 0.8, "end": 3.4, "at": 0, "level": 0.1}]
+
+    def test_only_a_voice_from_a_live_is_tagged(self):
+        m = self.card()
+        self.assertEqual(clip.live_tag(m, self.voice), "From my live")
+        self.assertEqual(clip.live_tag(m, self.low), "")
+        self.assertEqual(clip.live_tag(m, [{**self.voice[0], "source": 2}]), "")
+        with mock.patch.object(profile, "load", return_value={"live": {}}):
+            self.assertEqual(clip.live_tag(m, self.voice), "")
+
+    def test_the_question_line_needs_a_question(self):
+        line = "Answering a viewer\u2019s question"
+        self.assertIn("no viewer question", clip.question_faults(self.card(), self.voice, line)[0])
+        self.assertEqual(clip.question_faults(self.m, self.voice, "Then push"), [])
+        m = self.card(question="how do I keep my heel down?")
+        self.assertEqual(clip.question_faults(m, self.voice, line), [])
+        self.assertIn("a viewer asked", clip.question_faults(m, self.voice, "Then push")[0])
+
+    def test_the_caption_mentions_the_live(self):
+        e = editor_tools.Editor(self.dir) if self.card() else None
+        media.save(self.dir / "edit.json", {"title": "t", "subheader": "s", "sound": self.voice})
+        with mock.patch.object(e, "finished", return_value=self.dir / "final-1.mp4"), mock.patch.object(clip, "heard", return_value={"captions": []}):
+            with self.assertRaisesRegex(ValueError, "from a live"):
+                e.submit(food_facts=[], copy=COPY)
+            e.submit(food_facts=[], copy={p: {**c, "caption": "I go live and answer questions."} for p, c in COPY.items()})
+        self.assertTrue((self.dir / "submit.json").exists())
+
+
 class Rendering(Base):
     def lock(self):
         return self.studio / "workspace/.render.lock"
@@ -341,6 +378,9 @@ class Whole(Base):
     def test_from_draft_to_checked_clip(self):
         if not (media.ROOT / "render/node_modules").exists():
             self.skipTest("the renderer is not installed")
+        self.sources["1"]["kind"] = "live"
+        media.save(Path(temp.name) / "profile.json", {"live": Lives.TEXT})
+        self.addCleanup((Path(temp.name) / "profile.json").unlink)
         self.physique()
         e = editor_tools.Editor(self.dir)
         with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS[:4]]):
@@ -375,6 +415,9 @@ class Whole(Base):
         for y, sub in ((700, 65), (770, 45)):                                    # title, then subheader
             on = [self.text(out, t, y, sub) for t in (0, 1.5, 2.7, 3.05, 3.2)]
             self.assertTrue(all(on[:4]) and not on[4], on)
+        self.assertEqual([self.text(out, t, 648, 40) for t in (0, 2.7, 3.2)], [True, True, False])        # the live line, above the title
+        media.save(Path(f"{out}.words.json"), {**heard, "titles": {**heard["titles"], "tag": ""}})
+        self.assertEqual(failing({}), {"live"})
         for wrong in ({"until": 2.6}, {"subheader": ""}, {"from": 0.5}):
             media.save(Path(f"{out}.words.json"), {**heard, "titles": {**heard["titles"], **wrong}})
             self.assertEqual(failing({}), {"titles"})

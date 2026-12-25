@@ -120,25 +120,27 @@ class Editor(Look):
             raise ValueError(f"title_top is from {lo} to {hi}")
         return top
 
-    @staticmethod
-    def _titles(title, subheader) -> None:
+    def _titles(self, title, subheader, sound) -> None:
         if not title.strip() or not subheader.strip():
             raise ValueError("the clip needs a title and a subheader")
         if len(subheader) > clip.SUBHEADER:
             raise ValueError(f"the subheader is one short line: at most {clip.SUBHEADER} characters, this is {len(subheader)}")
         if subheader.strip().lower() == title.strip().lower():
             raise ValueError("the subheader adds something the title doesn't say")
+        if (faults := clip.question_faults(self.m, sound, subheader)):
+            raise ValueError("; ".join(faults))
 
     def try_title(self, draft, title, subheader, title_top, at) -> dict:
-        self._titles(title, subheader)
         source = self._draft(draft)
-        total = json.loads(source.with_suffix(".json").read_text())["duration"]
+        plan = json.loads(source.with_suffix(".json").read_text())
+        self._titles(title, subheader, plan["sound"])
+        total = plan["duration"]
         if not 0 <= at < total:
             raise ValueError(f"that draft runs from 0 to {total:.2f} s")
         out = self.dir / f"title-{os.getpid()}.jpg"
         try:
             with clip.render_turn("title picture", self.dir):
-                clip.title_look(source, title, subheader, self._top(title_top), at, total, out)
+                clip.title_look(source, title, subheader, clip.live_tag(self.m, plan["sound"]), self._top(title_top), at, total, out)
             return {"text": f"the title at {title_top} px, {at} s into the clip", "image": base64.b64encode(out.read_bytes()).decode()}
         finally:
             out.unlink(missing_ok=True)
@@ -147,10 +149,10 @@ class Editor(Look):
         source, n = self._draft(draft), (self.numbered("final-") or [0])[-1] + 1
         if n > MAX_FINISHED:
             raise ValueError("finished too many times: submit, or say you are stuck")
-        self._titles(title, subheader)
+        edit = json.loads((self.dir / f"d{int(draft)}.json").read_text())
+        self._titles(title, subheader, edit["sound"])
         if (tangents := [p for p in parts if p["point_lands_without_it"] == "yes"]):
             raise ValueError("take out what the point doesn't need, then finish: " + "; ".join(f"{p['from']}-{p['to']} s, {p['what']}" for p in tangents))
-        edit = json.loads((self.dir / f"d{int(draft)}.json").read_text())
         if not parts and clip.planned(self.m, edit["sound"], edit["duration"]):
             raise ValueError("list every part of the talk under parts, and whether the point lands without it")
         edit.update(draft=int(draft), title=title, subheader=subheader, parts=parts, title_seconds=title_seconds, title_top=self._top(title_top), caption_fixes=list(caption_fixes), file=f"final-{n}.mp4")
@@ -174,6 +176,9 @@ class Editor(Look):
         spoken = " ".join(w[2] for w in clip.heard(final)["captions"])
         if (faults := clip.food_faults(self.m, spoken, written, handover["food_facts"])):
             raise ValueError("; ".join(faults))
+        silent = [p for p, c in copy.items() if not re.search(r"\blives?\b", c["caption"], re.I)]
+        if silent and clip.live_tag(clip.Material(final.parent), edit.get("sound", [])):
+            raise ValueError("this clip is from a live: say in one short line of the caption that he goes live. Missing for " + ", ".join(silent))
         media.save(self.dir / "submit.json", {**handover, "copy": copy})
         return "handed over. You are done."
 
@@ -217,7 +222,7 @@ def tools(e: Editor) -> list:
         view, clip_words,
         ("try_title", "One frame of a draft with title and subheader on it, in about 20 seconds. title_top is pixels from the top of the 1920 high frame, "
          "200 to 900; captions start at 1180. On a physique shot they may cover his face but never his torso. On any other shot they stay clear of his face "
-         "and of what it shows.",
+         "and of what it shows. A clip with a live's voice also gets a small line above the title by itself, about 55 pixels high.",
          obj({"draft": NUMBER, "title": TEXT, "subheader": TEXT, "title_top": NUMBER, "at": NUMBER}), e.try_title),
         ("finish", 'Make the finished clip from a draft: 1080x1920, title, subheader and word-by-word captions. Slow, so do it once the draft is right. '
          f'subheader: one short line under the title, at most {clip.SUBHEADER} characters. It adds something and does not give away the best line. '
