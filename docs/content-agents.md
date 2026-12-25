@@ -1,10 +1,11 @@
 # Content agents: the punch card
 
-A second system beside the current pipeline. Agents pick, edit and review clips; Ose approves; a private Postgres
-database decides what may happen next. It does not touch the current pipeline, its data, Notion or Metricool.
+A second system beside the older pipeline. Agents pick, edit and review clips; Ose approves; a private Postgres
+database decides what may happen next. It only reads from Drive and Metricool and never touches the older pipeline's data or Notion.
 
-Built so far: **phase 1**, the punch card, and **phase 2**, the listener that starts agents. There are no real agents,
-no Telegram and no posting yet.
+Built so far: the punch card, the listener, and **the groundwork**: the Editor, the automatic checks, the Critic, the second
+look, the footage library, the library of lines, the shelf, pauses, daily results, backup and cleanup. **Not built:** the
+Producer (its prompt is a draft), Telegram and the Publisher. Posting is off in the database itself.
 
 ## Set up
 
@@ -21,7 +22,14 @@ bin/cards doctor
 `setup` creates `~/.content-agents` (owner-only): the database, one password per role, and logs. The database listens
 on a private socket there, not on the network. The listener starts at login and starts the database.
 
-After pulling a new version: `cards listener stop`, `cards setup`, `cards listener start`.
+After pulling a new version: `cards backup`, `cards listener stop`, `cards setup`, `cards listener start`.
+
+Editing also needs the renderer (`npm ci` in `render/`), whisper.cpp with its `small.en` model (`CARDS_STUDIO` points at the
+folder that has `tools/`), Xcode's command line tools for two small Swift helpers, and rclone for Drive. `doctor` says what
+is missing.
+
+What belongs to one creator is not in this repo. `~/.content-agents/profile.json` holds the name, which skill and rule files
+each agent reads, the allowed hashtags, the Drive folders and the Metricool brand; `cards/profile.py` describes it.
 
 ## Use
 
@@ -31,10 +39,16 @@ After pulling a new version: `cards listener stop`, `cards setup`, `cards listen
 | `cards brief brief.txt` | Shows what it understood, then saves after you confirm |
 | `cards add video.mov` | Receives a video |
 | `cards approve 12`, `hold`, `drop 12 "why"`, `undo 12` | Your decisions. `--version 2` refuses if the card has moved on |
-| `cards redo 12 "what is wrong" --scope copy` | Sends it back. Scope is `edit` (default), `copy` or `both` |
+| `cards redo 12 "what is wrong" --scope copy` | Sends it back to the Editor. Scope is `edit` (default) or `copy`, which keeps the video as it is |
 | `cards resolve 12 "feeling"` | Answers a question or unsticks a card |
 | `cards retry 3` | Gives source 3 back to the Producer after it failed twice |
 | `cards listener start`, `stop`, `status`, `log -f` | The background listener. `stop` lasts until you start it again |
+| `cards shelf`, `bring-back 4 "why"` | What was set aside and why; make it after all |
+| `cards footage physique`, `tag`, `lines "chest"` | The footage library; add to it; search everything that was said |
+| `cards model critic claude-opus-5-6` | Shows or changes the model a role uses. Nothing else ever changes it |
+| `cards resume` | Try again now, after a pause |
+| `cards retry-post 12 tiktok` | Lets one failed platform be sent again, after a look that nothing is there |
+| `cards backup`, `cards chore fetch` | Back up now; run one of the listener's jobs now |
 | `cards doctor` | Checks the machine |
 
 The agents' commands (`job`, `pick`, `done`, `punch`, `ask`, `decide`) do nothing without a run token.
@@ -48,10 +62,16 @@ can't be edited or deleted.
 
 Where the brief left room, this is what was built:
 
-- **A copy or both redo reopens step 2.** Copy is part of step 2's proof, so the Producer punches it again with the new
-  copy. The moment stays the same, and for `copy` the finished video carries forward.
-- **A third redo from the checks or the Critic isn't recorded as a redo.** The card becomes stuck with the Producer,
-  who drops it, replaces it, or sends it on. Sending is recorded as `sent_anyway`, not as a Critic pass.
+- **The Editor writes the copy, after the edit.** It is part of step 3's proof, so every redo reopens step 3. For `copy` the
+  finished video carries forward unchanged.
+- **The Critic only advises.** It can say it would send a clip back, and why, but the clip always goes on to Ose. If it fails
+  twice the clip goes on without a note and says so. The `verdicts` view keeps its view next to Ose's.
+- **A third redo from the checks isn't recorded as a redo.** The card becomes stuck with the Producer, who drops it, replaces
+  it once, or sends it on. Sending is recorded as `sent_anyway`.
+- **No moment twice.** A pick or shelf item that overlaps one already taken from that video is refused, so a Producer that
+  starts again after a crash can't double its work.
+- **The shelf.** What fits the direction but isn't good enough is set aside with a reason and gets one second look. A ready
+  clip nobody answers for 3 days goes there too. `bring-back` puts it back where it was.
 - **Two extra events:** `copy.revised` (new copy is in; the Editor or the checks are next) and `card.stuck` (waiting for
   the Producer or the system).
 - **A card is pinned to the brief its Producer run was started with,** which is the brief that Producer read.
@@ -69,6 +89,14 @@ notification only wakes the listener, which also looks on start, after a reconne
 - **Otherwise it is tried once more** with a new token. After a second failure the card waits for you, with the reason.
   `cards resolve` lets it try again. A failed source shows in `cards status` and uses `cards retry`.
 - **At the time limit** the agent and everything it started are ended.
+- **What isn't an agent's fault is a pause, not a failure:** a usage limit, an outage, being signed out, a model that isn't
+  available, a full disk. The work goes back, one run tries again later, and Ose is told once. No other model steps in.
+- **At most 40 AI runs a day** (`settings.daily_runs`). Ose is told once when it is reached.
+- **Time the Mac was asleep is given back** to the run.
+- **Dropping or shelving a clip ends its agent.**
+- **Leftovers are swept.** Every process a run starts carries a tag in its environment (`cards/procs.py`). They are stopped
+  when the run ends, when the listener starts and every few minutes. Only tagged ones, or children seen under a tagged one,
+  are ever stopped. One of Apple's own programs that detaches within the two seconds between looks can be missed.
 - **Stopping the listener, or it dying, doesn't count against an agent.** Its work goes back in the queue. After six
   starts for one event it goes to you, so nothing loops forever.
 - **A Producer that finds nothing says so** with `cards done "why"`, so it isn't taken for a failed run.
@@ -76,14 +104,38 @@ notification only wakes the listener, which also looks on start, after a reconne
 
 Roles are switched on in `~/.content-agents/agents.json`, which `cards/launcher.py` describes. Events for a role that is
 off wait until it is on. `max_runs` is how many agents may work at once (1 if it isn't set; Ose chose 3 on 2026-12-24).
-A card still has one agent at a time. Renders stay one at a time whatever the limit; phase 4 builds that queue.
+A card still has one agent at a time. Renders stay one at a time whatever the limit, sharing the older pipeline's lock. A dead
+render's lock is cleared only if the note left with it proves it was ours. No Editor starts under 16 GB free, no render under 15.
 Restart the listener after a change. Logs are in `~/.content-agents/logs`: `listener.log`
 (rotated) and one file per run (the newest 300 are kept).
+
+## The agents
+
+`cards/agent.py` runs one job: it writes what the agent may use to a folder, starts Claude Code with only that role's tools and
+no shell, database login or other connection, then checks the result and punches. `agents/*.md` are the prompts. The model
+asked for must be the one that answered. Each run records its model, skill versions, cost and turns.
+
+The Editor works from saved word times and frames. Its drafts and finished clips are new files; a finished file never changes,
+and the original is read-only. The checks (`cards/clip.py`) are code: sound, black or frozen picture, format, captions, the hash,
+hashtags, cuts inside a sentence, whole sets, and the physique opener's length and fade.
+
+## Jobs without an agent
+
+Switched on under `chores` in `agents.json`, in seconds between runs. Three failures in a row and Ose is told.
+
+| Job | Does |
+|---|---|
+| `fetch` | Lists the Drive folders, brings in new videos once they are fully uploaded, checks their hash, transcribes and adds them. Never writes to Drive |
+| `results` | Reads each post's numbers from Metricool. A small Claude run makes the calls; the numbers are taken from the server's answer, not from what the model says |
+| `backup` | Database and private files, the newest 14 kept, on this Mac. The password file is left out |
+| `cleanup` | Removes local copies that Drive has with the same hash and old work files that can be made again. Never physique footage. Logged in `logs/cleanup.log` |
+
+Restore: `CARDS_HOME=/new/empty/folder CARDS_PORT=5555 cards restore <backup folder>`, look at it, then move it into place.
 
 ## Tests
 
 ```sh
-.venv/bin/python -m unittest tests.test_cards tests.test_listener
+for t in cards listener groundwork upkeep clip; do .venv/bin/python -m unittest tests.test_$t & done; wait
 ```
 
-They create and delete their own server in a temporary folder.
+Each creates and deletes its own server in a temporary folder. Claude, Drive and Metricool are replaced by stand-ins.

@@ -1,0 +1,451 @@
+"""Everything code does to a clip: saved words, drafts, the finished render and the automatic checks. No AI.
+
+One folder per version, clips/card<id>/v<n>/:
+  card.json      what this version may use: its videos, the moment, stretches, footage, whether it opens on physique
+  d1.mp4 ...     drafts, each with d1.json (the edit) and d1.mp4.wav (its sound)
+  final-1.mp4    a finished clip. It is never changed or replaced: the next one gets the next number
+  edit.json      the edit behind the newest finished clip
+"""
+import array
+import contextlib
+import difflib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import time
+import wave
+
+from . import drive, media, profile, server
+from .mcp import note
+
+FPS = 30
+MIN_FREE = 15e9
+RATE = 48000
+VOICE = 0.6                                # sound at this level or above is meant to be heard as speech
+REAL_PAUSE = 1.5                           # seconds of quiet that end a thought even without a full stop
+JOINS = {"cut": 0, "dissolve": 8, "fade": 15}  # pictures
+OPENER = (2.5, 6.0)                        # seconds a physique opener may last
+NODE = Path.home() / ".nvm/versions/node/v22.14.0/bin"
+
+
+class Material:
+    """The videos a version may use, by source number."""
+
+    def __init__(self, folder: Path):
+        self.folder, self.card = folder, json.loads((folder / "card.json").read_text())
+
+    def video(self, source) -> dict:
+        s = self.card["sources"].get(str(int(source or self.card["source"])))
+        if s is None:
+            raise ValueError(f"source {source} is not available for this clip")
+        if not Path(s["path"]).exists():
+            drive.bring_back(s)                                  # cleanup removed the Mac copy; the original is in Drive
+        return s
+
+
+# ---------------------------------------------------------------- saved words: timed once per video
+
+def _windows(sha: str) -> list:
+    return sorted((json.loads(f.read_text()) for f in media.store(sha).glob("words-*.json")), key=lambda w: w["start"])
+
+
+def words(video: dict, start: float, end: float) -> dict:
+    """Saved words and sound stretches between two times. Only seconds nobody has asked for before are timed."""
+    sha, folder = video["sha256"], media.store(video["sha256"])
+    end = min(end, media.meta(sha, video["path"])["duration"])
+    with open(folder / "timing.lock", "w") as lock:             # two agents asking at once: the second reads what the first saved
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        at = start
+        for w in [*_windows(sha), {"start": end, "end": end}]:
+            if at < end and w["start"] > at + 0.01:
+                to = min(w["start"], end)
+                sound = folder / f"new-{os.getpid()}.wav"
+                try:
+                    media.wav(video["path"], at, to - at, sound)
+                    media.save(folder / f"words-{at:g}-{to:g}.json",
+                               {"start": at, "end": to, "words": media.words(sound, at), "sound": media.loud(sound, at)})
+                finally:
+                    sound.unlink(missing_ok=True)
+                note("words timed", video=sha[:8], start=at, end=to)
+            at = max(at, w["end"])
+        out, heard, at = [], [], float("-inf")
+        for w in _windows(sha):
+            out += [x for x in w["words"] if x[0] >= at]
+            heard += [x for x in w["sound"] if x[0] >= at]
+            at = max(at, w["end"])
+    return {"words": [w for w in out if start - 1 <= w[0] <= end + 1], "sound": [s for s in heard if s[1] >= start - 1 and s[0] <= end + 1]}
+
+
+# ---------------------------------------------------------------- one render at a time, never below the disk floor
+
+@contextlib.contextmanager
+def render_turn(what: str, folder: Path):
+    asked = time.monotonic()
+    with open(server.home() / "render.lock", "w") as mine:
+        fcntl.flock(mine, fcntl.LOCK_EX)
+        old = media.STUDIO / "workspace/.render.lock"            # the old pipeline's lock, kept while its code exists
+        owner = server.home() / "render.owner"
+        if owner.exists():                                       # we hold ours, so whoever wrote this is dead
+            with contextlib.suppress(FileNotFoundError, ValueError, OSError):
+                if old.stat().st_ino == int(owner.read_text()):  # and the old lock is provably the one it took
+                    old.rmdir()
+                    note("cleared a dead render's lock")
+            owner.unlink()
+        ident = None
+        while old.parent.is_dir() and ident is None:
+            try:
+                old.mkdir()
+                ident = old.stat()
+                owner.write_text(str(ident.st_ino))
+            except FileExistsError:
+                time.sleep(2)
+        began = time.monotonic()
+        try:
+            wait = float(os.environ.get("CARDS_DISK_WAIT") or 300)  # a short dip passes by itself
+            while shutil.disk_usage(server.home()).free < MIN_FREE:
+                if time.monotonic() - began >= wait:
+                    (folder / "paused").write_text("disk")
+                    raise ValueError("The system is pausing this job because the disk is low. Your work is saved. Stop here.")
+                time.sleep(min(5, wait or 1))
+            yield
+        finally:
+            if ident:
+                with contextlib.suppress(FileNotFoundError):
+                    if os.path.samestat(ident, old.stat()):
+                        old.rmdir()
+            owner.unlink(missing_ok=True)
+            note("render", kind=what, waited=round(began - asked, 1), took=round(time.monotonic() - began, 1))
+
+
+# ---------------------------------------------------------------- drafts
+
+def span(start, end, longest) -> tuple[float, float]:
+    a, b = float(start), float(end)
+    if not 0 <= a < b or b - a > longest:
+        raise ValueError(f"choose a stretch of up to {longest} seconds, start before end")
+    return a, b
+
+
+def _region(shot: dict, size: dict) -> tuple[int, int, int, int]:
+    """The 9:16 part of the source picture that is shown: x, y, width, height."""
+    w, h, crop = size["width"], size["height"], shot.get("crop")
+    if not w:
+        raise ValueError("this is a sound recording, it has no picture")
+    if crop:
+        x, y, cw = int(crop["x"]), int(crop["y"]), int(crop["width"]) // 2 * 2
+        ch = cw * 16 // 9 // 2 * 2
+        if cw < 240 or x < 0 or y < 0 or x + cw > w or y + ch > h:
+            raise ValueError(f"the crop must stay inside {w}x{h}, be at least 240 wide, and is 9:16 (this one is {cw}x{ch})")
+        return x, y, cw, ch
+    cw = min(w, h * 9 // 16) // 2 * 2
+    ch = min(h, cw * 16 // 9) // 2 * 2
+    return (w - cw) // 2, (h - ch) // 2, cw, ch
+
+
+def draft(m: Material, shots: list, sound: list, out: Path) -> float:
+    """Puts pictures and sound together, without title or captions. Returns the length."""
+    if not 1 <= len(shots) <= 20 or not 1 <= len(sound) <= 40:
+        raise ValueError("use 1 to 20 shots and 1 to 40 sound pieces")
+    plan = []
+    for i, s in enumerate(shots):
+        a, b = span(s["start"], s["end"], 400)
+        v = m.video(s.get("source"))
+        size = media.meta(v["sha256"], v["path"])
+        if b > size["duration"] + 0.05:
+            raise ValueError(f"shot {i + 1} runs past the end of its video ({size['duration']:.1f} s)")
+        plan.append({"path": v["path"], "at": a, "seconds": b - a, "region": _region(s, size),
+                     "join": JOINS[s.get("join_to_next", "cut")] if i < len(shots) - 1 else 0})
+    width, height = (1080, 1920) if any(p["region"][2] >= 1000 for p in plan) else (720, 1280)
+    for p in plan:
+        x, y, w, h = p["region"]
+        p["filter"] = f"crop={w}:{h}:{x}:{y},scale={width}:{height}"
+    total = sum(round(p["seconds"] * FPS) for p in plan) / FPS
+    encode = ["-an", "-r", FPS, "-c:v", "libx264", "-preset", "ultrafast", "-crf", 12, "-pix_fmt", "yuv420p"]
+    work = Path(f"{out}.work")
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    try:
+        parts = []
+        for i, p in enumerate(plan):
+            lead = plan[i - 1]["join"] if i else 0               # the join before it already showed these pictures
+            count = round(p["seconds"] * FPS) - lead
+            if count < 5:
+                raise ValueError(f"shot {i + 1} is too short")
+            media.ffmpeg("-ss", p["at"] + lead / FPS, "-i", p["path"], "-vf", p["filter"], "-frames:v", count, *encode, work / f"{i}.mp4")
+            parts.append(work / f"{i}.mp4")
+            if p["join"]:
+                after = plan[i + 1]                              # the outgoing shot runs on underneath
+                for name, shot, at in (("x", p, p["at"] + p["seconds"]), ("y", after, after["at"])):
+                    media.ffmpeg("-ss", at, "-i", shot["path"], "-vf", shot["filter"], "-an", "-r", FPS, "-frames:v", p["join"], "-q:v", 2,
+                                 work / f"{name}{i}_%03d.jpg")
+                    have = sorted(work.glob(f"{name}{i}_*.jpg"))
+                    if not have:
+                        raise ValueError(f"shot {i + 1} ends where its video ends, so there is nothing to join with. End it earlier")
+                    for k in range(len(have), p["join"]):
+                        shutil.copy(have[-1], work / f"{name}{i}_{k + 1:03d}.jpg")
+                subprocess.run([str(server.home() / "bin/blend"), str(work / f"x{i}_"), str(work / f"y{i}_"), str(work / f"z{i}_"),
+                                str(p["join"])], check=True)
+                media.ffmpeg("-framerate", FPS, "-i", work / f"z{i}_%03d.jpg", "-vf", "scale=in_range=pc:out_range=tv,format=yuv420p",
+                             "-color_range", "tv", *encode, work / f"j{i}.mp4")
+                parts.append(work / f"j{i}.mp4")
+        (work / "list").write_text("".join(f"file '{p}'\n" for p in parts))
+        _mix(m, sound, total, work, Path(f"{out}.wav"))
+        media.ffmpeg("-f", "concat", "-safe", 0, "-i", work / "list", "-i", f"{out}.wav", "-r", FPS, "-c:v", "libx264", "-preset",
+                     "veryfast", "-crf", 18, "-pix_fmt", "yuv420p", "-color_range", "tv", "-c:a", "aac", "-ac", 2, "-b:a", "160k",
+                     "-movflags", "+faststart", work / "out.mp4")
+        (work / "out.mp4").replace(out)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return total
+
+
+def _mix(m: Material, sound: list, total: float, work: Path, out: Path) -> None:
+    mix = [0.0] * int(total * RATE)
+    for i, s in enumerate(sound):
+        a, b = span(s["start"], s["end"], 400)
+        level, at = max(0, min(1, float(s.get("level", 1)))), int(float(s["at"]) * RATE)
+        if not 0 <= at < len(mix):
+            raise ValueError(f"sound piece {i + 1} starts outside the clip ({total:.2f} s)")
+        media.wav(m.video(s.get("source"))["path"], a, b - a, work / "piece.wav", RATE)
+        x = media.pcm(work / "piece.wav")
+        n, soft = min(len(x), len(mix) - at), int((0.03 if level >= VOICE else 0.25) * RATE)
+        for k in range(n):
+            mix[at + k] += x[k] * level * min(1, (k + 1) / soft, (n - k) / soft)
+    data = array.array("h", (max(-32767, min(32767, int(v))) for v in mix))
+    with wave.open(str(out), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(data.tobytes())
+
+
+# ---------------------------------------------------------------- what is said in an edit, from the saved words
+
+def speech(sound: list) -> list:
+    """The voice pieces as [source, start, end, at], joined where the recording simply carries on."""
+    out = []
+    for s in sorted((s for s in sound if float(s.get("level", 1)) >= VOICE), key=lambda s: s["at"]):
+        a, b, at = float(s["start"]), float(s["end"]), float(s["at"])
+        if out and out[-1][0] == s.get("source") and abs(a - out[-1][2]) < 0.06 and abs(at - (out[-1][3] + out[-1][2] - out[-1][1])) < 0.06:
+            out[-1][2] = b
+        else:
+            out.append([s.get("source"), a, b, at])
+    return out
+
+
+def planned(m: Material, sound: list, total: float) -> list:
+    """The words this edit should contain, at their times in the clip."""
+    out = []
+    for source, a, b, at in speech(sound):
+        b = min(b, a + total - at)
+        out += [[round(at + w[0] - a, 2), round(min(at + w[1] - a, at + b - a), 2), w[2], w[3]]
+                for w in words(m.video(source), a, b)["words"] if a - 0.05 <= w[0] < b - 0.05]
+    return out
+
+
+TITLE_TOP, TITLE_AREA = 330, (200, 930)         # pixels from the top of a 1920 frame: clear of the app's buttons and the captions
+ENDS = re.compile(r"[.?!][\"')]*$")
+
+
+def _sentence_ends(video: dict, last: list, after: list) -> bool:
+    """Is there a sentence end between these two neighbouring words? The word times sometimes come without any punctuation, so
+    the stored transcript is asked too."""
+    if ENDS.search(last[2]):
+        return True
+    f = media.store(video["sha256"]) / "transcript.json"
+    said = [(x[0], w) for x in (json.loads(f.read_text()) if f.exists() else []) if x[1] > last[0] - 10 and x[0] < last[0] + 10
+            for w in x[2].split()]
+    same = [(abs(t - last[0]), w) for (t, w), (_, then) in zip(said, said[1:]) if (_plain(w), _plain(then)) == (_plain(last[2]), _plain(after[2]))]
+    return bool(same) and bool(ENDS.search(min(same)[1]))
+
+
+def cut_faults(m: Material, sound: list, total: float) -> list[dict]:
+    """Cuts that land inside a word or partway through a sentence: [{at, why}]."""
+    out = []
+    for source, a, b, at in speech(sound):
+        b = min(b, a + total - at)
+        near = words(m.video(source), max(0, a - 8), b + 8)
+        every, loud = near["words"], near["sound"]
+        inside = [w for w in every if a - 0.05 <= w[0] < b - 0.05]
+        if not inside:
+            continue
+        first, last = every.index(inside[0]), every.index(inside[-1])
+        before, after = every[first - 1] if first else None, every[last + 1] if last + 1 < len(every) else None
+        quiet = max((min(y[0], b + 3) - x[1] for x, y in zip(loud, loud[1:]) if x[1] <= b + 0.05 and y[0] >= b - 0.05), default=0)
+        end = round(at + b - a, 2)
+        if after and quiet < REAL_PAUSE and after[0] - b < 1.2 and not _sentence_ends(m.video(source), inside[-1], after):
+            out.append({"at": end, "why": f'the sentence is cut off after "{_text(inside[-5:])}"; the voice goes on with "{_text(every[last + 1:last + 6])}"'})
+        if before and inside[0][0] - before[0] < 0.8 and not _sentence_ends(m.video(source), before, inside[0]):
+            out.append({"at": round(at, 2), "why": f'it starts partway through a sentence, at "{_text(inside[:5])}"; just before it: "{_text(every[max(0, first - 4):first])}"'})
+        if any(s < b - 0.08 and e > b + 0.08 for s, e in loud) and b - inside[-1][0] < 0.3:
+            out.append({"at": end, "why": f'the last word, "{inside[-1][2]}", is clipped'})
+    return out
+
+
+def _text(some: list) -> str:
+    return " ".join(w[2] for w in some)
+
+
+# ---------------------------------------------------------------- the finished clip
+
+def corrected(plan: list, fixes: list) -> list:
+    """The captions: the planned words with the Editor's corrections of misheard ones."""
+    out = [list(w) for w in plan]
+    for f in fixes:
+        same = [w for w in out if abs(w[0] - float(f["at"])) < 1.5 and _plain(w[2]) == _plain(f["heard"])]
+        if not same:
+            raise ValueError(f'there is no caption word "{f["heard"]}" near {f["at"]} s')
+        w = min(same, key=lambda w: abs(w[0] - float(f["at"])))
+        w[2], w[3] = f["correct"], 1
+    return [w for w in out if w[2].strip()]
+
+
+def _plain(word: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", word.lower())
+
+
+def _remotion(what: str, public: Path, props: dict, out: Path, *more) -> None:
+    media.save(public / "props.json", props)
+    p = subprocess.run([str(NODE / "npx"), "remotion", what, "src/index.ts", "Short", str(out), f"--props={public / 'props.json'}",
+                        f"--public-dir={public}", "--timeout=120000", "--log=error", *more], cwd=media.ROOT / "render",
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, env={**os.environ, "PATH": f"{NODE}:/usr/bin:/bin:/usr/sbin:/sbin"})
+    if p.returncode or not out.exists():
+        raise ValueError(f"the renderer failed: {(p.stderr or p.stdout)[-400:]}")
+
+
+def title_look(draft_file: Path, title: str, top: float, at: float, total: float, out: Path) -> None:
+    """One picture of a draft with its title on, to place it before the slow render."""
+    public = Path(f"{out}.public")
+    public.mkdir()
+    try:
+        os.link(draft_file, public / "clip.mp4")
+        _remotion("still", public, {"durationInSeconds": total, "theme": {"titleTop": top}, "hook": {"src": "clip.mp4", "end": total, "title": title},
+                                    "shots": [], "words": []}, out, f"--frame={int(at * 30)}", "--image-format=jpeg")
+    finally:
+        shutil.rmtree(public, ignore_errors=True)
+
+
+def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
+    """Draws title and captions with the renderer, then transcribes the result once. Returns its SHA-256."""
+    total = edit["duration"]
+    captions = corrected(planned(m, edit["sound"], total), edit["caption_fixes"])
+    title_ends = min(float(edit["title_seconds"]), total)
+    public = Path(f"{out}.public")
+    shutil.rmtree(public, ignore_errors=True)
+    public.mkdir()
+    part = out.with_suffix(".part.mp4")
+    try:
+        os.link(draft_file, public / "clip.mp4")
+        os.link(f"{draft_file}.wav", public / "voice.wav")
+        _remotion("render", public, {
+            "durationInSeconds": total, "theme": {"titleTop": edit.get("title_top", TITLE_TOP)}, "voice": "voice.wav",
+            "hook": {"src": "clip.mp4", "end": title_ends, "title": edit["title"]},
+            "shots": [{"src": "clip.mp4", "at": title_ends, "startFrom": title_ends}] if title_ends < total - 0.1 else [],
+            "words": [{"w": w[2], "start": w[0], "end": w[1]} for w in captions]}, part, "--concurrency=4", "--crf=20", "--color-space=bt709")
+        sound = public / "heard.wav"
+        media.wav(part, 0, total, sound)
+        sha = media.sha256(part)
+        media.save(Path(f"{out}.words.json"), {"sha256": sha, "duration": total, "words": media.words(sound), "sound": media.loud(sound),
+                                               "captions": captions, "caption_fixes": edit["caption_fixes"]})
+        part.replace(out)
+        note("finished clip transcribed", sha=sha[:8])
+        return sha
+    finally:
+        part.unlink(missing_ok=True)
+        shutil.rmtree(public, ignore_errors=True)
+
+
+def heard(out: Path) -> dict:
+    """The finished clip's one transcript. Refused if the file is not the one it was made from."""
+    j = json.loads(Path(f"{out}.words.json").read_text())
+    if j["sha256"] != media.sha256(out):
+        raise ValueError("the clip changed after it was transcribed")
+    return j
+
+
+def used(m: Material, edit: dict) -> list:
+    """The stretches of video and voice in an edit, for the use history."""
+    main = m.card["source"]
+    return ([{"source": int(s.get("source") or main), "footage": s.get("footage"), "start_s": s["start"], "end_s": s["end"], "how": "picture"}
+             for s in edit["shots"]]
+            + [{"source": int(source or main), "start_s": a, "end_s": b, "how": "voice"} for source, a, b, _ in speech(edit["sound"])])
+
+
+def physique_opener(m: Material, shots: list) -> list:
+    """The shots at the start that show the physique."""
+    ours, out = {f["footage"] for f in m.card.get("physique", [])}, []
+    for s in shots:
+        if s.get("footage") not in ours:
+            break
+        out.append(s)
+    return out
+
+
+# ---------------------------------------------------------------- the automatic checks
+
+def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
+    j, about, results = heard(out), media.about(out), {}
+    total = j["duration"]
+
+    def check(name, ok, detail=""):
+        results[name] = {"ok": bool(ok), "detail": detail}
+
+    try:
+        played = json.loads(subprocess.run([str(server.home() / "bin/play"), str(out)], capture_output=True, text=True).stdout)
+    except ValueError:
+        played = {}
+    tracks = played.get("tracks", [])
+    check("opens", played.get("playable") and {t["type"] for t in tracks} >= {"vide", "soun"} and all(t["complete"] and t["samples"] for t in tracks),
+          "the Mac's own player reads it to the end")
+    video = (re.search(r"Video: (.*)", about) or ["", ""])[1]
+    check("format", "h264" in video and "yuv420p" in video and "(pc" not in video and "1080x1920" in video and "Audio: aac" in about, video[:90])
+    check("audio_present", any(b - a > 0.2 for a, b in j["sound"]))
+    length = media.shape(out)["duration"]
+    check("lengths_match", abs(length - total) < 0.15, f"{length:.2f} s, planned {total:.2f}")
+    check("motion", len({_picture(out, total * (i + 0.5) / 8) for i in range(8)}) == 8, "eight moments compared")
+    check("hash", j["sha256"] == sha)
+
+    plan = corrected(planned(m, edit["sound"], total), j["caption_fixes"])
+    want, got = [_plain(x) for w in plan for x in w[2].split()], [_plain(w[2]) for w in j["words"]]
+    if plan:
+        same = difflib.SequenceMatcher(None, want, got, False).ratio()
+        check("planned_words", same >= 0.75, f"{same:.0%} of the planned words heard again in the finished file")
+        check("last_word", want[-1] in got[-3:] and total - plan[-1][0] >= 0.6,
+              f'planned "{plan[-1][2]}", heard "{_text(j["words"][-3:])}", the clip ends {total - plan[-1][0]:.1f} s after it starts')
+    else:
+        check("planned_words", True, "no speech planned")
+        check("last_word", True, "no speech planned")
+    faults = cut_faults(m, edit["sound"], total)
+    check("whole_sentences", not faults, "; ".join(f"{f['at']} s: {f['why']}" for f in faults))
+    check("captions", [w[:3] for w in j["captions"]] == [w[:3] for w in plan], f"{len(plan)} words, {len(j['caption_fixes'])} corrected by the Editor")
+
+    main = m.card["source"]
+    broken = [x for x in edit.get("sets", []) if not any(
+        int(s.get("source") or main) == int(x.get("source") or main) and s["start"] <= x["start"] + 0.05 and s["end"] >= x["end"] - 0.05
+        for s in edit["shots"])]
+    check("set_unbroken", not broken, "; ".join(f"the set {x['start']} to {x['end']} is not inside one shot" for x in broken))
+    opener, shots = physique_opener(m, edit["shots"]), edit["shots"]
+    if opener and len(opener) < len(shots):
+        seconds = sum(s["end"] - s["start"] for s in opener)
+        check("physique_fade", opener[-1].get("join_to_next") == "fade" and OPENER[0] - 0.05 <= seconds <= OPENER[1] + 0.05,
+              f"{seconds:.1f} s, then {opener[-1].get('join_to_next', 'cut')}")
+    else:
+        check("physique_fade", not m.card.get("must_open_on_physique"), "it should open on the physique" if m.card.get("must_open_on_physique")
+              else "no physique opener")
+    wrong = profile.copy_faults(copy)
+    check("copy_rules", not wrong, "; ".join(wrong))
+    return {"video_sha256": sha, "checks": results, "flagged_words": [{"at": w[0], "word": w[2]} for w in j["captions"] if w[3] < 0.4]}
+
+
+def _picture(video: Path, at: float) -> str:
+    probe = Path(f"{video}.probe-{os.getpid()}.jpg")
+    try:
+        media.ffmpeg("-ss", at, "-i", video, "-frames:v", 1, "-vf", "scale=32:56", probe)
+        return hashlib.md5(probe.read_bytes()).hexdigest()
+    finally:
+        probe.unlink(missing_ok=True)

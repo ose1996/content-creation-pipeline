@@ -1,0 +1,149 @@
+"""Shared media work, without AI: cutting sound, transcribing, measuring, hashing. Originals are only opened for reading.
+
+What was worked out about a video is saved once under its own SHA-256, in store/<sha>/, and read by everyone after that:
+  meta.json          size and length        transcript.json   [[start, end, "text"], ...] of the whole video
+  words-A-B.json     exact word times and sound stretches for seconds A to B
+"""
+import array
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+
+from . import server
+
+ROOT = Path(__file__).resolve().parents[1]
+STUDIO = Path(os.environ.get("CARDS_STUDIO") or ROOT.parent / "content-studio")  # the old pipeline: read, never written
+
+
+def _codec() -> Path:
+    ours = ROOT / "render/node_modules/@remotion/compositor-darwin-x64"
+    return ours if ours.exists() else STUDIO / "render/node_modules/@remotion/compositor-darwin-x64"
+
+
+def _env() -> dict:
+    return {**os.environ, "DYLD_LIBRARY_PATH": str(_codec())}
+
+
+def store(sha: str) -> Path:
+    d = server.home() / "store" / sha
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
+def save(path: Path, value) -> None:
+    """Complete or not at all."""
+    part = Path(f"{path}.{os.getpid()}.part")
+    part.write_text(json.dumps(value, ensure_ascii=False))
+    part.chmod(0o600)
+    part.replace(path)
+
+
+def sha256(path) -> str:
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def ffmpeg(*args) -> None:
+    p = subprocess.run([str(_codec() / "ffmpeg"), "-v", "error", "-y", "-threads", "2", *map(str, args)], env=_env(),
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    if p.returncode:
+        raise ValueError(f"the media tool failed: {p.stderr[-300:]}")
+
+
+def about(path) -> str:
+    """What the media tool says about a file."""
+    return subprocess.run([str(_codec() / "ffmpeg"), "-hide_banner", "-i", str(path)], env=_env(), stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, errors="replace").stderr
+
+
+def shape(path) -> dict:
+    """Length and size as shown, so a phone video filmed upright is upright here too. A sound recording has size 0."""
+    text = about(path)
+    length = re.search(r"Duration: (\d+):(\d+):([\d.]+)", text)
+    size = re.search(r"Video:.*? (\d{2,5})x(\d{2,5})", text)
+    if not length or not (size or "Audio:" in text):
+        raise ValueError(f"{Path(path).name} does not open as a video or a recording")
+    w, h = (int(size[1]), int(size[2])) if size else (0, 0)
+    turned = re.search(r"rotation of (-?[\d.]+) degrees|rotate\s*:\s*(-?\d+)", text)
+    if turned and round(abs(float(turned[1] or turned[2]))) % 180 == 90:
+        w, h = h, w
+    return {"duration": int(length[1]) * 3600 + int(length[2]) * 60 + float(length[3]), "width": w, "height": h}
+
+
+def meta(sha: str, path) -> dict:
+    f = store(sha) / "meta.json"
+    if not f.exists():
+        save(f, shape(path))
+    return json.loads(f.read_text())
+
+
+def wav(source, start, seconds, out, rate=16000) -> None:
+    ffmpeg("-ss", start, "-i", source, "-t", seconds, "-vn", "-ac", 1, "-ar", rate, "-c:a", "pcm_s16le", "-f", "wav", out)
+
+
+def pcm(path) -> array.array:
+    data = Path(path).read_bytes()
+    start = data.index(b"data") + 8
+    samples = array.array("h")
+    samples.frombytes(data[start:start + (len(data) - start) // 2 * 2])
+    return samples
+
+
+def _whisper(sound, *options, threads=3) -> dict:
+    tool = STUDIO / "tools/src/whisper.cpp"
+    out = Path(f"{sound}.json")
+    done = subprocess.run([str(tool / "build/bin/whisper-cli"), "-m", str(tool / "models/ggml-small.en.bin"), "-l", "en",
+                           "-t", str(threads), *options, "-of", str(sound), "-f", str(sound)], capture_output=True)
+    if done.returncode or not out.exists():
+        raise ValueError("transcription failed")
+    try:
+        return json.loads(out.read_text(errors="replace"))
+    finally:
+        out.unlink()
+
+
+def transcribe(sound) -> list:
+    """The whole recording in sentences or parts of them: [start, end, text]. Rough times."""
+    return [[g["offsets"]["from"] / 1000, g["offsets"]["to"] / 1000, g["text"].strip()]
+            for g in _whisper(sound, "-oj", threads=4)["transcription"] if g["text"].strip()]
+
+
+def words(sound, offset=0.0) -> list:
+    """[start, end, word, confidence]. The starts come from Whisper's own alignment (-dtw) and are close to exact."""
+    out = []
+    for s in _whisper(sound, "-ml", "1", "-sow", "-dtw", "small.en", "-nfa", "-ojf")["transcription"]:
+        tokens = [t for t in s.get("tokens", []) if not t["text"].startswith("[_")]
+        text = s["text"].strip()
+        if not tokens or text.startswith(("[", "(", ">>", "♪")) or not any(c.isalnum() for c in text):
+            continue
+        onset = tokens[0].get("t_dtw", -1)
+        out.append([offset + (onset / 100 if onset >= 0 else s["offsets"]["from"] / 1000), 0, text, round(min(t["p"] for t in tokens), 2)])
+    for i, w in enumerate(out):
+        after = out[i + 1][0] if i + 1 < len(out) else w[0] + 0.5
+        w[1] = round(max(w[0] + 0.05, min(after, w[0] + 0.8)), 2)
+        w[0] = round(w[0], 2)
+    return out
+
+
+def loud(sound, offset=0.0) -> list:
+    """Stretches clearly louder than the background: [[start, end], ...]."""
+    samples, size = pcm(sound), 800                                              # 50 ms
+    level = [20 * math.log10(1 + math.sqrt(sum(v * v for v in samples[i:i + size]) / size))
+             for i in range(0, len(samples) - size, size)]
+    if not level:
+        return []
+    floor = sorted(level)[len(level) // 4] + 6
+    out, start, last = [], None, 0
+    for i, v in enumerate(level + [0] * 8):
+        if v > floor:
+            start = i if start is None else start
+            last = i
+        elif start is not None and i - last > 4:
+            if last - start > 1:
+                out.append([round(offset + start / 20, 2), round(offset + (last + 1) / 20, 2)])
+            start = None
+    return out

@@ -1,38 +1,58 @@
 """How a role becomes a process. The listener knows only this file, so another model could run a role later.
 
-agents.json in the private folder switches roles on. A role that is not in it stays off, and its events wait:
+agents.json in the private folder switches things on. A role that is not in it stays off, and its events wait:
 
-  {"max_runs": 1, "roles": {"critic": {"command": ["/abs/path", "arg"], "seconds": 1800}}}
+  {"max_runs": 3,
+   "roles": {"editor": {"seconds": 7200}, "critic": {"seconds": 1800, "command": ["/abs/path", "arg"]}},
+   "chores": {"fetch": 600, "results": 86400}}
 
-The process gets its run token in CARDS_TOKEN, and nothing else that is secret.
+A role without a command runs cards/agent.py. The process gets its run token in CARDS_TOKEN, and nothing else that is secret.
+Which model a role uses is kept in the database (cards model), because only Ose changes it.
 """
 import json
 import os
 from pathlib import Path
+import sys
 
-from . import server
+from . import chores, media, procs, server
 
 ROOT = Path(__file__).resolve().parents[1]
-ROLES = ("producer", "editor", "checks", "critic", "publisher")
+ROLES = ("producer", "editor", "checks", "critic", "second_look", "publisher")
+BUILT = ("editor", "checks", "critic", "second_look")
 
 
 def load() -> dict:
     path = server.home() / "agents.json"
     cfg = json.loads(path.read_text()) if path.exists() else {}
-    roles, limit = cfg.get("roles", {}), cfg.get("max_runs", 1)
+    roles, limit, chore = cfg.get("roles", {}), cfg.get("max_runs", 1), cfg.get("chores", {})
     if not isinstance(limit, int) or limit < 1:
         raise ValueError("agents.json: max_runs must be 1 or more")
     for name, role in roles.items():
         if name not in ROLES:
             raise ValueError(f'agents.json: there is no role "{name}"')
-        if not role.get("command") or not os.path.isabs(role["command"][0]):
+        if "command" not in role and name not in BUILT:
+            raise ValueError(f"agents.json: the {name} is not built yet, so it needs a command")
+        if "command" in role and not (role["command"] and os.path.isabs(role["command"][0])):
             raise ValueError(f"agents.json: {name} needs a command with an absolute path")
         if not isinstance(role.get("seconds"), int) or role["seconds"] < 1:
             raise ValueError(f"agents.json: {name} needs a time limit in seconds")
-    return {"max_runs": limit, "roles": roles}
+    for name, every in chore.items():
+        if name not in chores.NAMES or not isinstance(every, int) or every < 60:
+            raise ValueError(f"agents.json: chores are {', '.join(chores.NAMES)}, each with 60 seconds or more between runs")
+    return {"max_runs": limit, "roles": roles, "chores": chore}
 
 
-def build(role: dict, job: dict) -> tuple[list, dict]:
-    env = {"PATH": f"{ROOT / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8",
-           "CARDS_HOME": str(server.home()), "CARDS_PORT": str(server.port()), "CARDS_TOKEN": job["token"]}
-    return role["command"], env
+def _env(name) -> dict:
+    return {"PATH": f"{ROOT / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(ROOT),
+            "CARDS_HOME": str(server.home()), "CARDS_PORT": str(server.port()), "CARDS_STUDIO": str(media.STUDIO),
+            procs.TAG: procs.tag(server.home(), name),
+            **{k: os.environ[k] for k in ("CARDS_CLAUDE", "CARDS_RCLONE", "CARDS_DISK_WAIT") if k in os.environ}}
+
+
+def build(role: dict, job: dict, report: Path) -> tuple[list, dict]:
+    return (role.get("command") or [sys.executable, "-m", "cards.agent"],
+            {**_env(job["run"]), "CARDS_TOKEN": job["token"], "CARDS_REPORT": str(report)})
+
+
+def chore(name: str) -> tuple[list, dict]:
+    return [sys.executable, "-m", "cards.chores", name], _env(name)

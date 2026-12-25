@@ -5,7 +5,7 @@ import plistlib
 import subprocess
 import time
 
-from . import server
+from . import media, server
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -29,8 +29,9 @@ def plist() -> dict:
         "ProgramArguments": [str(ROOT / ".venv/bin/python"), "-m", "cards.listener"],
         "WorkingDirectory": str(ROOT),
         "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8",
-                                 "PYTHONPATH": str(ROOT), "CARDS_HOME": str(server.home()), "CARDS_PORT": str(server.port())},
-        "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10, "ExitTimeOut": 20, "ProcessType": "Background",
+                                 "PYTHONPATH": str(ROOT), "CARDS_HOME": str(server.home()), "CARDS_PORT": str(server.port()), "CARDS_STUDIO": str(media.STUDIO)},
+        "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 10, "ExitTimeOut": 30,
+        "ProcessType": "Interactive",             # "Background" made media work about 7 times slower
         "Umask": 0o077, "StandardOutPath": out, "StandardErrorPath": out,
     }
 
@@ -52,7 +53,7 @@ def start() -> None:
 def stop() -> None:
     """Stops it now and at the next login. Running agents are ended and their work goes back in the queue."""
     _launchctl("bootout", _target())
-    until = time.monotonic() + 25
+    until = time.monotonic() + 35
     while loaded() and time.monotonic() < until:
         time.sleep(0.2)
     if loaded():

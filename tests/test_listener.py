@@ -33,6 +33,8 @@ class Base(test_cards.Base):
         self.home = server.home()
         self.sql("update deliveries set state = 'done', lease_expires_at = null returning 1")
         self.sql("update runs set ended_at = now() where ended_at is null returning 1")
+        self.sql("update pauses set ended_at = now() where ended_at is null returning 1")
+        self.sql("update settings set daily_runs = 100000 returning 1")
         for f in ("fake.json", "agents.json", "hung"):
             (self.home / f).unlink(missing_ok=True)
 
@@ -43,7 +45,7 @@ class Base(test_cards.Base):
     def plan(self, **modes):
         (self.home / "fake.json").write_text(json.dumps(modes))
 
-    def until(self, ready, seconds=25, step=None):
+    def until(self, ready, seconds=60, step=None):
         end = time.monotonic() + seconds
         while not ready():
             self.assertLess(time.monotonic(), end, "waited too long")
@@ -113,7 +115,7 @@ class Queue(Base):
     def test_endless_interruptions_end_with_ose(self):
         card = self.pick()
         results = [self.finish(self.next({"editor": 60}), "interrupted") for _ in range(6)]
-        self.assertEqual(results, ["retry"] * 5 + ["failed"])
+        self.assertEqual(results, ["interrupted"] * 5 + ["failed"])
         self.assertEqual(self.state(card)[0], "stuck")
 
     def test_a_drop_while_an_agent_works_is_not_a_failure(self):

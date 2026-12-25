@@ -1,0 +1,359 @@
+"""What the listener does around the agents: leftover processes, pauses, chores, Drive, results, backup and cleanup.
+Claude, Drive and Metricool are replaced by stand-ins; nothing leaves the Mac.
+
+Run: .venv/bin/python -m unittest tests.test_upkeep
+"""
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cards import backup, chores, claude, cli, drive, launcher, listener, media, procs, results, server, service
+from tests import test_cards, test_listener
+from tests.test_cards import FFMPEG, film, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
+from tests.test_listener import alive
+
+
+class Base(test_listener.Base):
+    def setUp(self):
+        super().setUp()
+        self.tmp = Path(tempfile.mkdtemp(dir=self.home))
+        self.addCleanup(subprocess.run, ["/bin/rm", "-rf", str(self.tmp)])
+        for f in ("detached", "profile.json"):
+            (self.home / f).unlink(missing_ok=True)
+
+    def program(self, name, text):
+        f = self.tmp / name
+        f.write_text(f"#!{sys.executable}\n{text}")
+        f.chmod(f.stat().st_mode | stat.S_IXUSR)
+        return str(f)
+
+
+class Leftovers(Base):
+    def pids(self):
+        return [int(p) for p in (self.home / "detached").read_text().split()]
+
+    def test_helpers_that_detach_are_found_and_stopped(self):
+        self.roles(only=["editor"])
+        self.plan(editor=["detach"])
+        card = self.pick()
+        li = self.listen()
+        self.until(lambda: (self.home / "detached").exists() and len(self.pids()) == 2, step=li.step)
+        self.assertTrue(all(map(alive, self.pids())))
+        self.idle(li)
+        self.assertEqual(self.state(card), ("open", 4, 1))
+        self.assertFalse(any(map(alive, self.pids())))
+
+    def test_only_processes_with_our_tag_are_stopped(self):
+        li = self.listen()
+        sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+        ours = subprocess.Popen(sleep, env={**os.environ, procs.TAG: procs.tag(self.home, 999)}, start_new_session=True)
+        others = [subprocess.Popen(sleep, start_new_session=True),
+                  subprocess.Popen(sleep, env={**os.environ, procs.TAG: procs.tag(Path("/another/home"), 999)}, start_new_session=True),
+                  subprocess.Popen([*sleep, f"{procs.TAG}={procs.tag(self.home, 999)}"], start_new_session=True)]   # only mentions it
+        self.addCleanup(lambda: [(p.kill(), p.wait()) for p in (ours, *others)])
+        time.sleep(0.3)
+        li.strays()
+        self.assertEqual(ours.wait(5), -15)
+        self.assertEqual([p.poll() for p in others], [None] * 3)
+
+    def test_ose_hears_of_one_that_will_not_stop(self):
+        li = self.listen()
+        with mock.patch.object(procs, "stop", return_value={4242: "x"}):
+            li.stop_all({4242: "x"})
+        self.assertIn("4242", self.sql("select payload ->> 'reason' from events where type = 'needs.ose' order by id desc limit 1")[0][0])
+
+    def test_dropping_a_clip_ends_its_agent(self):
+        self.roles(only=["editor"], seconds=60)
+        self.plan(editor=["hang"])
+        card = self.pick()
+        li = self.listen()
+        self.until((self.home / "hung").exists, step=li.step)
+        pids = [int(p) for p in (self.home / "hung").read_text().split()]
+        self.decide(card, "drop")
+        with mock.patch.object(listener, "GRACE", 0.5):
+            self.until(lambda: not li.jobs, 15, li.step)
+        self.assertFalse(any(map(alive, pids)))
+        self.assertEqual((self.state(card)[0], self.runs(card)), ("dropped", [("editor", "interrupted")]))
+
+
+class Pausing(Base):
+    def test_a_usage_limit_puts_the_work_back(self):
+        self.roles(only=["editor"])
+        self.plan(editor=["limit", "punch"])
+        card = self.pick()
+        li = self.listen()
+        self.idle(li)
+        self.assertEqual((self.state(card), self.runs(card)), (("open", 3, 1), [("editor", "paused")]))
+        with server.connect("cards_ose", row_factory=cli.dict_row) as con:
+            self.assertIn("Out of usage", str(cli.alerts(con)))
+        self.call("cards_ose", "resume_now")
+        self.idle(li)
+        self.assertEqual(self.state(card), ("open", 4, 1))
+
+    def test_low_disk_holds_the_editor_until_there_is_room(self):
+        self.roles(only=["editor"])
+        card = self.pick()
+        li = self.listen()
+        with mock.patch.object(listener, "MIN_FREE", 1e18):
+            li.step()
+            self.assertEqual((li.jobs, self.state(card)), ({}, ("open", 3, 1)))
+        self.idle(li)
+        self.assertEqual(self.state(card), ("open", 4, 1))
+
+    def test_a_missing_brief_is_said(self):
+        class NoBrief:
+            def execute(self, q, *_):
+                return mock.Mock(fetchone=lambda: {"n": 0, "daily_runs": 40}, fetchall=list, __iter__=lambda s: iter(())) if "briefs" in q or "runs_today" in q else Empty()
+
+        class Empty(list):
+            def fetchone(self):
+                return None
+        self.assertIn("no brief", str(cli.alerts(NoBrief())))
+
+    def test_the_listener_runs_media_work_at_full_speed(self):
+        self.assertEqual(service.plist()["ProcessType"], "Interactive")
+
+
+class Claude(Base):
+    """The runner against a stand-in that prints what Claude Code 2.1.358 really printed, or is documented to print."""
+
+    def run_(self, *events, code=0, model="claude-opus-5-6"):
+        lines = "\n".join(json.dumps(e) for e in events)
+        program = self.program("claude", f"import sys\nprint({lines!r})\nsys.exit({code})")
+        with mock.patch.dict(os.environ, {"CARDS_CLAUDE": program}):
+            cmd = claude.command("task", model, self.tmp / "s", self.tmp / "m", "mcp__clip", 1, {})
+        return claude.run(cmd, model, self.tmp, "x")
+
+    def said(self, text="hi", model="claude-opus-5-6", **more):
+        return {"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": text}]}, **more}
+
+    END = {"type": "result", "subtype": "success", "is_error": False, "result": "ok", "total_cost_usd": 0.2, "num_turns": 4, "session_id": "s"}
+    BAD = {**END, "is_error": True}
+
+    def test_a_good_run_reports_model_cost_and_turns(self):
+        got = self.run_(self.said(), self.END)
+        self.assertEqual((got["model"], got["cost"], got["turns"]), ("claude-opus-5-6", 0.2, 4))
+
+    def test_causes_outside_the_agent_are_told_apart(self):
+        fake = "<synthetic>"
+        reset = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1798168800}}
+        cases = {"signed_out": [self.said("Not logged in · Please run /login", fake, error="authentication_failed")],
+                 "model": [self.said("There's an issue with the selected model (x).", fake, error="model_not_found")],
+                 "usage_limit": [reset, self.said("You've hit your limit", fake, error="rate_limit")],
+                 "outage": [self.said("API Error: 529 Overloaded", fake, error="server_error")]}
+        for kind, events in cases.items():
+            with self.assertRaises(claude.Paused) as e:
+                self.run_(*events, self.BAD, code=1)
+            self.assertEqual(e.exception.kind, kind)
+            self.assertEqual(e.exception.retry_at, 1798168800 if kind == "usage_limit" else None)
+
+    def test_another_model_answering_is_never_accepted(self):
+        with self.assertRaises(claude.Paused) as e:
+            self.run_(self.said(model="claude-sonnet-5-6"), self.END)
+        self.assertEqual(e.exception.kind, "model")
+
+    def test_a_hiccup_it_recovered_from_and_an_ordinary_crash_are_not_pauses(self):
+        self.run_(self.said("Overloaded", "<synthetic>", error="server_error"), self.said(), self.END)
+        self.assertEqual(self.run_(self.said(), {**self.BAD, "subtype": "error_max_budget_usd", "result": ""}, code=1)["code"], 1)
+
+    def test_the_agent_gets_nothing_but_its_tools(self):
+        with mock.patch.dict(os.environ, {procs.TAG: "t", "SECRET": "x"}):
+            cmd = claude.command("task", "m", Path("s"), Path("c"), "mcp__clip", 1, {})
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+        self.assertIn("--strict-mcp-config", cmd)
+        self.assertIn(f"{procs.TAG}=t", cmd)
+        self.assertNotIn("SECRET", " ".join(cmd))
+
+
+class Drive(Base):
+    RCLONE = """
+import json, shutil, sys, os
+root = {root!r}
+a = [x for x in sys.argv[1:] if not x.startswith('--')]
+open(root + '/calls', 'a').write(' '.join(sys.argv[1:]) + '\\n')
+here = root + '/' + a[1].split(':', 1)[1]
+if a[0] == 'lsjson':
+    print(open(here + '/list.json').read())
+elif a[0] == 'copyto':
+    shutil.copy(here, a[2])
+else:
+    sys.exit(9)
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.cloud = self.tmp / "cloud"
+        for d in ("Lives", "Broll"):
+            (self.cloud / d).mkdir(parents=True)
+            (self.cloud / d / "list.json").write_text("[]")
+        (self.home / "profile.json").write_text(json.dumps({"drive": {"remote": "r", "folders": [
+            {"path": "Lives", "kind": "live"}, {"path": "Broll", "kind": "broll"}]}}))
+        patch = mock.patch.dict(os.environ, {"CARDS_RCLONE": self.program("rclone", self.RCLONE.format(root=str(self.cloud)))})
+        patch.start()
+        self.addCleanup(patch.stop)
+        if not FFMPEG.exists():
+            self.skipTest("the old pipeline's ffmpeg is not here")
+        self.speech = mock.patch.object(media, "transcribe", return_value=[[0, 1, "Keep the heel down"]])
+        self.heard = self.speech.start()
+        self.addCleanup(self.speech.stop)
+
+    def put(self, folder, name, tone, minutes_ago=60, **wrong):
+        f = self.cloud / folder / name
+        film(f, 2, tone=tone)
+        listed = json.loads((self.cloud / folder / "list.json").read_text())
+        when = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+        listed.append({"ID": f"id-{name}", "Name": name, "Path": name, "Size": f.stat().st_size, "ModTime": when.isoformat(),
+                       "Hashes": {"sha256": media.sha256(f)}, **wrong})
+        (self.cloud / folder / "list.json").write_text(json.dumps(listed))
+        return media.sha256(f)
+
+    def fetch(self):
+        with server.connect("cards_listener") as con:
+            return chores.fetch(con)
+
+    def test_new_videos_are_fetched_once_transcribed_and_added(self):
+        live, pose = self.put("Lives", "a.mp4", 300), self.put("Broll", "front 210.mp4", 400)
+        self.put("Lives", "uploading.mp4", 500, minutes_ago=0)
+        self.assertEqual(self.fetch(), "2 new")
+        self.assertEqual(self.fetch(), "0 new")
+        (source, kind, path), = self.sql("select id, kind, path from sources where content_hash = %s", live)
+        self.assertEqual(kind, "live")
+        self.assertEqual(Path(path).stat().st_mode & 0o222, 0)       # an original is never written to
+        self.assertEqual(self.sql("select words from lines where source_id = %s", source), [("Keep the heel down",)])
+        self.assertEqual(self.sql("select type from events where source_id = %s", source), [("source.received",)])
+        self.assertEqual(self.sql("select f.kind, f.view, f.details from footage f join sources s on s.id = f.source_id where s.content_hash = %s", pose),
+                         [("physique", "front", {"weight": 210.0})])
+        self.assertEqual(self.sql("select e.type from events e join sources s on s.id = e.source_id where s.content_hash = %s", pose), [("source.added",)])
+        self.assertEqual(self.heard.call_count, 1)
+        self.assertNotRegex((self.cloud / "calls").read_text(), r"(?m)^(?!lsjson|copyto).")
+
+    def test_a_broken_file_is_tried_three_times_and_holds_nothing_up(self):
+        self.put("Lives", "bad.mp4", 310, Hashes={"sha256": "0" * 64})
+        self.put("Lives", "good.mp4", 320)
+        for _ in range(3):
+            with self.assertRaisesRegex(ValueError, "bad.mp4 did not arrive complete"):
+                self.fetch()
+        self.assertEqual(self.fetch(), "0 new")
+        self.assertEqual(self.sql("select state from arrivals where name = 'good.mp4'"), [("done",)])
+        self.assertIn("bad.mp4", self.sql("select payload ->> 'reason' from events where type = 'needs.ose' order by id desc limit 1")[0][0])
+
+    def test_cleanup_removes_only_what_drive_has_and_never_physique(self):
+        shas = {n: self.put("Broll", n, tone) for n, tone in (("bench.mp4", 610), ("back.mp4", 620), ("gone.mp4", 630), ("needed.mp4", 640))}
+        self.fetch()
+        rows = {n: self.sql("select id, path from sources where content_hash = %s", h)[0] for n, h in shas.items()}
+        listed = [f for f in json.loads((self.cloud / "Broll/list.json").read_text()) if f["Name"] != "gone.mp4"]
+        (self.cloud / "Broll/list.json").write_text(json.dumps(listed))
+        self.pick(plan={**test_cards.PLAN, "stretches": [{"source": rows["needed.mp4"][0], "start_s": 0, "end_s": 1, "use": "picture"}]})
+
+        def clean():
+            with server.connect("cards_listener") as con:
+                chores.cleanup(con)
+            return {n: Path(p).exists() for n, (_, p) in rows.items()}
+        self.assertEqual(set(clean().values()), {True})              # too new
+        self.sql("update sources set received_at = now() - interval '30 days' returning 1")
+        self.assertEqual(clean(), {"bench.mp4": False, "back.mp4": True, "gone.mp4": True, "needed.mp4": True})
+        self.assertIn("bench.mp4", (self.home / "logs/cleanup.log").read_text())
+        path, origin = self.sql("select path, origin from sources where id = %s", rows["bench.mp4"][0])[0]
+        drive.bring_back({"path": path, "sha256": shas["bench.mp4"], "origin": origin})
+        self.assertEqual(media.sha256(path), shas["bench.mp4"])
+
+    def test_file_names(self):
+        for name, want in {"front 210.mov": ("physique", {"view": "front", "weight": 210.0}), "IMG_0232 210.MOV": ("other", {"weight": 210.0}),
+                           "IMG_0326.MOV": ("other", {}), "chicken and rice after training.mov": ("meal", {"when": "after training"}),
+                           "C2133.MP4": ("other", {})}.items():
+            self.assertEqual(chores.from_name(name), want, name)
+
+
+class Results(Base):
+    WANT = {"tiktok": {"brandId": "1", "from": "a", "to": "b", "metrics": ["TKPO02"]}}
+
+    def stream(self, tools=(results.READ,), args=None, rows=(["20261223200435", "https://www.tiktok.com/@x/video/77?utm=1"],), count=1):
+        f = self.tmp / "s.jsonl"
+        answer = json.dumps({"headers": [{"columns": ["TKPO02", "TKPO03"], "rowCount": count}], "rows": list(rows)})
+        f.write_text("\n".join(json.dumps(e) for e in (
+            {"type": "system", "subtype": "init", "tools": list(tools)},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "1", "name": results.READ, "input": args or self.WANT["tiktok"]}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": [{"type": "text", "text": answer}]}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "The views are 1,000,000"}]}})))
+        return f
+
+    def test_numbers_come_from_the_servers_answer_only(self):
+        rows = results.answers(self.stream(), self.WANT)["tiktok"]
+        post, = results.posts("tiktok", rows, "America/New_York")
+        self.assertEqual((post["posted_at"], post["numbers"]), ("2026-12-23T20:04:35-05:00", {}))
+
+    def test_anything_unexpected_is_refused(self):
+        for bad in ({"tools": (results.READ, "mcp__metricool__createScheduledPost")}, {"args": {**self.WANT["tiktok"], "brandId": "2"}}, {"count": 2}):
+            with self.assertRaises(ValueError):
+                results.answers(self.stream(**bad), self.WANT)
+        with self.assertRaisesRegex(ValueError, "no answer for: youtube"):
+            results.answers(self.stream(), {**self.WANT, "youtube": {}})
+
+    def test_the_newest_reported_follower_count_is_used(self):
+        rows = [{"TKEV07": "1318.0", "TKEV16": None, "evdate": "20261223"}, {"TKEV07": None, "TKEV16": "0.0", "evdate": "20261224"}]
+        self.assertEqual(results.account("tiktok", rows), {"followers": 1318.0, "followers_on": "20261223", "gained": 0.0, "gained_on": "20261224"})
+
+
+class Chores(Base):
+    def test_a_chore_runs_on_time_and_a_failure_is_tried_again_later(self):
+        (self.home / "agents.json").write_text('{"chores": {"results": 3600}}')          # there is no profile, so it fails
+        self.sql("delete from chores returning 1")
+        li = self.listen()
+
+        def once():
+            li.due.clear()
+            li.step()
+            self.until(lambda: not li.chore, step=li.step)
+            return self.sql("select failures, error from chores where name = 'results'")[0]
+        self.assertEqual(once(), (1, "profile.json has no Metricool brand"))
+        self.assertEqual(once()[0], 1)                                                    # not yet
+        for n in (2, 3):
+            self.sql("update chores set started_at = now() - interval '30 minutes' returning 1")
+            self.assertEqual(once()[0], n)
+        self.assertIn("results job failed 3 times", str(self.sql("select payload from events where type = 'needs.ose' order by id desc limit 1")))
+
+    def test_broken_settings_are_refused(self):
+        for bad in ({"chores": {"dance": 600}}, {"chores": {"fetch": 5}}, {"roles": {"producer": {"seconds": 5}}}, {"roles": {"editor": {}}}):
+            (self.home / "agents.json").write_text(json.dumps(bad))
+            with self.assertRaises(ValueError):
+                launcher.load()
+
+
+class Backup(Base):
+    def test_a_backup_restores_into_a_new_folder(self):
+        card = self.ready("backed up")
+        (self.home / "rules").mkdir(exist_ok=True)
+        (self.home / "rules/words.md").write_text("Let the words breathe")
+        backup.make()
+        saved = max((self.home / "backups").iterdir())
+        with subprocess.Popen(["/usr/bin/tar", "tzf", str(saved / "private.tar.gz")], stdout=subprocess.PIPE, text=True) as p:
+            self.assertNotIn("secrets", p.stdout.read())
+        want = self.sql("select (select count(*) from punches), (select count(*) from events)")
+        with self.assertRaisesRegex(SystemExit, "not empty"):
+            backup.restore(saved)
+        with tempfile.TemporaryDirectory(dir="/tmp") as new, mock.patch.dict(os.environ, {"CARDS_HOME": new}):
+            try:
+                backup.restore(saved)
+                self.assertEqual(server.pending(), [])
+                self.assertEqual((Path(new) / "rules/words.md").read_text(), "Let the words breathe")
+                with server.connect("postgres") as con:
+                    self.assertEqual(con.execute("select (select count(*) from punches), (select count(*) from events)").fetchall(), want)
+                with server.connect("cards_ose") as con:                                  # and it still works, with its rules
+                    con.execute("select decide(%s, 1, 'pass')", [card])
+                    with self.assertRaises(test_cards.psycopg.errors.InsufficientPrivilege):
+                        con.execute("delete from punches")
+            finally:
+                server.stop()
+
+
+if __name__ == "__main__":
+    unittest.main()

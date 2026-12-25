@@ -1,0 +1,213 @@
+"""The Editor's only tools. Started by Claude for one version of one clip; VDIR is that version's folder."""
+import base64
+import json
+import os
+from pathlib import Path
+import re
+
+from . import clip, media, profile
+from .mcp import NUMBER, TEXT, many, obj, one_of, serve
+from .sheet import sheet
+from .source_tools import Look, show
+
+MAX_DRAFTS, MAX_FINISHED = 6, 4
+
+
+class Editor(Look):
+    def __init__(self, folder: Path):
+        super().__init__(clip.Material(folder))
+        self.dir = folder
+
+    def numbered(self, kind: str) -> list[int]:
+        return sorted(int(m[1]) for f in self.dir.glob(f"{kind}*.mp4") if (m := re.fullmatch(rf"{kind}(\d+)\.mp4", f.name)))
+
+    def footage(self, words=None) -> str:
+        """What else may be shown."""
+        c = self.m.card
+        some = [f for f in c.get("footage", []) if not words or words.lower() in json.dumps(f).lower()]
+        lines = [f"PHYSIQUE footage {f['footage']}: {f['start_s']}-{f['end_s']} s, {f['view'] or ''} {f['label']}, filmed {str(f['filmed_at'])[:10]}, "
+                 f"used {f['times_used']} times" for f in c.get("physique", [])]
+        lines += [f"footage {f['footage']} ({f['kind']}): {f['start_s']}-{f['end_s']} s, {f['label']}, filmed {f['filmed_on']}, "
+                  f"used {f['times_used']} times, {json.dumps(f['details'])}" for f in some[:40]]
+        return "\n".join(lines) or "Nothing in the library fits."
+
+    def frames(self, times, source=None, footage=None) -> dict:
+        if footage is not None:
+            source = self._item(footage)["source"]
+        look = super().frames(times, source)
+        size = media.shape(self.m.video(int(source or self.m.card["source"]))["path"])
+        return {**look, "text": f"picture {size['width']}x{size['height']}; {look['text']}"}
+
+    def _item(self, number) -> dict:
+        for f in [*self.m.card.get("physique", []), *self.m.card.get("footage", [])]:
+            if f["footage"] == int(number):
+                return f
+        raise ValueError(f"there is no footage {number} for this clip")
+
+    def _named(self, shots: list) -> list:
+        """A shot from the library is given by its footage number; the video and the limits follow from that."""
+        out = []
+        for s in shots:
+            s = dict(s)
+            if s.get("footage") is not None:
+                f = self._item(s["footage"])
+                s.update(footage=f["footage"], source=f["source"])
+                if s["start"] < f["start_s"] - 0.05 or s["end"] > f["end_s"] + 0.05:
+                    raise ValueError(f"footage {f['footage']} runs from {f['start_s']} to {f['end_s']} s")
+            else:
+                self.allowed(s.get("source"), float(s["start"]), float(s["end"]))
+            out.append(s)
+        return out
+
+    def _opener(self, shots: list) -> None:
+        opener = clip.physique_opener(self.m, shots)
+        if self.m.card.get("must_open_on_physique") and not opener:
+            raise ValueError("this clip opens on the physique: start with a shot from the PHYSIQUE footage")
+        if not opener or len(opener) == len(shots):
+            return
+        seconds, (least, most) = sum(s["end"] - s["start"] for s in opener), clip.OPENER
+        if not least <= seconds <= most:
+            raise ValueError(f"the physique opener is {seconds:.1f} s; it lasts {least} to {most} s")
+        if opener[-1].get("join_to_next") != "fade":
+            raise ValueError("a physique opener always fades into the next shot: join_to_next must be fade")
+
+    def draft(self, shots, sound, sets) -> str:
+        n = (self.numbered("d") or [0])[-1] + 1
+        if n > MAX_DRAFTS:
+            raise ValueError("no drafts left: finish your best one or say you are stuck")
+        shots = self._named(shots)
+        self._opener(shots)
+        for s in sound:
+            self.allowed(s.get("source"), float(s["start"]), float(s["end"]))
+        edit, out = {"shots": shots, "sound": sound, "sets": sets}, self.dir / f"d{n}.mp4"
+        part = self.dir / f"d{n}.part.mp4"
+        with clip.render_turn("draft", self.dir):
+            edit["duration"] = clip.draft(self.m, shots, sound, part)
+        Path(f"{part}.wav").replace(f"{out}.wav")
+        media.save(self.dir / f"d{n}.json", edit)
+        part.replace(out)
+        return f"draft {n}, {edit['duration']:.2f} s. {MAX_DRAFTS - n} drafts left.\n" + self.said(edit)
+
+    def said(self, edit: dict) -> str:
+        faults = clip.cut_faults(self.m, edit["sound"], edit["duration"])
+        return ("the voice says: " + show(clip.planned(self.m, edit["sound"], edit["duration"])) + "\n"
+                + ("CUTS TO FIX (the automatic checks send a clip back for these): " + "; ".join(f"{f['at']} s: {f['why']}" for f in faults) if faults
+                   else "No cut lands inside a word or a sentence."))
+
+    def _draft(self, n) -> Path:
+        if int(n) not in self.numbered("d"):
+            raise ValueError("there is no such draft")
+        return self.dir / f"d{int(n)}.mp4"
+
+    def finished(self) -> Path:
+        if self.m.card.get("keep_clip"):                          # only the copy was sent back
+            return Path(self.m.card["keep_clip"])
+        f = self.dir / "edit.json"
+        if not f.exists():
+            raise ValueError("finish a clip first")
+        return self.dir / json.loads(f.read_text())["file"]
+
+    def view(self, times, draft=None) -> dict:
+        return sheet(self.finished() if draft is None else self._draft(draft), times)
+
+    def clip_words(self) -> str:
+        j = clip.heard(self.finished())
+        return f"{j['duration']:.2f} s. words: {show(j['words'])}\ncaptions as shown: {' '.join(w[2] for w in j['captions'])}"
+
+    @staticmethod
+    def _top(top) -> float:
+        lo, hi = clip.TITLE_AREA
+        if not lo <= top <= hi:
+            raise ValueError(f"title_top is from {lo} to {hi}")
+        return top
+
+    def try_title(self, draft, title, title_top, at) -> dict:
+        source = self._draft(draft)
+        total = json.loads(source.with_suffix(".json").read_text())["duration"]
+        if not 0 <= at < total:
+            raise ValueError(f"that draft runs from 0 to {total:.2f} s")
+        out = self.dir / f"title-{os.getpid()}.jpg"
+        try:
+            with clip.render_turn("title picture", self.dir):
+                clip.title_look(source, title, self._top(title_top), at, total, out)
+            return {"text": f"the title at {title_top} px, {at} s into the clip", "image": base64.b64encode(out.read_bytes()).decode()}
+        finally:
+            out.unlink(missing_ok=True)
+
+    def finish(self, draft, title, title_seconds=5, caption_fixes=(), title_top=clip.TITLE_TOP) -> dict:
+        source, n = self._draft(draft), (self.numbered("final-") or [0])[-1] + 1
+        if n > MAX_FINISHED:
+            raise ValueError("finished too many times: submit, or say you are stuck")
+        if not title.strip():
+            raise ValueError("the clip needs a title")
+        edit = json.loads((self.dir / f"d{int(draft)}.json").read_text())
+        edit.update(draft=int(draft), title=title, title_seconds=title_seconds, title_top=self._top(title_top), caption_fixes=list(caption_fixes), file=f"final-{n}.mp4")
+        out = self.dir / edit["file"]
+        with clip.render_turn("finished clip", self.dir):
+            edit["sha256"] = clip.finish(self.m, source, edit, out)
+        media.save(self.dir / "edit.json", edit)                   # from here on this is the finished clip
+        look = sheet(out, [round(edit["duration"] * (i + 0.5) / 16, 2) for i in range(16)])
+        look["text"] = (f"finished clip, {edit['duration']:.2f} s, title and captions on. Its transcript: "
+                        f"{show(clip.heard(out)['words'])}\nframes {look['text']}")
+        return look
+
+    def submit(self, **handover) -> str:
+        self.finished()
+        copy = profile.complete(handover["copy"])
+        if (faults := profile.copy_faults(copy)):
+            raise ValueError("fix the copy: " + "; ".join(faults))
+        media.save(self.dir / "submit.json", {**handover, "copy": copy})
+        return "handed over. You are done."
+
+    def stuck(self, reason) -> str:
+        media.save(self.dir / "submit.json", {"stuck": reason})
+        return "recorded. You are done."
+
+
+def tools(e: Editor) -> list:
+    copy = obj({"title": TEXT, "caption": TEXT, "hashtags": many(TEXT)})
+    platforms = obj({p: copy for p in e.m.card["platforms"]})
+    view = ("view", "Frames of a draft, or of the finished clip if no draft is given, at times in the clip.",
+            obj({"draft": NUMBER, "times": many(NUMBER)}, ["times"]), e.view)
+    clip_words = ("clip_words", "The finished clip's saved transcript and its captions.", obj({}), e.clip_words)
+    stuck = ("stuck", "Say the footage cannot do what was asked: what is missing and what you need, in at most three short sentences, for reading on a phone. Ends the job.", obj({"reason": TEXT}), e.stuck)
+    if e.m.card.get("keep_clip"):
+        return [view, clip_words, ("submit", "Hand over the new copy. The video stays as it is. Ends the job.",
+                                   obj({"what_changed": TEXT, "copy": platforms}), e.submit), stuck]
+    stretch = {"start": NUMBER, "end": NUMBER}
+    source = {**NUMBER, "description": "source number; left out: the clip's own video"}
+    shot = obj({"footage": {**NUMBER, "description": "a number from the footage list, for a shot from the library"}, "source": source, **stretch,
+                "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER}), "join_to_next": one_of("cut", "dissolve", "fade")}, ["start", "end"])
+    return [
+        ("transcript", "Stored transcript between two times (seconds). Rough: times can be several seconds off.",
+         obj({**stretch, "source": source}, ["start", "end"]), e.transcript),
+        ("words", "Saved word times and sound stretches, up to 120 s at a time. Word starts are close to exact. Asking again gives the same answer.",
+         obj({**stretch, "source": source}, ["start", "end"]), e.words),
+        ("frames", "Still frames of an original video, up to 24 times, as one sheet, and its picture size. For library footage give its footage number: "
+         "look here first, a draft is not needed for that.",
+         obj({"times": many(NUMBER), "source": source, "footage": NUMBER}, ["times"]), e.frames),
+        ("footage", "The library: physique footage this clip may open on, and lifts, meals and other footage. Optionally only what matches some words.",
+         obj({"words": TEXT}, []), e.footage),
+        ("draft", 'Put a version together without title or captions. Shots play one after another; "at" is seconds into the clip. The picture is silent, '
+         "so list every sound you want, the shots' own sound included. level 1 = the voice, about 0.1 = low under it. A join takes no extra time "
+         '(dissolve 0.27 s, fade 0.5 s). "sets": first to last rep of every set shown, in seconds of its video; empty if none. Tells you what the voice '
+         "says and any cut that lands inside a word or sentence.",
+         obj({"shots": many(shot), "sound": many(obj({"source": source, **stretch, "at": NUMBER, "level": NUMBER}, ["start", "end", "at"])),
+              "sets": many(obj({"source": source, **stretch}, ["start", "end"]))}), e.draft),
+        view, clip_words,
+        ("try_title", "One frame of a draft with the title on it, in about 20 seconds. title_top is pixels from the top of the 1920 high frame, "
+         "200 to 930; captions start at 1180. The title must not cover his face or what the shot shows, also after the first shot changes.",
+         obj({"draft": NUMBER, "title": TEXT, "title_top": NUMBER, "at": NUMBER}), e.try_title),
+        ("finish", 'Make the finished clip from a draft: 1080x1920, on-screen title and word-by-word captions. Slow, so do it once the draft is right. '
+         'caption_fixes corrects only words the transcript misheard: "heard" is the caption word, "at" its time in the clip, "correct" what is really '
+         "said, empty to drop a word that was not said.",
+         obj({"draft": NUMBER, "title": TEXT, "title_seconds": NUMBER, "title_top": NUMBER, "caption_fixes": many(obj({"at": NUMBER, "heard": TEXT, "correct": TEXT}))},
+             ["draft", "title"]), e.finish),
+        ("submit", "Hand over the finished clip and its copy. Ends the job.",
+         obj({"point_in_one_sentence": TEXT, "openings_considered": TEXT, "opening_and_why": TEXT, "ending_and_why": TEXT, "footage_and_why": TEXT,
+              "left_out": TEXT, "doubts": TEXT, "copy": platforms}), e.submit),
+        stuck]
+
+
+if __name__ == "__main__":
+    serve(tools(Editor(Path(os.environ["VDIR"]))), os.environ["WHO"])

@@ -1,11 +1,10 @@
 """cards: the punch card from the terminal.
 
-Ose's commands use the cards_ose login. The agent commands (job, pick, done, punch, ask, decide) need a run token in
+Ose's commands use the cards_ose login. The agent commands (job, pick, shelve, done, punch, ask, decide) need a run token in
 CARDS_TOKEN and use the cards_agent login, which can do nothing without one.
 """
 import argparse
 from datetime import datetime
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,10 +17,10 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import launcher, server, service
+from . import backup, chores, launcher, media, profile, server, service
 
-ROOT = Path(__file__).resolve().parents[1]
-STUDIO = Path(os.environ.get("CARDS_STUDIO") or ROOT.parent / "content-studio")  # the old pipeline: read, never written
+ROOT = media.ROOT
+STUDIO = media.STUDIO
 NODE = "22.14.0"
 MIN_FREE_GB = 15
 BRIEF = {"goal": "goal", "look for": "look_for", "avoid": "avoid", "tone": "tone", "must-have": "must_have", "must have": "must_have"}
@@ -55,7 +54,9 @@ def board(con) -> list[tuple]:
           (select p.proof ->> 'post_time' from punches p where p.card_id = c.id and p.version = c.current_version
              and p.step = 6 and p.result = 'pass' order by p.id desc limit 1) post_time,
           (select string_agg(p.platform, ', ' order by p.platform) from posts p where p.card_id = c.id and p.state = 'live') live,
-          (select p.reason from punches p where p.card_id = c.id and p.result = 'drop' order by p.id desc limit 1) dropped
+          (select p.reason from punches p where p.card_id = c.id and p.result in ('drop', 'shelve') order by p.id desc limit 1) dropped,
+          (select h.id from shelf h where h.card_id = c.id and h.state = 'shelved' order by h.id desc limit 1) shelf,
+          (select p.reason from punches p where p.card_id = c.id and p.version = c.current_version and p.result = 'no_review' limit 1) no_review
         from cards c join steps s using (step)
         join card_versions v on v.card_id = c.id and v.version = c.current_version order by c.id""").fetchall()
     out = []
@@ -73,30 +74,62 @@ def board(con) -> list[tuple]:
             group, note = "On hold", "Waiting for you"
         elif c["status"] == "dropped":
             group, note = "Dropped", c["dropped"]
+        elif c["status"] == "shelved":
+            group, note = "Shelf", f"{c['dropped']}. Bring it back: cards bring-back {c['shelf']}"
         elif c["status"] == "posted":
             group, note = "Posted", c["live"]
         elif c["step"] == 6:
             group, note = "Ready", f"Planned {when(c['proposed_time'])}"
             if c["critic_not_satisfied"]:
-                note += f". Critic not satisfied: {c['critic_not_satisfied']}"
+                note += f". Critic would send it back: {c['critic_not_satisfied']}"
+            if c["no_review"]:
+                note += ". No Critic note: it failed twice"
         elif c["step"] == 7:
             group, note = "Approved", f"Posts {when(datetime.fromisoformat(c['post_time']))}"
         out.append((group, c, note))
-    order = ["Needs you", "Ready", "On hold", "Approved", "Working", "Stuck", "Posted", "Dropped"]
+    order = ["Needs you", "Ready", "On hold", "Approved", "Working", "Stuck", "Posted", "Shelf", "Dropped"]
     return sorted(out, key=lambda r: (order.index(r[0]), r[1]["id"]))
+
+
+def alerts(con) -> list[tuple[str, str]]:
+    """What holds work up, or needs Ose, without belonging to one card."""
+    out = []
+    if con.execute("select count(*) n from briefs").fetchone()["n"] == 0:
+        out.append(("Needs you", "There is no brief, so nothing starts. Save one: cards brief FILE"))
+    for p in con.execute("select * from pauses where ended_at is null order by id"):
+        who = {"disk": "The Editor waits", "model": f"Roles on {p['model']} wait"}.get(p["kind"], "All agents wait")
+        out.append(("Needs you" if p["kind"] in ("signed_out", "model") else "Paused",
+                    f"{who}: {p['reason']}. Next try {when(p['retry_at'])}, or now: cards resume"))
+    runs = con.execute("select runs_today() n, daily_runs from settings").fetchone()
+    if runs["n"] >= runs["daily_runs"]:
+        out.append(("Paused", f"All {runs['daily_runs']} agent runs of today are used. Work goes on after midnight"))
+    for e in con.execute("""select distinct on (type, payload ->> 'reason') * from events where card_id is null and source_id is null
+                              and type = 'needs.ose' and created_at > now() - interval '1 day' order by type, payload ->> 'reason', id desc"""):
+        out.append(("Needs you", f"{e['payload']['reason']} ({when(e['created_at'])})"))
+    e = con.execute("""select * from events where type = 'checkin.needed' and not exists (select 1 from footage f where f.kind = 'physique'
+                         and f.added_at > events.created_at) order by id desc limit 1""").fetchone()
+    if e:
+        out.append(("Needs you", e["payload"]["reason"]))
+    return out
 
 
 def cmd_status(a) -> None:
     with ose() as con:
         rows = board(con)
+        told = alerts(con)
         sources = con.execute("select * from sources where failed_reason is not null or producer_done_at is null order by id").fetchall()
-    if not rows and not sources:
+        shelf = con.execute("select count(*) n from shelf where state = 'shelved' and card_id is null").fetchone()["n"]
+    if not rows and not sources and not told:
         print("No cards yet")
+    for group, note in told:
+        print(f"{group:<12} {note}")
     for s in sources:
         group, note = ("Needs you", f"{s['failed_reason']}. Try again: cards retry {s['id']}") if s["failed_reason"] else ("Received", "Producer is next")
         print(f"{group:<12} source {s['id']}: {Path(s['path']).name}  {note}")
     for group, c, note in rows:
         print(f"{group:<12} #{c['id']:<4}{c['label'][:20]:<21} v{c['current_version']:<3} {note}")
+    if shelf:
+        print(f"{'Shelf':<12} {shelf} more moment(s) set aside. See: cards shelf")
 
 
 def cmd_show(a) -> None:
@@ -110,8 +143,13 @@ def cmd_show(a) -> None:
         print(f"Point   {c['point']}\nSource  {c['source_id']}, {clock(c['start_s'])} to {clock(c['end_s'])}; brief {c['brief_id']}")
         print(f"Clip    {v['clip_path'] or 'not made yet'}\nTime    {when(v['proposed_time'])}")
         for platform, copy in (v["copy"] or {}).items():
-            print(f"{platform.capitalize():<8}{copy['title']}\n        {copy['caption']} {' '.join(copy['hashtags'])}")
+            print(f"{platform.capitalize():<10}{copy['title']}\n          {copy['caption']} {' '.join(copy['hashtags'])}")
         print("\nHistory")
+        used = con.execute("""select u.*, s.path, f.label from uses u join sources s on s.id = u.source_id left join footage f on f.id = u.footage_id
+                              where u.card_id = %s and u.version = %s and u.how = 'picture' order by u.used_at, u.start_s""",
+                           [a.card, c["current_version"]]).fetchall()
+        for u in used:
+            print(f"Shows   {Path(u['path']).name} {u['start_s']} to {u['end_s']} s" + (f", {u['label']}" if u["label"] else ""))
         for p in con.execute("""select p.*, s.name, r.created_at undone from punches p join steps s using (step)
                                 left join reversals r on r.punch_id = p.id where card_id = %s order by p.id""", [a.card]):
             result = p["result"].replace("_", " ") + (f" ({p['scope']})" if p["scope"] else "")
@@ -180,6 +218,76 @@ def cmd_retry(a) -> None:
     print(f"Source {a.source} is back with the Producer")
 
 
+def cmd_shelf(a) -> None:
+    with ose() as con:
+        rows = con.execute("select h.*, s.path from shelf h join sources s on s.id = h.source_id where h.state = any(%s) order by h.id",
+                           [["shelved", "dropped"] if a.dropped else ["shelved"]]).fetchall()
+    if not rows:
+        print("The shelf is empty")
+    for h in rows:
+        print(f"{h['id']:<4} {h['label']}  ({'card #' + str(h['card_id']) + ', ' if h['card_id'] else ''}{h['kind'].replace('_', ' ')}, "
+              f"{Path(h['path']).name} {clock(h['start_s'])} to {clock(h['end_s'])}{', dropped' if h['state'] == 'dropped' else ''})\n     Why: {h['reason']}")
+        for name, key in (("Tried", "tried"), ("Would rescue it", "rescue"), ("Second look", "look_note")):
+            if h[key]:
+                print(f"     {name}: {h[key]}")
+
+
+def cmd_bring_back(a) -> None:
+    with ose() as con:
+        r = con.execute("select bring_back(%s, %s) r", [a.shelf, a.note]).fetchone()["r"]
+    print(f"Card #{r['card']} is moving again at step {r['step'] if r['step'] != 2 else 3}")
+
+
+def cmd_retry_post(a) -> None:
+    with ose() as con:
+        con.execute("select retry_post(%s, %s)", [a.card, a.platform])
+    print(f"The Publisher will look for the {a.platform} post of card #{a.card}, and send it again only if nothing is there")
+
+
+def cmd_produce(a) -> None:
+    with ose() as con:
+        con.execute("select produce(%s)", [a.source])
+    print(f"Source {a.source} goes to the Producer")
+
+
+def cmd_resume(a) -> None:
+    with ose() as con:
+        n = con.execute("select resume_now() n").fetchone()["n"]
+    print("Trying again now" if n else "Nothing was paused")
+
+
+def cmd_model(a) -> None:
+    with ose() as con:
+        if a.role:
+            if not a.model:
+                raise SystemExit("Name the model too")
+            con.execute("select set_model(%s, %s)", [a.role, a.model])
+        for r in con.execute("select name, current_model(name) model from roles where ai order by name"):
+            print(f"{r['name']:<12} {r['model'] or 'no model chosen: it waits'}")
+
+
+def cmd_footage(a) -> None:
+    with ose() as con:
+        for f in con.execute("""select f.*, s.path, (select count(distinct u.card_id) from uses u where u.footage_id = f.id) used from footage f
+                                join sources s on s.id = f.source_id where %s::text is null or f.kind = %s order by f.kind, f.filmed_at desc nulls last""",
+                             [a.kind, a.kind]):
+            filmed = f"filmed {f['filmed_at'].astimezone():%b %-d}" if f["filmed_at"] else "no date"
+            print(f"{f['id']:<4} {f['kind']:<9}{Path(f['path']).name:<22}{f['start_s']}-{f['end_s']} s  {f['view'] or ''} {f['label'][:60]}  {filmed}  used {f['used']}x")
+
+
+def cmd_tag(a) -> None:
+    with ose() as con:
+        n = con.execute("select add_footage(%s, %s, %s::numeric, %s::numeric, %s, %s) n", [a.source, a.kind, a.start, a.end, a.label, a.view]).fetchone()["n"]
+    print(f"Saved as footage {n}")
+
+
+def cmd_lines(a) -> None:
+    with ose() as con:
+        for x in con.execute("""select l.*, s.path from lines l join sources s on s.id = l.source_id where l.search @@ websearch_to_tsquery('english', %s)
+                                order by ts_rank(l.search, websearch_to_tsquery('english', %s)) desc limit 30""", [a.words, a.words]):
+            print(f"source {x['source_id']} {clock(x['start_s'])}  {x['words']}")
+
+
 def parse_brief(text: str) -> dict:
     out, key = {}, None
     for line in text.splitlines():
@@ -210,24 +318,17 @@ def cmd_brief(a) -> None:
     print(f"Saved as brief {n}")
 
 
-def video_seconds(path: Path) -> float:
-    ffmpeg = os.environ.get("CARDS_FFMPEG") or STUDIO / "tools/bin/ffmpeg"
-    err = subprocess.run([ffmpeg, "-hide_banner", "-i", path], capture_output=True, text=True, errors="replace").stderr
-    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", err)
-    if not m or "Video:" not in err:
-        raise SystemExit(f"{path.name} does not open as a video")
-    return int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
-
-
 def cmd_add(a) -> None:
     path = Path(a.file).expanduser().resolve()
     if not path.is_file():
         raise SystemExit(f"No file at {path}")
-    seconds = video_seconds(path)
-    with open(path, "rb") as f:
-        sha = hashlib.file_digest(f, "sha256").hexdigest()
+    try:
+        seconds = media.shape(path)["duration"]
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     with ose() as con:
-        n = con.execute("select add_source(%s, %s, %s::numeric) n", [str(path), sha, seconds]).fetchone()["n"]
+        n = con.execute("select add_source(%s, %s, %s::numeric, null, %s, %s) n",
+                        [str(path), media.sha256(path), seconds, a.kind, chores.filmed_at(path)]).fetchone()["n"]
     print(f"Received as source {n}: {path.name}, {clock(seconds)}")
 
 
@@ -253,8 +354,12 @@ def cmd_job(a) -> None:
 
 
 def cmd_pick(a) -> None:
-    agent("select pick_moment(%s, %s, %s::numeric, %s::numeric, %s, %s, %s, %s, %s)",
-          [a.label, a.start, a.end, a.point, a.why, a.copy, a.time, a.replaces])
+    agent("select pick_moment(%s, %s, %s::numeric, %s::numeric, %s, %s, %s, %s, %s, %s)",
+          [a.label, a.start, a.end, a.point, a.why, a.type, a.plan, a.time, a.replaces])
+
+
+def cmd_shelve(a) -> None:
+    agent("select shelve(%s, %s, %s)", [a.item, a.card])
 
 
 def cmd_punch(a) -> None:
@@ -279,6 +384,7 @@ def cmd_setup(a) -> None:
     server.create()
     server.start()
     done = server.migrate()
+    server.helpers()
     print(f"Database ready in {server.home()}. " + (f"Applied {', '.join(done)}" if done else "Nothing new to apply"))
 
 
@@ -288,6 +394,19 @@ def cmd_db(a) -> None:
     if a.action != "status":
         getattr(server, a.action)()
     print("Database running" if server.running() else "Database stopped")
+
+
+def cmd_backup(a) -> None:
+    print(f"Saved in {server.home() / 'backups'}: {backup.make()}")
+
+
+def cmd_restore(a) -> None:
+    counts = backup.restore(Path(a.folder).expanduser().resolve())
+    print(f"Restored into {server.home()}: " + ", ".join(f"{n} {t}" for t, n in counts.items()) + ". Now run: cards setup")
+
+
+def cmd_chore(a) -> None:
+    raise SystemExit(chores.run(a.name))
 
 
 def beat():
@@ -319,7 +438,11 @@ def checks():
         yield "Migrations", not left, "up to date" if not left else f"Not applied: {', '.join(left)}. Run: cards setup"
         with ose() as con:
             s = con.execute("select * from settings").fetchone()
+            jobs = con.execute("select * from chores order by name").fetchall() if not left else []
         yield "Posting", True, f"POSTING_ENABLED={str(s['posting_enabled']).lower()}, AUTO_APPROVE={str(s['auto_approve']).lower()}"
+        for r in jobs:
+            yield f"Job: {r['name']}", not r["failures"], (f"last done {when(r['ok_at'])}" if r["ok_at"] else "never finished") + (
+                f"; failed {r['failures']} times since: {r['error']}" if r["failures"] else f"; {r['note']}" if r["note"] else "")
         age = beat() if not left else None
         on = service.loaded()
         good = on and age is not None and age < 90
@@ -331,6 +454,10 @@ def checks():
     yield "Disk", free >= MIN_FREE_GB, f"{free:.0f} GB free; rendering needs {MIN_FREE_GB}"
     lock = STUDIO / "workspace/.render.lock"
     yield "Render lock", True, "held by the old pipeline; a new render would wait" if lock.exists() else "free"
+    render = ROOT / "render/node_modules/@remotion/compositor-darwin-x64/ffmpeg"
+    yield "Renderer", render.exists(), "installed" if render.exists() else "render/node_modules is missing. See docs/content-agents.md"
+    helpers = all((server.home() / "bin" / n).exists() for n in ("blend", "play"))
+    yield "Mac helpers", helpers, "built" if helpers else "Run: cards setup"
     node = Path.home() / f".nvm/versions/node/v{NODE}/bin/node"
     got = subprocess.run([node, "--version"], capture_output=True, text=True).stdout.strip() if node.exists() else ""
     yield "Node", got == f"v{NODE}", got or f"v{NODE} is not installed"
@@ -339,8 +466,8 @@ def checks():
     except (OSError, ValueError):
         off = False
     yield "Claude updates", off, "automatic updates are off" if off else 'DISABLE_AUTOUPDATER is not "1" in ~/.claude/settings.json'
-    for name, phase in (("Claude sign-in", 3), ("Telegram", 6), ("Metricool reads", 7)):
-        yield name, None, f"not built yet (phase {phase})"
+    for name, phase in (("Producer", 5), ("Telegram", 6), ("Publisher", 7)):
+        yield name, None, f"not built yet (step {phase})"
 
 
 def cmd_doctor(a) -> None:
@@ -370,18 +497,40 @@ def parser() -> argparse.ArgumentParser:
     s = add("brief", cmd_brief, "Save a brief from a text file (Goal, Look for, Avoid, Tone, Must-have)")
     s.add_argument("file")
     s.add_argument("--yes", action="store_true", help="save without asking")
-    add("add", cmd_add, "Receive a video").add_argument("file")
+    s = add("add", cmd_add, "Receive a video")
+    s.add_argument("file")
+    s.add_argument("--kind", choices=["live", "talking_head", "voiceover", "broll"], default="live")
     s = add("approve", cmd_approve, "Approve a ready clip", card=True, version=True)
     s.add_argument("--time", type=a_time, help='post time, like "2026-12-26 19:00" (default: the proposed time)')
-    s.add_argument("--platform", action="append", choices=["tiktok", "youtube"], help="default: every platform with copy")
+    s.add_argument("--platform", action="append", choices=list(profile.PLATFORMS), help="default: every platform with copy")
     add("hold", cmd_hold, "Keep a ready clip waiting", card=True, version=True).add_argument("reason", nargs="?")
     add("drop", cmd_drop, "Close a card", card=True, version=True).add_argument("reason")
     add("undo", cmd_undo, "Undo an approval, hold or drop", card=True).add_argument("reason", nargs="?")
     s = add("redo", cmd_redo, "Send a ready clip back", card=True, version=True)
     s.add_argument("reason")
-    s.add_argument("--scope", choices=["edit", "copy", "both"], default="edit")
+    s.add_argument("--scope", choices=["edit", "copy"], default="edit")
     add("resolve", cmd_resolve, "Answer a question or unstick a card", card=True).add_argument("note")
     add("retry", cmd_retry, "Give a source back to the Producer after it failed twice").add_argument("source", type=int)
+    add("shelf", cmd_shelf, "What was set aside, and why").add_argument("--dropped", action="store_true", help="also what did not fit the direction")
+    s = add("bring-back", cmd_bring_back, "Take something off the shelf and make it")
+    s.add_argument("shelf", type=int)
+    s.add_argument("note")
+    s = add("retry-post", cmd_retry_post, "Send one failed platform again, after checking nothing is there", card=True)
+    s.add_argument("platform", choices=list(profile.PLATFORMS))
+    add("produce", cmd_produce, "Give a video from the library to the Producer").add_argument("source", type=int)
+    add("resume", cmd_resume, "Try again now, after a pause")
+    s = add("model", cmd_model, "Which model each role uses, or change one")
+    s.add_argument("role", nargs="?")
+    s.add_argument("model", nargs="?")
+    add("footage", cmd_footage, "The footage library").add_argument("kind", nargs="?", choices=["physique", "lift", "meal", "other"])
+    s = add("tag", cmd_tag, "Add a stretch of a video to the footage library")
+    s.add_argument("source", type=int)
+    s.add_argument("kind", choices=["physique", "lift", "meal", "other"])
+    s.add_argument("start")
+    s.add_argument("end")
+    s.add_argument("label")
+    s.add_argument("--view", choices=["front", "back", "side"])
+    add("lines", cmd_lines, "Search everything that was said").add_argument("words")
     s = add("listener", cmd_listener, "Start, stop or check the listener, or read its log")
     s.add_argument("action", choices=["start", "stop", "status", "log"])
     s.add_argument("-f", "--follow", action="store_true", help="keep showing new log lines")
@@ -389,18 +538,26 @@ def parser() -> argparse.ArgumentParser:
     add("setup", cmd_setup, "Create the database or bring it up to date")
     add("db", cmd_db, "Start, stop or check the database").add_argument("action", choices=["start", "stop", "status"])
 
+    add("backup", cmd_backup, "Back up the database and the private files now")
+    add("restore", cmd_restore, "Restore a backup into an empty CARDS_HOME").add_argument("folder")
+    add("chore", cmd_chore, "Run one of the listener's jobs now").add_argument("name", choices=chores.NAMES)
+
     add("job", cmd_job, "Agent: what this run is for")
     s = add("pick", cmd_pick, "Producer: create a card from a moment")
     for f in ("label", "start", "end", "point", "why"):
         s.add_argument(f"--{f}", required=True)
-    s.add_argument("--copy", type=as_json, required=True, help="JSON")
+    s.add_argument("--type", required=True, help="a video type, see: cards job")
+    s.add_argument("--plan", type=as_json, required=True, help="JSON: hook, stay, stretches, physique, physique_why, notes")
     s.add_argument("--time", type=a_time)
     s.add_argument("--replaces", type=int, help="the card this one takes over from")
+    s = add("shelve", cmd_shelve, "Producer: set a moment, or a card waiting for it, aside")
+    s.add_argument("--item", type=as_json, required=True, help="JSON: label, start_s, end_s, point, type, reason, tried, rescue; off_direction for a drop")
+    s.add_argument("--card", type=int)
     add("done", cmd_done, "Producer: finished with this source, also when nothing is worth posting").add_argument("note")
     s = add("punch", cmd_punch, "Agent: punch a step", card=True)
     s.add_argument("version", type=int)
     s.add_argument("step", type=int)
-    s.add_argument("result", choices=["pass", "redo", "stuck"])
+    s.add_argument("result", choices=["pass", "redo", "stuck", "would_send_back"])
     s.add_argument("--scope", choices=["edit", "copy", "both"])
     s.add_argument("--proof", type=as_json, default=Jsonb({}), help="JSON")
     s.add_argument("--reason")

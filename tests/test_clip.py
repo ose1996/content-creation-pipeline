@@ -1,0 +1,298 @@
+"""Drafts, the finished clip, the automatic checks, the render lock and the agents' tools, on generated pictures and tones.
+
+Run: .venv/bin/python -m unittest tests.test_clip
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cards import clip, critic_tools, editor_tools, look_tools, mcp, media, profile, server
+from tests.test_cards import FFMPEG, film, sha
+
+COPY = {p: {"title": "t", "caption": "c", "hashtags": []} for p in profile.PLATFORMS}
+WORDS = [[1.0, 1.4, "Keep", 0.9], [1.5, 1.9, "the", 0.9], [2.0, 2.5, "heel", 0.3], [2.6, 3.0, "down.", 0.9],
+         [5.0, 5.4, "And", 0.9], [5.5, 6.0, "then", 0.9], [6.1, 6.6, "push", 0.9], [6.7, 7.1, "up.", 0.9]]
+LOUD = [[1.0, 3.0], [5.0, 7.1]]
+
+
+def setUpModule():
+    global temp, films
+    if not FFMPEG.exists():
+        raise unittest.SkipTest("the old pipeline's ffmpeg is not here")
+    temp = tempfile.TemporaryDirectory()
+    os.environ["CARDS_HOME"] = temp.name
+    (Path(temp.name) / "logs").mkdir()
+    server.helpers()
+    films = {n: Path(temp.name) / f"{n}.mp4" for n in ("talk", "pose")}
+    film(films["talk"], 12, "360x720")
+    film(films["pose"], 10, "270x480", 700)
+
+
+def tearDownModule():
+    temp.cleanup()
+    del os.environ["CARDS_HOME"]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=temp.name))
+        self.studio = self.dir / "studio"
+        (self.studio / "workspace").mkdir(parents=True)
+        patch = mock.patch.object(media, "STUDIO", self.studio)       # the real render lock is never touched
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.sources = {str(i): {"path": str(films[n]), "sha256": media.sha256(films[n]), "origin": {}} for i, n in ((1, "talk"), (2, "pose"))}
+        media.save(media.store(self.sources["1"]["sha256"]) / "words-0-12.json", {"start": 0, "end": 12, "words": WORDS, "sound": LOUD})
+        self.card()
+
+    def card(self, **more):
+        media.save(self.dir / "card.json", {"source": 1, "near": [0, 9], "sources": self.sources, "stretches": [], "footage": [],
+                                            "physique": [], "must_open_on_physique": False, "platforms": list(profile.PLATFORMS), "keep_clip": None, **more})
+        self.m = clip.Material(self.dir)
+        return self.m
+
+    def physique(self):
+        return self.card(must_open_on_physique=True, physique=[
+            {"footage": 7, "source": 2, "start_s": 1, "end_s": 9, "view": "front", "label": "", "filmed_at": "2026-12-21", "times_used": 0}])
+
+
+class Cuts(Base):
+    def faults(self, *sound):
+        return [f["why"] for f in clip.cut_faults(self.m, [dict(zip(("start", "end", "at"), s)) for s in sound], 60)]
+
+    def test_whole_sentences_pass(self):
+        self.assertEqual(self.faults((0.8, 3.4, 0)), [])
+        self.assertEqual(self.faults((0.8, 3.4, 0), (4.8, 7.5, 2.6)), [])
+        self.assertEqual(self.faults((0.8, 4, 0), (4, 7.5, 3.2)), [])          # one piece, only listed as two
+
+    def test_cuts_inside_a_sentence_or_a_word_are_found(self):
+        self.assertRegex(self.faults((0.8, 1.95, 0))[0], "cut off after")
+        self.assertRegex(self.faults((5.45, 7.5, 0))[0], "starts partway")
+        self.assertRegex(" ".join(self.faults((4.8, 6.85, 0))), "clipped")
+
+    def test_a_sentence_end_may_be_known_only_from_the_stored_transcript(self):
+        plain = [[*w[:2], w[2].rstrip("."), w[3]] for w in WORDS]
+        plain[4:] = [[w[0] - 1.2, w[1] - 1.2, *w[2:]] for w in plain[4:]]           # and too little quiet to tell
+        store = media.store(self.sources["1"]["sha256"])
+        media.save(store / "words-0-12.json", {"start": 0, "end": 12, "words": plain, "sound": [[1, 3], [3.8, 5.9]]})
+        self.addCleanup((store / "transcript.json").unlink, missing_ok=True)
+        self.assertRegex(self.faults((0.8, 3.4, 0))[0], "cut off after")
+        media.save(store / "transcript.json", [[0, 3, "Keep the heel down."], [3, 6, "And then push up."]])
+        self.assertEqual(self.faults((0.8, 3.4, 0)), [])
+        media.save(store / "transcript.json", [[0, 6, "Keep the heel down and then push up."]])
+        self.assertRegex(self.faults((0.8, 3.4, 0))[0], "cut off after")
+
+    def test_low_sound_is_not_speech(self):
+        self.assertEqual(clip.speech([{"start": 1, "end": 2, "at": 0, "level": 0.1}]), [])
+
+    def test_captions_take_corrections_only_where_the_word_is(self):
+        plan = clip.planned(self.m, [{"start": 0.8, "end": 3.4, "at": 0}], 2.6)
+        self.assertEqual([w[2] for w in clip.corrected(plan, [{"at": 1.2, "heard": "heel", "correct": "heels"}])], ["Keep", "the", "heels", "down."])
+        with self.assertRaises(ValueError):
+            clip.corrected(plan, [{"at": 1.2, "heard": "toe", "correct": "heel"}])
+
+    def test_words_are_timed_once_and_only_where_nobody_asked(self):
+        v = {**self.sources["2"]}
+        folder = media.store(v["sha256"])
+        with mock.patch.object(media, "words", return_value=[]) as timed, mock.patch.object(media, "loud", return_value=[]):
+            for a, b in ((2, 4), (2, 4), (1, 5), (0, 99)):
+                clip.words(v, a, b)
+        self.assertEqual(timed.call_count, 5)
+        self.assertEqual(sorted(f.name for f in folder.glob("words-*.json")),
+                         ["words-0-1.json", "words-1-2.json", "words-2-4.json", "words-4-5.json", "words-5-10.json"])
+        for f in folder.glob("words-*.json"):
+            f.unlink()
+
+
+class Tools(Base):
+    def setUp(self):
+        super().setUp()
+        self.e = editor_tools.Editor(self.dir)
+
+    def test_the_editor_stays_with_its_moment_and_material(self):
+        for source, a, b in ((None, 8, 11), (2, 1, 3), (3, 1, 2)):
+            with self.assertRaises(ValueError):
+                self.e.allowed(source, a, b)
+        self.card(stretches=[{"source": 2, "start_s": 3, "end_s": 5, "use": "picture", "note": ""}])
+        editor_tools.Editor(self.dir).allowed(2, 3, 5)
+
+    def test_a_physique_opener_has_the_right_length_and_fades(self):
+        self.physique()
+        e = editor_tools.Editor(self.dir)
+        talk = {"start": 3, "end": 6}
+        good = {"footage": 7, "start": 2, "end": 5, "join_to_next": "fade"}
+        for shots in ([talk], [{**good, "join_to_next": "cut"}, talk], [{**good, "end": 4}, talk], [{**good, "end": 8.5}, talk], [{**good, "start": 0.5}, talk]):
+            with self.assertRaises(ValueError):
+                e._opener(e._named(shots))
+        e._opener(e._named([good, talk]))
+
+    def test_library_footage_is_looked_at_without_a_draft(self):
+        self.physique()
+        e = editor_tools.Editor(self.dir)
+        self.assertIn("picture 270x480", e.frames([2, 4], footage=7)["text"])
+        for wrong in ({"footage": 8}, {"footage": 7, "times": [0.2]}):
+            with self.assertRaises(ValueError):
+                e.frames(**{"times": [2], **wrong})
+
+    def test_a_copy_redo_offers_no_editing(self):
+        self.card(keep_clip="/x/final-1.mp4")
+        self.assertEqual([t[0] for t in editor_tools.tools(editor_tools.Editor(self.dir))], ["view", "clip_words", "submit", "stuck"])
+
+    def test_an_incomplete_handover_is_refused_while_the_editor_can_still_fix_it(self):
+        schema = next(t[2] for t in editor_tools.tools(self.e) if t[0] == "submit")
+        good = {**{k: "x" for k in schema["required"]}, "copy": COPY}
+        self.assertIsNone(mcp.wrong(schema, good))
+        less = {p: c for p, c in COPY.items() if p != "youtube"}
+        self.assertEqual(mcp.wrong(schema, {**good, "copy": less}), "copy needs youtube")
+        self.assertEqual(mcp.wrong(schema, {**good, "copy": {**COPY, "tiktok": {**COPY["tiktok"], "hashtags": "#a"}}}), "hashtags must be an array")
+        rules = {"copy_from": {"facebook": "instagram"}, "hashtags": {"allowed": ["#a"], "most": {}}}
+        with mock.patch.object(profile, "load", return_value=rules), mock.patch.object(self.e, "finished"):
+            with self.assertRaisesRegex(ValueError, "#c is not on the list"):
+                self.e.submit(copy={**COPY, "tiktok": {**COPY["tiktok"], "hashtags": ["#c"]}})
+            self.assertFalse((self.dir / "submit.json").exists())
+            self.e.submit(copy={p: c for p, c in COPY.items() if p != "facebook"})
+        self.assertEqual(json.loads((self.dir / "submit.json").read_text())["copy"]["facebook"], COPY["instagram"])
+
+    def test_every_tool_of_every_role_accepts_a_right_call(self):
+        def example(schema):
+            if "enum" in schema:
+                return schema["enum"][0]
+            kind = schema["type"]
+            if kind == "object":
+                return {k: example(x) for k, x in schema["properties"].items()}
+            return [example(schema["items"])] if kind == "array" else {"string": "x", "number": 1.5, "integer": 1}[kind]
+        clip_file = self.dir / "final-1.mp4"
+        clip_file.write_bytes(b"x")
+        media.save(Path(f"{clip_file}.words.json"), {"sha256": media.sha256(clip_file), "duration": 1, "words": [], "sound": [], "captions": []})
+        env = {"VDIR": str(self.dir), "WHO": "test", "CLIP": str(clip_file), "VERDICT": str(self.dir / "verdict.json")}
+        seen = {"editor": editor_tools.tools(self.e)}
+        for role, module in (("critic", critic_tools), ("second_look", look_tools)):
+            with mock.patch.dict(os.environ, env), mock.patch.object(module, "serve", side_effect=lambda t, who, role=role: seen.update({role: t})):
+                module.main()
+        self.assertEqual(set(seen), {"editor", "critic", "second_look"})
+        for role, some in seen.items():
+            for name, _, schema, _ in some:
+                self.assertIsNone(mcp.wrong(schema, example(schema)), f"{role} {name}")
+                self.assertIsNotNone(mcp.wrong(schema, {"nonsense": 1}), f"{role} {name}")
+        verdict = next(t for t in seen["critic"] if t[0] == "verdict")
+        good = {**example(verdict[2]), "defects": []}
+        verdict[3](**good)
+        self.assertEqual(json.loads((self.dir / "verdict.json").read_text())["result"], "pass")
+        self.assertIsNotNone(mcp.wrong(verdict[2], {**good, "scores": {**good["scores"], "captions": 6}}))
+
+    def test_copy_rules_come_from_the_profile(self):
+        with mock.patch.object(profile, "load", return_value={"hashtags": {"allowed": ["#a", "#b"], "most": {"tiktok": 1, "youtube": 0}}}):
+            self.assertEqual(profile.copy_faults(COPY), [])
+            copy = {**COPY, "tiktok": {**COPY["tiktok"], "hashtags": ["#a", "#c"]}}
+            del copy["facebook"]
+            self.assertEqual(profile.copy_faults(copy), ["tiktok: 2 hashtags, at most 1", "tiktok: #c is not on the list", "facebook is missing"])
+
+
+class Rendering(Base):
+    def lock(self):
+        return self.studio / "workspace/.render.lock"
+
+    def test_one_render_at_a_time(self):
+        going, most = [], []
+
+        def render(i):
+            with clip.render_turn("test", self.dir):
+                going.append(i)
+                most.append(len(going))
+                self.assertTrue(self.lock().exists())
+                time.sleep(0.05)
+                going.remove(i)
+        threads = [threading.Thread(target=render, args=(i,)) for i in range(5)]
+        [t.start() for t in threads], [t.join() for t in threads]
+        self.assertEqual((most, self.lock().exists()), ([1] * 5, False))
+
+    def test_a_dead_renders_lock_is_cleared_only_if_it_was_ours(self):
+        owner = Path(temp.name) / "render.owner"
+        self.lock().mkdir()
+        owner.write_text(str(self.lock().stat().st_ino))
+        with clip.render_turn("test", self.dir):
+            pass
+        self.lock().mkdir()                                            # somebody else's
+        owner.write_text("12345")
+        done = threading.Event()
+
+        def wait():
+            with clip.render_turn("test", self.dir):
+                done.set()
+        t = threading.Thread(target=wait)
+        t.start()
+        self.assertFalse(done.wait(1))
+        self.assertTrue(self.lock().exists())
+        self.lock().rmdir()
+        self.assertTrue(done.wait(5))
+        t.join()
+
+    def test_low_disk_pauses_and_blames_nobody(self):
+        with mock.patch.object(clip, "MIN_FREE", 1e18), mock.patch.dict(os.environ, {"CARDS_DISK_WAIT": "0"}):
+            with self.assertRaisesRegex(ValueError, "pausing"):
+                with clip.render_turn("test", self.dir):
+                    self.fail("it rendered")
+        self.assertTrue((self.dir / "paused").exists())
+        self.assertFalse(self.lock().exists())
+
+
+class Whole(Base):
+    """One clip all the way: physique opener, fade, talk, title, captions and the checks. Speech is planted; tones have none."""
+
+    def test_from_draft_to_checked_clip(self):
+        if not (media.ROOT / "render/node_modules").exists():
+            self.skipTest("the renderer is not installed")
+        self.physique()
+        e = editor_tools.Editor(self.dir)
+        with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS[:4]]):
+            said = e.draft([{"footage": 7, "start": 2, "end": 4.6, "join_to_next": "fade"}, {"start": 3.4, "end": 4.4}],
+                           [{"start": 0.8, "end": 4.4, "at": 0}], [])
+            self.assertIn("draft 1, 3.60 s", said)
+            self.assertIn("No cut lands", said)
+            self.assertTrue(e.try_title(1, "Heel down", 700, 1)["image"])
+            with self.assertRaises(ValueError):
+                e.finish(1, "Heel down", title_top=100)
+            look = e.finish(1, "Heel down", 2)
+            self.assertTrue(look["image"])
+            first = media.sha256(self.dir / "final-1.mp4")
+            e.finish(1, "Heel stays down", 2, title_top=700)
+        self.assertEqual(media.sha256(self.dir / "final-1.mp4"), first)          # a finished file never changes
+        edit = json.loads((self.dir / "edit.json").read_text())
+        self.assertEqual(edit["file"], "final-2.mp4")
+        self.assertEqual(list(self.dir.glob("*.public")) + list(self.dir.glob("*.part*")), [])
+        out, m = self.dir / "final-2.mp4", clip.Material(self.dir)
+        r = clip.checks(m, out, edit, COPY, edit["sha256"])
+        self.assertEqual({k: v["detail"] for k, v in r["checks"].items() if not v["ok"]}, {})
+        self.assertEqual(r["flagged_words"][0]["word"], "heel")
+        self.assertEqual(clip.used(m, edit)[0], {"source": 2, "footage": 7, "start_s": 2, "end_s": 4.6, "how": "picture"})
+
+        def failing(changed, copy=COPY, sha=edit["sha256"]):
+            return {k for k, v in clip.checks(m, out, {**edit, **changed}, copy, sha)["checks"].items() if not v["ok"]}
+        hard = [{**edit["shots"][0], "join_to_next": "cut"}, edit["shots"][1]]
+        self.assertEqual(failing({"shots": hard}), {"physique_fade"})
+        self.assertEqual(failing({"sets": [{"start": 3, "end": 8}]}), {"set_unbroken"})
+        self.assertEqual(failing({}, sha=sha("other")), {"hash"})
+        self.assertIn("whole_sentences", failing({"sound": [{"start": 0.8, "end": 1.95, "at": 0}]}))
+
+        old = self.dir / "full.mp4"                                              # the color range that did not play for Ose
+        subprocess.run([FFMPEG, "-loglevel", "error", "-i", out, "-vf", "scale=in_range=tv:out_range=pc,format=yuvj420p", "-c:a", "copy", old], check=True)
+        words = json.loads(Path(f"{out}.words.json").read_text())
+        media.save(Path(f"{old}.words.json"), {**words, "sha256": media.sha256(old)})
+        bad = clip.checks(m, old, edit, COPY, media.sha256(old))["checks"]
+        self.assertFalse(bad["format"]["ok"], bad["format"])
+        with open(out, "ab") as f:
+            f.write(b"x")
+        with self.assertRaisesRegex(ValueError, "changed after"):
+            clip.heard(out)
+
+
+if __name__ == "__main__":
+    unittest.main()

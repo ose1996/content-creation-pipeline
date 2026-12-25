@@ -1,0 +1,226 @@
+"""What the listener starts for a role. Checks is plain code; the Editor, the Critic and the second look run Claude.
+
+It holds a run token, does the job, punches the card, and writes a short report for the listener ($CARDS_REPORT). Finished
+work is saved in the version's folder first, so a run that is cut off is carried on, not repeated.
+"""
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+
+from psycopg.types.json import Jsonb
+
+from . import claude, clip, media, profile, server
+
+NEAR = 300                                                       # seconds around the moment the Editor may use
+BUDGET = {"editor": 8, "critic": 3, "second_look": 2}            # dollars for one run, a stop for a run that went wrong
+PAUSED = 75                                                      # exit code: nobody's fault, put it back
+
+
+class Agent:
+    def __init__(self):
+        self.con = server.connect("cards_agent")
+        self.job = self.ask("my_job")
+        self.role, self.report = self.job["agent"], {}
+
+    def ask(self, function: str, *args):
+        """Call one of the database's functions with this run's token."""
+        q = f"select {function}({', '.join(['%s'] * (len(args) + 1))})"
+        return self.con.execute(q, [os.environ["CARDS_TOKEN"], *(Jsonb(a) if isinstance(a, (dict, list)) else a for a in args)]).fetchone()[0]
+
+    def write_report(self, **more) -> None:
+        self.report.update({k: v for k, v in more.items() if v is not None})
+        if "CARDS_REPORT" in os.environ:
+            media.save(Path(os.environ["CARDS_REPORT"]), self.report)
+
+    def brief(self) -> str:
+        b = self.job["brief"]
+        return "\n".join(f"{name}: {b[key]}" for name, key in (("Goal", "goal"), ("Look for", "look_for"), ("Avoid", "avoid"), ("Tone", "tone"),
+                                                              ("Must-have", "must_have")) if b[key])
+
+    def claude(self, task: str, folder: Path, tools: str, env: dict) -> None:
+        name = f"{self.role}-{len(list(folder.glob(f'{self.role}-*.jsonl'))) + 1}"
+        skills = profile.skills(self.role)
+        self.write_report(skills=", ".join(s[1] for s in skills))
+        creator = profile.load()["creator"]
+        system = folder / f"{name}.system.md"
+        system.write_text("\n\n".join([skills[0][2].replace("{creator}", creator), "# The brief\n" + self.brief(), *(s[2] for s in skills[1:])]))
+        (folder / f"{name}.task.txt").write_text(task)
+        config = folder / "mcp.json"
+        env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(media.ROOT),
+               "CARDS_HOME": str(server.home()), "CARDS_STUDIO": str(media.STUDIO), "WHO": f"{self.role} {folder.parent.name} {folder.name}",
+               **{k: os.environ[k] for k in ("CARDS_RUN", "CARDS_DISK_WAIT") if k in os.environ}, **env}
+        media.save(config, {"mcpServers": {"clip": {"command": sys.executable, "args": ["-m", f"cards.{tools}"], "env": env}}})
+        held = folder / "paused"
+        held.unlink(missing_ok=True)
+
+        def watch():
+            if held.exists():
+                raise claude.Paused("disk", "The disk is almost full")
+        model = self.job["model"]
+        cmd = claude.command(task, model, system, config, "mcp__clip", BUDGET[self.role], {})
+        try:
+            got = claude.run(cmd, model, folder, name, watch)
+        except claude.Paused as p:
+            spent = getattr(p, "spent", {})
+            self.write_report(cost=spent.get("cost"), session=spent.get("session"), turns=spent.get("turns"), model=spent.get("model"))
+            raise
+        self.write_report(cost=got.get("cost"), session=got.get("session"), turns=got.get("turns"), model=got.get("model"))
+        print(f"{name}: {got.get('turns')} turns, {got.get('subtype')}: {str(got.get('result'))[:300]}", flush=True)
+
+    # ------------------------------------------------------------ folders
+
+    def card(self) -> dict:
+        return self.job["cards"][0]
+
+    def folder(self, card: int, version: int) -> Path:
+        d = server.home() / "clips" / f"card{card}" / f"v{version}"
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return d
+
+    def sources(self, *lists) -> dict:
+        """Every video this job may open, by number."""
+        s, out = self.job["source"], {}
+        for r in ({**s, "source": s["id"]}, *(x for some in lists for x in some)):
+            out[str(r.get("source") or r["source_id"])] = {"path": r["path"], "sha256": r["content_hash"], "origin": r["origin"]}
+        return out
+
+    # ------------------------------------------------------------ roles
+
+    def editor(self) -> None:
+        c = self.card()
+        v = c["version"]
+        folder = self.folder(c["id"], v["version"])
+        done = folder / "submit.json"
+        if not done.exists():
+            self.prepare_edit(c, v, folder)
+            self.claude(self.edit_task(c, v, folder), folder, "editor_tools", {"VDIR": str(folder)})
+        if not done.exists():
+            sys.exit("the Editor ended without handing over")
+        answer = json.loads(done.read_text())
+        if "stuck" in answer:
+            done.rename(folder / "stuck.json")
+            self.ask("ask", c["id"], v["version"], answer["stuck"])
+            return
+        material = clip.Material(folder)
+        final = Path(material.card["keep_clip"]) if material.card.get("keep_clip") else None
+        edit = json.loads(((final.parent if final else folder) / "edit.json").read_text())
+        final = final or folder / edit["file"]
+        self.ask("punch", c["id"], v["version"], 3, "pass", None, {
+            "clip_path": str(final), "video_sha256": edit["sha256"], "duration_s": edit["duration"],
+            "summary": answer.get("point_in_one_sentence") or answer.get("what_changed") or "Copy changed",
+            "copy": profile.complete(answer["copy"]),
+            "used": clip.used(clip.Material(final.parent), edit), "handover": {k: x for k, x in answer.items() if k != "copy"}}, None)
+
+    def prepare_edit(self, c: dict, v: dict, folder: Path) -> None:
+        """Writes card.json: exactly what this version may use."""
+        plan, keep = c["plan"], v["clip_path"] if v["redo_scope"] == "copy" else None
+        physique = self.ask("physique_for") if plan.get("physique") and not keep else []
+        if v["version"] == 1:
+            physique = [f for f in physique if not f["times_used"]] or physique
+        else:                                                     # a redo keeps the shots it had, and its note may ask for any of them
+            had = {x.get("footage") for e in folder.parent.glob("v*/edit.json") for x in json.loads(e.read_text())["shots"]}
+            physique.sort(key=lambda f: (f["footage"] not in had, f["times_used"] > 0))
+        physique = physique[:6]
+        library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != "physique" or c["type"] in ("physique_checkin", "then_vs_now")]
+        sources = self.sources(c["stretches"], physique, library)
+        for f in [*physique, *library]:                           # where a file is does not concern the agent
+            for k in ("path", "content_hash", "origin"):
+                del f[k]
+        copied = profile.load()["copy_from"]
+        media.save(folder / "card.json", {
+            "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
+            "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
+            "physique": physique, "must_open_on_physique": bool(physique), "footage": library, "sources": sources,
+            "platforms": [p for p in profile.PLATFORMS if p not in copied]})
+
+    def edit_task(self, c: dict, v: dict, folder: Path) -> str:
+        plan, n = c["plan"], v["version"]
+        t = [f"Edit card {c['id']}, version {n}. Type: {c['type']}.",
+             f"Title idea: {c['label']}", f"Moment: {c['start_s']} to {c['end_s']} seconds in source {c['source_id']}. This is where the material is, not the cut.",
+             f"Point: {c['point']}"]
+        t += [f"{name}: {plan[key]}" for name, key in (("Hook line", "hook"), ("Why someone stays", "stay"), ("Notes", "notes")) if plan.get(key)]
+        for s in c["stretches"]:
+            t.append(f"Also use source {s['source_id']}, {s['start_s']} to {s['end_s']} s, for its {s['use']}. {s['note']}")
+        if json.loads((folder / "card.json").read_text())["must_open_on_physique"]:
+            t.append(f"Open on the physique: {plan.get('physique_why')}. Choose the stretch from the footage list, the first one listed unless the picture says otherwise.")
+        elif plan.get("physique"):
+            t.append("This clip should open on the physique, but there is no recent footage. Open on its strongest picture instead.")
+        for a in c["answers"] or []:
+            t.append(f"A question was asked: {a['question']}\nThe answer: {a['answer']}")
+        redo, before = c["last_redo"], folder.parent / f"v{n - 1}"
+        if n > 1 and redo:
+            t.append(f"This is a redo. {redo['by'].capitalize()} sent version {n - 1} back ({redo['scope']}): {redo['reason']}\nChange only what was asked and keep the rest.")
+            for name, what in (("edit.json", "edit"), ("submit.json", "handover and copy")):
+                if (before / name).exists():
+                    old = {k: x for k, x in json.loads((before / name).read_text()).items() if k not in ("sha256", "file")}
+                    t.append(f"Version {n - 1}'s {what}: {json.dumps(old, ensure_ascii=False)}")
+        saved = {f.stem: json.loads(f.read_text()) for f in sorted(folder.glob("d*.json")) if f.with_suffix(".mp4").exists()}
+        if saved:
+            t.append("An earlier run on this same version was cut off. Its drafts are saved, so carry on from them instead of starting over: " + json.dumps(saved))
+        if (folder / "edit.json").exists():
+            t.append("A finished clip was also made: look at it with view.")
+        return "\n".join(t)
+
+    def checks(self) -> None:
+        c = self.card()
+        v = c["version"]
+        final = Path(v["clip_path"])
+        edit = json.loads((final.parent / "edit.json").read_text())
+        result = clip.checks(clip.Material(final.parent), final, edit, v["copy"], v["video_sha256"])
+        media.save(self.folder(c["id"], v["version"]) / "checks.json", result)
+        bad = {name: r["detail"] for name, r in result["checks"].items() if not r["ok"]}
+        scope = None if not bad else "copy" if set(bad) == {"copy_rules"} else "both" if "copy_rules" in bad else "edit"
+        self.ask("punch", c["id"], v["version"], 4, "redo" if bad else "pass", scope, result,
+                 "; ".join(f"{name}: {detail}" for name, detail in bad.items()) or None)
+
+    def critic(self) -> None:
+        c = self.card()
+        folder = self.folder(c["card"], c["version"])
+        answer = folder / "verdict.json"
+        if not answer.exists():
+            task = "Review this finished clip.\nCopy that goes with it: " + json.dumps(c["copy"], ensure_ascii=False)
+            self.claude(task, folder, "critic_tools", {"CLIP": c["clip_path"], "VERDICT": str(answer)})
+        if not answer.exists():
+            sys.exit("the Critic ended without a verdict")
+        v = json.loads(answer.read_text())
+        reason = "; ".join(f"{d['at_seconds']} s: {d['what']} Fix: {d['smallest_fix']}" for d in v["defects"]) or v["reason"]
+        self.ask("punch", c["card"], c["version"], 5, v["result"], None, v, reason)
+
+    def second_look(self) -> None:
+        h = self.job["shelved"]
+        folder = server.home() / "clips/shelf" / str(h["id"])
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        answer = folder / "answer.json"
+        if not answer.exists():
+            sources = self.sources()
+            media.save(folder / "card.json", {"source": h["source_id"], "sources": sources,
+                                              "near": [max(0, float(h["start_s"]) - NEAR), float(h["end_s"]) + NEAR]})
+            self.claude(f"Look again at this moment: {h['start_s']} to {h['end_s']} seconds.\nTitle idea: {h['label']}\nPoint: {h['point']}\nType: {h['type']}\n"
+                        f"Why it was set aside: {h['reason']}\nWhat was tried: {h['tried']}\nWhat would rescue it: {h['rescue']}",
+                        folder, "look_tools", {"VDIR": str(folder)})
+        if not answer.exists():
+            sys.exit("the second look ended without an answer")
+        a = json.loads(answer.read_text())
+        self.ask("second_look", a["choice"], a["note"], a["start"], a["end"], a["title"])
+
+
+def main() -> None:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))         # so everything open is closed properly
+    a = Agent()
+    print(a.role, "run", a.job.get("job", {}).get("run"), flush=True)
+    role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "second_look": a.second_look}.get(a.role)
+    if role is None:
+        sys.exit(f"the {a.role} is not built yet")
+    try:
+        role()
+    except claude.Paused as p:
+        a.write_report(paused={"kind": p.kind, "reason": p.reason, "retry_at": p.retry_at})
+        print(f"paused: {p.reason}", flush=True)
+        sys.exit(PAUSED)
+    a.write_report()
+
+
+if __name__ == "__main__":
+    main()

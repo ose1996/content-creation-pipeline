@@ -21,12 +21,15 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards import cli, server
+from cards import cli, media, server
 
 COPY = {"tiktok": {"title": "Split squats", "caption": "Keep the front heel down", "hashtags": ["#legday"]},
         "youtube": {"title": "Split squats", "caption": "Keep the front heel down", "hashtags": []}}
 COPY2 = {**COPY, "tiktok": {**COPY["tiktok"], "caption": "Front heel stays down"}}
-CHECKS = ("opens", "format", "audio_present", "lengths_match", "motion", "last_word", "hash", "captions", "copy_rules")
+CHECKS = ("opens", "format", "audio_present", "lengths_match", "motion", "last_word", "hash", "captions", "copy_rules",
+          "whole_sentences", "planned_words", "set_unbroken", "physique_fade")
+DEFECT = {"at_seconds": 3, "what": "The title covers his eyes", "smallest_fix": "Move it up"}
+PLAN = {"hook": "Keep the heel down", "stay": "It fixes a common mistake"}
 CRITERIA = ("opens_strong", "one_point", "fits_brief", "captions", "ends_cleanly", "copy_matches")
 LATER = datetime.now(timezone.utc) + timedelta(days=2)
 counter = itertools.count(1)
@@ -46,6 +49,16 @@ def tearDownModule():
     server.stop()
     temp.cleanup()
     del os.environ["CARDS_HOME"]
+
+
+FFMPEG = media.STUDIO / "tools/bin/ffmpeg"          # the full one: the renderer's own cannot make test pictures
+
+
+def film(path, seconds, size="320x240", tone=440) -> None:
+    """A small moving test picture with a tone that comes and goes every second. No real footage."""
+    subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"testsrc=d={seconds}:s={size}:r=30", "-f", "lavfi", "-i",
+                    f"sine=f={tone}:d={seconds}:r=48000", "-af", "volume='if(lt(mod(t,1),0.5),1,0.001)':eval=frame", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", path], check=True)
 
 
 def sha(text) -> str:
@@ -70,6 +83,15 @@ class Base(unittest.TestCase):
     def sql(self, q, *args):
         return self.con["postgres"].execute(q, args).fetchall()
 
+    def age_events(self, where, days, *args):
+        """Pretend events are older. Only a test may switch off the rule that history cannot change."""
+        con = self.con["postgres"]
+        con.execute("alter table events disable trigger all")
+        try:
+            con.execute(f"update events set created_at = now() - make_interval(hours => %s) where {where}", [int(days * 24), *args])
+        finally:
+            con.execute("alter table events enable trigger all")
+
     @contextlib.contextmanager
     def refused(self, code):
         with self.assertRaises(psycopg.errors.RaiseException) as e:
@@ -87,11 +109,13 @@ class Base(unittest.TestCase):
     def token(self, *args, **kw):
         return self.run_(*args, **kw)[1]
 
-    def pick(self, source=None, token=None, copy=COPY, **kw):
+    def pick(self, source=None, token=None, at=None, kind="live_lift", plan=PLAN, **kw):
+        """Every pick is another moment, unless a start is given."""
         token = token or self.token("producer", source or self.source())
+        start = next(counter) % 12 * 45 + 10 if at is None else at
         r = self.con["cards_agent"].execute(
-            "select pick_moment(%s, 'Split squats', 10, 40, 'Heel down', 'Teaches one cue', %s, %s, %s)",
-            [token, Jsonb(copy), LATER, kw.get("replaces")]).fetchone()[0]
+            "select pick_moment(%s, 'Split squats', %s::numeric, %s::numeric, 'Heel down', 'Teaches one cue', %s, %s, %s, %s)",
+            [token, start, start + 30, kind, Jsonb(plan), LATER, kw.get("replaces")]).fetchone()[0]
         return r["card"]
 
     def version(self, card):
@@ -105,9 +129,11 @@ class Base(unittest.TestCase):
         token = token or self.token(agent, card=card, version=version)
         return self.call("cards_agent", "punch", token, card, version, step, result, scope, proof or {}, reason)
 
-    def edit(self, card, video="video", **kw):
-        return self.punch("editor", card, 3, "pass", proof={"clip_path": "/tmp/c.mp4", "video_sha256": sha(video),
-                                                             "duration_s": 28, "summary": "SECRET editor note"}, **kw)
+    def edit(self, card, video="video", copy=COPY, used=None, **kw):
+        source = self.sql("select source_id from cards where id = %s", card)[0][0]
+        return self.punch("editor", card, 3, "pass", proof={
+            "clip_path": "/tmp/c.mp4", "video_sha256": sha(video), "duration_s": 28, "summary": "SECRET editor note", "copy": copy,
+            "used": used or [{"source": source, "start_s": 10, "end_s": 38, "how": "picture"}]}, **kw)
 
     def check(self, card, result="pass", scope=None, **kw):
         v = self.sql("select video_sha256 from card_versions where card_id = %s and version = %s", card, self.version(card))[0][0]
@@ -118,11 +144,14 @@ class Base(unittest.TestCase):
                           "Captions do not match" if result == "redo" else None, **kw)
 
     def review(self, card, result="pass", scope=None, score=4, **kw):
-        return self.punch("critic", card, 5, result, scope, {"scores": {n: score for n in CRITERIA}}, "Clear and complete", **kw)
+        return self.punch("critic", card, 5, result, scope, {"scores": {n: score for n in CRITERIA}, "defects": [] if result == "pass" else [DEFECT]},
+                          "Clear and complete", **kw)
 
-    def new_copy(self, card, copy):
-        source = self.sql("select source_id from cards where id = %s", card)[0][0]
-        return self.punch("producer", card, 2, "pass", proof={"copy": copy}, token=self.token("producer", source))
+    def critic_power(self, on=True):
+        """What Ose may decide later: the Critic can send clips back."""
+        self.sql("update settings set critic_may_send_back = %s returning 1", on)
+        if on:
+            self.addCleanup(self.critic_power, False)
 
     def ready(self, video="video"):
         card = self.pick()
@@ -140,7 +169,8 @@ class Base(unittest.TestCase):
             self.addCleanup(self.posting, False)
 
     def limit(self, last=None):
-        """A card whose third redo was just asked for: by the Critic, or by the checks."""
+        """A card whose third redo was just asked for: by the Critic, if it may, or by the checks."""
+        self.critic_power()
         card = self.pick()
         for i in range(2):
             self.edit(card, f"try{i}")
@@ -211,22 +241,21 @@ class Order(Base):
             self.punch("checks", card, 4, "pass", proof={"video_sha256": sha("video"), "flagged_words": [],
                                                           "checks": {n: {"ok": n != "motion"} for n in CHECKS}})
         self.check(card)
-        with self.refused("bad_proof"):  # average below 4
-            self.review(card, score=3)
-        scores = {n: 5 for n in CRITERIA} | {"captions": 2}
-        with self.refused("bad_proof"):  # one score below 3
-            self.punch("critic", card, 5, "pass", proof={"scores": scores}, reason="x")
+        with self.refused("bad_proof"):  # a concern without a time, what is wrong and a fix
+            self.punch("critic", card, 5, "would_send_back", proof={"defects": [{"what": "Slow"}]}, reason="x")
         self.assertEqual(self.state(card), ("open", 5, 1))
 
     def test_two_punches_at_once_close_the_step_once(self):
         card = self.pick()
+        source = self.sql("select source_id from cards where id = %s", card)[0][0]
         tokens = [self.token("editor", card=card, version=1) for _ in range(6)]
 
         def go(i):
             with server.connect("cards_agent") as con:
                 try:
                     con.execute("select punch(%s, %s, 1, 3, 'pass', null, %s)", [tokens[i], card, Jsonb(
-                        {"clip_path": "/c", "video_sha256": sha(i), "duration_s": 5, "summary": "s"})])
+                        {"clip_path": "/c", "video_sha256": sha(i), "duration_s": 5, "summary": "s", "copy": COPY,
+                         "used": [{"source": source, "start_s": 1, "end_s": 6, "how": "voice"}]})])
                     return "ok"
                 except psycopg.errors.RaiseException as e:
                     return e.diag.message_detail
@@ -345,34 +374,22 @@ class Redos(Base):
         with self.refused("not_waiting"):
             self.pick(source, replaces=new)
 
-    def test_a_copy_redo_keeps_the_video_and_counts(self):
+    def test_a_copy_redo_goes_to_the_editor_and_keeps_the_video(self):
         card = self.pick()
         self.edit(card)
-        self.check(card)
-        self.review(card, "redo", "copy", 2)
-        self.assertEqual(self.state(card), ("open", 2, 2))
+        self.check(card, "redo", "copy")
+        self.assertEqual(self.state(card), ("open", 3, 2))
         with self.refused("unchanged"):
-            self.new_copy(card, COPY)
-        self.new_copy(card, COPY2)
-        self.assertEqual(self.state(card), ("open", 4, 2))
+            self.edit(card)
+        with self.refused("bad_proof"):  # another video
+            self.edit(card, "new video", COPY2)
+        self.edit(card, copy=COPY2)
         self.assertEqual(self.sql("select count(distinct video_sha256), count(distinct copy_hash) from card_versions where card_id = %s", card), [(1, 2)])
         self.assertEqual(self.sql("select step from punches where card_id = %s and version = 2 and carried_from is not null order by step", card),
-                         [(1,), (3,)])
+                         [(1,), (2,)])
         self.check(card, "redo", "edit")
         self.edit(card, "new video")
-        self.check(card)
-        self.assertEqual(self.review(card, "redo", "copy", 2)["result"], "redo_limit_reached")
-
-    def test_a_both_redo_goes_to_the_producer_then_the_editor(self):
-        card = self.pick()
-        self.edit(card)
-        self.check(card)
-        self.review(card, "redo", "both", 2)
-        with self.refused("step_skipped"):
-            self.edit(card, "new video")
-        self.new_copy(card, COPY2)
-        self.assertEqual(self.state(card), ("open", 3, 2))
-        self.edit(card, "new video")
+        self.assertEqual(self.check(card, "redo", "both")["result"], "redo_limit_reached")
 
     def test_the_same_video_and_copy_is_refused(self):
         card = self.pick()
@@ -424,7 +441,7 @@ class Decisions(Base):
     def test_the_approval_records_exactly_what_was_approved(self):
         card = self.ready()
         with self.refused("bad_proof"):
-            self.decide(card, "pass", proof={"platforms": ["instagram"]})
+            self.decide(card, "pass", proof={"platforms": ["facebook"]})
         with self.refused("time_passed"):
             self.decide(card, "pass", proof={"post_time": "2020-01-01T00:00:00Z"})
         self.decide(card, "pass", proof={"platforms": ["youtube"], "copy": "ignored"}, role="cards_telegram")
@@ -540,12 +557,11 @@ class Terminal(Base):
         self.assertIn("Dropped", self.cards("drop", card, "Not worth it"))
 
     def test_a_real_file_goes_from_add_to_a_question(self):
-        ffmpeg = cli.STUDIO / "tools/bin/ffmpeg"
-        if not ffmpeg.exists():
+        if not FFMPEG.exists():
             self.skipTest("the old pipeline's ffmpeg is not here")
         with tempfile.TemporaryDirectory() as d:
             video = Path(d) / "a.mp4"
-            subprocess.run([ffmpeg, "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=d=3:s=320x240:r=30", video], check=True)
+            film(video, 3)
             source = int(re.search(r"source (\d+)", self.cards("add", video))[1])
             with self.assertRaisesRegex(SystemExit, "Refused .source_exists."):
                 self.cards("add", video)
@@ -554,7 +570,7 @@ class Terminal(Base):
                 self.cards("add", video)
         self.addCleanup(os.environ.pop, "CARDS_TOKEN", None)
         os.environ["CARDS_TOKEN"] = self.token("producer", source)
-        pick = ["pick", "--label", "Test", "--point", "p", "--why", "w", "--copy", json.dumps(COPY), "--start", "0.5", "--end"]
+        pick = ["pick", "--label", "Test", "--point", "p", "--why", "w", "--type", "live_lift", "--plan", json.dumps(PLAN), "--start", "0.5", "--end"]
         with self.assertRaisesRegex(SystemExit, "Refused .bad_proof."):
             self.cards(*pick, 9)
         card = json.loads(self.cards(*pick, 2.5))["card"]

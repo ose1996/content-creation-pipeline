@@ -4,6 +4,8 @@ Everything lives in one owner-only folder outside the repo (CARDS_HOME, default 
   pg/            the database files
   secrets.json   one password per role, mode 600
   logs/          the server's log, one file per weekday
+  profile.json, agents.json, rules/, skills/    this creator's settings and instructions (see profile.py, launcher.py)
+  store/, clips/, media/, backups/              saved words, every version of every clip, fetched videos, backups
   .s.PGSQL.*     the socket. The server does not listen on the network at all.
 """
 import json
@@ -105,8 +107,8 @@ log_min_error_statement = panic
 """)
 
 
-def migrate() -> list[str]:
-    """Create roles and the database if needed, then apply each new migration in its own transaction."""
+def roles() -> None:
+    """Create the logins and an empty database if they are not there."""
     pw = passwords()
     with connect("postgres", "postgres") as con:
         have = {r[0] for r in con.execute("select rolname from pg_roles")}
@@ -120,6 +122,23 @@ def migrate() -> list[str]:
             con.execute("revoke all on database cards from public")
             for role in LOGINS:
                 con.execute(sql.SQL("grant connect on database cards to {}").format(sql.Identifier(role)))
+
+
+def helpers() -> None:
+    """Build the two small Mac programs that clips need, again whenever their source changed."""
+    folder = home() / "bin"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    for source in (Path(__file__).parent / "mac").glob("*.swift"):
+        text, mark = source.read_text(), folder / f"{source.stem}.source"
+        if (folder / source.stem).exists() and mark.exists() and mark.read_text() == text:
+            continue
+        subprocess.run(["/usr/bin/swiftc", "-O", str(source), "-o", str(folder / source.stem)], check=True, capture_output=True)
+        mark.write_text(text)
+
+
+def migrate() -> list[str]:
+    """Create what is missing, then apply each new migration in its own transaction."""
+    roles()
     done = []
     with connect("postgres") as con:
         con.execute("create table if not exists public.migrations (name text primary key, applied_at timestamptz default now())")

@@ -22,9 +22,10 @@ orchestrator: codex
 
 Ose decided this on 2026-12-24, for the system in `cards/` and `agents/` (see `docs/content-agents.md`) only:
 
-- Claude leads it, in its own worktree and branch, whatever the selector says and without a delegation from Codex.
-  Codex keeps the current pipeline. Neither edits the other's branches or takes over its tasks.
-- In it, the Producer owns OseFit post copy and the Editor owns edit plans. Dot still owns both in the current pipeline.
+- Work goes to whichever agent session Ose gives it to, Claude or another. It happens in its own worktree and branch and needs
+  no selector, vault checkpoint, delegation or handoff ID. The plan Ose approved is the scope, and only Ose turns posting on.
+- In it, the Editor owns edit plans and post copy, and the Producer owns which moments become clips. Not Dot, who still owns
+  copy and edit plans in the current pipeline.
 - Its database is its only source of truth. It never writes to the current pipeline's data, Notion or Obsidian.
 
 ## Roles
