@@ -34,7 +34,7 @@ def setUpModule():
     films = {n: Path(temp.name) / f"{n}.mp4" for n in ("talk", "pose")}
     film(films["talk"], 12, "360x720")
     film(films["pose"], 10, "270x480", 700)
-    for day, hour in (("2026-12-06", "17"), ("2026-12-21", "22")):                   # as an iPhone writes it, exported two days later
+    for day, hour in (("2024-12-06", "17"), ("2026-12-21", "22")):                   # as an iPhone writes it, exported two days later
         films[day] = Path(temp.name) / f"{day}.mov"
         subprocess.run([FFMPEG, "-loglevel", "error", "-i", films["pose"], "-c", "copy", "-movflags", "use_metadata_tags", "-metadata",
                         "creation_time=2026-12-24T01:56:38Z", "-metadata", f"com.apple.quicktime.creationdate={day}T{hour}:02:33-0500", films[day]], check=True)
@@ -64,16 +64,16 @@ class Base(unittest.TestCase):
         return self.m
 
     def then_and_now(self):
-        for i, n in ((4, "2026-12-06"), (5, "2026-12-21")):
+        for i, n in ((4, "2024-12-06"), (5, "2026-12-21")):
             self.sources[str(i)] = {"path": str(films[n]), "sha256": media.sha256(films[n]), "origin": {}}
         row = {"kind": "physique", "start_s": 0, "end_s": 10, "view": "front", "label": "", "times_used": 0, "filmed_on": "2026-12-24", "details": {}}
         self.rows = [{**row, "footage": 40, "source": 4, "details": {"weight": 210}}, {**row, "footage": 50, "source": 5},
                      {**row, "footage": 51, "source": 5, "view": "back"}, {**row, "footage": 20, "source": 2}]
         self.card(type="then_vs_now", footage=self.rows)
-        self.old, self.new = {"footage": 40, "source": 4, "start": 1, "end": 3}, {"footage": 50, "source": 5, "start": 1, "end": 3}
-        self.both = {**self.old, "end": 4, "beside": {"footage": 50, "source": 5, "start": 1}}
+        self.old, self.new = {"footage": 40, "source": 4, "start": 1, "end": 4}, {"footage": 50, "source": 5, "start": 1, "end": 4}
+        self.both = {**self.old, "end": 5.5, "beside": {"footage": 50, "source": 5, "start": 1}}
         self.shots = [{"start": 0.8, "end": 3.4}, self.old, self.new, self.both]
-        self.voice = [{"start": 0.8, "end": 7.5, "at": 0}, {"start": 0.8, "end": 3.4, "at": 7}]
+        self.voice = [{"start": 0.8, "end": 7.5, "at": 0}, {"start": 0.8, "end": 3.4, "at": 6.9}, {"start": 0.8, "end": 3.4, "at": 10.5}]
 
     def physique(self):
         return self.card(must_open_on_physique=True, physique=[
@@ -195,13 +195,13 @@ class ThenAndNow(Base):
         super().setUp()
         self.then_and_now()
 
-    def test_the_date_is_the_cameras_own_and_belongs_to_its_photo(self):
+    def test_the_date_is_the_cameras_own_and_belongs_to_its_physique(self):
         self.assertEqual(clip.then_now_faults(self.m, self.shots, self.voice), [])
         labels = clip.date_labels(self.m, self.shots)
         self.assertEqual([(d["text"], d["size"], d.get("side"), round(d["from"], 2), round(d["to"], 2)) for d in labels],      # not the day of the export
-                         [("Dec 6, 2026", "210 lb", None, 2.6, 4.6), ("Dec 21, 2026", "", None, 4.6, 6.6),
-                          ("Dec 6, 2026", "210 lb", "left", 6.6, 9.6), ("Dec 21, 2026", "", "right", 6.6, 9.6)])
-        self.assertEqual(clip.title_times(self.m, {"shots": self.shots, "title_seconds": 9, "duration": 9.6}), (0, 2.6))
+                         [("Dec 6, 2024", "210 lb", None, 2.6, 5.6), ("Dec 21, 2026", "", None, 5.6, 8.6),
+                          ("Dec 6, 2024", "210 lb", "left", 8.6, 13.1), ("Dec 21, 2026", "", "right", 8.6, 13.1)])
+        self.assertEqual(clip.title_times(self.m, {"shots": self.shots, "title_seconds": 9, "duration": 13.1}), (0, 2.6))
         self.assertEqual([u["footage"] for u in clip.used(self.m, {"shots": [self.both], "sound": []})], [40, 50])
         self.rows[1]["details"] = {"weight": 208, "height": "5′10″"}
         self.card(type="then_vs_now", footage=self.rows)
@@ -209,29 +209,36 @@ class ThenAndNow(Base):
         self.card(type="live_lift", footage=self.rows)
         self.assertEqual((clip.date_labels(self.m, self.shots), len(clip.then_now_faults(self.m, self.shots, self.voice))), ([], 1))
 
-    def test_only_one_point_with_two_photos_passes(self):
+    def test_only_one_point_with_two_physiques_passes(self):
         talk, old, new, both = self.shots
-        back = {"footage": 51, "source": 5, "start": 1, "end": 3}
+        back = {"footage": 51, "source": 5, "start": 1, "end": 4}
         for shots, why in (([talk, old, both], "Nothing else"), ([talk, old, new], "Nothing else"), ([old, new, both], "talks to the camera"),
                            ([talk, back, old, new, both], "Nothing else"), ([talk, old, new, both, talk], "Nothing else"),
-                           ([{**talk, "end": 2}, old, new, both], "talks to the camera"), ([{**talk, "join_to_next": "fade"}, old, new, both], "plain cuts"),
-                           ([talk, {**old, "end": 2}, new, both], "older photo: 1.0 s"), ([talk, old, new, {**both, "end": 3}], "both photos: 2.0 s"),
-                           ([talk, new, old, {**both, **new, "end": 4, "beside": {"footage": 40, "source": 4, "start": 1}}], "older photo comes first"),
+                           ([{**talk, "end": 2}, old, new, both], "talks to the camera"), ([{**talk, "join_to_next": "fade"}, old, new, both], "plain cut"),
+                           ([talk, {**old, "end": 2}, new, both], "older physique: 1.0 s"), ([talk, old, new, {**both, "end": 4}], "both: 3.0 s"),
+                           ([talk, new, old, {**both, **new, "end": 5.5, "beside": {"footage": 40, "source": 4, "start": 1}}], "older one comes first"),
                            ([talk, old, back, {**both, "beside": {"footage": 51, "source": 5, "start": 1}}], "same pose"),
                            ([talk, old, new, {**both, "beside": {"footage": 51, "source": 5, "start": 1}}], "same two again")):
             self.assertIn(why, "; ".join(clip.then_now_faults(self.m, shots, self.voice)))
         self.assertIn("two silent poses", "; ".join(clip.then_now_faults(self.m, self.shots, [])))
 
+    def test_the_older_one_is_from_long_ago_and_only_it_may_be_a_photo(self):
+        faults = lambda: "; ".join(clip.then_now_faults(self.m, self.shots, self.voice))
+        for old, new, why in (({"filmed_on": "2026-12-06"}, {}, "15 days apart"), ({"photo": True}, {}, ""), ({}, {"photo": True}, "is a video, not a photo")):
+            self.rows[0]["details"], self.rows[1]["details"] = old, new
+            self.card(type="then_vs_now", footage=self.rows)
+            (self.assertIn if why else self.assertEqual)(why, faults())
+
     def test_without_a_date_it_asks_and_ose_can_answer(self):
-        unknown = {"footage": 20, "source": 2, "start": 1, "end": 3}
+        unknown = {"footage": 20, "source": 2, "start": 1, "end": 4}
         shots = [self.shots[0], unknown, self.new, {**self.both, "footage": 20, "source": 2}]
         e = editor_tools.Editor(self.dir)
         media.save(self.dir / "opening.json", {})
         with self.assertRaisesRegex(ValueError, "nobody knows when footage 20 .* cards filmed 20"):
             e.draft(shots, self.voice, [])
-        self.rows[3]["details"] = {"filmed_on": "2026-12-01"}
+        self.rows[3]["details"] = {"filmed_on": "2024-12-01"}
         self.card(type="then_vs_now", footage=self.rows)
-        self.assertEqual(clip.date_labels(self.m, [unknown])[0]["text"], "Dec 1, 2026")
+        self.assertEqual(clip.date_labels(self.m, [unknown])[0]["text"], "Dec 1, 2024")
 
     def test_written_dates_and_weights_match_the_shots(self):
         said = lambda text: clip.then_now_text_faults(self.m, [self.both], text)
@@ -255,9 +262,9 @@ class Opening(Base):
         self.assertEqual(self.faults([(0.8, 3.4, 8)], [{"start": 0.5, "end": 8}], total=11), [])
         self.assertEqual(len(self.faults([(0.8, 3.4, 8)], [{"start": 4, "end": 8}], total=11)), 1)    # 4 s of nothing before it
 
-    def test_a_silent_photo_does_not(self):
+    def test_a_silent_pose_does_not(self):
         self.then_and_now()
-        self.assertEqual(len(self.faults([(0.8, 3.4, 0)], shots=self.shots, total=9.6)), 1)
+        self.assertEqual(len(self.faults([(0.8, 3.4, 0)], shots=self.shots, total=13.1)), 1)
 
     def test_no_draft_without_a_plan(self):
         e, shots, sound = editor_tools.Editor(self.dir), [{"start": 0.8, "end": 7.5}], [{"start": 0.8, "end": 7.5, "at": 0}]
@@ -560,18 +567,22 @@ class Whole(Base):
         media.save(self.dir / "opening.json", {k: {"said": "", "shown": ""} for k in editor_tools.OPENING})
         e = editor_tools.Editor(self.dir)
         with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS]
-                               + [[w[0] + 6.2, w[1] + 6.2, *w[2:]] for w in WORDS[:4]]):
-            self.assertIn("left Dec 6, 2026 210 lb from 6.6 to 9.6 s", e.draft(self.shots, self.voice, []))
-            e.finish(1, "Then and now", "Same pose", [{"from": 0, "to": 9, "what": "all", "point_lands_without_it": "no"}], 1, title_top=300)
+                               + [[w[0] + d, w[1] + d, *w[2:]] for d in (6.1, 9.7) for w in WORDS[:4]]):
+            self.assertIn("left Dec 6, 2024 210 lb from 8.6 to 13.1 s", e.draft(self.shots, self.voice, []))
+            e.finish(1, "Then and now", "Same pose", [{"from": 0, "to": 13, "what": "all", "point_lands_without_it": "no"}], 1, title_top=300)
         out, edit = self.dir / "final-1.mp4", json.loads((self.dir / "edit.json").read_text())
         light = lambda t, x, y: max(subprocess.run([FFMPEG, "-loglevel", "error", "-ss", str(t), "-i", out, "-frames:v", "1", "-vf", f"crop=80:20:{x}:{y},format=gray",
                                                     "-f", "rawvideo", "-"], check=True, capture_output=True).stdout)
-        self.assertEqual([self.text(out, t, 300, 65) for t in (0.1, 2.4)], [True, True])                    # the title, until the first photo
+        self.assertEqual([self.text(out, t, 300, 65) for t in (0.1, 2.4)], [True, True])                    # the title, until the first physique
         self.assertTrue(light(3.5, 500, 330) > 200 and light(3.5, 500, 270) < 30 and light(3.5, 500, 700) > 30 and light(3.5, 500, 1700) < 30)
         for x in (100, 700):                                                          # both stand between black, dates above them
-            self.assertEqual([light(8, x, y) > 30 for y in (500, 1000, 1412)], [False, True, False])
+            self.assertEqual([light(10, x, y) > 30 for y in (500, 1000, 1412)], [False, True, False])
         for x in (230, 780):
-            self.assertGreater(light(8, x, 545), 200)
+            self.assertGreater(light(10, x, 545), 200)
+        part = lambda t, x, wide: subprocess.run([FFMPEG, "-loglevel", "error", "-ss", str(t), "-i", out, "-frames:v", "1", "-vf",
+            f"crop={wide}:740:{x}:650,scale=100:74,format=gray", "-f", "rawvideo", "-"], check=True, capture_output=True).stdout
+        moved = lambda a, b, x, wide: sum(abs(p - q) > 40 for p, q in zip(part(a, x, wide), part(b, x, wide)))
+        self.assertTrue(all(n > 20 for n in (moved(9.5, 11, 10, 510), moved(9.5, 11, 556, 510), moved(3, 5, 10, 1060))))        # they run, alone and beside each other
         failing = lambda: {k: v["detail"] for k, v in clip.checks(self.m, out, edit, COPY, edit["sha256"])["checks"].items() if not v["ok"]}
         self.assertEqual(failing(), {})
         heard = json.loads(Path(f"{out}.words.json").read_text())

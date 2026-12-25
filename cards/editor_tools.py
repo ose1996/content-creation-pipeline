@@ -111,7 +111,7 @@ class Editor(Look):
                    else "No cut lands inside a word or a sentence.")
                 + ("\nOPENING TO FIX (the automatic checks send a clip back for these): " + "; ".join(f"{f['at']} s: {f['why']}" for f in slow) if slow else "")
                 + ("\nThe opening you planned: " + "; ".join(first) if first else "")
-                + (f"\nWritten above the photos for you: {dates}" if dates else "")
+                + (f"\nWritten above for you: {dates}" if dates else "")
                 + "".join(f"\nAt {t['at']} s it stops at a pause after \"{t['after']}\", where he went on with \"{t['next']}\". Keep that only if the thought is complete."
                           for t in turns))
 
@@ -229,8 +229,8 @@ def tools(e: Editor) -> list:
     shot = obj({"footage": {**NUMBER, "description": "a number from the footage list, for a shot from the library"}, "source": source, **stretch,
                 "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER}), "join_to_next": one_of("cut", "dissolve", "fade"),
                 **({"beside": {**obj({"footage": NUMBER, "start": NUMBER, "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER})}, ["footage", "start"]),
-                               "description": "last shot only: the newer photo, on the right; the shot itself is the older one, on the left. Library footage is shown as "
-                               "a photo of the picture at start, for as long as the shot lasts. Crop of a photo alone: height = width x "
+                               "description": "last shot only: the newer physique, on the right; the shot itself is the older one, on the left. Both play from their own "
+                               "start for as long as the shot lasts. Crop of one physique alone: height = width x "
                                f"{clip.SINGLE[1] / clip.SINGLE[0]:.3f}; of both beside each other: height = width x {clip.HALF[1] / clip.HALF[0]:.3f}"}}
                    if e.m.card.get("type") == clip.THEN_NOW else {})}, ["start", "end"])
     return [

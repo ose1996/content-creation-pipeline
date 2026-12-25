@@ -124,13 +124,14 @@ fade is done (his face may lead for 2 seconds; they then come in with the physiq
 A clip whose voice is from a live mentions the lives in its captions. When the plan holds a viewer's
 `question`, the subheader is a fixed line saying so; without one that line is refused. The text is in the profile (`live`); without it nothing changes.
 
-A `then_vs_now` clip makes one point with four pictures: he talks to the camera, then the older photo, the newer one, and both beside each
-other (`beside` on the last shot), all under his voice. Footage from the library is shown as a still on black (`cards/mac/page.swift`), with
-the day it was filmed and his height and weight that day above it. Title and subheader leave when the first photo comes. The day is the
+A `then_vs_now` clip makes one point with four pictures: he talks to the camera, then an older physique, the newer one, and both beside each
+other (`beside` on the last shot), all under his voice. They play as video on black (`cards/mac/page.swift`) and are filmed a year or more apart. The
+older one may be a photo: a video that doesn't move, with `photo` in its details. Above each stands
+the day it was filmed and his height and weight that day. Title and subheader leave when the first physique comes. The day is the
 camera's own, never the file's general one, which can be the day of an export. If the camera wrote none, drafts are refused and the Editor
 asks; `cards filmed 9 2026-12-06` saves Ose's answer. Weight comes from the file name ("front 210.mov") or
 `cards measured 30 210 --height "5'10"`, which covers all physique footage of that day. Without a weight for that very day only the date
-shows. Dates and weights in titles and captions must match the photos.
+shows. Dates and weights in titles and captions must match them.
 
 The first 15 seconds are planned before the first draft (`opening.json`). The check `opening` refuses more than 1 second before the first
 word, 2 seconds of silence made by a cut, or 3.5 seconds of his own pause, unless a whole set is on screen. The
