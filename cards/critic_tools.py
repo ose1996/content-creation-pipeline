@@ -37,7 +37,7 @@ def main() -> None:
         ("verdict", "Your verdict. Ends the job. pass: ready. would_send_back: only for a real defect. Your verdict is advice; the clip is shown either way. "
          "Scores are notes and never decide the result.",
          obj({"first_15_seconds": TEXT, "one_idea_or_two_and_why": TEXT, "result": one_of("pass", "would_send_back"), "reason": TEXT,
-              "tangents": {**many(obj({"from_seconds": NUMBER, "to_seconds": NUMBER, "what": TEXT})), "description": "parts the point lands without. Don't repeat them under defects. Empty if none"},
+              "tangents": {**many(obj({"from_seconds": NUMBER, "to_seconds": NUMBER, "what": TEXT})), "description": "parts that leave the story for another subject. Don't repeat them under defects. Empty if none"},
               "defects": many(obj({"at_seconds": NUMBER, "what": TEXT, "smallest_fix": TEXT})),
               "scores": obj({k: score for k in ("opens_strong", "one_point", "fits_brief", "captions", "ends_cleanly", "copy_matches")}),
               "suggestions": TEXT, "could_not_check": TEXT}), verdict)], os.environ["WHO"])

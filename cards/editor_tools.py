@@ -60,16 +60,8 @@ class Editor(Look):
         return out
 
     def _opener(self, shots: list) -> None:
-        opener = clip.physique_opener(self.m, shots)
-        if self.m.card.get("must_open_on_physique") and not opener:
-            raise ValueError("this clip opens on the physique: start with a shot from the PHYSIQUE footage")
-        if not opener or len(opener) == len(shots):
-            return
-        seconds, (least, most) = sum(s["end"] - s["start"] for s in opener), clip.OPENER
-        if not least <= seconds <= most:
-            raise ValueError(f"the physique opener is {seconds:.1f} s; it lasts {least} to {most} s")
-        if opener[-1].get("join_to_next") != "fade":
-            raise ValueError("a physique opener always fades into the next shot: join_to_next must be fade")
+        if (faults := clip.opener_faults(self.m, shots)):
+            raise ValueError("; ".join(faults))
 
     def draft(self, shots, sound, sets) -> str:
         n = (self.numbered("d") or [0])[-1] + 1
@@ -93,10 +85,13 @@ class Editor(Look):
         return f"draft {n}, {edit['duration']:.2f} s. {MAX_DRAFTS - n} drafts left.\n" + self.said(edit)
 
     def said(self, edit: dict) -> str:
-        faults = clip.cut_faults(self.m, edit["sound"], edit["duration"])
+        turns = []
+        faults = clip.cut_faults(self.m, edit["sound"], edit["duration"], turns)
         return ("the voice says: " + show(clip.planned(self.m, edit["sound"], edit["duration"])) + "\n"
                 + ("CUTS TO FIX (the automatic checks send a clip back for these): " + "; ".join(f"{f['at']} s: {f['why']}" for f in faults) if faults
-                   else "No cut lands inside a word or a sentence."))
+                   else "No cut lands inside a word or a sentence.")
+                + "".join(f"\nAt {t['at']} s it stops at a pause after \"{t['after']}\", where he went on with \"{t['next']}\". Keep that only if the thought is complete."
+                          for t in turns))
 
     def _draft(self, n) -> Path:
         if int(n) not in self.numbered("d"):
@@ -164,7 +159,8 @@ class Editor(Look):
             edit["sha256"] = clip.finish(self.m, source, edit, out)
         media.save(self.dir / "edit.json", edit)                   # from here on this is the finished clip
         look = sheet(out, [round(edit["duration"] * (i + 0.5) / 16, 2) for i in range(16)])
-        look["text"] = (f"finished clip, {edit['duration']:.2f} s, title and subheader on until {clip.title_until(self.m, edit):.2f} s. Its transcript: "
+        come, go = clip.title_times(self.m, edit)
+        look["text"] = (f"finished clip, {edit['duration']:.2f} s, title and subheader on from {come:.2f} to {go:.2f} s. Its transcript: "
                         f"{show(clip.heard(out)['words'])}\nframes {look['text']}")
         return look
 
@@ -225,7 +221,7 @@ def tools(e: Editor) -> list:
          obj({"draft": NUMBER, "title": TEXT, "subheader": TEXT, "title_top": NUMBER, "at": NUMBER}), e.try_title),
         ("finish", 'Make the finished clip from a draft: 1080x1920, title, subheader and word-by-word captions. Slow, so do it once the draft is right. '
          f'subheader: one short line under the title, at most {clip.SUBHEADER} characters. It adds something and does not give away the best line. '
-         'title_seconds is how long both stay; with a physique opener they always stay until its fade is done, so it is not used. '
+         'title_seconds is how long both stay; with a physique opener they always come in with the physique and stay until its fade is done, so it is not used. '
          'parts: every part of the talk, and whether the point still lands without it. Any part with "yes" has to go first. '
          'caption_fixes corrects only words the transcript misheard: "heard" is the caption word, "at" its time in the clip, "correct" what is really '
          "said, empty to drop a word that was not said.",

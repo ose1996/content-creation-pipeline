@@ -80,15 +80,30 @@ class Cuts(Base):
 
     def test_a_sentence_end_may_be_known_only_from_the_stored_transcript(self):
         plain = [[*w[:2], w[2].rstrip("."), w[3]] for w in WORDS]
+        plain[4][2] = "Now"                                                          # not a word a cut may stop before
         plain[4:] = [[w[0] - 1.2, w[1] - 1.2, *w[2:]] for w in plain[4:]]           # and too little quiet to tell
         store = media.store(self.sources["1"]["sha256"])
         media.save(store / "words-0-12.json", {"start": 0, "end": 12, "words": plain, "sound": [[1, 3], [3.8, 5.9]]})
         self.addCleanup((store / "transcript.json").unlink, missing_ok=True)
         self.assertRegex(self.faults((0.8, 3.4, 0))[0], "cut off after")
-        media.save(store / "transcript.json", [[0, 3, "Keep the heel down."], [3, 6, "And then push up."]])
+        media.save(store / "transcript.json", [[0, 3, "Keep the heel down."], [3, 6, "Now then push up."]])
         self.assertEqual(self.faults((0.8, 3.4, 0)), [])
-        media.save(store / "transcript.json", [[0, 6, "Keep the heel down and then push up."]])
+        media.save(store / "transcript.json", [[0, 6, "Keep the heel down now then push up."]])
         self.assertRegex(self.faults((0.8, 3.4, 0))[0], "cut off after")
+
+    def test_a_finished_thought_may_end_at_a_pause_before_but_and_or_so(self):
+        store = media.store(self.sources["1"]["sha256"]) / "words-0-12.json"
+        self.addCleanup(media.save, store, {"start": 0, "end": 12, "words": WORDS, "sound": LOUD})
+
+        def cut(last, then, quiet):
+            said = [[1, 1.4, "Keep", .9], [1.5, 1.9, "it", .9], [2, 2.5, last, .9], [2.6 + quiet, 3 + quiet, then, .9], [3.1 + quiet, 3.4 + quiet, "push", .9]]
+            media.save(store, {"start": 0, "end": 12, "words": said, "sound": [[1, 2.5], [2.5 + quiet, 3.6 + quiet]]})
+            turns = []
+            return len(clip.cut_faults(self.m, [{"start": 0.8, "end": 2.55, "at": 0}], 60, turns)), len(turns)
+        for word in ("but", "And", "so"):
+            self.assertEqual(cut("down", word, 0.4), (0, 1), word)
+        for wrong in (("down", "then", 0.4), ("because", "so", 0.4), ("down", "but", 0.1)):
+            self.assertEqual(cut(*wrong), (1, 0), wrong)
 
     def test_low_sound_is_not_speech(self):
         self.assertEqual(clip.speech([{"start": 1, "end": 2, "at": 0, "level": 0.1}]), [])
@@ -174,6 +189,16 @@ class Tools(Base):
             with self.assertRaises(ValueError):
                 e._opener(e._named(shots))
         e._opener(e._named([good, talk]))
+        face = {"start": 1, "end": 2.7, "join_to_next": "fade"}                      # his face may lead for a moment
+        e._opener(e._named([face, good, talk]))
+        for shots in ([{**face, "end": 3.5}, good, talk], [{**face, "join_to_next": "cut"}, good, talk], [face, {**good, "join_to_next": "dissolve"}, talk],
+                      [face, talk, good]):
+            with self.assertRaises(ValueError):
+                e._opener(e._named(shots))
+        edit = {"title_seconds": 1, "duration": 20}
+        self.assertEqual(clip.title_times(e.m, {**edit, "shots": e._named([good, talk])}), (0, 3.5))
+        self.assertEqual(clip.title_times(e.m, {**edit, "shots": e._named([face, good, talk])}), (1.7, 5.2))
+        self.assertEqual(clip.title_times(e.m, {**edit, "shots": [talk]}), (0, 1))
 
     def test_library_footage_is_looked_at_without_a_draft(self):
         self.physique()
@@ -350,7 +375,7 @@ class Whole(Base):
         for y, sub in ((700, 65), (770, 45)):                                    # title, then subheader
             on = [self.text(out, t, y, sub) for t in (0, 1.5, 2.7, 3.05, 3.2)]
             self.assertTrue(all(on[:4]) and not on[4], on)
-        for wrong in ({"until": 2.6}, {"subheader": ""}):
+        for wrong in ({"until": 2.6}, {"subheader": ""}, {"from": 0.5}):
             media.save(Path(f"{out}.words.json"), {**heard, "titles": {**heard["titles"], **wrong}})
             self.assertEqual(failing({}), {"titles"})
         media.save(Path(f"{out}.words.json"), heard)

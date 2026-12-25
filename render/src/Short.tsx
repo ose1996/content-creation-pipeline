@@ -61,6 +61,7 @@ export type ShortProps = {
     src: string; startFrom?: number; end: number;
     title: string; subtitle?: string; stamp?: string[];
     stampSize?: number;     // px; default 40. The voiceover physique label is larger, to read on a phone
+    titleFrom?: number;     // seconds: title and subtitle fade in here, with the physique, when a face leads (unset or 0: from the first frame)
     persistTitle?: boolean; // keep title + subtitle on screen for the whole video
     subtitleUntil?: number; // seconds: the subtitle leaves here while the title stays (unset: as long as the title)
     stampUntil?: number;    // seconds: the stamp (e.g. height/weight on a physique opener) leaves with that shot
@@ -189,6 +190,7 @@ export const Short: React.FC<ShortProps> = (p) => {
   const hookFrames = Math.round(p.hook.end * FPS);
   const shots = [...p.shots].sort((a, b) => a.at - b.at);
   const titleFrames = p.hook.persistTitle ? durationInFrames : hookFrames;
+  const titleFrom = Math.min(titleFrames - 1, Math.round((p.hook.titleFrom ?? 0) * FPS));
 
   return (
     <ThemeCtx.Provider value={th}>
@@ -219,11 +221,13 @@ export const Short: React.FC<ShortProps> = (p) => {
         </Sequence>
       )}
 
-      <Sequence durationInFrames={titleFrames}>
+      <Sequence from={titleFrom} durationInFrames={titleFrames - titleFrom}>
+        <FadeOut len={titleFrames - titleFrom} fade={0} fadeIn={titleFrom ? FADE : 0}>
         <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text, ...edge(th, 0.8) }}>
           <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
           {p.hook.subtitle && p.hook.subtitleUntil === undefined && <div style={SUBTITLE}>{p.hook.subtitle}</div>}
         </div>
+        </FadeOut>
       </Sequence>
       {p.hook.subtitle && p.hook.subtitleUntil !== undefined && Math.round(p.hook.subtitleUntil * FPS) > 0 && (
         <Sequence durationInFrames={Math.min(titleFrames, Math.round(p.hook.subtitleUntil * FPS))}>

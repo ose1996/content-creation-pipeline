@@ -30,6 +30,7 @@ VOICE = 0.6                                # sound at this level or above is mea
 REAL_PAUSE = 1.5                           # seconds of quiet that end a thought even without a full stop
 JOINS = {"cut": 0, "dissolve": 8, "fade": 15}  # pictures
 OPENER = (2.5, 6.0)                        # seconds a physique opener may last
+FACE_FIRST = 2.0                           # seconds his face may lead before the physique opener
 SUBHEADER = 42                             # characters that fit on one line
 FOOD_TYPES = ("meal", "day_of_eating")
 FOOD = re.compile(r"\b(meals?|foods?|diet(s|ing|ary)?|calori(es?|c)|kcal|protein|carbs?|carbohydrates?|macros?|eat(s|ing|en)?|ate|breakfast|lunch|dinner|"
@@ -255,6 +256,9 @@ def planned(m: Material, sound: list, total: float) -> list:
 
 
 TITLE_TOP, TITLE_AREA = 330, (200, 900)         # pixels from the top of a 1920 frame: clear of the app's buttons and the captions
+PAUSE = 0.25                                    # seconds of quiet that let a finished thought end before "but", "and" or "so"
+TURNS, HANGING = {"but", "and", "so"}, set("a an and are as at because but by for from i if in into is like my of on or so than that the then this to was "
+                                           "were when where which while who with you your".split())
 ENDS = re.compile(r"[.?!][\"')]*$")
 
 
@@ -270,8 +274,9 @@ def _sentence_ends(video: dict, last: list, after: list) -> bool:
     return bool(same) and bool(ENDS.search(min(same)[1]))
 
 
-def cut_faults(m: Material, sound: list, total: float) -> list[dict]:
-    """Cuts that land inside a word or partway through a sentence: [{at, why}]."""
+def cut_faults(m: Material, sound: list, total: float, turns: list | None = None) -> list[dict]:
+    """Cuts that land inside a word or partway through a sentence: [{at, why}]. A cut at a real pause before "but", "and" or "so" is
+    fine if the thought is complete; code can't judge that beyond the last word, so those are added to turns for the Editor to look at."""
     out = []
     for source, a, b, at in speech(sound):
         b = min(b, a + total - at)
@@ -285,7 +290,11 @@ def cut_faults(m: Material, sound: list, total: float) -> list[dict]:
         quiet = max((min(y[0], b + 3) - x[1] for x, y in zip(loud, loud[1:]) if x[1] <= b + 0.05 and y[0] >= b - 0.05), default=0)
         end = round(at + b - a, 2)
         if after and quiet < REAL_PAUSE and after[0] - b < 1.2 and not _sentence_ends(m.video(source), inside[-1], after):
-            out.append({"at": end, "why": f'the sentence is cut off after "{_text(inside[-5:])}"; the voice goes on with "{_text(every[last + 1:last + 6])}"'})
+            if quiet >= PAUSE and _plain(after[2]) in TURNS and _plain(inside[-1][2]) not in HANGING:
+                if turns is not None:
+                    turns.append({"at": end, "after": _text(inside[-6:]), "next": _text(every[last + 1:last + 6])})
+            else:
+                out.append({"at": end, "why": f'the sentence is cut off after "{_text(inside[-5:])}"; the voice goes on with "{_text(every[last + 1:last + 6])}"'})
         if before and inside[0][0] - before[0] < 0.8 and not _sentence_ends(m.video(source), before, inside[0]):
             out.append({"at": round(at, 2), "why": f'it starts partway through a sentence, at "{_text(inside[:5])}"; just before it: "{_text(every[max(0, first - 4):first])}"'})
         if any(s < b - 0.08 and e > b + 0.08 for s, e in loud) and b - inside[-1][0] < 0.3:
@@ -336,19 +345,21 @@ def title_look(draft_file: Path, title: str, subheader: str, top: float, at: flo
         shutil.rmtree(public, ignore_errors=True)
 
 
-def title_until(m: Material, edit: dict) -> float:
-    """When title and subheader leave. With a physique opener that isn't a choice: they stay until the fade after it is done."""
-    opener = physique_opener(m, edit["shots"])
-    if opener and len(opener) < len(edit["shots"]):
-        return (sum(round((s["end"] - s["start"]) * FPS) for s in opener) + JOINS["fade"]) / FPS
-    return min(float(edit["title_seconds"]), edit["duration"])
+def title_times(m: Material, edit: dict) -> tuple[float, float]:
+    """When title and subheader come and go. With a physique opener that isn't a choice: they come in with the physique, from the
+    first frame unless his face leads, and stay until the fade after it is done."""
+    face, opener = physique_opener(m, edit["shots"])
+    if opener and len(face + opener) < len(edit["shots"]):
+        pictures = [sum(round((s["end"] - s["start"]) * FPS) for s in some) for some in (face, face + opener)]
+        return pictures[0] / FPS, (pictures[1] + JOINS["fade"]) / FPS
+    return 0, min(float(edit["title_seconds"]), edit["duration"])
 
 
 def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
     """Draws title, subheader and captions with the renderer, then transcribes the result once. Returns its SHA-256."""
     total = edit["duration"]
     captions = corrected(planned(m, edit["sound"], total), edit["caption_fixes"])
-    title_ends = title_until(m, edit)
+    title_starts, title_ends = title_times(m, edit)
     public = Path(f"{out}.public")
     shutil.rmtree(public, ignore_errors=True)
     public.mkdir()
@@ -358,7 +369,7 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
         os.link(f"{draft_file}.wav", public / "voice.wav")
         _remotion("render", public, {
             "durationInSeconds": total, "theme": {"titleTop": edit.get("title_top", TITLE_TOP)}, "voice": "voice.wav",
-            "hook": {"src": "clip.mp4", "end": title_ends, "title": edit["title"], "subtitle": edit["subheader"]},
+            "hook": {"src": "clip.mp4", "end": title_ends, "titleFrom": title_starts, "title": edit["title"], "subtitle": edit["subheader"]},
             "shots": [{"src": "clip.mp4", "at": title_ends, "startFrom": title_ends}] if title_ends < total - 0.1 else [],
             "words": [{"w": w[2], "start": w[0], "end": w[1]} for w in captions]}, part, "--concurrency=4", "--crf=20", "--color-space=bt709")
         sound = public / "heard.wav"
@@ -366,7 +377,7 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
         sha = media.sha256(part)
         media.save(Path(f"{out}.words.json"), {"sha256": sha, "duration": total, "words": media.words(sound), "sound": media.loud(sound),
                                                "captions": captions, "caption_fixes": edit["caption_fixes"],
-                                               "titles": {"title": edit["title"], "subheader": edit["subheader"], "until": title_ends}})
+                                               "titles": {"title": edit["title"], "subheader": edit["subheader"], "from": title_starts, "until": title_ends}})
         part.replace(out)
         note("finished clip transcribed", sha=sha[:8])
         return sha
@@ -391,13 +402,26 @@ def used(m: Material, edit: dict) -> list:
             + [{"source": int(source or main), "start_s": a, "end_s": b, "how": "voice"} for source, a, b, _ in speech(edit["sound"])])
 
 
-def physique_opener(m: Material, shots: list) -> list:
-    """The shots at the start that show the physique."""
-    ours, out = {f["footage"] for f in m.card.get("physique", [])}, []
-    for s in shots:
-        if s.get("footage") not in ours:
-            break
-        out.append(s)
+def physique_opener(m: Material, shots: list) -> tuple[list, list]:
+    """The shot of his face that may lead for a moment, and the shots after it that show the physique."""
+    ours = {f["footage"] for f in m.card.get("physique", [])}
+    shows = [s.get("footage") in ours for s in shots]
+    lead = 1 if shows[:2] == [False, True] and shots[0]["end"] - shots[0]["start"] <= FACE_FIRST + 0.05 else 0
+    end = next((i for i in range(lead, len(shots)) if not shows[i]), len(shots))
+    return (shots[:lead], shots[lead:end]) if end > lead else ([], [])
+
+
+def opener_faults(m: Material, shots: list) -> list[str]:
+    face, opener = physique_opener(m, shots)
+    if not opener:
+        return [f"it should open on the physique: first, or after at most {FACE_FIRST:g} s of his face"] if m.card.get("must_open_on_physique") else []
+    if len(face + opener) == len(shots):
+        return []
+    out, seconds = [], sum(s["end"] - s["start"] for s in opener)
+    if not OPENER[0] - 0.05 <= seconds <= OPENER[1] + 0.05:
+        out.append(f"the physique opener is {seconds:.1f} s; it lasts {OPENER[0]} to {OPENER[1]} s")
+    if any(s.get("join_to_next") != "fade" for s in [*face, opener[-1]]):
+        out.append("a physique opener always fades, in from his face and out into the next shot: join_to_next must be fade")
     return out
 
 
@@ -475,17 +499,12 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
         int(s.get("source") or main) == int(x.get("source") or main) and s["start"] <= x["start"] + 0.05 and s["end"] >= x["end"] - 0.05
         for s in edit["shots"])]
     check("set_unbroken", not broken, "; ".join(f"the set {x['start']} to {x['end']} is not inside one shot" for x in broken))
-    opener, shots = physique_opener(m, edit["shots"]), edit["shots"]
-    if opener and len(opener) < len(shots):
-        seconds = sum(s["end"] - s["start"] for s in opener)
-        check("physique_fade", opener[-1].get("join_to_next") == "fade" and OPENER[0] - 0.05 <= seconds <= OPENER[1] + 0.05,
-              f"{seconds:.1f} s, then {opener[-1].get('join_to_next', 'cut')}")
-    else:
-        check("physique_fade", not m.card.get("must_open_on_physique"), "it should open on the physique" if m.card.get("must_open_on_physique")
-              else "no physique opener")
-    shown, until = j.get("titles") or {}, title_until(m, edit)
-    check("titles", (shown.get("title") or "").strip() and (shown.get("subheader") or "").strip() and shown["until"] >= until - 0.01,
-          f"title and subheader on until {shown.get('until', 0):.2f} s, needed until {until:.2f}")
+    wrong = opener_faults(m, edit["shots"])
+    check("physique_fade", not wrong, "; ".join(wrong))
+    shown, (starts, until) = j.get("titles") or {}, title_times(m, edit)
+    check("titles", (shown.get("title") or "").strip() and (shown.get("subheader") or "").strip() and shown.get("from", 0) <= starts + 0.01
+          and shown["until"] >= until - 0.01,
+          f"title and subheader on from {shown.get('from', 0):.2f} to {shown.get('until', 0):.2f} s, needed from {starts:.2f} to {until:.2f}")
     food = food_talk(m, edit["sound"], total)
     check("food", not food, "food talk that isn't from a voiceover or a meal: " + ", ".join(f"{f['at']} s {f['word']}" for f in food) if food else "")
     wrong = profile.copy_faults(copy)

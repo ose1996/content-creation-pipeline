@@ -118,7 +118,7 @@ asked for must be the one that answered. Each run records its model, skill versi
 The Editor works from saved word times and frames. Its drafts and finished clips are new files; a finished file never changes,
 and the original is read-only. The checks (`cards/clip.py`) are code: sound, black or frozen picture, format, captions, the hash,
 hashtags, cuts inside a sentence, whole sets, the physique opener's length and fade, that title and subheader stay on until that
-fade is done, and food talk.
+fade is done (his face may lead for 2 seconds; they then come in with the physique), and food talk.
 
 Food is only talked about in a voiceover, or while the library says he is eating or preparing a meal (`footage` of kind `meal`).
 The database refuses other food clips, and drafts refuse such lines as a voice. Code knows them by a word list, so it can miss an
