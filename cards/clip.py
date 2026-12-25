@@ -30,6 +30,12 @@ VOICE = 0.6                                # sound at this level or above is mea
 REAL_PAUSE = 1.5                           # seconds of quiet that end a thought even without a full stop
 JOINS = {"cut": 0, "dissolve": 8, "fade": 15}  # pictures
 OPENER = (2.5, 6.0)                        # seconds a physique opener may last
+SUBHEADER = 42                             # characters that fit on one line
+FOOD_TYPES = ("meal", "day_of_eating")
+FOOD = re.compile(r"\b(meals?|foods?|diet(s|ing|ary)?|calori(es?|c)|kcal|protein|carbs?|carbohydrates?|macros?|eat(s|ing|en)?|ate|breakfast|lunch|dinner|"
+                  r"snack(s|ing)?|chicken|beef|turkey|salmon|tuna|fish|steak|rice|pasta|potato(es)?|oats?|oatmeal|eggs?|bread|milk|yogh?urt|cheese|"
+                  r"fruits?|bananas?|vegetables?|veggies|broccoli|whey|creatine|supplements?)\b", re.I)
+AMOUNT = re.compile(r"\b(\d[\d.,]*|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty|thirty|forty|fifty|hundred|thousand|half)\b", re.I)
 NODE = Path.home() / ".nvm/versions/node/v22.14.0/bin"
 
 
@@ -248,7 +254,7 @@ def planned(m: Material, sound: list, total: float) -> list:
     return out
 
 
-TITLE_TOP, TITLE_AREA = 330, (200, 930)         # pixels from the top of a 1920 frame: clear of the app's buttons and the captions
+TITLE_TOP, TITLE_AREA = 330, (200, 900)         # pixels from the top of a 1920 frame: clear of the app's buttons and the captions
 ENDS = re.compile(r"[.?!][\"')]*$")
 
 
@@ -318,23 +324,31 @@ def _remotion(what: str, public: Path, props: dict, out: Path, *more) -> None:
         raise ValueError(f"the renderer failed: {(p.stderr or p.stdout)[-400:]}")
 
 
-def title_look(draft_file: Path, title: str, top: float, at: float, total: float, out: Path) -> None:
-    """One picture of a draft with its title on, to place it before the slow render."""
+def title_look(draft_file: Path, title: str, subheader: str, top: float, at: float, total: float, out: Path) -> None:
+    """One picture of a draft with its title and subheader on, to place it before the slow render."""
     public = Path(f"{out}.public")
     public.mkdir()
     try:
         os.link(draft_file, public / "clip.mp4")
-        _remotion("still", public, {"durationInSeconds": total, "theme": {"titleTop": top}, "hook": {"src": "clip.mp4", "end": total, "title": title},
+        _remotion("still", public, {"durationInSeconds": total, "theme": {"titleTop": top}, "hook": {"src": "clip.mp4", "end": total, "title": title, "subtitle": subheader},
                                     "shots": [], "words": []}, out, f"--frame={int(at * 30)}", "--image-format=jpeg")
     finally:
         shutil.rmtree(public, ignore_errors=True)
 
 
+def title_until(m: Material, edit: dict) -> float:
+    """When title and subheader leave. With a physique opener that isn't a choice: they stay until the fade after it is done."""
+    opener = physique_opener(m, edit["shots"])
+    if opener and len(opener) < len(edit["shots"]):
+        return (sum(round((s["end"] - s["start"]) * FPS) for s in opener) + JOINS["fade"]) / FPS
+    return min(float(edit["title_seconds"]), edit["duration"])
+
+
 def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
-    """Draws title and captions with the renderer, then transcribes the result once. Returns its SHA-256."""
+    """Draws title, subheader and captions with the renderer, then transcribes the result once. Returns its SHA-256."""
     total = edit["duration"]
     captions = corrected(planned(m, edit["sound"], total), edit["caption_fixes"])
-    title_ends = min(float(edit["title_seconds"]), total)
+    title_ends = title_until(m, edit)
     public = Path(f"{out}.public")
     shutil.rmtree(public, ignore_errors=True)
     public.mkdir()
@@ -344,14 +358,15 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
         os.link(f"{draft_file}.wav", public / "voice.wav")
         _remotion("render", public, {
             "durationInSeconds": total, "theme": {"titleTop": edit.get("title_top", TITLE_TOP)}, "voice": "voice.wav",
-            "hook": {"src": "clip.mp4", "end": title_ends, "title": edit["title"]},
+            "hook": {"src": "clip.mp4", "end": title_ends, "title": edit["title"], "subtitle": edit["subheader"]},
             "shots": [{"src": "clip.mp4", "at": title_ends, "startFrom": title_ends}] if title_ends < total - 0.1 else [],
             "words": [{"w": w[2], "start": w[0], "end": w[1]} for w in captions]}, part, "--concurrency=4", "--crf=20", "--color-space=bt709")
         sound = public / "heard.wav"
         media.wav(part, 0, total, sound)
         sha = media.sha256(part)
         media.save(Path(f"{out}.words.json"), {"sha256": sha, "duration": total, "words": media.words(sound), "sound": media.loud(sound),
-                                               "captions": captions, "caption_fixes": edit["caption_fixes"]})
+                                               "captions": captions, "caption_fixes": edit["caption_fixes"],
+                                               "titles": {"title": edit["title"], "subheader": edit["subheader"], "until": title_ends}})
         part.replace(out)
         note("finished clip transcribed", sha=sha[:8])
         return sha
@@ -384,6 +399,37 @@ def physique_opener(m: Material, shots: list) -> list:
             break
         out.append(s)
     return out
+
+
+# ---------------------------------------------------------------- food: only where he eats, prepares a meal or recorded a voiceover
+
+def food_talk(m: Material, sound: list, total: float) -> list[dict]:
+    """Food words in the voice that come from anywhere else: [{at, word}]. Ose can allow it by answering a question about it."""
+    if m.card.get("food_allowed"):
+        return []
+    out, meals = [], [f for f in m.card.get("footage", []) if f["kind"] == "meal"]
+    for source, a, b, at in speech(sound):
+        number = int(source or m.card["source"])
+        if m.card["sources"][str(number)].get("kind") == "voiceover":
+            continue
+        for w in words(m.video(source), a, b)["words"]:
+            if (a - 0.05 <= w[0] < min(b, a + total - at) - 0.05 and FOOD.search(w[2])
+                    and not any(f["source"] == number and f["start_s"] <= w[0] <= f["end_s"] for f in meals)):
+                out.append({"at": round(at + w[0] - a, 2), "word": w[2]})
+    return out
+
+
+def food_faults(m: Material, spoken: str, written: str, facts: list) -> list[str]:
+    """What is missing from the list of foods, amounts and claims that Ose confirms."""
+    if m.card.get("type") not in FOOD_TYPES and not FOOD.search(f"{spoken} {written}") and not facts:
+        return []
+    if not facts:
+        return ["food is in this clip, so list every food, amount and claim in food_facts"]
+
+    def named(text):
+        return {re.sub(r"(?<=..)s$", "", _plain(x[0])) for r in (FOOD, AMOUNT) for x in r.finditer(text)} - {"eat", "ate", "eating", "eaten", "food", "meal"}
+    listed = named(" ".join(f["fact"] for f in facts))
+    return [f'food_facts leaves out "{x}"' for x in sorted(named(f"{spoken} {written}") - listed)]
 
 
 # ---------------------------------------------------------------- the automatic checks
@@ -437,6 +483,11 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
     else:
         check("physique_fade", not m.card.get("must_open_on_physique"), "it should open on the physique" if m.card.get("must_open_on_physique")
               else "no physique opener")
+    shown, until = j.get("titles") or {}, title_until(m, edit)
+    check("titles", (shown.get("title") or "").strip() and (shown.get("subheader") or "").strip() and shown["until"] >= until - 0.01,
+          f"title and subheader on until {shown.get('until', 0):.2f} s, needed until {until:.2f}")
+    food = food_talk(m, edit["sound"], total)
+    check("food", not food, "food talk that isn't from a voiceover or a meal: " + ", ".join(f"{f['at']} s {f['word']}" for f in food) if food else "")
     wrong = profile.copy_faults(copy)
     check("copy_rules", not wrong, "; ".join(wrong))
     return {"video_sha256": sha, "checks": results, "flagged_words": [{"at": w[0], "word": w[2]} for w in j["captions"] if w[3] < 0.4]}

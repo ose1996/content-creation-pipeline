@@ -56,7 +56,9 @@ def board(con) -> list[tuple]:
           (select string_agg(p.platform, ', ' order by p.platform) from posts p where p.card_id = c.id and p.state = 'live') live,
           (select p.reason from punches p where p.card_id = c.id and p.result in ('drop', 'shelve') order by p.id desc limit 1) dropped,
           (select h.id from shelf h where h.card_id = c.id and h.state = 'shelved' order by h.id desc limit 1) shelf,
-          (select p.reason from punches p where p.card_id = c.id and p.version = c.current_version and p.result = 'no_review' limit 1) no_review
+          (select p.reason from punches p where p.card_id = c.id and p.version = c.current_version and p.result = 'no_review' limit 1) no_review,
+          (select p.proof -> 'handover' -> 'food_facts' from punches p where p.card_id = c.id and p.version = c.current_version
+             and p.step = 3 and p.result = 'pass' order by p.id desc limit 1) food
         from cards c join steps s using (step)
         join card_versions v on v.card_id = c.id and v.version = c.current_version order by c.id""").fetchall()
     out = []
@@ -84,6 +86,8 @@ def board(con) -> list[tuple]:
                 note += f". Critic would send it back: {c['critic_not_satisfied']}"
             if c["no_review"]:
                 note += ". No Critic note: it failed twice"
+            if c["food"]:
+                note += f". Confirm {len(c['food'])} food fact(s) first: cards show {c['id']}"
         elif c["step"] == 7:
             group, note = "Approved", f"Posts {when(datetime.fromisoformat(c['post_time']))}"
         out.append((group, c, note))
@@ -144,6 +148,10 @@ def cmd_show(a) -> None:
         print(f"Clip    {v['clip_path'] or 'not made yet'}\nTime    {when(v['proposed_time'])}")
         for platform, copy in (v["copy"] or {}).items():
             print(f"{platform.capitalize():<10}{copy['title']}\n          {copy['caption']} {' '.join(copy['hashtags'])}")
+        if c["food"]:
+            print("\nFood: confirm each of these before you approve")
+            for f in c["food"]:
+                print(f"  {clock(f['at'])}  {f['fact']} ({f['said_or_shown']})")
         print("\nHistory")
         used = con.execute("""select u.*, s.path, f.label from uses u join sources s on s.id = u.source_id left join footage f on f.id = u.footage_id
                               where u.card_id = %s and u.version = %s and u.how = 'picture' order by u.used_at, u.start_s""",

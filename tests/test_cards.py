@@ -27,7 +27,7 @@ COPY = {"tiktok": {"title": "Split squats", "caption": "Keep the front heel down
         "youtube": {"title": "Split squats", "caption": "Keep the front heel down", "hashtags": []}}
 COPY2 = {**COPY, "tiktok": {**COPY["tiktok"], "caption": "Front heel stays down"}}
 CHECKS = ("opens", "format", "audio_present", "lengths_match", "motion", "last_word", "hash", "captions", "copy_rules",
-          "whole_sentences", "planned_words", "set_unbroken", "physique_fade")
+          "whole_sentences", "planned_words", "set_unbroken", "physique_fade", "titles", "food")
 DEFECT = {"at_seconds": 3, "what": "The title covers his eyes", "smallest_fix": "Move it up"}
 PLAN = {"hook": "Keep the heel down", "stay": "It fixes a common mistake"}
 CRITERIA = ("opens_strong", "one_point", "fits_brief", "captions", "ends_cleanly", "copy_matches")

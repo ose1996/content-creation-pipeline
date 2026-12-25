@@ -84,9 +84,11 @@ class Agent:
 
     def sources(self, *lists) -> dict:
         """Every video this job may open, by number."""
-        s, out = self.job["source"], {}
-        for r in ({**s, "source": s["id"]}, *(x for some in lists for x in some)):
-            out[str(r.get("source") or r["source_id"])] = {"path": r["path"], "sha256": r["content_hash"], "origin": r["origin"]}
+        s, out, kinds = self.job["source"], {}, {}
+        for r in ({**s, "source": s["id"], "source_kind": s.get("kind")}, *(x for some in lists for x in some)):
+            n = str(r.get("source") or r["source_id"])
+            kinds[n] = kinds.get(n) or r.get("source_kind")
+            out[n] = {"path": r["path"], "sha256": r["content_hash"], "origin": r["origin"], "kind": kinds[n]}
         return out
 
     # ------------------------------------------------------------ roles
@@ -136,6 +138,7 @@ class Agent:
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
             "physique": physique, "must_open_on_physique": bool(physique), "footage": library, "sources": sources,
+            "food_allowed": any(clip.FOOD.search(a["question"]) for a in c.get("answers") or []),   # Ose was asked, and answered
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})
 
     def edit_task(self, c: dict, v: dict, folder: Path) -> str:
@@ -211,8 +214,8 @@ class Agent:
         a = json.loads(answer.read_text())
         try:
             self.ask("second_look", a["choice"], a["note"], a["start"], a["end"], a["title"])
-        except psycopg.errors.RaiseException as e:                # what it wants to make is a clip already
-            if e.diag.message_detail != "same_moment":
+        except psycopg.errors.RaiseException as e:                # a clip already, or food talk from a live
+            if e.diag.message_detail not in ("same_moment", "food_source", "retired_type"):
                 raise
             self.ask("second_look", "agree", f"{a['note']}\n(It stays here: {e.diag.message_primary})")
 

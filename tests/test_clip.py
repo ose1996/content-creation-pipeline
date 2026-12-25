@@ -112,6 +112,47 @@ class Cuts(Base):
             f.unlink()
 
 
+class Food(Base):
+    """Food may only be talked about in a voiceover or while he eats or prepares a meal."""
+
+    def setUp(self):
+        super().setUp()
+        store = media.store(self.sources["1"]["sha256"]) / "words-0-12.json"
+        food = [[*w[:2], {"heel": "rice"}.get(w[2], w[2]), w[3]] for w in WORDS]
+        media.save(store, {"start": 0, "end": 12, "words": food, "sound": LOUD})
+        self.addCleanup(media.save, store, {"start": 0, "end": 12, "words": WORDS, "sound": LOUD})
+        self.voice = [{"start": 0.8, "end": 3.4, "at": 0}]
+
+    def talk(self, sound=None):
+        return [(f["at"], f["word"]) for f in clip.food_talk(self.m, sound or self.voice, 60)]
+
+    def test_food_talk_from_a_live_is_not_a_voice(self):
+        self.assertEqual(self.talk(), [(1.2, "rice")])
+        self.assertEqual(self.talk([{**self.voice[0], "level": 0.1}]), [])
+        with self.assertRaisesRegex(ValueError, "Leave these lines out: 1.2 s rice"):
+            editor_tools.Editor(self.dir).draft([{"start": 1, "end": 3.6}], self.voice, [])
+        self.assertEqual(list(self.dir.glob("d1*")), [])
+
+    def test_where_it_is_allowed(self):
+        meal = {"footage": 9, "source": 1, "kind": "meal", "start_s": 0, "end_s": 4}
+        kinds = {"1": {**self.sources["1"], "kind": "voiceover"}}
+        for more in ({"footage": [meal]}, {"sources": kinds}, {"food_allowed": True}):
+            self.card(**more)
+            self.assertEqual(self.talk(), [], more)
+        self.card(footage=[{**meal, "start_s": 3}])
+        self.assertEqual(self.talk(), [(1.2, "rice")])
+
+    def test_every_food_and_amount_is_listed_to_confirm(self):
+        faults = lambda facts, written="Rice after training": clip.food_faults(self.m, "I eat 200 grams of rice and two eggs", written, facts)
+        fact = {"at": 1, "fact": "200 grams of rice", "said_or_shown": "said"}
+        self.assertRegex(faults([])[0], "list every food")
+        self.assertEqual(faults([fact]), ['food_facts leaves out "egg"', 'food_facts leaves out "two"'])
+        both = [fact, {**fact, "fact": "Two eggs"}]
+        self.assertEqual(faults(both), [])
+        self.assertEqual(faults(both, "Rice and chicken"), ['food_facts leaves out "chicken"'])      # only in the copy
+        self.assertEqual(clip.food_faults(self.m, "Three sets of rows", "Rows", []), [])
+
+
 class Tools(Base):
     def setUp(self):
         super().setUp()
@@ -148,17 +189,19 @@ class Tools(Base):
 
     def test_an_incomplete_handover_is_refused_while_the_editor_can_still_fix_it(self):
         schema = next(t[2] for t in editor_tools.tools(self.e) if t[0] == "submit")
-        good = {**{k: "x" for k in schema["required"]}, "copy": COPY}
+        good = {**{k: "x" for k in schema["required"]}, "food_facts": [], "copy": COPY}
         self.assertIsNone(mcp.wrong(schema, good))
         less = {p: c for p, c in COPY.items() if p != "youtube"}
         self.assertEqual(mcp.wrong(schema, {**good, "copy": less}), "copy needs youtube")
         self.assertEqual(mcp.wrong(schema, {**good, "copy": {**COPY, "tiktok": {**COPY["tiktok"], "hashtags": "#a"}}}), "hashtags must be an array")
         rules = {"copy_from": {"facebook": "instagram"}, "hashtags": {"allowed": ["#a"], "most": {}}}
-        with mock.patch.object(profile, "load", return_value=rules), mock.patch.object(self.e, "finished"):
+        media.save(self.dir / "edit.json", {"title": "t", "subheader": "s"})
+        with (mock.patch.object(profile, "load", return_value=rules), mock.patch.object(self.e, "finished", return_value=self.dir / "final-1.mp4"),
+              mock.patch.object(clip, "heard", return_value={"captions": []})):
             with self.assertRaisesRegex(ValueError, "#c is not on the list"):
-                self.e.submit(copy={**COPY, "tiktok": {**COPY["tiktok"], "hashtags": ["#c"]}})
+                self.e.submit(food_facts=[], copy={**COPY, "tiktok": {**COPY["tiktok"], "hashtags": ["#c"]}})
             self.assertFalse((self.dir / "submit.json").exists())
-            self.e.submit(copy={p: c for p, c in COPY.items() if p != "facebook"})
+            self.e.submit(food_facts=[], copy={p: c for p, c in COPY.items() if p != "facebook"})
         self.assertEqual(json.loads((self.dir / "submit.json").read_text())["copy"]["facebook"], COPY["instagram"])
 
     def test_every_tool_of_every_role_accepts_a_right_call(self):
@@ -183,10 +226,27 @@ class Tools(Base):
                 self.assertIsNone(mcp.wrong(schema, example(schema)), f"{role} {name}")
                 self.assertIsNotNone(mcp.wrong(schema, {"nonsense": 1}), f"{role} {name}")
         verdict = next(t for t in seen["critic"] if t[0] == "verdict")
-        good = {**example(verdict[2]), "defects": []}
+        good = {**example(verdict[2]), "defects": [], "tangents": []}
         verdict[3](**good)
         self.assertEqual(json.loads((self.dir / "verdict.json").read_text())["result"], "pass")
+        aside = {"tangents": [{"from_seconds": 20, "to_seconds": 39.5, "what": "the weather"}]}
+        with self.assertRaisesRegex(ValueError, "pass has none"):
+            verdict[3](**{**good, **aside})
+        said = [{"at_seconds": 20.2, "what": "Tangent about the weather", "smallest_fix": "Cut it"}]                # named twice, kept once
+        verdict[3](**{**good, **aside, "defects": said, "result": "would_send_back"})
+        self.assertEqual(json.loads((self.dir / "verdict.json").read_text())["defects"],
+                         [{"at_seconds": 20, "what": "Tangent: the weather", "smallest_fix": "Cut 20 to 39.5 s"}])
         self.assertIsNotNone(mcp.wrong(verdict[2], {**good, "scores": {**good["scores"], "captions": 6}}))
+
+    def test_titles_and_tangents_are_settled_before_the_slow_render(self):
+        media.save(self.dir / "d1.json", {"shots": [], "sound": [], "sets": [], "duration": 3})
+        (self.dir / "d1.mp4").write_bytes(b"x")
+        with mock.patch.object(clip, "finish") as render:
+            for sub, parts, why in ((" ", [], "a title and a subheader"), ("x" * 43, [], "one short line"), ("heel DOWN", [], "doesn't say"),
+                                    ("Then push", [{"from": 1, "to": 2, "what": "an aside", "point_lands_without_it": "yes"}], "1-2 s, an aside")):
+                with self.assertRaisesRegex(ValueError, why):
+                    self.e.finish(1, "Heel down", sub, parts)
+        render.assert_not_called()
 
     def test_copy_rules_come_from_the_profile(self):
         with mock.patch.object(profile, "load", return_value={"hashtags": {"allowed": ["#a", "#b"], "most": {"tiktok": 1, "youtube": 0}}}):
@@ -247,6 +307,12 @@ class Rendering(Base):
 class Whole(Base):
     """One clip all the way: physique opener, fade, talk, title, captions and the checks. Speech is planted; tones have none."""
 
+    def text(self, video, at, top, height):
+        """Is there text in this band? The generated films have no black-edged white letters in it."""
+        raw = subprocess.run([FFMPEG, "-loglevel", "error", "-ss", str(at), "-i", video, "-frames:v", "1", "-vf", f"crop=700:{height}:190:{top},format=gray",
+                              "-f", "rawvideo", "-"], check=True, capture_output=True).stdout
+        return sum(b > 245 for b in raw) > 0.02 * len(raw) and sum(b < 12 for b in raw) > 0.02 * len(raw)
+
     def test_from_draft_to_checked_clip(self):
         if not (media.ROOT / "render/node_modules").exists():
             self.skipTest("the renderer is not installed")
@@ -257,13 +323,16 @@ class Whole(Base):
                            [{"start": 0.8, "end": 4.4, "at": 0}], [])
             self.assertIn("draft 1, 3.60 s", said)
             self.assertIn("No cut lands", said)
-            self.assertTrue(e.try_title(1, "Heel down", 700, 1)["image"])
+            self.assertTrue(e.try_title(1, "Heel down", "Then push up", 700, 1)["image"])
             with self.assertRaises(ValueError):
-                e.finish(1, "Heel down", title_top=100)
-            look = e.finish(1, "Heel down", 2)
+                e.finish(1, "Heel down", "Then push up", [], title_top=100)
+            with self.assertRaisesRegex(ValueError, "every part of the talk"):
+                e.finish(1, "Heel down", "Then push up", [])
+            parts = [{"from": 0, "to": 3, "what": "the cue", "point_lands_without_it": "no"}]
+            look = e.finish(1, "Heel down", "Then push up", parts, 2)
             self.assertTrue(look["image"])
             first = media.sha256(self.dir / "final-1.mp4")
-            e.finish(1, "Heel stays down", 2, title_top=700)
+            e.finish(1, "Heel stays down", "Then push up", parts, 2, title_top=700)
         self.assertEqual(media.sha256(self.dir / "final-1.mp4"), first)          # a finished file never changes
         edit = json.loads((self.dir / "edit.json").read_text())
         self.assertEqual(edit["file"], "final-2.mp4")
@@ -276,6 +345,15 @@ class Whole(Base):
 
         def failing(changed, copy=COPY, sha=edit["sha256"]):
             return {k for k, v in clip.checks(m, out, {**edit, **changed}, copy, sha)["checks"].items() if not v["ok"]}
+        heard = json.loads(Path(f"{out}.words.json").read_text())
+        self.assertAlmostEqual(heard["titles"]["until"], 3.1)                    # opener 2.6 s and its fade, though 2 s was asked
+        for y, sub in ((700, 65), (770, 45)):                                    # title, then subheader
+            on = [self.text(out, t, y, sub) for t in (0, 1.5, 2.7, 3.05, 3.2)]
+            self.assertTrue(all(on[:4]) and not on[4], on)
+        for wrong in ({"until": 2.6}, {"subheader": ""}):
+            media.save(Path(f"{out}.words.json"), {**heard, "titles": {**heard["titles"], **wrong}})
+            self.assertEqual(failing({}), {"titles"})
+        media.save(Path(f"{out}.words.json"), heard)
         hard = [{**edit["shots"][0], "join_to_next": "cut"}, edit["shots"][1]]
         self.assertEqual(failing({"shots": hard}), {"physique_fade"})
         self.assertEqual(failing({"sets": [{"start": 3, "end": 8}]}), {"set_unbroken"})

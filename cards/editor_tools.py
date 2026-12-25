@@ -79,6 +79,10 @@ class Editor(Look):
         self._opener(shots)
         for s in sound:
             self.allowed(s.get("source"), float(s["start"]), float(s["end"]))
+        length = sum(round((s["end"] - s["start"]) * clip.FPS) for s in shots) / clip.FPS
+        if (food := clip.food_talk(self.m, sound, length)):
+            raise ValueError("food talk is only used from a voiceover, or while he eats or prepares a meal. Leave these lines out: "
+                             + ", ".join(f"{f['at']} s {f['word']}" for f in food) + ". If a word isn't about food, say you are stuck and ask")
         edit, out = {"shots": shots, "sound": sound, "sets": sets}, self.dir / f"d{n}.mp4"
         part = self.dir / f"d{n}.part.mp4"
         with clip.render_turn("draft", self.dir):
@@ -121,7 +125,17 @@ class Editor(Look):
             raise ValueError(f"title_top is from {lo} to {hi}")
         return top
 
-    def try_title(self, draft, title, title_top, at) -> dict:
+    @staticmethod
+    def _titles(title, subheader) -> None:
+        if not title.strip() or not subheader.strip():
+            raise ValueError("the clip needs a title and a subheader")
+        if len(subheader) > clip.SUBHEADER:
+            raise ValueError(f"the subheader is one short line: at most {clip.SUBHEADER} characters, this is {len(subheader)}")
+        if subheader.strip().lower() == title.strip().lower():
+            raise ValueError("the subheader adds something the title doesn't say")
+
+    def try_title(self, draft, title, subheader, title_top, at) -> dict:
+        self._titles(title, subheader)
         source = self._draft(draft)
         total = json.loads(source.with_suffix(".json").read_text())["duration"]
         if not 0 <= at < total:
@@ -129,33 +143,41 @@ class Editor(Look):
         out = self.dir / f"title-{os.getpid()}.jpg"
         try:
             with clip.render_turn("title picture", self.dir):
-                clip.title_look(source, title, self._top(title_top), at, total, out)
+                clip.title_look(source, title, subheader, self._top(title_top), at, total, out)
             return {"text": f"the title at {title_top} px, {at} s into the clip", "image": base64.b64encode(out.read_bytes()).decode()}
         finally:
             out.unlink(missing_ok=True)
 
-    def finish(self, draft, title, title_seconds=5, caption_fixes=(), title_top=clip.TITLE_TOP) -> dict:
+    def finish(self, draft, title, subheader, parts, title_seconds=5, caption_fixes=(), title_top=clip.TITLE_TOP) -> dict:
         source, n = self._draft(draft), (self.numbered("final-") or [0])[-1] + 1
         if n > MAX_FINISHED:
             raise ValueError("finished too many times: submit, or say you are stuck")
-        if not title.strip():
-            raise ValueError("the clip needs a title")
+        self._titles(title, subheader)
+        if (tangents := [p for p in parts if p["point_lands_without_it"] == "yes"]):
+            raise ValueError("take out what the point doesn't need, then finish: " + "; ".join(f"{p['from']}-{p['to']} s, {p['what']}" for p in tangents))
         edit = json.loads((self.dir / f"d{int(draft)}.json").read_text())
-        edit.update(draft=int(draft), title=title, title_seconds=title_seconds, title_top=self._top(title_top), caption_fixes=list(caption_fixes), file=f"final-{n}.mp4")
+        if not parts and clip.planned(self.m, edit["sound"], edit["duration"]):
+            raise ValueError("list every part of the talk under parts, and whether the point lands without it")
+        edit.update(draft=int(draft), title=title, subheader=subheader, parts=parts, title_seconds=title_seconds, title_top=self._top(title_top), caption_fixes=list(caption_fixes), file=f"final-{n}.mp4")
         out = self.dir / edit["file"]
         with clip.render_turn("finished clip", self.dir):
             edit["sha256"] = clip.finish(self.m, source, edit, out)
         media.save(self.dir / "edit.json", edit)                   # from here on this is the finished clip
         look = sheet(out, [round(edit["duration"] * (i + 0.5) / 16, 2) for i in range(16)])
-        look["text"] = (f"finished clip, {edit['duration']:.2f} s, title and captions on. Its transcript: "
+        look["text"] = (f"finished clip, {edit['duration']:.2f} s, title and subheader on until {clip.title_until(self.m, edit):.2f} s. Its transcript: "
                         f"{show(clip.heard(out)['words'])}\nframes {look['text']}")
         return look
 
     def submit(self, **handover) -> str:
-        self.finished()
+        final = self.finished()
         copy = profile.complete(handover["copy"])
         if (faults := profile.copy_faults(copy)):
             raise ValueError("fix the copy: " + "; ".join(faults))
+        edit = json.loads((final.parent / "edit.json").read_text())
+        written = " ".join([edit["title"], edit.get("subheader", ""), *(f"{c['title']} {c['caption']}" for c in copy.values())])
+        spoken = " ".join(w[2] for w in clip.heard(final)["captions"])
+        if (faults := clip.food_faults(self.m, spoken, written, handover["food_facts"])):
+            raise ValueError("; ".join(faults))
         media.save(self.dir / "submit.json", {**handover, "copy": copy})
         return "handed over. You are done."
 
@@ -167,13 +189,15 @@ class Editor(Look):
 def tools(e: Editor) -> list:
     copy = obj({"title": TEXT, "caption": TEXT, "hashtags": many(TEXT)})
     platforms = obj({p: copy for p in e.m.card["platforms"]})
+    facts = {**many(obj({"at": NUMBER, "fact": TEXT, "said_or_shown": one_of("said", "shown")})), "description": "every food, amount and claim about food "
+             "in the clip, its titles and its copy, so it can be confirmed before posting. Only what was really said or shown. Empty if there is none"}
     view = ("view", "Frames of a draft, or of the finished clip if no draft is given, at times in the clip.",
             obj({"draft": NUMBER, "times": many(NUMBER)}, ["times"]), e.view)
     clip_words = ("clip_words", "The finished clip's saved transcript and its captions.", obj({}), e.clip_words)
     stuck = ("stuck", "Say the footage cannot do what was asked: what is missing and what you need, in at most three short sentences, for reading on a phone. Ends the job.", obj({"reason": TEXT}), e.stuck)
     if e.m.card.get("keep_clip"):
         return [view, clip_words, ("submit", "Hand over the new copy. The video stays as it is. Ends the job.",
-                                   obj({"what_changed": TEXT, "copy": platforms}), e.submit), stuck]
+                                   obj({"what_changed": TEXT, "food_facts": facts, "copy": platforms}), e.submit), stuck]
     stretch = {"start": NUMBER, "end": NUMBER}
     source = {**NUMBER, "description": "source number; left out: the clip's own video"}
     shot = obj({"footage": {**NUMBER, "description": "a number from the footage list, for a shot from the library"}, "source": source, **stretch,
@@ -195,17 +219,22 @@ def tools(e: Editor) -> list:
          obj({"shots": many(shot), "sound": many(obj({"source": source, **stretch, "at": NUMBER, "level": NUMBER}, ["start", "end", "at"])),
               "sets": many(obj({"source": source, **stretch}, ["start", "end"]))}), e.draft),
         view, clip_words,
-        ("try_title", "One frame of a draft with the title on it, in about 20 seconds. title_top is pixels from the top of the 1920 high frame, "
-         "200 to 930; captions start at 1180. The title must not cover his face or what the shot shows, also after the first shot changes.",
-         obj({"draft": NUMBER, "title": TEXT, "title_top": NUMBER, "at": NUMBER}), e.try_title),
-        ("finish", 'Make the finished clip from a draft: 1080x1920, on-screen title and word-by-word captions. Slow, so do it once the draft is right. '
+        ("try_title", "One frame of a draft with title and subheader on it, in about 20 seconds. title_top is pixels from the top of the 1920 high frame, "
+         "200 to 900; captions start at 1180. On a physique shot they may cover his face but never his torso. On any other shot they stay clear of his face "
+         "and of what it shows.",
+         obj({"draft": NUMBER, "title": TEXT, "subheader": TEXT, "title_top": NUMBER, "at": NUMBER}), e.try_title),
+        ("finish", 'Make the finished clip from a draft: 1080x1920, title, subheader and word-by-word captions. Slow, so do it once the draft is right. '
+         f'subheader: one short line under the title, at most {clip.SUBHEADER} characters. It adds something and does not give away the best line. '
+         'title_seconds is how long both stay; with a physique opener they always stay until its fade is done, so it is not used. '
+         'parts: every part of the talk, and whether the point still lands without it. Any part with "yes" has to go first. '
          'caption_fixes corrects only words the transcript misheard: "heard" is the caption word, "at" its time in the clip, "correct" what is really '
          "said, empty to drop a word that was not said.",
-         obj({"draft": NUMBER, "title": TEXT, "title_seconds": NUMBER, "title_top": NUMBER, "caption_fixes": many(obj({"at": NUMBER, "heard": TEXT, "correct": TEXT}))},
-             ["draft", "title"]), e.finish),
+         obj({"draft": NUMBER, "title": TEXT, "subheader": TEXT, "title_seconds": NUMBER, "title_top": NUMBER,
+              "parts": many(obj({"from": NUMBER, "to": NUMBER, "what": TEXT, "point_lands_without_it": one_of("yes", "no")})), "caption_fixes": many(obj({"at": NUMBER, "heard": TEXT, "correct": TEXT}))},
+             ["draft", "title", "subheader", "parts"]), e.finish),
         ("submit", "Hand over the finished clip and its copy. Ends the job.",
          obj({"point_in_one_sentence": TEXT, "openings_considered": TEXT, "opening_and_why": TEXT, "ending_and_why": TEXT, "footage_and_why": TEXT,
-              "left_out": TEXT, "doubts": TEXT, "copy": platforms}), e.submit),
+              "left_out": TEXT, "doubts": TEXT, "food_facts": facts, "copy": platforms}), e.submit),
         stuck]
 
 

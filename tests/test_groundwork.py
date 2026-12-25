@@ -114,6 +114,7 @@ class Moments(Base):
         other = self.source()
         source = self.source()
         token = self.token("producer", source)
+        self.meal(source, 5, 40)
         plan = {**PLAN, "stretches": [{"start_s": 10, "end_s": 20, "use": "voice"}, {"source": other, "start_s": 5, "end_s": 15, "use": "picture"}]}
         card = self.pick(token=token, at=10, kind="meal", plan=plan)
         self.assertEqual(self.sql("select source_id, use from card_stretches where card_id = %s order by n", card), [(source, "voice"), (other, "picture")])
@@ -123,6 +124,26 @@ class Moments(Base):
                 self.pick(token=token, at=200, plan=bad)
         with self.refused("bad_proof"):
             self.pick(token=token, at=200, kind="dance")
+
+    def meal(self, source, start, end):
+        self.con["cards_listener"].execute("select add_footage(%s, 'meal', %s, %s, 'rice bowl', null, now())", [source, start, end])
+
+    def test_food_clips_only_from_eating_meal_prep_or_a_voiceover(self):
+        live, cooking = self.source(), self.source()
+        self.meal(cooking, 100, 150)
+        voiceover = self.call("cards_listener", "add_source", "/tmp/v.m4a", sha("a voiceover about food"), 60, None, "voiceover")
+        for source, at in ((live, 100), (cooking, 300)):          # talk in a live, and another part of the cooking video
+            with self.refused("food_source"):
+                self.pick(source, at=at, kind="meal")
+        with self.refused("food_source"):                         # the picture is right, the words come from a live
+            self.pick(cooking, at=105, kind="day_of_eating", plan={**PLAN, "stretches": [{"source": live, "start_s": 1, "end_s": 9, "use": "voice"}]})
+        with self.refused("retired_type"):
+            self.pick(voiceover, at=1, kind="diet_talk")
+        self.pick(voiceover, at=1, kind="meal")
+        self.pick(cooking, at=105, kind="meal", plan={**PLAN, "stretches": [{"source": voiceover, "start_s": 1, "end_s": 9, "use": "voice"},
+                                                                           {"source": live, "start_s": 1, "end_s": 9, "use": "picture"}]})
+        types = self.call("cards_agent", "my_job", self.token("producer", self.source()))["types"]
+        self.assertNotIn("diet_talk", [t["name"] for t in types])
 
 
 class Shelf(Base):
