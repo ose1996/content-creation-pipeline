@@ -111,7 +111,7 @@ class Editor(Look):
                    else "No cut lands inside a word or a sentence.")
                 + ("\nOPENING TO FIX (the automatic checks send a clip back for these): " + "; ".join(f"{f['at']} s: {f['why']}" for f in slow) if slow else "")
                 + ("\nThe opening you planned: " + "; ".join(first) if first else "")
-                + (f"\nDates, height and weight, added for you: {dates}" if dates else "")
+                + (f"\nWritten above the photos for you: {dates}" if dates else "")
                 + "".join(f"\nAt {t['at']} s it stops at a pause after \"{t['after']}\", where he went on with \"{t['next']}\". Keep that only if the thought is complete."
                           for t in turns))
 
@@ -142,22 +142,20 @@ class Editor(Look):
             raise ValueError(f"title_top is from {lo} to {hi}")
         return top
 
-    def _titles(self, title, subheader, sound, shots=(), top=None) -> None:
+    def _titles(self, title, subheader, sound, shots=()) -> None:
         if not title.strip() or not subheader.strip():
             raise ValueError("the clip needs a title and a subheader")
         if len(subheader) > clip.SUBHEADER:
             raise ValueError(f"the subheader is one short line: at most {clip.SUBHEADER} characters, this is {len(subheader)}")
         if subheader.strip().lower() == title.strip().lower():
             raise ValueError("the subheader adds something the title doesn't say")
-        if any(s.get("beside") for s in shots) and (len(title) > clip.PAIR_TITLE[1] or (top or 0) > clip.PAIR_TITLE[0]):
-            raise ValueError(f"the two halves at the end need room: title of at most {clip.PAIR_TITLE[1]} characters, title_top at most {clip.PAIR_TITLE[0]}")
         if (faults := clip.question_faults(self.m, sound, subheader) + clip.then_now_text_faults(self.m, shots, f"{title} {subheader}")):
             raise ValueError("; ".join(faults))
 
     def try_title(self, draft, title, subheader, title_top, at) -> dict:
         source = self._draft(draft)
         plan = json.loads(source.with_suffix(".json").read_text())
-        self._titles(title, subheader, plan["sound"], plan["shots"], title_top)
+        self._titles(title, subheader, plan["sound"], plan["shots"])
         total = plan["duration"]
         if not 0 <= at < total:
             raise ValueError(f"that draft runs from 0 to {total:.2f} s")
@@ -174,7 +172,7 @@ class Editor(Look):
         if n > MAX_FINISHED:
             raise ValueError("finished too many times: submit, or say you are stuck")
         edit = json.loads((self.dir / f"d{int(draft)}.json").read_text())
-        self._titles(title, subheader, edit["sound"], edit["shots"], title_top)
+        self._titles(title, subheader, edit["sound"], edit["shots"])
         if (tangents := [p for p in parts if p["point_lands_without_it"] == "yes"]):
             raise ValueError("take out what the point doesn't need, then finish: " + "; ".join(f"{p['from']}-{p['to']} s, {p['what']}" for p in tangents))
         if not parts and clip.planned(self.m, edit["sound"], edit["duration"]):
@@ -230,10 +228,10 @@ def tools(e: Editor) -> list:
     source = {**NUMBER, "description": "source number; left out: the clip's own video"}
     shot = obj({"footage": {**NUMBER, "description": "a number from the footage list, for a shot from the library"}, "source": source, **stretch,
                 "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER}), "join_to_next": one_of("cut", "dissolve", "fade"),
-                **({"push_in": {"type": "boolean", "description": "the finished clip moves slowly closer during this shot. Drafts don't show it. Not on physique shots"},
-                    "beside": {**obj({"footage": NUMBER, "start": NUMBER, "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER})}, ["footage", "start"]),
-                               "description": "last shot only: the newer half, shown on the right for as long as this shot lasts; the shot itself is the older half, on the left. "
-                               f"Both crops are {clip.PANEL[0]}:{clip.PANEL[1]}, so height = width x {clip.PANEL[1] / clip.PANEL[0]:.3f}"}}
+                **({"beside": {**obj({"footage": NUMBER, "start": NUMBER, "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER})}, ["footage", "start"]),
+                               "description": "last shot only: the newer photo, on the right; the shot itself is the older one, on the left. Library footage is shown as "
+                               "a photo of the picture at start, for as long as the shot lasts. Crop of a photo alone: height = width x "
+                               f"{clip.SINGLE[1] / clip.SINGLE[0]:.3f}; of both beside each other: height = width x {clip.HALF[1] / clip.HALF[0]:.3f}"}}
                    if e.m.card.get("type") == clip.THEN_NOW else {})}, ["start", "end"])
     return [
         ("transcript", "Stored transcript between two times (seconds). Rough: times can be several seconds off.",

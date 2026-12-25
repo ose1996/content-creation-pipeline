@@ -66,11 +66,10 @@ export type ShortProps = {
     subtitleUntil?: number; // seconds: the subtitle leaves here while the title stays (unset: as long as the title)
     stampUntil?: number;    // seconds: the stamp (e.g. height/weight on a physique opener) leaves with that shot
     stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (physique shots)
-    dates?: { text: string; size?: string; side?: "left" | "right"; from: number; to: number }[]; // then and now: the day a shot was filmed, and height and weight then, plain under the subtitle; with a side, above that half of the pair
+    dates?: { text: string; size?: string; side?: "left" | "right"; from: number; to: number }[]; // then and now: the day a photo was filmed, and height and weight then, above it; with a side, above that half
     fadeOut?: boolean;      // the opening (shirtless) shot cross-fades into the next shot
   };
   captionsLow?: { until?: number; windows?: { from: number; to: number }[]; top: number }; // captions sit lower over close physique shots
-  pushes?: { from: number; to: number }[]; // seconds: the picture moves slowly closer
   shots: Shot[];
   words: Word[]; // verbatim transcript, word timestamps in seconds
   dataCard?: { lines: string[]; from: number; to?: number; underTitle?: boolean }; // underTitle: small, just below the title
@@ -169,8 +168,7 @@ const SUBTITLE: React.CSSProperties = { fontWeight: 600, fontSize: 42, marginTop
 
 // Shirtless/opener footage fades out (cross-fades into the next shot) over FADE frames.
 const FADE = 15;
-const PAIR = { labels: 474, captions: 1385, width: 534 }; // the pair itself stands from 585 to 1345 (cards/mac/pair.swift)
-const DATE_FADE = 7; // half a fade: one date is gone before the next comes in
+const PHOTO = { single: 305, half: 528, halfWidth: 534, captions: 1440 }; // where the text goes; the photos' own places are in cards/clip.py
 const FadeOut: React.FC<{ len: number; fade: number; fadeIn?: number; children: React.ReactNode }> = ({ len, fade, fadeIn = 0, children }) => {
   const frame = useCurrentFrame();
   const out = fade ? interpolate(frame, [len - fade, len], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }) : 1;
@@ -184,12 +182,6 @@ const Fill: React.FC<{ src: string; startFrom?: number }> = ({ src, startFrom = 
     style={{ width: "100%", height: "100%", objectFit: "cover" }} />
 );
 
-const Push: React.FC<{ windows: { from: number; to: number }[]; children: React.ReactNode }> = ({ windows, children }) => {
-  const t = useCurrentFrame() / FPS;
-  const w = windows.find((x) => t >= x.from - 0.001 && t < x.to - 0.001);
-  return <AbsoluteFill style={{ transform: `scale(${w ? 1 + 0.07 * ((t - w.from) / (w.to - w.from)) : 1})` }}>{children}</AbsoluteFill>;
-};
-
 export const Short: React.FC<ShortProps> = (p) => {
   const { durationInFrames } = useVideoConfig();
   const t = { ...DEFAULTS, ...(p.theme || {}) };
@@ -200,14 +192,13 @@ export const Short: React.FC<ShortProps> = (p) => {
   const hookFrames = Math.round(p.hook.end * FPS);
   const shots = [...p.shots].sort((a, b) => a.at - b.at);
   const titleFrames = p.hook.persistTitle ? durationInFrames : hookFrames;
-  const pair = (p.hook.dates ?? []).filter((d) => d.side);
-  const low = pair.length ? { windows: pair, top: PAIR.captions } : p.captionsLow;
+  const dates = p.hook.dates ?? [];
+  const low = dates.length ? { windows: dates, top: PHOTO.captions } : p.captionsLow;
   const titleFrom = Math.min(titleFrames - 1, Math.round((p.hook.titleFrom ?? 0) * FPS));
 
   return (
     <ThemeCtx.Provider value={th}>
     <AbsoluteFill style={{ backgroundColor: "black" }}>
-      <Push windows={p.pushes ?? []}>
       {!p.hook.fadeOut && (
         <Sequence durationInFrames={hookFrames}>
           <Fill src={p.hook.src} startFrom={p.hook.startFrom} />
@@ -233,7 +224,6 @@ export const Short: React.FC<ShortProps> = (p) => {
           <FadeOut len={hookFrames + FADE} fade={FADE}><Fill src={p.hook.src} startFrom={p.hook.startFrom} /></FadeOut>
         </Sequence>
       )}
-      </Push>
 
       <Sequence from={titleFrom} durationInFrames={titleFrames - titleFrom}>
         <FadeOut len={titleFrames - titleFrom} fade={0} fadeIn={titleFrom ? FADE : 0}>
@@ -272,23 +262,10 @@ export const Short: React.FC<ShortProps> = (p) => {
         </Sequence>
       ))}
 
-      {(p.hook.dates ?? []).filter((d) => !d.side).map((d) => ({ d, from: Math.round(d.from * FPS), to: Math.round(d.to * FPS) })).filter((x) => x.to > x.from).map(({ d, from, to }) => (
-        <Sequence key={`date${from}`} from={from} durationInFrames={to - from}>
-          {/* under an invisible copy of the title block, like the stamp. No fade at the clip's own first and last frame */}
-          <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: "#fff" }}>
-            <div style={{ visibility: "hidden" }}>
-              <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
-              {p.hook.subtitle && <div style={SUBTITLE}>{p.hook.subtitle}</div>}
-            </div>
-            <div style={{ marginTop: 12, fontWeight: 700, fontSize: 44, lineHeight: 1.2, ...edge(th, 0.7) }}>
-              <FadeOut len={to - from} fade={to < durationInFrames ? DATE_FADE : 0} fadeIn={from ? DATE_FADE : 0}><div>{d.text}</div>{d.size && <div>{d.size}</div>}</FadeOut>
-            </div>
-          </div>
-        </Sequence>
-      ))}
-      {pair.map((d) => (
-        <Sequence key={d.side} from={Math.round(d.from * FPS)} durationInFrames={Math.max(1, Math.round((d.to - d.from) * FPS))}>
-          <div style={{ position: "absolute", top: PAIR.labels, [d.side!]: 0, width: PAIR.width, textAlign: "center", fontFamily, color: "#fff", fontWeight: 700, fontSize: 44, lineHeight: 1.15, ...edge(th, 0.7) }}>
+      {dates.map((d) => (
+        <Sequence key={`date${d.from}${d.side ?? ""}`} from={Math.round(d.from * FPS)} durationInFrames={Math.max(1, Math.round((d.to - d.from) * FPS))}>
+          <div style={{ position: "absolute", top: d.side ? PHOTO.half : PHOTO.single, [d.side ?? "left"]: 0, width: d.side ? PHOTO.halfWidth : "100%",
+            textAlign: "center", fontFamily, color: "#fff", fontWeight: 700, fontSize: d.side ? 44 : 54, lineHeight: 1.15 }}>
             <div>{d.text}</div>{d.size && <div>{d.size}</div>}
           </div>
         </Sequence>

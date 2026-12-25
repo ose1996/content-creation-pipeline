@@ -34,11 +34,10 @@ OPENER = (2.5, 6.0)                        # seconds a physique opener may last
 FACE_FIRST = 2.0                           # seconds his face may lead before the physique opener
 SUBHEADER = 42                             # characters that fit on one line
 THEN_NOW = "then_vs_now"
-DATED, QUICK, HOLD = 1.5, 0.6, 4.0         # seconds a shot of a then-and-now montage lasts: at least with a date to read, at least without, at most
-PAIR = (3.0, 5.0)                          # seconds the two dates stand beside each other at its end
-MONTAGE, MONTAGE_ALONE = 5, 8              # shots before that, with his voice over them and without
-PANEL = (534, 760)                         # pixels of each half; pair.swift and Short.tsx know where they stand
-PAIR_TITLE = (330, 28)                     # with a pair: the lowest title_top, and the characters that fit on one line
+PHOTO, PAIR = (1.5, 5.0), (3.0, 5.0)       # seconds one photo stays, and both beside each other
+TALK = 2.0                                 # seconds he talks to the camera at least before the first photo
+SINGLE, HALF = (1080, 1200), (534, 760)    # pixels of one photo alone, and of each beside the other
+SINGLE_AT, HALVES_AT = (0, 440), ((0, 640), (546, 640))   # from the top left. Short.tsx writes the dates above them
 FIRST = 15.0                               # seconds that decide whether a stranger stays
 SLOW, GAP, OWN_PAUSE = 1.0, 2.0, 3.5       # seconds of silence there: before the first word, made by the edit, his own pause
 FOOD_TYPES = ("meal", "day_of_eating")
@@ -164,25 +163,28 @@ def _region(shot: dict, size: dict, shape: tuple = (9, 16)) -> tuple[int, int, i
     return (w - cw) // 2, (h - ch) // 2, cw, ch
 
 
-def _pair(m: Material, shot: dict, count: int, encode: list, width: int, height: int, work: Path, out: Path) -> None:
-    """Two shots beside each other, for as long as the first one lasts."""
-    folder = Path(f"{out}.pair")
+def _is_photo(m: Material, shot: dict) -> bool:
+    """On a then-and-now clip footage from the library is shown as a photo: the picture at its start, held still."""
+    return m.card.get("type") == THEN_NOW and shot.get("footage") is not None
+
+
+def _photos(m: Material, shot: dict, count: int, encode: list, width: int, height: int, out: Path) -> None:
+    """One photo on black, or two beside each other, for this many pictures."""
+    folder = Path(f"{out}.photos")
     folder.mkdir()
-    for name, s in (("l", shot), ("r", {**shot["beside"], "end": shot["beside"]["start"] + shot["end"] - shot["start"]})):
-        v = m.video(s.get("source"))
-        look = media.meta(v["sha256"], v["path"])
-        if s["end"] > look["duration"] + 0.05:
-            raise ValueError(f"one half of the last shot runs past the end of its video ({look['duration']:.1f} s)")
-        x, y, w, h = _region(s, look, PANEL)
-        media.ffmpeg("-ss", s["start"], "-i", v["path"], "-vf", f"crop={w}:{h}:{x}:{y},scale={PANEL[0]}:{PANEL[1]}", "-an", "-r", FPS,
-                     "-frames:v", count, "-q:v", 2, folder / f"{name}%04d.jpg")
-        have = sorted(folder.glob(f"{name}*.jpg"))
-        if len(have) < count - 2:
-            raise ValueError("one half of the last shot ends too early. Choose an earlier start")
-        for k in range(len(have), count):
-            shutil.copy(have[-1], folder / f"{name}{k + 1:04d}.jpg")
-    subprocess.run([str(server.home() / "bin/pair"), str(folder / "l"), str(folder / "r"), str(folder / "o"), str(count)], check=True)
-    media.ffmpeg("-framerate", FPS, "-i", folder / "o%04d.jpg", "-vf", f"scale={width}:{height}:in_range=pc:out_range=tv,format=yuv420p",
+    both, page = [shot, shot["beside"]] if shot.get("beside") else [shot], []
+    shape = HALF if len(both) == 2 else SINGLE
+    for i, (s, at) in enumerate(zip(both, HALVES_AT if len(both) == 2 else (SINGLE_AT,))):
+        v, file = m.video(s.get("source")), folder / f"photo{i}.jpg"
+        x, y, w, h = _region(s, media.meta(v["sha256"], v["path"]), shape)
+        media.ffmpeg("-ss", s["start"], "-i", v["path"], "-vf", f"crop={w}:{h}:{x}:{y},scale={shape[0]}:{shape[1]}", "-an", "-frames:v", 1, "-q:v", 1, file)
+        if not file.exists():
+            raise ValueError("a photo is taken after its video ends. Choose an earlier start")
+        page += [file, *at]
+    subprocess.run([str(server.home() / "bin/page"), str(folder / "p0001.jpg"), *map(str, page)], check=True)
+    for k in range(2, count + 1):
+        os.link(folder / "p0001.jpg", folder / f"p{k:04d}.jpg")
+    media.ffmpeg("-framerate", FPS, "-i", folder / "p%04d.jpg", "-vf", f"scale={width}:{height}:in_range=pc:out_range=tv,format=yuv420p",
                  "-color_range", "tv", *encode, out)
     shutil.rmtree(folder)
 
@@ -198,10 +200,12 @@ def draft(m: Material, shots: list, sound: list, out: Path) -> float:
         size = media.meta(v["sha256"], v["path"])
         if b > size["duration"] + 0.05:
             raise ValueError(f"shot {i + 1} runs past the end of its video ({size['duration']:.1f} s)")
-        plan.append({"path": v["path"], "at": a, "seconds": b - a, "region": _region(s, size, PANEL if s.get("beside") else (9, 16)), "shot": s,
+        plan.append({"path": v["path"], "at": a, "seconds": b - a, "region": None if _is_photo(m, s) else _region(s, size), "shot": s,
                      "join": JOINS[s.get("join_to_next", "cut")] if i < len(shots) - 1 else 0})
-    width, height = (1080, 1920) if any(p["region"][2] >= 1000 for p in plan) else (720, 1280)
+    width, height = (1080, 1920) if any(p["region"] is None or p["region"][2] >= 1000 for p in plan) else (720, 1280)
     for p in plan:
+        if p["region"] is None:
+            continue
         x, y, w, h = p["region"]
         p["filter"] = f"crop={w}:{h}:{x}:{y},scale={width}:{height}"
     total = sum(round(p["seconds"] * FPS) for p in plan) / FPS
@@ -216,8 +220,8 @@ def draft(m: Material, shots: list, sound: list, out: Path) -> float:
             count = round(p["seconds"] * FPS) - lead
             if count < 5:
                 raise ValueError(f"shot {i + 1} is too short")
-            if p["shot"].get("beside"):
-                _pair(m, p["shot"], count, encode, width, height, work, work / f"{i}.mp4")
+            if p["region"] is None:
+                _photos(m, p["shot"], count, encode, width, height, work / f"{i}.mp4")
                 parts.append(work / f"{i}.mp4")
                 continue
             media.ffmpeg("-ss", p["at"] + lead / FPS, "-i", p["path"], "-vf", p["filter"], "-frames:v", count, *encode, work / f"{i}.mp4")
@@ -405,8 +409,9 @@ def title_times(m: Material, edit: dict) -> tuple[float, float]:
     if opener and len(face + opener) < len(edit["shots"]):
         pictures = [sum(round((s["end"] - s["start"]) * FPS) for s in some) for some in (face, face + opener)]
         return pictures[0] / FPS, (pictures[1] + JOINS["fade"]) / FPS
-    dates = date_labels(m, edit["shots"])                       # a date stands under the subheader, so both stay as long as it does
-    return 0, min(max([float(edit["title_seconds"]), *(d["to"] for d in dates)]), edit["duration"])
+    if (dates := date_labels(m, edit["shots"])):                # then the photos have the screen to themselves
+        return 0, dates[0]["from"]
+    return 0, min(float(edit["title_seconds"]), edit["duration"])
 
 
 def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
@@ -415,7 +420,6 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
     captions = corrected(planned(m, edit["sound"], total), edit["caption_fixes"])
     title_starts, title_ends = title_times(m, edit)
     dates = date_labels(m, edit["shots"])
-    pushes = [{"from": a / FPS, "to": b / FPS} for s, (a, b) in zip(edit["shots"], timeline(edit["shots"])) if s.get("push_in")]
     public = Path(f"{out}.public")
     shutil.rmtree(public, ignore_errors=True)
     public.mkdir()
@@ -425,7 +429,7 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
         os.link(f"{draft_file}.wav", public / "voice.wav")
         _remotion("render", public, {
             "durationInSeconds": total, "theme": {"titleTop": edit.get("title_top", TITLE_TOP)}, "voice": "voice.wav",
-            "hook": {"src": "clip.mp4", "end": title_ends, "titleFrom": title_starts, "title": edit["title"], "subtitle": edit["subheader"], "dates": dates}, "pushes": pushes,
+            "hook": {"src": "clip.mp4", "end": title_ends, "titleFrom": title_starts, "title": edit["title"], "subtitle": edit["subheader"], "dates": dates},
             "shots": [{"src": "clip.mp4", "at": title_ends, "startFrom": title_ends}] if title_ends < total - 0.1 else [],
             "words": [{"w": w[2], "start": w[0], "end": w[1]} for w in captions]}, part, "--concurrency=4", "--crf=20", "--color-space=bt709")
         sound = public / "heard.wav"
@@ -481,7 +485,7 @@ def opener_faults(m: Material, shots: list) -> list[str]:
     return out
 
 
-# ---------------------------------------------------------------- then and now: the real day, height and weight on each physique shot
+# ---------------------------------------------------------------- then and now: he talks, one photo, the other, both; with the real day, height and weight
 
 def timeline(shots: list) -> list[tuple[int, int]]:
     """First and last picture of each shot in the clip. A join comes after the shot's last picture and takes the next one's first ones."""
@@ -514,78 +518,49 @@ def size(f: dict | None) -> str:
 
 
 def date_labels(m: Material, shots: list) -> list[dict]:
-    """What the renderer writes: [{text, size, from, to}] under the subheader for each physique shot, and one with a side above each half of the
-    pair at the end. During a join one date goes out before the next comes in."""
-    if m.card.get("type") != THEN_NOW:
-        return []
-    out, times = [], timeline(shots)
-    joins = [JOINS[x.get("join_to_next", "cut")] // 2 for x in shots[:-1]]
-    for i, (s, (a, b)) in enumerate(zip(shots, times)):
-        a, b = (a + (joins[i - 1] if i else 0)) / FPS, (b + (joins[i] if i < len(joins) else 0)) / FPS
+    """What the renderer writes above each photo: [{text, size, from, to}], with a side when two stand beside each other."""
+    out = []
+    for s, (a, b) in zip(shots, timeline(shots)):
+        if not _is_photo(m, s):
+            continue
         for side, x in (("left", s), ("right", s["beside"])) if s.get("beside") else (("", s),):
-            f = _library(m, x)
-            day = filmed_on(m, x) if f and (side or f["kind"] == "physique") else None
-            if not day:
-                continue
-            label = {"text": f"{day:%b} {day.day}, {day.year}", "size": size(f), **({"side": side} if side else {})}
-            if not side and out and {**out[-1], "from": 0, "to": 0} == {**label, "from": 0, "to": 0} and abs(out[-1]["to"] - a) < 0.01:
-                out[-1]["to"] = b
-            else:
-                out.append({**label, "from": a, "to": b})
+            if (day := filmed_on(m, x)):
+                out.append({"text": f"{day:%b} {day.day}, {day.year}", "size": size(_library(m, x)), **({"side": side} if side else {}), "from": a / FPS, "to": b / FPS})
     return out
 
 
 def then_now_faults(m: Material, shots: list, sound: list) -> list[str]:
-    """A montage with his voice over it, oldest to newest, that ends on the same pose on two real dates beside each other."""
+    """One point: he talks to the camera, the older photo, the newer one, then both beside each other. Nothing else."""
     if m.card.get("type") != THEN_NOW:
-        return ["only a then-and-now clip puts two shots beside each other"] if any(s.get("beside") for s in shots) else []
-    out, days, unknown = [], [], set()
-    library = {f["source"] for f in m.card.get("footage", [])}
-
-    def day_of(x):
-        day = filmed_on(m, x)
-        if not day and x["footage"] not in unknown:
-            unknown.add(x["footage"])
-            out.append(f"nobody knows when footage {x['footage']} was filmed: the camera wrote no date in it. Say you are stuck and ask Ose for "
-                       f"the day; he saves it with: cards filmed {x['footage']} YYYY-MM-DD")
-        return day
-
-    for i, s in enumerate(shots):
-        f, seconds = _library(m, s), s["end"] - s["start"]
-        if not f and int(s.get("source") or m.card["source"]) in library:
-            out.append(f"shot {i + 1} is from a video in the library: give its footage number, so its date can be shown")
-        if s.get("beside"):
-            continue
-        shown = f and f["kind"] == "physique"
-        if shown and (day := day_of(s)) and i:                    # the opening shot may be from any day
-            days.append(day)
-        if seconds > HOLD + 0.05 or seconds < (DATED if shown else QUICK) - 0.05:
-            out.append(f"shot {i + 1} lasts {seconds:.1f} s: in a montage a shot lasts {DATED if shown else QUICK:g} to {HOLD:g} s"
-                       + (", so its date can be read" if shown else ""))
-        if s.get("push_in") and shown:
-            out.append(f"shot {i + 1} shows his physique: no push_in there, it would make him look bigger")
-    if days != sorted(days):
-        out.append("after the opening shot, the physique shots go from the oldest day to the newest")
-
-    voice = planned(m, sound, timeline(shots)[-1][1] / FPS)
-    least = MONTAGE if voice else MONTAGE_ALONE
-    if len(shots) - 1 < least:
-        out.append(f"two silent poses are not a clip: at least {least} shots come before the last one" + ("" if voice else ", because nobody talks"))
-    if any(s.get("beside") for s in shots[:-1]) or not shots[-1].get("beside"):
-        return out + ["the last shot, and only that one, puts the same pose or lift from two dates beside each other: give it beside"]
-    last, before = shots[-1], shots[-2].get("join_to_next", "cut") if len(shots) > 1 else "cut"
-    left, right = _library(m, last), _library(m, last["beside"])
-    if before != "cut":
-        out.append("the two halves slide in by themselves, so the shot before them ends with a cut")
-    if not PAIR[0] - 0.05 <= last["end"] - last["start"] <= PAIR[1] + 0.05:
-        out.append(f"the two halves stay {PAIR[0]:g} to {PAIR[1]:g} s")
-    if not left or not right:
-        return out + ["both halves of the last shot come from the library: give their footage numbers"]
-    if (left["kind"], left.get("view")) != (right["kind"], right.get("view")):
-        out.append("the two halves show the same pose or lift, from the same side")
-    a, b = day_of(last), day_of(last["beside"])
-    if a and b and not a < b:
-        out.append("the older half is on the left, the newer one under beside, and they are from different days")
+        return ["only a then-and-now clip puts two photos beside each other"] if any(s.get("beside") for s in shots) else []
+    talk, photos = shots[:-3], shots[-3:]
+    if (len(photos) < 3 or not all(_library(m, s) for s in photos) or any(s.get("footage") is not None for s in talk)
+            or [bool(s.get("beside")) for s in photos] != [False, False, True] or not _library(m, photos[2]["beside"])):
+        return ["the pictures are: him talking, the older photo, the newer photo, then both (the older one with the newer under beside). Nothing else"]
+    out = []
+    if sum(s["end"] - s["start"] for s in talk) < TALK - 0.05:
+        out.append(f"he talks to the camera for {TALK:g} s or more before the first photo")
+    if not planned(m, sound, timeline(shots)[-1][1] / FPS):
+        out.append("two silent poses are not a clip: his voice runs through all of it")
+    if any(s.get("join_to_next", "cut") != "cut" for s in shots[len(talk) - 1:-1]):
+        out.append("the photos come in with plain cuts")
+    for s, (least, most), name in zip(photos, (PHOTO, PHOTO, PAIR), ("the older photo", "the newer photo", "both photos")):
+        if not least - 0.05 <= s["end"] - s["start"] <= most + 0.05:
+            out.append(f"{name}: {s['end'] - s['start']:.1f} s, it is {least:g} to {most:g} s")
+    old, new, both = photos
+    if (old["footage"], new["footage"]) != (both["footage"], both["beside"]["footage"]):
+        out.append("the last picture shows the same two again: the older one on the left, the newer one under beside")
+    a, b = _library(m, old), _library(m, new)
+    if (a["kind"], a.get("view")) != (b["kind"], b.get("view")):
+        out.append("both photos show the same pose or lift, from the same side")
+    days = {}
+    for s in (old, new):
+        days[s["footage"]] = filmed_on(m, s)
+        if not days[s["footage"]]:
+            out.append(f"nobody knows when footage {s['footage']} was filmed: the camera wrote no date in it. Say you are stuck and ask Ose for "
+                       f"the day; he saves it with: cards filmed {s['footage']} YYYY-MM-DD")
+    if all(days.values()) and not days[old["footage"]] < days[new["footage"]]:
+        out.append("the older photo comes first, and they are from different days")
     return out
 
 
@@ -608,11 +583,10 @@ def then_now_text_faults(m: Material, shots: list, written: str) -> list[str]:
 # ---------------------------------------------------------------- the first 15 seconds
 
 def opening_faults(m: Material, shots: list, sound: list, sets: list, total: float) -> list[dict]:
-    """A slow start or a long silence in the first 15 seconds: [{at, why}]. A set that is shown holds attention by itself, and so does a
-    montage nobody talks over; a pose doesn't."""
+    """A slow start or a long silence in the first 15 seconds: [{at, why}]. A set that is shown holds attention by itself; a
+    photo doesn't."""
     main, times = m.card["source"], timeline(shots)
-    said = planned(m, sound, total)
-    held = [(0, total)] if m.card.get("type") == THEN_NOW and not said and len(shots) > MONTAGE_ALONE else []
+    said, held = planned(m, sound, total), []
     for x in sets:
         for s, (a, _) in zip(shots, times):
             if int(s.get("source") or main) == int(x.get("source") or main) and s["start"] <= x["start"] + 0.05 and s["end"] >= x["end"] - 0.05:
@@ -697,7 +671,8 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
     check("audio_present", any(b - a > 0.2 for a, b in j["sound"]))
     length = media.shape(out)["duration"]
     check("lengths_match", abs(length - total) < 0.15, f"{length:.2f} s, planned {total:.2f}")
-    check("motion", len({_picture(out, total * (i + 0.5) / 8) for i in range(8)}) == 8, "eight moments compared")
+    moving = next((a / FPS for s, (a, _) in zip(edit["shots"], timeline(edit["shots"])) if _is_photo(m, s)), total)   # photos stand still
+    check("motion", len({_picture(out, moving * (i + 0.5) / 8) for i in range(8)}) == 8, "eight moments compared")
     check("hash", j["sha256"] == sha)
 
     plan = corrected(planned(m, edit["sound"], total), j["caption_fixes"])

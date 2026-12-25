@@ -153,9 +153,8 @@ class Agent:
         if plan.get("question"):
             t.append(f"A viewer asked: {plan['question']}. The subheader says that this answers a viewer; the caption may use the question.")
         if c["type"] == clip.THEN_NOW:
-            t.append("Then and now: his voice over a montage of dated physique shots and lifts, ending on the oldest and newest shot of the same pose beside "
-                     "each other. The day, and his height and weight where they are known for that day, are written for you. Title and subheader stay on all "
-                     "the way, so place them where they suit every shot.")
+            t.append("Then and now, one point and nothing else: he says it to the camera, then the older photo, then the newer one, then both beside each other, "
+                     "while he keeps talking. The day, height and weight are written above the photos for you, and the title leaves when the first photo comes.")
         for s in c["stretches"]:
             t.append(f"Also use source {s['source_id']}, {s['start_s']} to {s['end_s']} s, for its {s['use']}. {s['note']}")
         if json.loads((folder / "card.json").read_text())["must_open_on_physique"]:
