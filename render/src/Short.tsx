@@ -280,7 +280,7 @@ export const Short: React.FC<ShortProps> = (p) => {
               <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
               {p.hook.subtitle && <div style={SUBTITLE}>{p.hook.subtitle}</div>}
             </div>
-            <div style={{ marginTop: 10, fontWeight: 600, fontSize: 36, lineHeight: 1.25, ...edge(th, 0.7) }}>
+            <div style={{ marginTop: 12, fontWeight: 700, fontSize: 44, lineHeight: 1.2, ...edge(th, 0.7) }}>
               <FadeOut len={to - from} fade={to < durationInFrames ? DATE_FADE : 0} fadeIn={from ? DATE_FADE : 0}><div>{d.text}</div>{d.size && <div>{d.size}</div>}</FadeOut>
             </div>
           </div>
@@ -288,7 +288,7 @@ export const Short: React.FC<ShortProps> = (p) => {
       ))}
       {pair.map((d) => (
         <Sequence key={d.side} from={Math.round(d.from * FPS)} durationInFrames={Math.max(1, Math.round((d.to - d.from) * FPS))}>
-          <div style={{ position: "absolute", top: PAIR.labels, [d.side!]: 0, width: PAIR.width, textAlign: "center", fontFamily, color: "#fff", fontWeight: 700, fontSize: 42, lineHeight: 1.2, ...edge(th, 0.7) }}>
+          <div style={{ position: "absolute", top: PAIR.labels, [d.side!]: 0, width: PAIR.width, textAlign: "center", fontFamily, color: "#fff", fontWeight: 700, fontSize: 44, lineHeight: 1.15, ...edge(th, 0.7) }}>
             <div>{d.text}</div>{d.size && <div>{d.size}</div>}
           </div>
         </Sequence>

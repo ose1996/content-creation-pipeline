@@ -25,8 +25,8 @@ def one_of(*values) -> dict:
 def wrong(schema: dict, value, name="the call") -> str | None:
     """The first thing that does not fit the schema. Claude usually keeps to it, but nothing guarantees that."""
     kind = schema["type"]
-    fits = {"object": dict, "array": list, "string": str, "number": (int, float), "integer": int}[kind]
-    if not isinstance(value, fits) or isinstance(value, bool):
+    fits = {"object": dict, "array": list, "string": str, "number": (int, float), "integer": int, "boolean": bool}[kind]
+    if not isinstance(value, fits) or (isinstance(value, bool) and kind != "boolean"):
         return f"{name} must be {'an' if kind[0] in 'oa' else 'a'} {kind}"
     if "enum" in schema and value not in schema["enum"]:
         return f"{name} must be one of {', '.join(map(str, schema['enum']))}"

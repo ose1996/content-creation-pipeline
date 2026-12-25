@@ -510,7 +510,7 @@ def filmed_on(m: Material, shot: dict) -> date | None:
 def size(f: dict | None) -> str:
     """Height and weight Ose confirmed for the day this footage was filmed. Nothing without a weight: never one from another day."""
     d = (f or {}).get("details") or {}
-    return " · ".join([*([d["height"]] if d.get("height") else []), f"{float(d['weight']):g} lb"]) if d.get("weight") else ""
+    return " · ".join([*([d["height"].replace("′", "'").replace("″", '"')] if d.get("height") else []), f"{float(d['weight']):g} lb"]) if d.get("weight") else ""
 
 
 def date_labels(m: Material, shots: list) -> list[dict]:

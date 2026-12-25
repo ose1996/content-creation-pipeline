@@ -208,7 +208,7 @@ class ThenAndNow(Base):
         self.assertEqual([u["footage"] for u in clip.used(self.m, {"shots": [self.pair], "sound": []})], [40, 50])
         self.rows[1]["details"] = {"weight": 208, "height": "5′10″"}
         self.card(type="then_vs_now", footage=self.rows)
-        self.assertEqual(clip.date_labels(self.m, self.montage)[-1]["size"], "5′10″ · 208 lb")
+        self.assertEqual(clip.date_labels(self.m, self.montage)[-1]["size"], "5'10\" · 208 lb")
         self.card(type="live_lift", footage=self.rows)
         self.assertEqual((clip.date_labels(self.m, self.montage), len(clip.then_now_faults(self.m, self.montage, self.voice))), ([], 1))
 
@@ -348,7 +348,7 @@ class Tools(Base):
             kind = schema["type"]
             if kind == "object":
                 return {k: example(x) for k, x in schema["properties"].items()}
-            return [example(schema["items"])] if kind == "array" else {"string": "x", "number": 1.5, "integer": 1}[kind]
+            return [example(schema["items"])] if kind == "array" else {"string": "x", "number": 1.5, "integer": 1, "boolean": True}[kind]
         clip_file = self.dir / "final-1.mp4"
         clip_file.write_bytes(b"x")
         media.save(Path(f"{clip_file}.words.json"), {"sha256": media.sha256(clip_file), "duration": 1, "words": [], "sound": [], "captions": []})
@@ -357,7 +357,10 @@ class Tools(Base):
         for role, module in (("critic", critic_tools), ("second_look", look_tools)):
             with mock.patch.dict(os.environ, env), mock.patch.object(module, "serve", side_effect=lambda t, who, role=role: seen.update({role: t})):
                 module.main()
-        self.assertEqual(set(seen), {"editor", "critic", "second_look"})
+        self.then_and_now()
+        seen["then and now"] = editor_tools.tools(editor_tools.Editor(self.dir))
+        self.assertIn("push_in", json.dumps([t[2] for t in seen["then and now"]]))
+        self.assertEqual(set(seen), {"editor", "critic", "second_look", "then and now"})
         for role, some in seen.items():
             for name, _, schema, _ in some:
                 self.assertIsNone(mcp.wrong(schema, example(schema)), f"{role} {name}")
