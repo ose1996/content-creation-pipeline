@@ -564,6 +564,13 @@ class Whole(Base):
         if not (media.ROOT / "render/node_modules").exists():
             self.skipTest("the renderer is not installed")
         self.then_and_now()
+        photo = Path(temp.name) / "photo.mov"                                    # it comes in as a video that doesn't move
+        subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", "2", "-i", films["pose"], "-frames:v", "1", f"{photo}.jpg"], check=True)
+        subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-loop", "1", "-framerate", "30", "-i", f"{photo}.jpg", "-t", "10", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+                        "-movflags", "use_metadata_tags", "-metadata", "com.apple.quicktime.creationdate=2024-12-06T17:02:33-0500", photo], check=True)
+        self.sources["4"] = {"path": str(photo), "sha256": media.sha256(photo), "origin": {}}
+        self.rows[0]["details"]["photo"] = True
+        self.card(type="then_vs_now", footage=self.rows)
         media.save(self.dir / "opening.json", {k: {"said": "", "shown": ""} for k in editor_tools.OPENING})
         e = editor_tools.Editor(self.dir)
         with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS]
@@ -582,7 +589,7 @@ class Whole(Base):
         part = lambda t, x, wide: subprocess.run([FFMPEG, "-loglevel", "error", "-ss", str(t), "-i", out, "-frames:v", "1", "-vf",
             f"crop={wide}:740:{x}:650,scale=100:74,format=gray", "-f", "rawvideo", "-"], check=True, capture_output=True).stdout
         moved = lambda a, b, x, wide: sum(abs(p - q) > 40 for p, q in zip(part(a, x, wide), part(b, x, wide)))
-        self.assertTrue(all(n > 20 for n in (moved(9.5, 11, 10, 510), moved(9.5, 11, 556, 510), moved(3, 5, 10, 1060))))        # they run, alone and beside each other
+        self.assertTrue(all(n > 20 for n in (moved(9.5, 11, 10, 510), moved(9.5, 11, 556, 510), moved(3, 5, 10, 1060))))        # the photo too, by its slow zoom
         failing = lambda: {k: v["detail"] for k, v in clip.checks(self.m, out, edit, COPY, edit["sha256"])["checks"].items() if not v["ok"]}
         self.assertEqual(failing(), {})
         heard = json.loads(Path(f"{out}.words.json").read_text())

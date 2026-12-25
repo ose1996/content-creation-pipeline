@@ -35,6 +35,7 @@ FACE_FIRST = 2.0                           # seconds his face may lead before th
 SUBHEADER = 42                             # characters that fit on one line
 THEN_NOW = "then_vs_now"
 ALONE, PAIR = (3.0, 6.0), (4.5, 8.0)       # seconds each physique stays, and both beside each other
+ZOOM = 1.06                                # how much a photo grows while it is shown, so that it never stands still (Ose, 2026-12-25)
 YEARS_AGO = 365                            # days between them at least: a few weeks of progress carry no message
 TALK = 2.0                                 # seconds he talks to the camera at least before the first physique
 SINGLE, HALF = (1080, 1200), (534, 760)    # pixels of one physique alone, and of each beside the other
@@ -187,7 +188,7 @@ def _page(m: Material, shot: dict, count: int, encode: list, width: int, height:
                      "-q:v", 2, folder / f"s{i}-%04d.jpg")
         if len(list(folder.glob(f"s{i}-*.jpg"))) < count - 2:
             raise ValueError("a physique video ends before its shot does. Choose an earlier start")
-        places += [folder / f"s{i}-", *at]
+        places += [folder / f"s{i}-", *at, *((ZOOM, 0.25 if len(both) == 2 else 0.75) if _still(m, s) else (1, 0))]
     subprocess.run([str(server.home() / "bin/page"), str(folder / "p"), str(count), *map(str, places)], check=True)
     media.ffmpeg("-framerate", FPS, "-i", folder / "p%04d.jpg", "-vf", f"scale={width}:{height}:in_range=pc:out_range=tv,format=yuv420p",
                  "-color_range", "tv", *encode, out)
@@ -681,9 +682,7 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
     check("audio_present", any(b - a > 0.2 for a, b in j["sound"]))
     length = media.shape(out)["duration"]
     check("lengths_match", abs(length - total) < 0.15, f"{length:.2f} s, planned {total:.2f}")
-    times = [t for t in (total * (i + 0.5) / 60 for i in range(60)) if not any(          # a photo stands still
-        a <= t * FPS < b and _still(m, s) and not s.get("beside") for s, (a, b) in zip(edit["shots"], timeline(edit["shots"])))]
-    check("motion", len({_picture(out, times[int(len(times) * (i + 0.5) / 8)]) for i in range(8)}) == 8, "eight moments compared")
+    check("motion", len({_picture(out, total * (i + 0.5) / 8) for i in range(8)}) == 8, "eight moments compared")
     check("hash", j["sha256"] == sha)
 
     plan = corrected(planned(m, edit["sound"], total), j["caption_fixes"])

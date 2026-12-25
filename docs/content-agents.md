@@ -126,7 +126,8 @@ A clip whose voice is from a live mentions the lives in its captions. When the p
 
 A `then_vs_now` clip makes one point with four pictures: he talks to the camera, then an older physique, the newer one, and both beside each
 other (`beside` on the last shot), all under his voice. They play as video on black (`cards/mac/page.swift`) and are filmed a year or more apart. The
-older one may be a photo: a video that doesn't move, with `photo` in its details. Above each stands
+older one may be a photo: a video that doesn't move, with `photo` in its details, and it always gets a slow, slight zoom and drift
+(`ZOOM` in `cards/clip.py`). Above each stands
 the day it was filmed and his height and weight that day. Title and subheader leave when the first physique comes. The day is the
 camera's own, never the file's general one, which can be the day of an export. If the camera wrote none, drafts are refused and the Editor
 asks; `cards filmed 9 2026-12-06` saves Ose's answer. Weight comes from the file name ("front 210.mov") or
