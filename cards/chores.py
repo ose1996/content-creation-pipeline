@@ -1,6 +1,7 @@
 """Work the listener starts on a schedule, each as its own process: python -m cards.chores <name>
 
   fetch     new videos from Drive: copy, transcribe, add to the libraries
+  label     what is in each new B-roll video or photo: the lift, pose or meal, and its times (label.py)
   results   a snapshot of every post's numbers, once a day
   backup    the database and the private rules, skills and settings
   cleanup   Mac copies that Drive also has, and working files that can be made again
@@ -11,12 +12,15 @@ from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 from . import drive, media, profile, server
 
-NAMES = ("fetch", "results", "backup", "cleanup")
+NAMES = ("fetch", "label", "results", "backup", "cleanup")
 VIDEO = (".mov", ".mp4", ".m4v")
+PHOTO = (".jpg", ".jpeg", ".heic", ".png")   # in a B-roll folder
+PHOTO_SECONDS = 10
 SOUND = (".m4a", ".mp3", ".wav", ".aac")
 MEAL = re.compile(r"\b(meal|food|breakfast|lunch|dinner|snack|cook\w*|rice|chicken|steak|eggs?|oats?|shake)\b", re.I)
 KEEP_DAYS = 14
@@ -68,7 +72,7 @@ def fetch(con) -> str:
         for f in drive.files(folder["path"]):
             state, tries = done.get(f["ID"], (None, 0))
             suffix = Path(f["Name"]).suffix.lower()
-            if state == "done" or tries >= 3 or suffix not in VIDEO + SOUND:
+            if state == "done" or tries >= 3 or suffix not in VIDEO + (PHOTO if folder["kind"] == "broll" else SOUND):
                 continue
             if datetime.fromisoformat(f["ModTime"]) > datetime.now().astimezone() - timedelta(minutes=2):
                 continue                                         # it may still be uploading
@@ -87,9 +91,27 @@ def fetch(con) -> str:
     return f"{added} new"
 
 
+def still(photo: Path, sha: str) -> tuple[Path, str, dict]:
+    """A photo comes in as a video that doesn't move, so everything that works with footage works with it. The original stays beside it."""
+    out, upright = photo.with_name(f"{photo.name}.mov"), photo.with_name(f".{photo.name}.upright.jpg")
+    out.unlink(missing_ok=True)
+    try:
+        p = subprocess.run([str(server.home() / "bin/photo"), str(photo), str(upright)], capture_output=True, text=True)
+        if p.returncode:
+            raise ValueError(f"{photo.name} is not a photo that can be read")
+        taken = re.fullmatch(r"(\d{4}):(\d\d):(\d\d) (\S+)", p.stdout.strip())
+        date = ("-metadata", "com.apple.quicktime.creationdate={}-{}-{}T{}".format(*taken.groups())) if taken else ()
+        media.ffmpeg("-loop", 1, "-framerate", 30, "-i", upright, "-t", PHOTO_SECONDS, "-vf", "scale=in_range=pc:out_range=tv,format=yuv420p", "-c:v", "libx264",
+                     "-preset", "medium", "-crf", 16, "-movflags", "use_metadata_tags", *date, out)
+    finally:
+        upright.unlink(missing_ok=True)
+    out.chmod(0o400)
+    return out, media.sha256(out), {"photo": photo.name.split("-", 1)[-1], "photo_sha256": sha}
+
+
 def receive(con, folder: dict, f: dict) -> int:
     sha, kind = f.get("Hashes", {}).get("sha256"), folder["kind"]
-    known = sha and con.execute("select id from sources where content_hash = %s", [sha]).fetchone()
+    known = sha and con.execute("select id from sources where content_hash = %s or origin ->> 'photo_sha256' = %s", [sha, sha]).fetchone()
     if known:
         return known[0]
     path = server.home() / "media" / kind / f"{f['ID'][-8:]}-{f['Name']}"
@@ -98,8 +120,11 @@ def receive(con, folder: dict, f: dict) -> int:
     if known:
         path.unlink()
         return known[0]
+    photo = path.suffix.lower() in PHOTO
+    if photo:
+        path, sha, about = still(path, sha)
     size = media.meta(sha, path)
-    origin = {"drive_id": f["ID"], "path": f"{folder['path']}/{f['Name']}", "size": f["Size"]}
+    origin = {"drive_id": f["ID"], **about} if photo else {"drive_id": f["ID"], "path": f"{folder['path']}/{f['Name']}", "size": f["Size"]}
     if kind != "broll":                                          # ready before the Producer hears of it
         transcript = media.store(sha) / "transcript.json"
         if not transcript.exists():
@@ -110,11 +135,11 @@ def receive(con, folder: dict, f: dict) -> int:
             finally:
                 sound.unlink(missing_ok=True)
     source = con.execute("select add_source(%s, %s, %s::numeric, null, %s, %s, %s::jsonb)",
-                         [str(path), sha, size["duration"], kind, filmed_at(path) or f["ModTime"], json.dumps(origin)]).fetchone()[0]
+                         [str(path), sha, size["duration"], kind, filmed_at(path) or (None if kind == "broll" else f["ModTime"]), json.dumps(origin)]).fetchone()[0]
     if kind == "broll":
         what, details = from_name(f["Name"])
         con.execute("select add_footage(%s, %s, 0, %s::numeric, %s, %s, null, %s::jsonb)",
-                    [source, what, size["duration"], Path(f["Name"]).stem, details.pop("view", None), json.dumps(details)])
+                    [source, what, size["duration"], Path(f["Name"]).stem, details.pop("view", None), json.dumps({**details, "unlabelled": True, **({"photo": True} if photo else {})})])
     else:
         transcribe(con, source, sha, path)
     return source
@@ -136,7 +161,7 @@ def cleanup(con) -> str:
     for path, sha, origin in con.execute("""
             select s.path, s.content_hash, s.origin from sources s
              where s.received_at < now() - make_interval(days => %s)
-               and (s.producer_done_at is not null or s.kind = 'broll')
+               and case when s.kind = 'broll' then s.labeled_at else s.producer_done_at end is not null
                and not exists (select 1 from footage f where f.source_id = s.id and f.kind = 'physique')
                and not exists (select 1 from uses u where u.source_id = s.id and u.used_at > now() - make_interval(days => %s))
                and not exists (select 1 from cards c where c.status not in ('dropped', 'shelved', 'posted') and (c.source_id = s.id
@@ -157,8 +182,8 @@ def cleanup(con) -> str:
 # ---------------------------------------------------------------- running one
 
 def run(name: str) -> int:
-    from . import backup, results
-    work = {"fetch": fetch, "results": results.snapshot, "backup": lambda con: backup.make(), "cleanup": cleanup}[name]
+    from . import backup, label, results
+    work = {"fetch": fetch, "label": label.label, "results": results.snapshot, "backup": lambda con: backup.make(), "cleanup": cleanup}[name]
     with server.connect("cards_listener") as con:
         con.execute("select chore_started(%s)", [name])
         try:

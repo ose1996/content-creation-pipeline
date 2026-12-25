@@ -127,10 +127,11 @@ A clip whose voice is from a live mentions the lives in its captions. When the p
 A `then_vs_now` clip makes one point with four pictures: he talks to the camera, then an older physique, the newer one, and both beside each
 other (`beside` on the last shot), all under his voice. They play as video on black (`cards/mac/page.swift`) and are filmed a year or more apart. The
 older one may be a photo: a video that doesn't move, with `photo` in its details, and it always gets a slow, slight zoom and drift
-(`ZOOM` in `cards/clip.py`). Above each stands
+(`ZOOM` in `cards/clip.py`), here and in any other clip. Above each stands
 the day it was filmed and his height and weight that day. Title and subheader leave when the first physique comes. The day is the
 camera's own, never the file's general one, which can be the day of an export. If the camera wrote none, drafts are refused and the Editor
-asks; `cards filmed 9 2026-12-06` saves Ose's answer. Weight comes from the file name ("front 210.mov") or
+asks; `cards filmed 9 2026-12-06` saves Ose's answer for everything in that video. New physique footage without a camera date has no date at
+all until then, so it is never taken for a recent check-in. Weight comes from the file name ("front 210.mov") or
 `cards measured 30 210 --height "5'10"`, which covers all physique footage of that day. Without a weight for that very day only the date
 shows. Dates and weights in titles and captions must match them.
 
@@ -148,7 +149,8 @@ Switched on under `chores` in `agents.json`, in seconds between runs. Three fail
 
 | Job | Does |
 |---|---|
-| `fetch` | Lists the Drive folders, brings in new videos once they are fully uploaded, checks their hash, transcribes and adds them. Never writes to Drive |
+| `fetch` | Lists the Drive folders, brings in new videos once they are fully uploaded, checks their hash, transcribes and adds them. A photo in a B-roll folder (JPG, HEIC, PNG) comes in as a 10 s video that doesn't move. Never writes to Drive |
+| `label` | Looks at each new B-roll video or photo once and adds every set, pose or meal to the library, with its times (`agents/labeler.md`, Sonnet). Five per run. What it can't tell becomes a question in `cards status`; `cards label 41 "..."` answers it |
 | `results` | Reads each post's numbers from Metricool. A small Claude run makes the calls; the numbers are taken from the server's answer, not from what the model says |
 | `backup` | Database and private files, the newest 14 kept, on this Mac. The password file is left out |
 | `cleanup` | Removes local copies that Drive has with the same hash and old work files that can be made again. Never physique footage. Logged in `logs/cleanup.log` |

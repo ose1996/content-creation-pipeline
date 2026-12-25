@@ -110,6 +110,13 @@ def alerts(con) -> list[tuple[str, str]]:
     for e in con.execute("""select distinct on (type, payload ->> 'reason') * from events where card_id is null and source_id is null
                               and type = 'needs.ose' and created_at > now() - interval '1 day' order by type, payload ->> 'reason', id desc"""):
         out.append(("Needs you", f"{e['payload']['reason']} ({when(e['created_at'])})"))
+    for f in con.execute("""select f.id, f.kind, f.filmed_at, f.details, coalesce(s.origin ->> 'photo', regexp_replace(s.path, '.*/', '')) as name from footage f
+                              join sources s on s.id = f.source_id where not f.details ? 'unlabelled'
+                               and (f.details ? 'question' or (f.kind = 'physique' and f.filmed_at is null)) order by f.id"""):
+        if "question" in f["details"]:
+            out.append(("Needs you", f"{f['name']}: {f['details']['question']} Answer: cards label {f['id']} \"...\""))
+        if f["kind"] == "physique" and not f["filmed_at"]:
+            out.append(("Needs you", f"{f['name']}: when was this? The camera wrote no date. Answer: cards filmed {f['id']} 2026-12-06"))
     e = con.execute("""select * from events where type = 'checkin.needed' and not exists (select 1 from footage f where f.kind = 'physique'
                          and f.added_at > events.created_at) order by id desc limit 1""").fetchone()
     if e:
@@ -298,12 +305,19 @@ def cmd_tag(a) -> None:
 def cmd_filmed(a) -> None:
     """Ose's word for the day some footage was filmed. It is used on screen instead of the camera's own date."""
     with ose() as con:
+        n = con.execute("select set_filmed(%s, %s) n", [a.footage, a.day]).fetchone()["n"]
+    print(f"Footage {a.footage} was filmed on {a.day:%b} {a.day.day}, {a.day.year}" + (f", with {n - 1} more from the same video" if n > 1 else ""))
+
+
+def cmd_label(a) -> None:
+    """Ose's answer to a question about footage, or a better label."""
+    with ose() as con:
         f = con.execute("select * from footage where id = %s", [a.footage]).fetchone()
         if not f:
             raise SystemExit(f"There is no footage {a.footage}")
-        con.execute("select add_footage(%s, %s, %s, %s, %s, %s, null, %s)", [f["source_id"], f["kind"], f["start_s"], f["end_s"], f["label"], f["view"],
-                                                                         Jsonb({**f["details"], "filmed_on": a.day.isoformat()})])
-    print(f"Footage {a.footage} was filmed on {a.day:%b} {a.day.day}, {a.day.year}")
+        con.execute("select add_footage(%s, %s, %s, %s, %s, %s, null, %s)", [f["source_id"], f["kind"], f["start_s"], f["end_s"], a.label, f["view"],
+                                                                         Jsonb({k: v for k, v in f["details"].items() if k != "question"})])
+    print(f"Footage {a.footage}: {a.label}")
 
 
 def cmd_measured(a) -> None:
@@ -575,6 +589,9 @@ def parser() -> argparse.ArgumentParser:
     s = add("filmed", cmd_filmed, "Say on which day some footage was filmed, if the camera didn't")
     s.add_argument("footage", type=int)
     s.add_argument("day", type=date.fromisoformat, help="like 2026-12-06")
+    s = add("label", cmd_label, "Say what some footage shows, or answer the question about it")
+    s.add_argument("footage", type=int)
+    s.add_argument("label")
     s = add("measured", cmd_measured, "Save height and weight on the day some physique footage was filmed")
     s.add_argument("footage", type=int)
     s.add_argument("weight", type=float, help="in pounds")

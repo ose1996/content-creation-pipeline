@@ -1,0 +1,73 @@
+"""New B-roll and photos say what they are by themselves: a model looks at the pictures and names each set, pose or meal, with its times.
+
+One small Claude run per video, once. Code checks the answer; the day comes from the camera, never from the model.
+"""
+import json
+import os
+from pathlib import Path
+import sys
+
+from . import claude, media, profile, server
+from .clip import Material
+
+AT_ONCE = 5                                # videos per run of the job, so that a big upload doesn't use up the plan at once
+BUDGET = 1.0                               # dollars for one video
+
+
+def label(con) -> str:
+    done, failed = 0, []
+    for source, path, sha, seconds, origin in con.execute("""select id, path, content_hash, duration_s, origin from sources
+            where kind = 'broll' and labeled_at is null and label_tries < 3 order by label_tries, received_at desc limit %s""", [AT_ONCE]).fetchall():
+        name = origin.get("photo") or Path(path).name
+        try:                                                     # a pause (no usage left, an outage) is nobody's failure: it ends the job
+            one(con, source, path, sha, float(seconds), origin)
+            done += 1
+        except claude.Paused:
+            raise
+        except Exception as e:
+            con.execute("select label_failed(%s, %s, %s)", [source, name, str(e)[:300]])
+            failed.append(f"{name}: {e}")
+    if failed:
+        raise ValueError("; ".join(failed))
+    return f"{done} labelled"
+
+
+def one(con, source: int, path: str, sha: str, seconds: float, origin: dict) -> None:
+    folder = server.home() / "labels" / str(source)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    media.save(folder / "card.json", {"source": source, "near": [0, seconds], "photo": bool(origin.get("photo")),
+                                      "sources": {str(source): {"path": path, "sha256": sha, "origin": origin, "kind": "broll"}}})
+    Material(folder).video(source)                               # brings it back from Drive if the Mac copy is gone
+    answer = folder / "answer.json"
+    if not answer.exists():                                      # a run cut off after the answer is not paid for twice
+        ask(con, folder, source, seconds, origin)
+    if not answer.exists():
+        raise ValueError("no answer was given")
+    con.execute("select save_labels(%s, %s::jsonb, %s)", [source, json.dumps(rows(con, source, json.loads(answer.read_text()), origin)),
+                                                         media.camera_date(sha, path) is not None])
+
+
+def rows(con, source: int, said: list, origin: dict) -> list:
+    """The answer as footage. What the file's name said about his weight stays with his physique."""
+    named = con.execute("select details from footage where source_id = %s and details ? 'unlabelled'", [source]).fetchone()
+    known = {k: v for k, v in (named[0] if named else {}).items() if k in ("weight", "when")}
+    out = []
+    for r in said:
+        details = {k: r[k].strip() for k in ("outfit", "others", "question") if (r.get(k) or "").strip()}
+        details |= (known if r["kind"] == "physique" else {}) | ({"photo": True} if origin.get("photo") else {})
+        out.append({"kind": r["kind"], "start": r["start"], "end": r["end"], "label": ("PHOTO: " if origin.get("photo") else "") + r["label"].strip(),
+                    "view": r.get("view") if r["kind"] == "physique" else None, "details": details})
+    return out
+
+
+def ask(con, folder: Path, source: int, seconds: float, origin: dict) -> None:
+    model = con.execute("select current_model('labeler')").fetchone()[0]
+    system, config = folder / "system.md", folder / "mcp.json"
+    system.write_text("\n\n".join(s[2] for s in profile.skills("labeler")).replace("{creator}", profile.load()["creator"]))
+    env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(media.ROOT), "CARDS_HOME": str(server.home()),
+           "CARDS_STUDIO": str(media.STUDIO), "WHO": f"labeler source{source}", "VDIR": str(folder), **{k: os.environ[k] for k in ("CARDS_RUN",) if k in os.environ}}
+    media.save(config, {"mcpServers": {"clip": {"command": sys.executable, "args": ["-m", "cards.label_tools"], "env": env}}})
+    task = (f"This is a photo, stored as a video of {seconds:g} s that doesn't move. Label it." if origin.get("photo")
+            else f"A new video of {seconds:.2f} s. Label what is in it.")
+    cmd = claude.command(task, model, system, config, "mcp__clip", BUDGET, {}, ["--no-session-persistence"])
+    claude.run(cmd, model, folder, "labeler", stall=600)

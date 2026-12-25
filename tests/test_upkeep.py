@@ -3,11 +3,14 @@ Claude, Drive and Metricool are replaced by stand-ins; nothing leaves the Mac.
 
 Run: .venv/bin/python -m unittest tests.test_upkeep
 """
-from datetime import datetime, timedelta, timezone
+import contextlib
+from datetime import date, datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -16,7 +19,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards import backup, chores, claude, cli, drive, launcher, listener, media, procs, results, server, service
+from cards import backup, chores, claude, cli, drive, label, label_tools, launcher, listener, media, procs, results, server, service
 from tests import test_cards, test_listener
 from tests.test_cards import FFMPEG, film, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
 from tests.test_listener import alive
@@ -231,7 +234,7 @@ else:
         self.assertEqual(self.sql("select words from lines where source_id = %s", source), [("Keep the heel down",)])
         self.assertEqual(self.sql("select type from events where source_id = %s", source), [("source.received",)])
         self.assertEqual(self.sql("select f.kind, f.view, f.details from footage f join sources s on s.id = f.source_id where s.content_hash = %s", pose),
-                         [("physique", "front", {"weight": 210.0})])
+                         [("physique", "front", {"weight": 210.0, "unlabelled": True})])
         self.assertEqual(self.sql("select e.type from events e join sources s on s.id = e.source_id where s.content_hash = %s", pose), [("source.added",)])
         self.assertEqual(self.heard.call_count, 1)
         self.assertNotRegex((self.cloud / "calls").read_text(), r"(?m)^(?!lsjson|copyto).")
@@ -260,11 +263,105 @@ else:
             return {n: Path(p).exists() for n, (_, p) in rows.items()}
         self.assertEqual(set(clean().values()), {True})              # too new
         self.sql("update sources set received_at = now() - interval '30 days' returning 1")
+        self.assertEqual(set(clean().values()), {True})              # nobody has looked at them yet, one may be physique
+        self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
         self.assertEqual(clean(), {"bench.mp4": False, "back.mp4": True, "gone.mp4": True, "needed.mp4": True})
         self.assertIn("bench.mp4", (self.home / "logs/cleanup.log").read_text())
         path, origin = self.sql("select path, origin from sources where id = %s", rows["bench.mp4"][0])[0]
         drive.bring_back({"path": path, "sha256": shas["bench.mp4"], "origin": origin})
         self.assertEqual(media.sha256(path), shas["bench.mp4"])
+
+    CLAUDE = """
+import json, sys
+a = sys.argv
+env = json.load(open(a[a.index('--mcp-config') + 1]))['mcpServers']['clip']['env']
+open({log!r}, 'a').write(env['WHO'] + '\\n')
+said = json.load(open({plan!r}))
+if said == 'limit':
+    print(json.dumps({{"type": "assistant", "error": "rate_limit", "message": {{"model": "<synthetic>", "content": [{{"type": "text", "text": "You have hit your usage limit"}}]}}}}))
+    sys.exit(1)
+if said:
+    open(env['VDIR'] + '/answer.json', 'w').write(json.dumps(said))
+"""
+
+    def label(self, said):
+        (self.tmp / "said.json").write_text(json.dumps(said))
+        program = self.program("claude", self.CLAUDE.format(log=str(self.tmp / "asked"), plan=str(self.tmp / "said.json")))
+        with mock.patch.dict(os.environ, {"CARDS_CLAUDE": program}), server.connect("cards_listener") as con:
+            return label.label(con)
+
+    def rows(self, sha256):
+        return self.sql("""select f.id, f.kind, f.start_s::float, f.end_s::float, f.label, f.view, f.details, f.filmed_at from footage f
+                           join sources s on s.id = f.source_id where s.content_hash = %s order by f.start_s""", sha256)
+
+    def test_new_footage_is_labelled_once_and_ose_answers_what_is_unclear(self):
+        self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
+        pose = self.put("Broll", "IMG_0777 208.mov", 710)
+        self.fetch()
+        with self.assertRaises(claude.Paused):                       # out of usage: it waits, and nobody failed
+            self.label("limit")
+        with self.assertRaisesRegex(ValueError, "no answer was given"):
+            self.label(None)
+        self.assertEqual(self.sql("select label_tries from sources where content_hash = %s", pose), [(1,)])
+        front = {"kind": "physique", "start": 0, "end": 1, "label": "relaxed front", "view": "front", "outfit": "grey sweatpants", "others": "none"}
+        press = {"kind": "lift", "start": 1, "end": 2, "label": "chest press", "outfit": "", "others": "none", "question": "Which machine is this?"}
+        self.assertEqual(self.label([front, press]), "1 labelled")
+        self.assertEqual(self.label([front]), "0 labelled")
+        a, b = self.rows(pose)
+        self.assertEqual(a[1:7], ("physique", 0, 1, "relaxed front", "front", {"weight": 208.0, "outfit": "grey sweatpants", "others": "none"}))
+        self.assertEqual((b[1:6], b[6]["question"]), (("lift", 1, 2, "chest press", None), "Which machine is this?"))
+        self.assertIsNone(a[7])                                      # the upload day is not the day it was filmed
+
+        def told():
+            with server.connect("cards_ose", row_factory=cli.dict_row) as con:
+                return [t for _, t in cli.alerts(con) if "IMG_0777" in t]
+        self.assertEqual(len(told()), 2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_label(mock.Mock(footage=b[0], label="Hoist chest press"))
+            cli.cmd_filmed(mock.Mock(footage=a[0], day=date(2019, 5, 30)))
+        self.assertEqual(told(), [])
+        a, b = self.rows(pose)
+        self.assertEqual((a[7].date(), a[6]["filmed_on"], b[4], "question" in b[6]), (date(2019, 5, 30), "2019-05-30", "Hoist chest press", False))
+
+    def test_a_photo_comes_in_as_footage_with_the_day_it_was_taken(self):
+        self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
+        server.helpers()
+        for name, when in (("IMG_1.JPG", "2019:05:30 10:23:49"), ("IMG_2.HEIC", None)):
+            f = self.cloud / "Broll" / name
+            subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", "0.5", "-i", self.film(when), "-frames:v", "1", f"{f}.jpg"], check=True)
+            if when:                                                 # the camera's date, as an iPhone writes it in the photo
+                tag = lambda n, kind, count, value: struct.pack("<HHII", n, kind, count, value)
+                exif = b"II*\0" + struct.pack("<IH", 8, 1) + tag(0x8769, 4, 1, 26) + bytes(4) + struct.pack("<H", 1) + tag(0x9003, 2, 20, 44) + bytes(4) + when.encode() + b"\0"
+                raw = Path(f"{f}.jpg").read_bytes()
+                f.write_bytes(raw[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 8) + b"Exif\0\0" + exif + raw[2:])
+            else:
+                subprocess.run(["/usr/bin/sips", "-s", "format", "heic", f"{f}.jpg", "--out", str(f)], check=True, capture_output=True)
+            listed = json.loads((self.cloud / "Broll/list.json").read_text())
+            listed.append({"ID": f"id-{name}", "Name": name, "Path": name, "Size": f.stat().st_size, "ModTime": "2026-12-25T21:09:10Z", "Hashes": {"sha256": media.sha256(f)}})
+            (self.cloud / "Broll/list.json").write_text(json.dumps(listed))
+            (self.cloud / "Lives/list.json").write_text(json.dumps([{**listed[0], "ID": "elsewhere"}]))           # only B-roll takes photos
+        self.assertEqual((self.fetch(), self.fetch()), ("2 new", "0 new"))
+        got = {o["photo"]: (h, p) for h, p, o in self.sql("select content_hash, path, origin from sources where origin ? 'photo'")}
+        self.assertEqual({n: media.camera_date(*x) for n, x in got.items()}, {"IMG_1.JPG": "2019-05-30", "IMG_2.HEIC": None})
+        self.assertEqual({round(media.shape(p)["duration"]) for _, p in got.values()}, {chores.PHOTO_SECONDS})
+        said = {"kind": "physique", "start": 0, "end": 10, "label": "relaxed front", "view": "front", "outfit": "", "others": "none"}
+        self.assertEqual(self.label([said]), "2 labelled")
+        row, = self.rows(got["IMG_1.JPG"][0])
+        self.assertEqual((row[4], row[6]["photo"], str(row[7].date())), ("PHOTO: relaxed front", True, "2019-05-30"))
+        self.assertIsNone(self.rows(got["IMG_2.HEIC"][0])[0][7])
+
+    def film(self, tone):
+        f = self.tmp / "picture.mp4"
+        film(f, 2, tone=300 if tone else 900, size="270x480" if tone else "360x640")
+        return f
+
+    def test_answers_that_cannot_be_right_are_refused(self):
+        lift = {"kind": "lift", "start": 1, "end": 5, "label": "row"}
+        for rows, photo, why in (([lift], False, None), ([], False, "1 to 20"), ([{**lift, "end": 11}], False, "between 0 and 10.0"), ([{**lift, "label": " "}], False, "no label"),
+                                 ([{**lift, "kind": "physique"}], False, "front, back or side"), ([lift, {**lift, "start": 4, "end": 8}], False, "overlap"),
+                                 ([lift], True, "this is a photo")):
+            got = "; ".join(label_tools.faults(rows, 10, photo))
+            self.assertTrue(why in got if why else not got, (rows, got))
 
     def test_file_names(self):
         for name, want in {"front 210.mov": ("physique", {"view": "front", "weight": 210.0}), "IMG_0232 210.MOV": ("other", {"weight": 210.0}),

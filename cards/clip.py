@@ -172,21 +172,23 @@ def _framed(m: Material, shot: dict) -> bool:
 
 def _still(m: Material, shot: dict) -> bool:
     """Is it a photo? Those come into the library as a video that doesn't move."""
-    return bool(((_library(m, shot) or {}).get("details") or {}).get("photo"))
+    if (m.card["sources"].get(str(shot.get("source") or m.card["source"]), {}).get("origin") or {}).get("photo"):
+        return True
+    return any((f.get("details") or {}).get("photo") for k in ("physique", "footage") for f in m.card.get(k, []) if f["footage"] == shot.get("footage"))
 
 
 def _page(m: Material, shot: dict, count: int, encode: list, width: int, height: int, out: Path) -> None:
-    """One physique running on black, or two beside each other, for this many pictures."""
+    """One physique running on black, or two beside each other, for this many pictures. In any other clip: one photo that fills the picture."""
     folder = Path(f"{out}.page")
     folder.mkdir()
     both, places = [shot, shot["beside"]] if shot.get("beside") else [shot], []
-    shape = HALF if len(both) == 2 else SINGLE
-    for i, (s, at) in enumerate(zip(both, HALVES_AT if len(both) == 2 else (SINGLE_AT,))):
+    shape, spots = (HALF, HALVES_AT) if len(both) == 2 else (SINGLE, (SINGLE_AT,)) if _framed(m, shot) else ((1080, 1920), ((0, 0),))
+    for i, (s, at) in enumerate(zip(both, spots)):
         v = m.video(s.get("source"))
         x, y, w, h = _region(s, media.meta(v["sha256"], v["path"]), shape)
         media.ffmpeg("-ss", s["start"], "-i", v["path"], "-vf", f"crop={w}:{h}:{x}:{y},scale={shape[0]}:{shape[1]}", "-an", "-r", FPS, "-frames:v", count,
                      "-q:v", 2, folder / f"s{i}-%04d.jpg")
-        if len(list(folder.glob(f"s{i}-*.jpg"))) < count - 2:
+        if len(list(folder.glob(f"s{i}-*.jpg"))) < count - 2 and not _still(m, s):
             raise ValueError("a physique video ends before its shot does. Choose an earlier start")
         places += [folder / f"s{i}-", *at, *((ZOOM, 0.25 if len(both) == 2 else 0.75) if _still(m, s) else (1, 0))]
     subprocess.run([str(server.home() / "bin/page"), str(folder / "p"), str(count), *map(str, places)], check=True)
@@ -221,6 +223,10 @@ def draft(m: Material, shots: list, sound: list, out: Path) -> float:
     work.mkdir()
     try:
         parts = []
+        for i, p in enumerate(plan):                             # a photo is made to move first, with some to spare for a join
+            if p["region"] is not None and _still(m, p["shot"]):
+                _page(m, p["shot"], round(p["seconds"] * FPS) + max(JOINS.values()) + 1, encode, width, height, work / f"photo{i}.mp4")
+                p.update(path=work / f"photo{i}.mp4", at=0, filter="null")
         for i, p in enumerate(plan):
             lead = plan[i - 1]["join"] if i else 0               # the join before it already showed these pictures
             count = round(p["seconds"] * FPS) - lead

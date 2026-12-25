@@ -438,6 +438,24 @@ class Lives(Base):
         self.assertTrue((self.dir / "submit.json").exists())
 
 
+class Photos(Base):
+    def test_a_photo_moves_in_any_clip_also_through_a_fade(self):
+        still = Path(temp.name) / "still.mov"
+        subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", "2", "-i", films["pose"], "-frames:v", "1", f"{still}.jpg"], check=True)
+        subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-loop", "1", "-framerate", "30", "-i", f"{still}.jpg", "-t", "10", "-pix_fmt", "yuv420p", "-c:v", "libx264", still], check=True)
+        self.sources["7"] = {"path": str(still), "sha256": media.sha256(still), "origin": {"photo": "IMG_1.JPG"}}
+        self.card()
+        photo, talk = {"source": 7, "start": 1, "end": 4, "join_to_next": "fade"}, {"start": 1, "end": 3}
+        moving = {}
+        for name, source in (("photo", 7), ("video", 2)):
+            out = self.dir / f"{name}.mp4"
+            self.assertAlmostEqual(clip.draft(self.m, [{**photo, "source": source}, talk], [{"start": 1, "end": 5, "at": 0}], out), 5, 1)
+            self.assertEqual(clip._still(self.m, {**photo, "source": source}), name == "photo")
+            moving[name] = len({clip._picture(out, t) for t in (0.1, 0.8, 1.5, 2.2, 2.9)})
+        self.assertEqual(moving["photo"], 5)
+        self.assertEqual(list(self.dir.glob("*.work")), [])
+
+
 class Rendering(Base):
     def lock(self):
         return self.studio / "workspace/.render.lock"
