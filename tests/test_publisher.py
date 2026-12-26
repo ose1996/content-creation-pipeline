@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
+import unittest
 from unittest import mock
 from zoneinfo import ZoneInfo
 
@@ -17,7 +19,7 @@ from cards.agents import agent, publisher, timing, trial
 from cards.creator import skillbook, slots
 from cards.db import server
 from cards.interfaces import telegram
-from cards.media import share
+from cards.media import metricool, share
 from tests import test_telegram
 from tests.test_cards import setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
 
@@ -195,6 +197,40 @@ class Posts(Base):
             self.con["cards_publisher"].execute("select dry_run(%s, %s, 1, %s, 'x')", [job["token"], card, Jsonb({"tiktok": {}})])
 
 
+class Drafts(unittest.TestCase):
+    """A stand-in for Metricool: what the session's stream would hold."""
+
+    def setUp(self):
+        self.info = {"providers": [{"network": "tiktok"}], "text": "Keep the heel down. 💪", "media": ["https://d/x"], "draft": True, "autoPublish": False,
+                     "publicationDate": {"dateTime": "2027-01-05T07:30:00", "timezone": "America/New_York"}, "tiktokData": {"title": "Heel"}}
+        self.wanted = {"blogId": "1", "date": "2027-01-05T07:30:00-05:00", "info": json.dumps(self.info)}
+
+    def stream(self, args=None, result=None, error=False, calls=1):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        f = Path(folder.name) / "s.jsonl"
+        text = json.dumps({"data": {**self.info, "uuid": "9", "media": ["https://static/x.mp4"]}}) if result is None else result
+        use = [{"type": "tool_use", "id": str(n), "name": metricool.CREATE, "input": args or self.wanted} for n in range(calls)]
+        rows = [{"subtype": "init", "tools": [metricool.CREATE]}, {"message": {"content": use}}]
+        if result != "":
+            rows.append({"message": {"content": [{"type": "tool_result", "tool_use_id": "0", "is_error": error, "content": text}]}})
+        f.write_text("\n".join(json.dumps(r) for r in rows))
+        return f
+
+    def test_the_servers_answer_is_compared_with_what_was_approved(self):
+        post = metricool.answer(self.stream(), self.wanted)
+        self.assertEqual(metricool.differences(post, self.info), [])
+        self.assertEqual(metricool.differences({**post, "text": "Other", "draft": False, "tiktokData": {}}, self.info), ["text", "draft", "tiktokData.title"])
+
+    def test_only_a_clear_no_may_be_tried_again(self):
+        for bad in ({"calls": 0}, {"result": "no such brand", "error": True}):
+            with self.assertRaises(ValueError):
+                metricool.answer(self.stream(**bad), self.wanted)
+        for unsure in ({"calls": 2}, {"result": ""}, {"result": "fine!"}, {"args": {**self.wanted, "info": "{}"}}):
+            with self.assertRaises(metricool.Unclear, msg=unsure):
+                metricool.answer(self.stream(**unsure), self.wanted)
+
+
 class Learning(Base):
     def setUp(self):
         super().setUp()
@@ -247,5 +283,4 @@ class Learning(Base):
 
 
 if __name__ == "__main__":
-    import unittest
     unittest.main()
