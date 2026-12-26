@@ -1,5 +1,7 @@
 # ADR-0005: One render at a time, under a lock the renderer owns
 
+**TL;DR:** Agents may work side by side, but only one renders at a time, under a lock it took itself, and never on a nearly full disk.
+
 **Status:** accepted, 2026-12-24
 
 **Context.** Renders are heavy, the Mac also runs the older pipeline, and the disk fills up.

@@ -6,7 +6,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from . import profile, server
+from cards.creator import profile
+from cards.db import server
 
 KEEP_FREE = 16e9                                                 # bytes that stay free after a download
 

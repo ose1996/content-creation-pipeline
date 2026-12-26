@@ -3,9 +3,9 @@ import json
 import os
 from pathlib import Path
 
-from . import clip, media
-from .mcp import NUMBER, TEXT, many, obj, one_of, serve
-from .source_tools import Look
+from cards.media import clip, media
+from cards.agents.mcp import NUMBER, TEXT, many, obj, one_of, serve
+from cards.agents.source_tools import Look
 
 
 def main() -> None:

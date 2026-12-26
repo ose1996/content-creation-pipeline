@@ -21,7 +21,8 @@ import time
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import launcher, procs, server
+from cards.db import server
+from cards.runtime import launcher, procs
 
 SWEEP = 30          # seconds between looks at the queue when nothing wakes us
 LOOK = 2            # seconds between looks at what the runs have started

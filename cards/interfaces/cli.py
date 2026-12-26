@@ -17,7 +17,10 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from . import backup, chores, launcher, media, profile, server, service
+from cards.creator import profile
+from cards.db import backup, server
+from cards.media import media
+from cards.runtime import chores, launcher, service
 
 ROOT = media.ROOT
 STUDIO = media.STUDIO
@@ -503,7 +506,8 @@ def cmd_listener(a) -> None:
 
 
 def cmd_telegram(a) -> None:
-    from . import share, telegram
+    from cards.interfaces import telegram
+    from cards.media import share
     if a.action == "setup":
         import getpass
         share.folder()                                          # refuse now if the profile has no folder for clips

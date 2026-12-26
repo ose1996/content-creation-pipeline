@@ -12,7 +12,8 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards import agent, clip, editor_tools
+from cards.agents import agent, editor_tools
+from cards.media import clip
 from tests import test_listener
 from tests.test_cards import COPY, DEFECT, PLAN, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
 

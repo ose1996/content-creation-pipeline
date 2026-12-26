@@ -14,7 +14,10 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards import clip, critic_tools, editor_tools, look_tools, mcp, media, profile, server
+from cards.agents import critic_tools, editor_tools, look_tools, mcp
+from cards.creator import profile
+from cards.db import server
+from cards.media import clip, media
 from tests.test_cards import FFMPEG, film, sha
 
 COPY = {p: {"title": "t", "caption": "c", "hashtags": []} for p in profile.PLATFORMS}

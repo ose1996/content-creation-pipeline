@@ -9,8 +9,11 @@ import sys
 
 from psycopg.types.json import Jsonb
 
-from . import claude, media, profile, server
-from .clip import Material
+from cards.agents import claude
+from cards.creator import profile
+from cards.db import server
+from cards.media import media
+from cards.media.clip import Material
 
 AT_ONCE = 5                                # videos per run of the job, so that a big upload doesn't use up the plan at once
 BUDGET = 1.0                               # dollars for one video
@@ -68,7 +71,7 @@ def ask(con, folder: Path, source: int, seconds: float, origin: dict) -> None:
     system.write_text("\n\n".join(s[2] for s in profile.skills("labeler")).replace("{creator}", profile.load()["creator"]))
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(media.ROOT), "CARDS_HOME": str(server.home()),
            "CARDS_STUDIO": str(media.STUDIO), "WHO": f"labeler source{source}", "VDIR": str(folder), **{k: os.environ[k] for k in ("CARDS_RUN",) if k in os.environ}}
-    media.save(config, {"mcpServers": {"clip": {"command": sys.executable, "args": ["-m", "cards.label_tools"], "env": env}}})
+    media.save(config, {"mcpServers": {"clip": {"command": sys.executable, "args": ["-m", "cards.agents.label_tools"], "env": env}}})
     task = (f"This is a photo, stored as a video of {seconds:g} s that doesn't move. Label it." if origin.get("photo")
             else f"A new video of {seconds:.2f} s. Label what is in it.")
     cmd = claude.command(task, model, system, config, "mcp__clip", BUDGET, {}, ["--no-session-persistence"])

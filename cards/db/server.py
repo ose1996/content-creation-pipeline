@@ -156,7 +156,7 @@ def helpers() -> None:
     """Build the two small Mac programs that clips need, again whenever their source changed."""
     folder = home() / "bin"
     folder.mkdir(mode=0o700, exist_ok=True)
-    for source in (Path(__file__).parent / "mac").glob("*.swift"):
+    for source in (Path(__file__).parents[1] / "media" / "mac").glob("*.swift"):
         text, mark = source.read_text(), folder / f"{source.stem}.source"
         if (folder / source.stem).exists() and mark.exists() and mark.read_text() == text:
             continue

@@ -1,4 +1,4 @@
-"""Work the listener starts on a schedule, each as its own process: python -m cards.chores <name>
+"""Work the listener starts on a schedule, each as its own process: python -m cards.runtime.chores <name>
 
   fetch     new videos from Drive: copy, transcribe, add to the libraries
   label     what is in each new B-roll video or photo: the lift, pose or meal, and its times (label.py)
@@ -17,7 +17,9 @@ import shutil
 import subprocess
 import sys
 
-from . import drive, media, profile, server
+from cards.creator import profile
+from cards.db import server
+from cards.media import drive, media
 
 NAMES = ("fetch", "label", "results", "backup", "cleanup")
 VIDEO = (".mov", ".mp4", ".m4v")
@@ -198,7 +200,9 @@ def squeeze(log: Path) -> int:
 
 
 def run(name: str) -> int:
-    from . import backup, label, results
+    from cards.agents import label
+    from cards.db import backup
+    from cards.media import results
     work = {"fetch": fetch, "label": label.label, "results": results.snapshot, "backup": lambda con: backup.make(), "cleanup": cleanup}[name]
     with server.connect("cards_listener") as con:
         con.execute("select chore_started(%s)", [name])

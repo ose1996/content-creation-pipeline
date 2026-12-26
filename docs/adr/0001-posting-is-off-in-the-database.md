@@ -1,5 +1,7 @@
 # ADR-0001: Posting is off in the database itself
 
+**TL;DR:** Posting is off unless the admin turns it on by hand in the database; no agent, login or function can turn it on.
+
 **Status:** accepted, 2026-12-24
 
 **Context.** Agents run without anyone watching. A setting in a file or a flag in code can be changed by mistake, by an agent or by a bad merge.

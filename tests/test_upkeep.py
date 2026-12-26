@@ -21,7 +21,11 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards import backup, chores, claude, cli, drive, label, label_tools, launcher, listener, media, procs, results, server, service
+from cards.agents import claude, label, label_tools
+from cards.db import backup, server
+from cards.interfaces import cli
+from cards.media import drive, media, results
+from cards.runtime import chores, launcher, listener, procs, service
 from tests import test_cards, test_listener
 from tests.test_cards import FFMPEG, film, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
 from tests.test_listener import alive

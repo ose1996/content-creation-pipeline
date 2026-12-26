@@ -13,7 +13,9 @@ from unittest import mock
 import psycopg
 from psycopg.rows import dict_row
 
-from cards import server, share, telegram
+from cards.db import server
+from cards.interfaces import telegram
+from cards.media import share
 from tests import test_cards
 from tests.test_cards import setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
 

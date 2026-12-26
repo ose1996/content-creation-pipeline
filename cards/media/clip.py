@@ -21,8 +21,10 @@ import subprocess
 import time
 import wave
 
-from . import drive, media, profile, server
-from .mcp import note
+from cards.creator import profile
+from cards.db import server
+from cards.media import drive, media
+from cards.agents.mcp import note
 
 FPS = 30
 MIN_FREE = 15e9

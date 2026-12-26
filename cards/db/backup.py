@@ -13,7 +13,7 @@ import shutil
 import subprocess
 import tarfile
 
-from . import server
+from cards.db import server
 
 KEEP = 14
 PRIVATE = ("profile.json", "agents.json", "plan.md", "plan-gaps.md", "HANDOFF.md", "rules", "skills", "share")

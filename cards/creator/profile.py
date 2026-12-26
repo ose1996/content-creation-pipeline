@@ -13,7 +13,8 @@
 import json
 import re
 
-from . import media, server
+from cards.db import server
+from cards.media import media
 
 PLATFORMS = ("tiktok", "youtube", "instagram", "facebook")
 

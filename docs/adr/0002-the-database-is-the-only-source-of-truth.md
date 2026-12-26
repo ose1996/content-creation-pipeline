@@ -1,5 +1,7 @@
 # ADR-0002: The database is the only source of truth
 
+**TL;DR:** Everything the system knows is in its own database. Files are referred to from it, history is only ever added to, and no other system's data is written.
+
 **Status:** accepted, 2026-12-24
 
 **Context.** The older pipeline kept state in Notion, files and logs, and they disagreed.

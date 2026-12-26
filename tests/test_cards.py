@@ -21,7 +21,9 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards import cli, media, server
+from cards.db import server
+from cards.interfaces import cli
+from cards.media import media
 
 COPY = {"tiktok": {"title": "Split squats", "caption": "Keep the front heel down", "hashtags": ["#legday"]},
         "youtube": {"title": "Split squats", "caption": "Keep the front heel down", "hashtags": []}}

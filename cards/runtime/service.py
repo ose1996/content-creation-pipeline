@@ -5,9 +5,10 @@ import plistlib
 import subprocess
 import time
 
-from . import media, server
+from cards.db import server
+from cards.media import media
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def label(name: str = "listener") -> str:
@@ -27,7 +28,7 @@ def plist(name: str = "listener") -> dict:
     out = str(server.home() / ("logs/launchd.log" if name == "listener" else f"logs/{name}-launchd.log"))
     return {
         "Label": label(name),
-        "ProgramArguments": [str(ROOT / ".venv/bin/python"), "-m", f"cards.{name}"],
+        "ProgramArguments": [str(ROOT / ".venv/bin/python"), "-m", {"listener": "cards.runtime.listener", "telegram": "cards.interfaces.telegram"}[name]],
         "WorkingDirectory": str(ROOT),
         "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8",
                                  "PYTHONPATH": str(ROOT), "CARDS_HOME": str(server.home()), "CARDS_PORT": str(server.port()), "CARDS_STUDIO": str(media.STUDIO)},

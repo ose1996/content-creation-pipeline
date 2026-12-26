@@ -15,7 +15,8 @@ import unittest
 from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards import listener, server
+from cards.db import server
+from cards.runtime import listener
 from tests import test_cards
 from tests.test_cards import setUpModule, tearDownModule  # noqa: F401  (unittest runs these)
 
@@ -247,7 +248,7 @@ class Process(Base):
     """The listener as a separate process, the way launchd runs it."""
 
     def spawn(self):
-        p = subprocess.Popen([sys.executable, "-m", "cards.listener"], cwd=ROOT,
+        p = subprocess.Popen([sys.executable, "-m", "cards.runtime.listener"], cwd=ROOT,
                              env={**os.environ, "PYTHONPATH": str(ROOT)})
         self.addCleanup(lambda: (p.kill(), p.wait()) if p.poll() is None else None)
         return p

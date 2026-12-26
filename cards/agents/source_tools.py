@@ -2,8 +2,8 @@
 import json
 from pathlib import Path
 
-from . import clip, media
-from .sheet import sheet
+from cards.media import clip, media
+from cards.media.sheet import sheet
 
 
 def show(words: list) -> str:

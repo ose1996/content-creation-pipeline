@@ -1,4 +1,4 @@
 #!/bin/sh
 # The punch card CLI. First time: see docs/content-agents.md
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
-PYTHONPATH="$ROOT" exec "$ROOT/.venv/bin/python" -m cards.cli "$@"
+PYTHONPATH="$ROOT" exec "$ROOT/.venv/bin/python" -m cards.interfaces.cli "$@"

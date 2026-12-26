@@ -1,5 +1,7 @@
 # ADR-0006: A pause is not a failure
 
+**TL;DR:** A usage limit, an outage or a full disk pauses that kind of work and tells the admin once. It isn't a failure and isn't retried as one.
+
 **Status:** accepted, 2026-12-24
 
 **Context.** A usage limit, an outage, being signed out, a model that isn't available or a full disk isn't an agent's fault. Counting it as a

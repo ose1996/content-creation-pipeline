@@ -13,9 +13,9 @@ from pathlib import Path
 import re
 import subprocess
 
-from . import server
+from cards.db import server
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 STUDIO = Path(os.environ.get("CARDS_STUDIO") or ROOT.parent / "content-studio")  # the older pipeline: its tools are used, nothing is written (ADR-0002)
 
 

@@ -5,10 +5,11 @@ import os
 from pathlib import Path
 import re
 
-from . import clip, media, profile
-from .mcp import NUMBER, TEXT, many, obj, one_of, serve
-from .sheet import sheet
-from .source_tools import Look, show
+from cards.creator import profile
+from cards.media import clip, media
+from cards.agents.mcp import NUMBER, TEXT, many, obj, one_of, serve
+from cards.media.sheet import sheet
+from cards.agents.source_tools import Look, show
 
 MAX_DRAFTS, MAX_FINISHED = 6, 4
 OPENING = {"strongest_line": 3, "why_it_matters": 8, "first_proof": 15}    # by when, in seconds of the clip, each has begun

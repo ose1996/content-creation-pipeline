@@ -12,7 +12,9 @@ from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 
-from . import claude, media, profile
+from cards.agents import claude
+from cards.creator import profile
+from cards.media import media
 
 SERVER = {"type": "http", "url": "https://ai.metricool.com/mcp"}
 READ = "mcp__metricool__getAnalyticsDataByMetrics"

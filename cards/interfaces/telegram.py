@@ -1,4 +1,4 @@
-"""The Telegram bot: python -m cards.telegram, kept running by launchd (cards telegram start). Plain code, no AI (ADR-0003).
+"""The Telegram bot: python -m cards.interfaces.telegram, kept running by launchd (cards telegram start). Plain code, no AI (ADR-0003).
 
 It sends each clip that is ready as a Drive link with Approve, Redo and Drop, and anything waiting for the admin as soon as it
 happens. Only the account that connected with the setup code is obeyed. What the admin types back goes on exactly as typed.
@@ -20,7 +20,8 @@ import urllib.request
 import psycopg
 from psycopg.rows import dict_row
 
-from . import server, share
+from cards.db import server
+from cards.media import share
 
 API = os.environ.get("CARDS_TELEGRAM_API") or "https://api.telegram.org"
 POLL = 10                                  # seconds Telegram may hold a request open while nothing happens; new work waits at most this

@@ -1,5 +1,7 @@
 # ADR-0003: The listener has no AI in it
 
+**TL;DR:** Starting, stopping, retrying, checking, rendering, uploading, posting and Telegram are plain code. AI runs only inside an agent's own job.
+
 **Status:** accepted, 2026-12-24
 
 **Context.** Something has to start agents, stop them and decide what happens after a failure. If that were an agent, its mistakes would be

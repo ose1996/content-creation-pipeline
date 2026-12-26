@@ -5,7 +5,7 @@ import struct
 import subprocess
 import tempfile
 
-from .media import ffmpeg
+from cards.media.media import ffmpeg
 
 ACROSS = 8
 

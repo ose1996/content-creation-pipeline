@@ -7,7 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 
-from . import drive, profile
+from cards.creator import profile
+from cards.media import drive
 
 
 def folder() -> str:

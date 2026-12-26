@@ -4,7 +4,7 @@ import signal
 import sys
 import time
 
-from . import server
+from cards.db import server
 
 NUMBER, TEXT = {"type": "number"}, {"type": "string"}
 

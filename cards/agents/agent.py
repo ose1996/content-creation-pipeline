@@ -13,7 +13,10 @@ import sys
 import psycopg
 from psycopg.types.json import Jsonb
 
-from . import claude, clip, media, profile, server
+from cards.agents import claude
+from cards.creator import profile
+from cards.db import server
+from cards.media import clip, media
 
 NEAR = 300                                                       # seconds around the moment the Editor may use
 BUDGET = {"editor": 8, "critic": 3, "second_look": 2}            # dollars for one run, a stop for a run that went wrong
@@ -55,7 +58,7 @@ class Agent:
         env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(media.ROOT),
                "CARDS_HOME": str(server.home()), "CARDS_STUDIO": str(media.STUDIO), "WHO": f"{self.role} {folder.parent.name} {folder.name}",
                **{k: os.environ[k] for k in ("CARDS_RUN", "CARDS_DISK_WAIT") if k in os.environ}, **env}
-        media.save(config, {"mcpServers": {"clip": {"command": sys.executable, "args": ["-m", f"cards.{tools}"], "env": env}}})
+        media.save(config, {"mcpServers": {"clip": {"command": sys.executable, "args": ["-m", f"cards.agents.{tools}"], "env": env}}})
         held = folder / "paused"
         held.unlink(missing_ok=True)
 

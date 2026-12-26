@@ -1,5 +1,7 @@
 # ADR-0004: Each job has one owner, and no work is done twice
 
+**TL;DR:** Every step has one owner, the database refuses anyone else, finished work is kept and passed on, and a redo must change something.
+
 **Status:** accepted, 2026-12-24
 
 **Context.** Agents that redo each other's work waste money and contradict each other.

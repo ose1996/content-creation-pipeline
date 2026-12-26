@@ -14,9 +14,11 @@ import os
 from pathlib import Path
 import sys
 
-from . import chores, media, procs, server
+from cards.db import server
+from cards.media import media
+from cards.runtime import chores, procs
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 ROLES = ("producer", "editor", "checks", "critic", "second_look", "publisher")
 BUILT = ("editor", "checks", "critic", "second_look")
 
@@ -50,9 +52,9 @@ def _env(name) -> dict:
 
 
 def build(role: dict, job: dict, report: Path) -> tuple[list, dict]:
-    return (role.get("command") or [sys.executable, "-m", "cards.agent"],
+    return (role.get("command") or [sys.executable, "-m", "cards.agents.agent"],
             {**_env(job["run"]), "CARDS_TOKEN": job["token"], "CARDS_REPORT": str(report)})
 
 
 def chore(name: str) -> tuple[list, dict]:
-    return [sys.executable, "-m", "cards.chores", name], _env(name)
+    return [sys.executable, "-m", "cards.runtime.chores", name], _env(name)

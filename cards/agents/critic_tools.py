@@ -3,10 +3,10 @@ import json
 import os
 from pathlib import Path
 
-from . import clip, media
-from .mcp import NUMBER, TEXT, many, obj, one_of, serve
-from .sheet import sheet
-from .source_tools import show, spans
+from cards.media import clip, media
+from cards.agents.mcp import NUMBER, TEXT, many, obj, one_of, serve
+from cards.media.sheet import sheet
+from cards.agents.source_tools import show, spans
 
 
 def main() -> None:
