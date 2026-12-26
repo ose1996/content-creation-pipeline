@@ -1,9 +1,13 @@
 """What an approved clip becomes on each platform (ADR-0018). Plain code: it takes the approved words and video as they are and decides nothing.
 
-build() makes exactly what Metricool's createScheduledPost would be given, and says what is wrong with it. Sending is not built yet.
+build() makes exactly what Metricool's createScheduledPost would be given, and says what is wrong with it. send() posts it, and only runs while
+posting is on.
 """
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from cards.media import media, metricool
 
 # Seconds, characters and bytes a video post may have there. Metricool's requirements and scheduling pages and Meta's Reels API, read 2026-12-26.
 LIMITS = {
@@ -70,3 +74,36 @@ def told(posts: dict, zone: str) -> str:
         lines += ["", f"{' and '.join(names)}:", *filter(None, [title, words])]
     bad = [f"{p.capitalize()}: {f}" for p, x in posts.items() for f in x["faults"]]
     return "\n".join([*lines, "", *(["Would not go through:", *bad] if bad else ["Nothing is in the way on any platform."])])
+
+
+def send(posts: dict, begin, update, brand, model: str, provider: str | None, folder: Path, spent) -> list[str]:
+    """Each platform by itself: a draft, compared with what was approved, then set to publish at its time. One failing never holds another.
+    begin and update write down each step in the database first (ADR-0001). A post that may be there already is unclear and is never sent
+    again blindly. Returns a line for the admin per platform."""
+    out = []
+    for p, x in posts.items():
+        begin(p)                                                  # refused while posting is off, or when it was sent before
+        where = folder / p
+        where.mkdir(mode=0o700, parents=True, exist_ok=True)
+        made = None
+        try:
+            made = metricool.draft(x["send"], brand, model, provider, where)
+            spent(made["got"])
+            media.save(where / "draft.json", made["post"])
+            if made["differences"]:
+                raise metricool.Unclear(f"the draft differs from what was approved in: {', '.join(made['differences'])}. It stays a draft")
+            done = metricool.release(x["send"], made["post"], brand, model, provider, where)
+            spent(done["got"])
+            media.save(where / "release.json", done["post"])
+            if done["differences"]:
+                raise metricool.Unclear(f"the scheduled post differs from what was approved in: {', '.join(done['differences'])}. Look at it before its time")
+        except ValueError as e:                                   # refused, so nothing was made; a draft that was made is there
+            update(p, "unclear" if made else "failed", made and str(made["post"]["uuid"]), str(e))
+            out.append(f"{p.capitalize()}: not scheduled. {'A draft was made, but ' if made else ''}{e}")
+        except metricool.Unclear as e:
+            update(p, "unclear", made and str(made["post"]["uuid"]), str(e))
+            out.append(f"{p.capitalize()}: check it in Metricool. {e}")
+        else:
+            update(p, "scheduled", str(done["post"]["uuid"]), None)
+            out.append(f"{p.capitalize()}: scheduled")
+    return out

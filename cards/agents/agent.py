@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+from zoneinfo import ZoneInfo
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -338,12 +339,12 @@ class Agent:
                     budget=min(BUDGET["producer"], round(REVIEW + MOMENT * len(left), 2)) if kind == "review" else None)
 
     def publisher(self) -> None:
-        """ADR-0018: what would be posted, exactly as approved. Plain code, with the Publisher's own login."""
+        """What was approved, as posts: a dry run while posting is off (ADR-0018), else scheduled in Metricool (ADR-0020). Plain code, with the
+        Publisher's own login."""
         c = self.card()
-        v = c["version"]
+        v, token = c["version"], os.environ["CARDS_TOKEN"]
         with server.connect("cards_publisher") as con:
-            if con.execute("select posting_enabled from settings").fetchone()[0]:
-                sys.exit("posting is on, but the Publisher can only make dry runs so far")
+            on = con.execute("select posting_enabled from settings").fetchone()[0]
             approved = con.execute("""select proof from punches where card_id = %s and version = %s and step = 6 and result = 'pass'
                                        order by id desc limit 1""", [c["id"], v["version"]]).fetchone()[0]
             path, link, wrong = Path(approved["clip_path"]), "", []
@@ -356,10 +357,29 @@ class Agent:
                         wrong.append("the Drive link doesn't open for everyone")
                 except ValueError as e:
                     wrong.append(f"the video has no link: {e}")
-            zone = profile.load()["metricool"].get("timezone", "UTC")
+            cfg = profile.load()["metricool"]
+            zone = cfg.get("timezone", "UTC")
             posts = publisher.build(approved, link, float(v["duration_s"]), path.stat().st_size if path.exists() else 0, zone,
                                     datetime.now().astimezone(), wrong)
-            con.execute("select dry_run(%s, %s, %s, %s, %s)", [os.environ["CARDS_TOKEN"], c["id"], v["version"], Jsonb(posts), publisher.told(posts, zone)])
+            if not on:
+                con.execute("select dry_run(%s, %s, %s, %s, %s)", [token, c["id"], v["version"], Jsonb(posts), publisher.told(posts, zone)])
+                return
+            sent = {r[0] for r in con.execute("select platform from posts where card_id = %s", [c["id"]])}
+            posts = {p: x for p, x in posts.items() if p not in sent}
+            faults = [f"{p.capitalize()}: {f}" for p, x in posts.items() for f in x["faults"]]
+            if not cfg.get("brand"):
+                faults.append("profile.json has no Metricool brand")
+            if faults:                                            # nothing goes out while something is wrong anywhere
+                con.execute("select post_held(%s, %s, %s, %s)", [token, c["id"], v["version"], "Not posted:\n" + "\n".join(faults)])
+                return
+            model, provider = con.execute("select current_model('results'), current_provider('results')").fetchone()
+            told = publisher.send(
+                posts, lambda p: con.execute("select post_begin(%s, %s, %s, %s)", [token, c["id"], v["version"], p]),
+                lambda p, state, uuid, said: con.execute("select post_update(%s, %s, %s, %s, %s, %s, null, null, %s)",
+                                                         [token, c["id"], v["version"], p, state, uuid, said]),
+                cfg["brand"], model, provider, self.folder(c["id"], v["version"]) / "posts", lambda got: self.log_call(got, model, got.get("subtype") or "ok"))
+            when = datetime.fromisoformat(approved["post_time"]).astimezone(ZoneInfo(zone))
+            con.execute("select post_told(%s, %s, %s, %s)", [token, c["id"], v["version"], f"{c['label']}, {when:%a %d %b %H:%M}\n" + "\n".join(told)])
 
     def strategist(self) -> None:
         """ADR-0015: the admin's waiting words, the clips behind them and the skills. One answer: a proposal or no change."""

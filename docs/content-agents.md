@@ -54,7 +54,7 @@ from certain footage, what a comparison shows and measures, and notes for each a
 | `cards filmed 9 2026-12-06` | Your word for the day some footage was filmed, if the camera didn't write it down |
 | `cards model critic claude-opus-5-6` | Shows or changes the model a role uses. Nothing else ever changes it |
 | `cards resume` | Try again now, after a pause |
-| `cards retry-post 12 tiktok` | Lets one failed platform be sent again, after a look that nothing is there |
+| `cards send 12` | Schedules a clip that was approved while posting was off |
 | `cards backup`, `cards chore fetch` | Back up now; run one of the listener's jobs now |
 | `cards doctor` | Checks the machine |
 
@@ -188,13 +188,17 @@ A bot (`cards/interfaces/telegram.py`, plain code) sends each clip that is ready
 
 ## The Publisher (ADR-0018)
 
-Dry runs only so far: it can't post. Switch it on with the role `publisher` in `agents.json` (`{"seconds": 600}`). After an approval it builds
+While posting is off it only makes dry runs. Switch it on with the role `publisher` in `agents.json` (`{"seconds": 1800}`). After an approval it builds
 what each platform would be given, checks it, and sends that as a message; `cards show 12` prints it too.
 
 Post times are in `posting.json` in the private folder (`cards/creator/slots.py`). With it, Approve takes the next free time and says which
 clips go out just before and after; "Another time" asks for one. After every 40 clips that have been up for a week, the Strategist looks at how
 times and days did and may propose a change to that file. `daily` keeps a place a day for one footage kind, and `same_lesson_days` holds a clip
 whose lesson was posted lately (ADR-0019).
+
+While posting is on (`posting_enabled` in `settings`, which only the admin changes), an approval is scheduled in Metricool: per platform a draft, a
+comparison with what was approved, then the time (ADR-0020). Clips approved while it was off are never sent by themselves; `cards send 12` does.
+The `results` job sees the posts live and closes the card.
 
 ## How the system learns (ADR-0015)
 

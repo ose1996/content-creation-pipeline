@@ -97,20 +97,7 @@ class Times(Base):
                 slots.read(json.dumps(bad))
 
 
-class Posts(Base):
-    def test_the_post_is_the_approved_words_and_says_what_is_wrong(self):
-        long = {**COPY, "title": "x" * 95}
-        proof = {"post_time": "2027-01-05T12:30:00+00:00", "platforms": ["facebook", "tiktok", "youtube"],
-                 "copy": {"facebook": COPY, "tiktok": long, "youtube": long}}
-        got = publisher.build(proof, "https://d/x", 120, 1000, "America/New_York", at(4, "09:00"))
-        self.assertEqual(got["youtube"]["send"]["text"], "Keep the heel down.\n\n#squat")
-        self.assertEqual(got["youtube"]["send"]["publicationDate"], {"dateTime": "2027-01-05T07:30:00", "timezone": "America/New_York"})
-        self.assertIs(got["youtube"]["send"]["youtubeData"]["madeForKids"], False)
-        self.assertEqual(got["youtube"]["faults"], [])
-        self.assertIn("120 s", got["facebook"]["faults"][0])
-        self.assertIn("95 characters", got["tiktok"]["faults"][0])
-        self.assertIn("passed", publisher.build(proof, "https://d/x", 30, 1, "UTC", at(6, "09:00"))["youtube"]["faults"][0])
-
+class Approved(Base):
     def approve(self):
         """A clip with a real file, approved with one tap."""
         card = self.pick()
@@ -136,6 +123,21 @@ class Posts(Base):
         with mock.patch.dict(os.environ, {"CARDS_TOKEN": job["token"]}), mock.patch.object(share, "opens", return_value=True):
             agent.Agent().publisher()
         return self.con["cards_listener"].execute("select finish_job(%s, 'ok')", [job["run"]]).fetchone()[0]
+
+
+class Posts(Approved):
+    def test_the_post_is_the_approved_words_and_says_what_is_wrong(self):
+        long = {**COPY, "title": "x" * 95}
+        proof = {"post_time": "2027-01-05T12:30:00+00:00", "platforms": ["facebook", "tiktok", "youtube"],
+                 "copy": {"facebook": COPY, "tiktok": long, "youtube": long}}
+        got = publisher.build(proof, "https://d/x", 120, 1000, "America/New_York", at(4, "09:00"))
+        self.assertEqual(got["youtube"]["send"]["text"], "Keep the heel down.\n\n#squat")
+        self.assertEqual(got["youtube"]["send"]["publicationDate"], {"dateTime": "2027-01-05T07:30:00", "timezone": "America/New_York"})
+        self.assertIs(got["youtube"]["send"]["youtubeData"]["madeForKids"], False)
+        self.assertEqual(got["youtube"]["faults"], [])
+        self.assertIn("120 s", got["facebook"]["faults"][0])
+        self.assertIn("95 characters", got["tiktok"]["faults"][0])
+        self.assertIn("passed", publisher.build(proof, "https://d/x", 30, 1, "UTC", at(6, "09:00"))["youtube"]["faults"][0])
 
     def test_an_approval_gets_the_next_time_and_one_dry_run_and_nothing_is_posted(self):
         card, _ = self.approve()
@@ -195,6 +197,82 @@ class Posts(Base):
         self.posting(True)
         with self.refused("posting_on"):
             self.con["cards_publisher"].execute("select dry_run(%s, %s, 1, %s, 'x')", [job["token"], card, Jsonb({"tiktok": {}})])
+
+
+class Sending(Approved):
+    """Posting on, with a stand-in for Metricool that remembers what it was given."""
+
+    def setUp(self):
+        super().setUp()
+        f = self.home / "profile.json"
+        f.write_text(json.dumps({**json.loads(f.read_text()), "metricool": {"timezone": "America/New_York", "brand": 1}}))
+        self.calls, self.spoil, self.fail = [], {}, {}
+
+        def call(tool, wanted, name, model, provider, folder):
+            step, platform = name.split("-")
+            self.calls.append(name)
+            if name in self.fail:
+                raise self.fail[name]
+            info = json.loads(wanted["info"])
+            return {**info, "id": 7, "uuid": f"u-{platform}", "media": ["https://static/x.mp4"], **self.spoil.get(name, {})}, {}
+        p = mock.patch.object(metricool, "_call", call)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def states(self, card):
+        return dict(self.sql("select platform, state from posts where card_id = %s", card))
+
+    def on(self):
+        card, _ = self.approve()
+        self.posting(True)
+        return card
+
+    def test_a_draft_is_checked_then_scheduled_then_seen_live(self):
+        card = self.on()
+        platforms = self.sql("select proof -> 'platforms' from punches where card_id = %s and step = 6", card)[0][0]
+        self.assertEqual(self.publish(self.job("publisher")), "done")
+        self.assertEqual(self.states(card), {p: "scheduled" for p in platforms})
+        self.assertEqual(self.calls, [f"{step}-{p}" for p in platforms for step in ("draft", "release")])
+        self.assertIsNone(self.job("publisher"))                                                # nothing is sent twice
+        for p in platforms:
+            copy, when = self.sql("select copy, scheduled_time from posts where card_id = %s and platform = %s", card, p)[0]
+            url = {"tiktok": "https://www.tiktok.com/@x/video/99%s", "youtube": "https://youtube.com/shorts/abcdefgh%s"}[p] % str(card).zfill(3)
+            self.con["cards_listener"].execute("select save_results(%s, %s::jsonb)", [p, json.dumps([
+                {"url": url, "title": copy["title"], "caption": copy["caption"] + " #x", "posted_at": when.isoformat(), "numbers": {}}])])
+        self.assertEqual(self.con["cards_listener"].execute("select confirm_posts()").fetchone()[0], len(platforms))
+        self.assertEqual(self.sql("select status from cards where id = %s", card), [("posted",)])
+        self.assertEqual(self.sql("select count(*) from published where card_id = %s", card), [(len(platforms),)])
+
+    def test_a_changed_word_stays_a_draft_and_never_holds_the_others(self):
+        self.spoil = {"draft-tiktok": {"text": "Other words"}}
+        self.fail = {"draft-youtube": ValueError("Metricool refused: no")}
+        card = self.on()
+        self.publish(self.job("publisher"))
+        self.assertEqual(self.states(card), {"tiktok": "unclear", "youtube": "failed"})
+        self.assertNotIn("release-tiktok", self.calls)
+        self.assertIn("differs from what was approved in: text", self.sql("select reason from messages where card_id = %s order by id desc limit 1", card)[0][0])
+        self.assertIsNone(self.job("publisher"))
+
+    def test_a_fault_holds_the_whole_clip(self):
+        card, clip = self.approve()
+        self.posting(True)
+        clip.write_bytes(b"other")
+        self.publish(self.job("publisher"))
+        self.assertEqual((self.calls, self.states(card)), ([], {}))
+        self.assertEqual(self.sql("select status, stuck_owner from cards where id = %s", card), [("stuck", "admin")])
+
+    def test_turning_posting_on_releases_nothing_by_itself(self):
+        card, _ = self.approve()
+        self.publish(self.job("publisher"))                                                    # its dry run
+        with self.refused("posting_off"):
+            self.call("cards_admin", "send_approved", card)
+        self.posting(True)
+        self.assertIsNone(self.job("publisher"))
+        self.call("cards_admin", "send_approved", card)
+        self.publish(self.job("publisher"))
+        self.assertEqual(set(self.states(card).values()), {"scheduled"})
+        with self.refused("already_sent"):
+            self.call("cards_admin", "send_approved", card)
 
 
 class Drafts(unittest.TestCase):

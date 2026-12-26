@@ -307,9 +307,13 @@ def cmd_bring_back(a) -> None:
 
 
 def cmd_retry_post(a) -> None:
+    raise SystemExit("The Publisher can't look a post up yet, so it sends nothing twice. Look in Metricool, and schedule it there by hand (ADR-0020)")
+
+
+def cmd_send(a) -> None:
     with admin() as con:
-        con.execute("select retry_post(%s, %s)", [a.card, a.platform])
-    print(f"The Publisher will look for the {a.platform} post of card #{a.card}, and send it again only if nothing is there")
+        con.execute("select send_approved(%s)", [a.card])
+    print(f"The Publisher schedules card #{a.card} now, for the time you approved")
 
 
 def cmd_produce(a) -> None:
@@ -666,7 +670,7 @@ def checks():
         off = False
     yield "Claude updates", off, "automatic updates are off" if off else 'DISABLE_AUTOUPDATER is not "1" in ~/.claude/settings.json'
     yield "Producer", None, "not built yet (step 5)"
-    yield "Publisher", None, "makes dry runs only; it can't post yet (ADR-0018)"
+    yield "Publisher", None, "dry runs while posting is off, else schedules in Metricool (ADR-0018, ADR-0020)"
     try:
         yield "Post times", bool(slots.load()) or None, ", ".join(slots.load().get("times", [])) or "no posting.json, so approving asks for a time"
     except (ValueError, TypeError) as e:
@@ -724,6 +728,7 @@ def parser() -> argparse.ArgumentParser:
     s = add("bring-back", cmd_bring_back, "Take something off the shelf and make it")
     s.add_argument("shelf", type=int)
     s.add_argument("note")
+    add("send", cmd_send, "Schedule a clip that was approved while posting was off", card=True)
     s = add("retry-post", cmd_retry_post, "Send one failed platform again, after checking nothing is there", card=True)
     s.add_argument("platform", choices=list(profile.PLATFORMS))
     add("produce", cmd_produce, "Give a video from the library to the Producer").add_argument("source", type=int)

@@ -141,4 +141,6 @@ def snapshot(con) -> str:
         about = account(platform, read["account"])
         con.execute("select save_results(%s, %s::jsonb, %s::jsonb)", [platform, json.dumps(rows), about and json.dumps(about)])
         told.append(f"{platform} {len(rows)}")
+    if (live := con.execute("select confirm_posts()").fetchone()[0]):
+        told.append(f"{live} post(s) seen live")
     return ", ".join(told)

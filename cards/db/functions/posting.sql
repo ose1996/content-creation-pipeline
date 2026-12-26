@@ -82,6 +82,88 @@ begin
   return a || jsonb_build_object('platform', p_platform);
 end $$;
 
+-- What the Publisher tells the admin after sending.
+CREATE OR REPLACE FUNCTION cards.post_told(p_token text, p_card bigint, p_version integer, p_text text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare r runs; c cards;
+begin
+  r := run_for(p_token);
+  c := lock_card(p_card);
+  perform check_cover(r, c, p_version);
+  if r.agent <> 'publisher' then perform refuse('wrong_actor', 'Only the Publisher tells about posts'); end if;
+  perform need_text(p_text, 'text');
+  insert into messages (kind, card_id, version, reason) values ('alert', c.id, p_version, p_text);
+end $$;
+
+-- Something is wrong with the post itself, so nothing was sent: the card waits for the admin.
+CREATE OR REPLACE FUNCTION cards.post_held(p_token text, p_card bigint, p_version integer, p_text text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+begin
+  perform post_told(p_token, p_card, p_version, p_text);
+  update cards set status = 'stuck', stuck_owner = 'admin', stuck_reason = p_text where id = p_card;
+end $$;
+
+-- The admin sends a clip that was approved while posting was off. Approvals made then are never sent by themselves.
+CREATE OR REPLACE FUNCTION cards.send_approved(p_card bigint) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare c cards;
+begin
+  perform owner_via();
+  c := lock_card(p_card);
+  if not (select posting_enabled from settings) then perform refuse('posting_off', 'Posting is turned off'); end if;
+  if c.status <> 'open' or c.step <> 7 then perform refuse('not_approved', format('Card #%s is not approved', c.id)); end if;
+  if exists (select 1 from posts where card_id = c.id) then perform refuse('already_sent', format('Card #%s was sent already', c.id)); end if;
+  perform emit('clip.approved', c.source_id, c.id, c.current_version, '{"sent_by": "admin"}');
+end $$;
+
+-- Scheduled posts that are now on the profile, by what the platforms' own numbers list: the same platform, words and time, and only one such
+-- post. When all of a card's platforms are live, step 7 is punched. Called after the numbers are read (ADR-0020).
+CREATE OR REPLACE FUNCTION cards.confirm_posts() RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare v posts; p published; c cards; n int := 0; v_ids bigint[]; a jsonb;
+begin
+  for v in select * from posts where state in ('sending', 'unclear', 'scheduled') order by card_id, platform for update loop
+    select array_agg(x.id) into v_ids from published x
+     where x.platform = v.platform and x.card_id is null and x.posted_at between v.scheduled_time - interval '10 minutes' and v.scheduled_time + interval '3 hours'
+       and case when v.platform = 'youtube' then plain(x.title) = plain(v.copy ->> 'title')
+                else starts_with(plain(x.caption), left(plain(v.copy ->> 'caption'), 60))
+                  or starts_with(plain(x.caption), left(plain((v.copy ->> 'title') || (v.copy ->> 'caption')), 60)) end;
+    if cardinality(v_ids) = 1 then
+      select * into p from published where id = v_ids[1];
+      update posts set state = 'live', live_url = p.url, updated_at = clock_timestamp() where card_id = v.card_id and platform = v.platform;
+      update published set card_id = v.card_id where id = p.id;
+      insert into messages (kind, card_id, version, reason) values ('alert', v.card_id, v.version, format('Live on %s: %s', initcap(v.platform), p.url));
+      n := n + 1;
+    elsif v.scheduled_time < clock_timestamp() - interval '30 hours' and v.share_state is distinct from 'late' then
+      update posts set share_state = 'late' where card_id = v.card_id and platform = v.platform;
+      insert into messages (kind, card_id, version, reason)
+      values ('alert', v.card_id, v.version, format('The %s post planned for %s was not found on the profile. Look in Metricool', initcap(v.platform),
+                                                    to_char(v.scheduled_time, 'DD Mon HH24:MI')));
+    end if;
+  end loop;
+  for c in select * from cards where status = 'open' and step = 7 and id in (select card_id from posts where state = 'live') for update loop
+    select proof into a from punches where card_id = c.id and version = c.current_version and step = 6 and result = 'pass' order by id desc limit 1;
+    if not exists (select 1 from jsonb_array_elements_text(a -> 'platforms') x
+                    where not exists (select 1 from posts where card_id = c.id and platform = x and version = c.current_version and state = 'live')) then
+      perform do_punch(c, c.current_version, 7, 'publisher', 'listener', null, 'pass', null, '{}', null);
+    end if;
+  end loop;
+  return n;
+end $$;
+
+-- Words without case, spaces and signs: platforms change line breaks and quotes.
+CREATE OR REPLACE FUNCTION cards.plain(p text) RETURNS text
+    LANGUAGE sql IMMUTABLE
+    AS $$ select regexp_replace(lower(coalesce(p, '')), '[^a-z0-9]', '', 'g') $$;
+
 CREATE OR REPLACE FUNCTION cards.post_key(p_platform text, p_url text) RETURNS text
     LANGUAGE sql IMMUTABLE
     AS $$

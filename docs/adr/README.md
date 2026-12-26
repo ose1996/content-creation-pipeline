@@ -24,3 +24,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0017](0017-a-clip-covers-what-is-said-in-it.md) | A clip covers what is said in it, and the review's limit grows with its moments |
 | [0018](0018-posting-is-plain-code.md) | Posting is plain code, tried as a dry run, at times the results can change |
 | [0019](0019-the-daily-kind-and-the-same-lesson.md) | One place a day for what draws people, and a wait before the same lesson again |
+| [0020](0020-a-draft-first-then-the-time.md) | A draft first, then the time, and live only when it is seen |
