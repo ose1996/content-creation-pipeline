@@ -57,7 +57,7 @@ def end_group(pgid: int, grace: float = GRACE) -> None:
 class Listener:
     def __init__(self):
         self.cfg = launcher.load()
-        self.agents = {n: r["seconds"] for n, r in self.cfg["roles"].items()}
+        self.agents = launcher.switches(self.cfg["roles"])
         self.jobs = {}           # run id -> {proc, awake, record, job, deadline, log, report}
         self.chore = None        # the same for the one chore that is running, with its name
         self.stopping = False

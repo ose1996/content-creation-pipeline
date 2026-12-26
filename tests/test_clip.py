@@ -360,13 +360,13 @@ class Tools(Base):
         media.save(Path(f"{clip_file}.words.json"), {"sha256": media.sha256(clip_file), "duration": 1, "words": [], "sound": [], "captions": []})
         env = {"VDIR": str(self.dir), "WHO": "test", "CLIP": str(clip_file), "VERDICT": str(self.dir / "verdict.json")}
         seen = {"editor": editor_tools.tools(self.e)}
-        for role, module in (("critic", critic_tools), ("second_look", look_tools)):
+        for role, module in (("critic", critic_tools), ("second look", look_tools)):
             with mock.patch.dict(os.environ, env), mock.patch.object(module, "serve", side_effect=lambda t, who, role=role: seen.update({role: t})):
                 module.main()
         self.comparison()
         seen["then and now"] = editor_tools.tools(editor_tools.Editor(self.dir))
         self.assertIn("beside", json.dumps([t[2] for t in seen["then and now"]]))
-        self.assertEqual(set(seen), {"editor", "critic", "second_look", "then and now"})
+        self.assertEqual(set(seen), {"editor", "critic", "second look", "then and now"})
         for role, some in seen.items():
             for name, _, schema, _ in some:
                 self.assertIsNone(mcp.wrong(schema, example(schema)), f"{role} {name}")

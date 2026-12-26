@@ -19,7 +19,7 @@ from cards.db import server
 from cards.media import clip, media
 
 NEAR = 300                                                       # seconds around the moment the Editor may use
-BUDGET = {"editor": 8, "critic": 3, "second_look": 2}            # dollars for one run, a stop for a run that went wrong
+BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2}   # dollars for one run, a stop for a run that went wrong
 PAUSED = 75                                                      # exit code of a pause (ADR-0006)
 STEP = {"editor": 3, "checks": 4, "critic": 5}
 
@@ -29,6 +29,7 @@ class Agent:
         self.con = server.connect("cards_agent")
         self.job = self.ask("my_job")
         self.role, self.report = self.job["agent"], {}
+        self.work = self.role + (f".{self.job['pass']}" if self.job.get("pass") else "")   # the role, or one of its passes
 
     def ask(self, function: str, *args):
         """Call one of the database's functions with this run's token."""
@@ -67,7 +68,7 @@ class Agent:
                 raise runner.Paused("disk", "The disk is almost full")
         model = self.job["model"]
         try:
-            got = runner.run(runner.Job(task, model, system, config, BUDGET[self.role], folder, name, watch=watch),
+            got = runner.run(runner.Job(task, model, system, config, BUDGET[self.work], folder, name, watch=watch),
                              self.job.get("provider") or "claude_code")
         except runner.Paused as p:
             spent = getattr(p, "spent", {})
@@ -234,6 +235,7 @@ class Agent:
         self.ask("punch", c["card"], c["version"], 5, v["result"], None, v, reason)
 
     def second_look(self) -> None:
+        """The Producer's second pass over a moment it set aside (ADR-0010)."""
         h = self.job["shelved"]
         folder = server.home() / "clips/shelf" / str(h["id"])
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -242,7 +244,7 @@ class Agent:
             sources = self.sources()
             media.save(folder / "card.json", {"source": h["source_id"], "sources": sources,
                                               "near": [max(0, float(h["start_s"]) - NEAR), float(h["end_s"]) + NEAR]})
-            self.claude(f"Look again at this moment: {h['start_s']} to {h['end_s']} seconds.\nTitle idea: {h['label']}\nPoint: {h['point']}\nType: {h['type']}\n"
+            self.claude(f"Second look. Look again at this moment: {h['start_s']} to {h['end_s']} seconds.\nTitle idea: {h['label']}\nPoint: {h['point']}\nType: {h['type']}\n"
                         f"Why it was set aside: {h['reason']}\nWhat was tried: {h['tried']}\nWhat would rescue it: {h['rescue']}",
                         folder, "look_tools", {"VDIR": str(folder)})
         if not answer.exists():
@@ -260,9 +262,9 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))         # so everything open is closed properly
     a = Agent()
     print(a.role, "run", a.job.get("job", {}).get("run"), flush=True)
-    role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "second_look": a.second_look}.get(a.role)
+    role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "producer.second_look": a.second_look}.get(a.work)
     if role is None:
-        sys.exit(f"the {a.role} is not built yet")
+        sys.exit(f"the {a.work} is not built yet")
     try:
         role()
     except psycopg.errors.RaiseException as e:                    # ADR-0006

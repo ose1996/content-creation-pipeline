@@ -3,8 +3,11 @@
 agents.json in the private folder switches things on. A role that is not in it stays off, and its events wait:
 
   {"max_runs": 3,
-   "roles": {"editor": {"seconds": 7200}, "critic": {"seconds": 1800, "command": ["/abs/path", "arg"]}},
+   "roles": {"editor": {"seconds": 7200}, "critic": {"seconds": 1800, "command": ["/abs/path", "arg"]},
+             "producer": {"seconds": 900, "passes": ["second_look"]}},
    "chores": {"fetch": 600, "results": 86400}}
+
+passes: switch on only these of a role's passes (ADR-0010). Without it, all of the role's work is on.
 
 A role without a command runs cards/agent.py. The process gets its run token in CARDS_TOKEN, and nothing else that is secret.
 Which model a role uses is kept in the database (cards model), because only the admin changes it.
@@ -19,8 +22,9 @@ from cards.media import media
 from cards.runtime import chores, procs
 
 ROOT = Path(__file__).resolve().parents[2]
-ROLES = ("producer", "editor", "checks", "critic", "second_look", "publisher")
-BUILT = ("editor", "checks", "critic", "second_look")
+ROLES = ("producer", "editor", "checks", "critic", "publisher")
+BUILT = ("editor", "checks", "critic")
+PASSES = {"producer": ("second_look",)}                         # passes that are built, of a role that is not yet
 
 
 def load() -> dict:
@@ -32,7 +36,10 @@ def load() -> dict:
     for name, role in roles.items():
         if name not in ROLES:
             raise ValueError(f'agents.json: there is no role "{name}"')
-        if "command" not in role and name not in BUILT:
+        passes = role.get("passes")
+        if passes is not None and (not passes or not set(passes) <= set(PASSES.get(name, ()))):
+            raise ValueError(f"agents.json: the {name}'s passes are {', '.join(PASSES.get(name, ())) or 'none'}")
+        if "command" not in role and name not in BUILT and not passes:
             raise ValueError(f"agents.json: the {name} is not built yet, so it needs a command")
         if "command" in role and not (role["command"] and os.path.isabs(role["command"][0])):
             raise ValueError(f"agents.json: {name} needs a command with an absolute path")
@@ -42,6 +49,15 @@ def load() -> dict:
         if name not in chores.NAMES or not isinstance(every, int) or every < 60:
             raise ValueError(f"agents.json: chores are {', '.join(chores.NAMES)}, each with 60 seconds or more between runs")
     return {"max_runs": limit, "roles": roles, "chores": chore}
+
+
+def switches(roles: dict) -> dict:
+    """What the database is told is on, with its time limit: a role and all its passes, or only the passes named for it."""
+    on = {}
+    for name, role in roles.items():
+        for p in role["passes"] if "passes" in role else [None, *PASSES.get(name, ())]:
+            on[f"{name}.{p}" if p else name] = role["seconds"]
+    return on
 
 
 def _env(name) -> dict:

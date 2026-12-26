@@ -287,7 +287,7 @@ def cmd_model(a) -> None:
             if not a.model:
                 raise SystemExit("Name the model too")
             con.execute("select set_model(%s, %s, %s)", [a.role, a.model, a.provider])
-        for r in con.execute("select name, current_model(name) model, current_provider(name) provider from roles where ai order by name"):
+        for r in con.execute("select name, current_model(name) model, current_provider(name) provider from roles where ai and not retired order by name"):
             print(f"{r['name']:<12} {r['model'] or 'no model chosen: it waits'}" + (f"  ({r['provider']})" if r["model"] else ""))
 
 

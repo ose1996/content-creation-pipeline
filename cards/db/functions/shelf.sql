@@ -68,7 +68,7 @@ CREATE OR REPLACE FUNCTION cards.second_look(p_token text, p_choice text, p_note
 declare r runs; h shelf; v_same bigint;
 begin
   r := run_for(p_token);
-  if r.agent <> 'second_look' then perform refuse('wrong_actor', 'This is for the second look'); end if;
+  if r.agent <> 'producer' or r.pass is distinct from 'second_look' then perform refuse('wrong_actor', 'This is for the Producer''s second look'); end if;
   select x.* into h from shelf x join events e on x.id = (e.payload ->> 'shelf')::bigint where e.id = r.event_id for update of x;
   if h.look is distinct from 'waiting' then perform refuse('step_closed', 'This already had its second look'); end if;
   perform need_text(p_note, 'note');
@@ -81,7 +81,7 @@ begin
        and same_moment(c.start_s, c.end_s, coalesce(p_start, h.start_s), coalesce(p_end, h.end_s)) order by id limit 1;
     if found then perform refuse('same_moment', format('Card #%s already covers this moment', v_same)); end if;
     update shelf set look = 'make', look_note = p_note where id = h.id;
-    return from_shelf(h, r.brief_id, p_note, p_start, p_end, p_label, 'second_look', 'run', r.id);
+    return from_shelf(h, r.brief_id, p_note, p_start, p_end, p_label, 'producer', 'run', r.id);
   end if;
   perform refuse('bad_result', 'Choose agree or make');
 end $$;

@@ -77,7 +77,7 @@ Where the brief left room, this is what was built:
   listed by mistake can be fixed without changing a frame. The Editor's hand-in tool says so while it is still working.
 - **No moment twice.** A pick or shelf item that overlaps one already taken from that video is refused, so a Producer that
   starts again after a crash can't double its work.
-- **The shelf.** What fits the direction but isn't good enough is set aside with a reason and gets one second look. A ready
+- **The shelf.** What fits the direction but isn't good enough is set aside with a reason and gets one second look, a pass of the Producer (ADR-0010). A ready
   clip nobody answers for 3 days goes there too. `bring-back` puts it back where it was.
 - **Two extra events:** `copy.revised` (new copy is in; the Editor or the checks are next) and `card.stuck` (waiting for
   the Producer or the system).
@@ -113,6 +113,7 @@ notification only wakes the listener, which also looks on start, after a reconne
 
 Roles are switched on in `~/.content-agents/agents.json`, which `cards/runtime/launcher.py` describes. Events for a role that is
 off wait until it is on. `max_runs` is how many agents may work at once (1 if it isn't set).
+`"passes": ["second_look"]` on the Producer switches on only its second look, which is built while the rest of the Producer is not.
 A card still has one agent at a time. Renders stay one at a time whatever the limit, sharing the older pipeline's lock. A dead
 render's lock is cleared only if the note left with it proves it was ours. No Editor starts under 16 GB free, no render under 15.
 Restart the listener after a change. Logs are in `~/.content-agents/logs`: `listener.log`

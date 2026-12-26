@@ -110,10 +110,10 @@ begin
 
   update deliveries set state = 'failed', lease_expires_at = null, last_error = v_reason
    where event_id = r.event_id and consumer = 'agents';
-  v_name := case r.agent when 'checks' then 'The automatic checks' when 'second_look' then 'The second look'
-                         else 'The ' || initcap(r.agent) end;
+  v_name := case when r.pass = 'second_look' or r.agent = 'second_look' then 'The second look'
+                 when r.agent = 'checks' then 'The automatic checks' else 'The ' || initcap(r.agent) end;
   v_reason := format('%s failed twice: %s', v_name, v_reason);
-  if r.agent = 'second_look' then
+  if r.pass = 'second_look' then
     update shelf set look = 'failed', look_note = v_reason
      where id = (select (payload ->> 'shelf')::bigint from events where id = r.event_id);
   elsif r.agent = 'critic' then
@@ -139,7 +139,7 @@ CREATE OR REPLACE FUNCTION cards.job_context(p_token text) RETURNS jsonb
 declare r runs; v jsonb;
 begin
   r := run_for(p_token);
-  select jsonb_build_object('agent', r.agent, 'model', r.model, 'provider', r.provider, 'brief', to_jsonb(b) - 'created_at',
+  select jsonb_build_object('agent', r.agent, 'pass', r.pass, 'model', r.model, 'provider', r.provider, 'brief', to_jsonb(b) - 'created_at',
            'source', case when r.agent <> 'critic' then to_jsonb(s) end,
            'cards', (select coalesce(jsonb_agg(
               case when r.agent = 'critic' then
@@ -163,15 +163,16 @@ begin
       'shelf', (select coalesce(jsonb_agg(to_jsonb(h) - 'run_id'), '[]') from shelf h where h.source_id = r.source_id),
       'posted', (select coalesce(jsonb_agg(jsonb_build_object('platform', p.platform, 'title', p.title, 'caption', left(p.caption, 300),
                    'lesson', p.lesson, 'on', p.posted_at::date) order by p.posted_at desc), '[]') from published p));
-  elsif r.agent = 'second_look' then
+  end if;
+  if r.pass = 'second_look' then
     v := v || jsonb_build_object('shelved', (select to_jsonb(h) - 'run_id' from shelf h join events e on h.id = (e.payload ->> 'shelf')::bigint
                                               where e.id = r.event_id));
   end if;
   return v;
 end $$;
 
--- Which role, if any, an event is for, and at which step.
-CREATE OR REPLACE FUNCTION cards.job_for(p_event bigint) RETURNS TABLE(agent text, step integer)
+-- Which role, if any, an event is for, at which step, and in which of its passes. A second look is a Producer pass (ADR-0010).
+CREATE OR REPLACE FUNCTION cards.job_for(p_event bigint) RETURNS TABLE(agent text, step integer, pass text)
     LANGUAGE plpgsql STABLE
     AS $$
 declare e events; c cards;
@@ -182,13 +183,13 @@ begin
   if e.type = 'source.received' then
     if exists (select 1 from sources s where s.id = e.source_id and s.producer_done_at is null and s.failed_reason is null)
        and not exists (select 1 from events x where x.source_id = e.source_id and x.type = e.type and x.id > e.id) then
-      return query select 'producer', 2;
+      return query select 'producer', 2, null::text;
     end if;
     return;
   end if;
   if e.type = 'shelf.second_look' then
     if exists (select 1 from shelf h where h.id = (e.payload ->> 'shelf')::bigint and h.look = 'waiting' and h.state = 'shelved') then
-      return query select 'second_look', null::int;
+      return query select 'producer', null::int, 'second_look';
     end if;
     return;
   end if;
@@ -197,9 +198,9 @@ begin
   if exists (select 1 from events x where x.card_id = e.card_id and x.id > e.id and x.type = any (v_types)) then return; end if;
   select * into c from cards where id = e.card_id;
   if c.status = 'stuck' and c.stuck_owner = 'producer' then
-    return query select 'producer', c.step;
+    return query select 'producer', c.step, null::text;
   elsif c.status = 'open' and c.step in (3, 4, 5, 7) then
-    return query select s.actor, s.step from steps s where s.step = c.step;
+    return query select s.actor, s.step, null::text from steps s where s.step = c.step;
   end if;
 end $$;
 
@@ -313,7 +314,7 @@ CREATE OR REPLACE FUNCTION cards.runs_to_stop(p_runs bigint[]) RETURNS SETOF big
    where r.id = any (p_runs) and r.ended_at is null and c.status in ('dropped', 'shelved')
   union all
   select r.id from runs r join events e on e.id = r.event_id join shelf h on h.id = (e.payload ->> 'shelf')::bigint
-   where r.id = any (p_runs) and r.ended_at is null and r.agent = 'second_look' and h.look <> 'waiting' and h.look_note = 'The admin brought it back'
+   where r.id = any (p_runs) and r.ended_at is null and r.pass = 'second_look' and h.look <> 'waiting' and h.look_note = 'The admin brought it back'
 $$;
 
 CREATE OR REPLACE FUNCTION cards.runs_today() RETURNS integer
@@ -330,7 +331,7 @@ CREATE OR REPLACE FUNCTION cards.set_model(p_role text, p_model text, p_provider
 declare v_via text;
 begin
   v_via := owner_via();
-  if not exists (select 1 from roles where name = p_role and ai) then
+  if not exists (select 1 from roles where name = p_role and ai and not retired) then
     perform refuse('no_such_role', format('"%s" is not a role that uses a model', p_role));
   end if;
   perform need_text(p_model, 'model');
@@ -346,7 +347,7 @@ CREATE OR REPLACE FUNCTION cards.start_next_job(p_agents jsonb) RETURNS jsonb
     AS $$
 declare
   d deliveries; e events; c cards; j record; o roles; v_run bigint; v_token text; v_brief bigint; v_secs int; v_old bigint;
-  v_event bigint; v_model text;
+  v_event bigint; v_model text; v_key text;
 begin
   -- A lease that ran out belongs to a listener that is gone.
   for d in select * from deliveries where consumer = 'agents' and state = 'leased' and lease_expires_at < clock_timestamp()
@@ -370,7 +371,8 @@ begin
       update deliveries set state = 'done' where event_id = d.event_id and consumer = 'agents';
       continue;
     end if;
-    if not p_agents ? j.agent then continue; end if;
+    v_key := j.agent || coalesce('.' || j.pass, '');          -- a pass is switched on by itself: producer.second_look
+    if not p_agents ? v_key then continue; end if;
     -- The run that caused this event may still be closing down.
     if e.card_id is not null and exists (select 1 from runs r where r.card_id = e.card_id and r.event_id is not null
                                            and r.ended_at is null) then continue; end if;
@@ -396,17 +398,17 @@ begin
        where ended_at is null and kind <> 'disk' and (kind <> 'model' or model = v_model);
     end if;
 
-    v_secs := (p_agents ->> j.agent)::int;
+    v_secs := (p_agents ->> v_key)::int;
     v_token := replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
-    insert into runs (agent, source_id, card_id, version, brief_id, event_id, step, model, provider, token_hash, expires_at)
-    values (j.agent, e.source_id, e.card_id, case when e.card_id is not null then c.current_version end, v_brief, e.id, j.step, v_model,
+    insert into runs (agent, pass, source_id, card_id, version, brief_id, event_id, step, model, provider, token_hash, expires_at)
+    values (j.agent, j.pass, e.source_id, e.card_id, case when e.card_id is not null then c.current_version end, v_brief, e.id, j.step, v_model,
             current_provider(j.agent),
             encode(sha256(convert_to(v_token, 'UTF8')), 'hex'), clock_timestamp() + make_interval(secs => v_secs + 30))
     returning id into v_run;
     update deliveries set state = 'leased', attempts = attempts + 1,
            lease_expires_at = clock_timestamp() + make_interval(secs => v_secs + 60)
      where event_id = d.event_id and consumer = 'agents';
-    return jsonb_build_object('run', v_run, 'token', v_token, 'agent', j.agent, 'seconds', v_secs, 'event', e.id, 'model', v_model, 'provider', current_provider(j.agent),
+    return jsonb_build_object('run', v_run, 'token', v_token, 'agent', j.agent, 'pass', j.pass, 'seconds', v_secs, 'event', e.id, 'model', v_model, 'provider', current_provider(j.agent),
       'source', e.source_id, 'card', e.card_id, 'version', case when e.card_id is not null then c.current_version end,
       'step', j.step, 'attempt', d.attempts + 1);
   end loop;

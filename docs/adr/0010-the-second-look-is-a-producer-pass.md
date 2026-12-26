@@ -12,5 +12,7 @@ after all?) is the Producer's question asked again. Two agents owning one decisi
 for it with fresh eyes: a different start or end, a smaller point, a title built on what is really said. It makes the clip or agrees and
 says what is missing. The shelf and its rules stay as they are.
 
-**Consequences.** The second look's role, prompt and tools go away; its instructions become the Producer's second pass. Old runs keep their
-role in history.
+**Consequences.** The second look's role and prompt go away: its instructions are a section of `agents/producer.md`, and its run is
+the Producer's, with `pass` = `second_look`, the Producer's model and its tools (`look_tools`). In agents.json `"passes"` switches
+on only some of a role's passes, so the second look runs while the rest of the Producer is not built. The old role stays in the
+database, retired, so that earlier runs keep it in their history.

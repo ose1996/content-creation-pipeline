@@ -16,11 +16,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cards.agents import agent, editor_tools
 from cards.creator import pack, profile
 from cards.db import server
+from cards.runtime import launcher
 from cards.media import clip
 from tests import test_listener
 from tests.test_cards import COPY, DEFECT, PLAN, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
 
-AI = {"editor": 60, "critic": 60, "second_look": 60}
+AI = {"editor": 60, "critic": 60, "producer.second_look": 60}
 ALL = {**AI, "checks": 60}
 
 
@@ -154,19 +155,20 @@ class Moments(Base):
 class Shelf(Base):
     def test_one_second_look_then_it_stays(self):
         shelf = self.shelve(self.token("producer", self.source()))["shelf"]
-        job = self.next({"second_look": 60})
-        self.assertEqual((job["agent"], job["model"]), ("second_look", "claude-sonnet-5-6"))
+        job = self.next({"producer.second_look": 60})
+        self.assertEqual((job["agent"], job["pass"], job["model"]), ("producer", "second_look", self.sql("select current_model('producer')")[0][0]))
+        self.assertEqual(self.sql("select agent, pass from runs where id = %s", job["run"]), [("producer", "second_look")])
         context = self.call("cards_agent", "my_job", job["token"])
         self.assertEqual(context["shelved"]["id"], shelf)
         self.call("cards_agent", "second_look", job["token"], "agree", "Nothing more is said about it")
         with self.refused("step_closed"):
             self.call("cards_agent", "second_look", job["token"], "make", "x")
         self.assertEqual(self.done(job), "done")
-        self.assertIsNone(self.next({"second_look": 60}))
+        self.assertIsNone(self.next({"producer.second_look": 60}))
 
     def test_a_second_look_can_make_it_a_card(self):
         self.shelve(self.token("producer", self.source()))
-        job = self.next({"second_look": 60})
+        job = self.next({"producer.second_look": 60})
         r = self.con["cards_agent"].execute("select second_look(%s, 'make', 'They say why right after', 100, 130, 'Why the jug')", [job["token"]]).fetchone()[0]
         self.assertEqual(self.sql("select label, end_s, status, step from cards where id = %s", r["card"]), [("Why the jug", 130, "open", 3)])
         self.assertEqual(self.done(job), "done")
@@ -177,7 +179,7 @@ class Shelf(Base):
         self.pick(source, at=200)
         for at, status, look, cards in ((100, "ok", "make", 2), (400, "ok", "agreed", 2)):   # the second wants what is a clip already
             shelf = self.shelve(self.token("producer", source), start_s=at, end_s=at + 10)["shelf"]
-            job = self.next({"second_look": 60})
+            job = self.next({"producer.second_look": 60})
             answer = {"choice": "make", "note": "Better from here", "start": at + 0.5 if at == 100 else 200.5, "end": at + 30.5 if at == 100 else 230.5, "title": "T"}
             folder = self.home / "clips/shelf" / str(shelf)
 
@@ -195,14 +197,24 @@ class Shelf(Base):
 
     def test_a_second_look_that_fails_leaves_it_there(self):
         shelf = self.shelve(self.token("producer", self.source()))["shelf"]
-        self.assertEqual([self.done(self.next({"second_look": 60}), "crashed") for _ in range(2)], ["retry", "failed"])
+        self.assertEqual([self.done(self.next({"producer.second_look": 60}), "crashed") for _ in range(2)], ["retry", "failed"])
         self.assertEqual(self.sql("select state, look from shelf where id = %s", shelf), [("shelved", "failed")])
+
+    def test_the_second_look_is_switched_on_with_the_producer_or_by_itself(self):
+        self.shelve(self.token("producer", self.source()))
+        self.assertIsNone(self.next({"editor": 60}))
+        self.assertEqual(launcher.switches({"producer": {"seconds": 60, "passes": ["second_look"]}}), {"producer.second_look": 60})
+        self.assertEqual(launcher.switches({"producer": {"seconds": 60}}), {"producer": 60, "producer.second_look": 60})
+        everything = launcher.switches({"producer": {"seconds": 60}})
+        self.assertEqual({self.next(everything)["pass"], self.next(everything)["pass"]}, {None, "second_look"})   # the video, then the look
+        with self.refused("no_such_role"):
+            self.call("cards_admin", "set_model", "second_look", "x")                # retired: its runs keep their history
 
     def test_drops_and_saved_audio_get_no_second_look(self):
         token = self.token("producer", self.source())
         self.assertEqual(self.shelve(token, off_direction=True)["result"], "dropped")
         self.shelve(token, kind="live_audio", start_s=200, end_s=210, tried="", rescue="", use_by="2027-12-31")
-        self.assertIsNone(self.next({"second_look": 60}))
+        self.assertIsNone(self.next({"producer.second_look": 60}))
         with self.refused("bad_proof"):
             self.shelve(token, start_s=300, end_s=310, tried="")
 

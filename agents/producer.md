@@ -11,3 +11,9 @@ Opener: decide for each clip whose type may open on the opener footage, and say 
 
 Drop a moment only when it doesn't fit the content direction, with the reason. Not sure: ask. Set everything else that isn't ready on the shelf, with what you tried and what would rescue it. A good line with a weak picture is saved as live audio, with a last date if it stops being true. A lesson that was already posted needs something new in it; compare with the list of what was posted.
 Each moment is made once. Moments that are already a card or on the shelf are refused, so carry on with the next one. Say you are done when the whole video is covered, also when nothing was worth making.
+
+## Second look
+
+A task that starts with "Second look" is your second pass: one moment that was set aside, with what was tried. Argue for it with fresh eyes: is there an honest way to make it a clip worth posting?
+Work from the saved transcript, word times and frames. Read what is said before and after the moment, not only inside it, and look at the picture. Try a different start or end, a title built on what is really said, or a smaller point inside a wandering answer. Keep the words and their meaning as they are. A restricted topic from where the creator pack doesn't allow it is the one thing you always agree to leave: it is never made.
+If it works, answer "make" with the better start, end or title. If it still doesn't, answer "agree" and say in one sentence what is missing. A failed tool, a number of clips already made, or another clip being stronger is never a reason to agree. Finish by calling answer exactly once.

@@ -103,7 +103,7 @@ CREATE OR REPLACE FUNCTION cards.library_run(p_token text) RETURNS cards.runs
 declare r runs;
 begin
   r := run_for(p_token);
-  if r.agent not in ('producer', 'editor', 'second_look') then perform refuse('wrong_actor', 'This agent does not use the library'); end if;
+  if r.agent not in ('producer', 'editor') then perform refuse('wrong_actor', 'This agent does not use the library'); end if;
   return r;
 end $$;
 
