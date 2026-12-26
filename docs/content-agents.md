@@ -144,7 +144,7 @@ and the original is read-only. The checks (`cards/media/clip.py`) are code: soun
 hashtags, cuts inside a sentence, actions shown whole, the opener's length and fade, that title and subheader stay on until that
 fade is done (their face may lead for a moment; they then come in with the opener), and restricted topics.
 
-A clip whose voice is from a live mentions the lives in its captions. When the plan holds a viewer's
+On a clip whose voice is from a live, when the plan holds a viewer's
 `question`, the subheader is a fixed line saying so; without one that line is refused. The text is in the profile (`live`); without it nothing changes.
 
 A comparison (the pack's `comparison` type) makes one point with four pictures: they talk to the camera, then an older shot of the
