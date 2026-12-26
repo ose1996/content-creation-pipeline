@@ -19,3 +19,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0012](0012-functions-in-files-tables-in-migrations.md) | Functions live in their own files; migrations change tables |
 | [0013](0013-a-runner-for-any-model.md) | Agents run through one runner, with a provider and model chosen per role |
 | [0014](0014-folders-by-what-the-code-serves.md) | Code is in folders by what it serves |
+| [0015](0015-the-strategist-learns-in-a-copy.md) | The Strategist proposes one skill change at a time, tried in a copy of the system |

@@ -19,8 +19,10 @@ import sys
 import time
 
 import psycopg
+from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from cards.creator import skillbook
 from cards.db import server
 from cards.runtime import launcher, procs
 
@@ -141,9 +143,23 @@ class Listener:
             n = self.con.execute("select shelve_unanswered()").fetchone()[0]
             if n:
                 log.info("put %s clip(s) on the shelf after no answer", n)
+            self.skills()
             self.start_chore()
         left = {str(run): max(1, int(j["deadline"] - time.monotonic())) for run, j in self.jobs.items()}
         self.con.execute("select beat(%s, %s)", [os.getpid(), Jsonb(left)])
+
+    def skills(self) -> None:
+        """Write a skill change the admin accepted, or put the old version back; offer a rollback when redos rose (ADR-0015)."""
+        for p in self.con.cursor(row_factory=dict_row).execute(
+                "select * from proposals where state in ('accepted', 'rollback_asked') order by id").fetchall():
+            try:
+                before, after = (skillbook.apply if p["state"] == "accepted" else skillbook.restore)(p)
+            except (ValueError, KeyError, OSError) as e:
+                self.con.execute("select tell_admin(%s)", [f"Skill change #{p['id']} could not be written: {e}"])
+                continue
+            self.con.execute("select skill_written(%s, %s, %s)", [p["id"], before, after])
+            log.info("skill %s: %s -> %s (proposal %s, %s)", p["skill"], before, after, p["id"], p["state"])
+        self.con.execute("select offer_rollbacks()")
 
     def look(self) -> None:
         """Note what the runs have started, end runs whose card was closed, and clear up what belongs to no run."""

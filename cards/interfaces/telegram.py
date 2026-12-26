@@ -101,6 +101,40 @@ def alert_text(con, m: dict) -> tuple[str, dict | None]:
     return text + "\n\nAnswer it, or drop the card.", buttons([[("Answer", f"m{m['id']}:answer"), ("Drop", f"m{m['id']}:drop")]])
 
 
+def _quote(text: str, most: int = 700) -> str:
+    text = text.strip()
+    return f'"{text[:most]}…"' if len(text) > most else f'"{text}"'
+
+
+def _side(s: dict | None) -> str:
+    if not s:
+        return "none"
+    critic = s.get("critic") or {}
+    out = [f"v{s['version']}", s.get("link") or "(no link)", f"checks {s.get('checks') or '-'}", f"Critic {critic.get('result') or '-'}"]
+    if s.get("admin"):
+        out.append(f"you: {s['admin']['result']}")
+    return ", ".join(out)
+
+
+def proposal_text(con, m: dict) -> tuple[str, dict]:
+    """A tried skill change and how it did, or an offer to roll an applied one back (ADR-0015)."""
+    p = con.execute("select * from proposals where id = %s", [m["proposal_id"]]).fetchone()
+    if m["reason"]:
+        return (f"Skill change #{p['id']} to {p['skill']}: {m['reason']}\nRoll back puts {p['skill']} back as it was before it.",
+                buttons([[("Roll back", f"m{m['id']}:rollback"), ("Keep it", f"m{m['id']}:keep")]]))
+    t = p["trial"] or {}
+    lines = [f"Skill change #{p['id']} to {p['skill']}", f"Why: {p['why']}", "",
+             f"Was: {_quote(p['old_text'])}" if p["old_text"] else "Added at the end:", f"Now: {_quote(p['new_text'])}", "",
+             f"Tried on {len(t.get('clips', []))} clip(s), ${p['cost_usd'] or 0:.2f}" + (f", {t['stopped']}" if t.get("stopped") else "") + ":"]
+    for c in t.get("clips", []):
+        about = f"your words {_quote(c['words'], 200)}" if c["why"] == "feedback" else "approved before, edited again"
+        lines += [f"#{c['card']} ({about})", f"  before: {_side(c.get('old'))}", f"  after: {_side(c.get('new'))}" + (
+                  f" ({c['status']})" if c["status"] != "open" else "")]
+    lines += [*(f"Not tried: {x}" for x in t.get("left_out", [])), "",
+              "Yes writes it into the skill and keeps the old version. Reply to this message to tell the Strategist why."]
+    return "\n".join(lines), buttons([[("Yes", f"m{m['id']}:yes"), ("No", f"m{m['id']}:no")]])
+
+
 def send_due(con, bot: Bot, chat: int) -> None:
     for m in con.execute("""select * from messages where sent_at is null and answered_at is null and failures < 3
                              order by id""").fetchall():
@@ -119,6 +153,8 @@ def send_due(con, bot: Bot, chat: int) -> None:
                 if text is None:
                     con.execute("select telegram_skip(%s, 'it moved on before it was sent')", [m["id"]])
                     continue
+            elif m["kind"] == "proposal":
+                text, keys = proposal_text(con, m)
             else:
                 text, keys = alert_text(con, m)
             sent = bot("sendMessage", chat_id=chat, text=text[:4000], **({"reply_markup": keys} if keys else {}))
@@ -188,8 +224,11 @@ class Chat:
             except Refused:
                 pass
         done = {"pass": "Approved. Posting is off, so nothing is posted",
-                "redo": "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on"}[result]
-        self.say(chat, f"#{m['card_id']} v{r.get('version', m['version'])}: {done}.")
+                "redo": "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on",
+                "yes": "Accepted. It is written into the skill in a minute", "no": "Turned down", "keep": "Kept",
+                "rollback": "The old version goes back in a minute"}[result]
+        head = f"Skill change #{m['proposal_id']}" if m["kind"] == "proposal" else f"#{m['card_id']} v{r.get('version', m['version'])}"
+        self.say(chat, f"{head}: {done}.")
 
     def ask(self, chat: int, m, waiting: dict, text: str, keys: dict | None = None) -> None:
         prompt = self.say(chat, text, reply_markup=keys or {"force_reply": True, "input_field_placeholder": "Your words"})
@@ -203,7 +242,9 @@ class Chat:
         if m["answered_at"]:
             self.say(chat, f"#{m['card_id']}: this was already answered.")
             return
-        if action == "pass":
+        if action in ("yes", "no", "rollback", "keep") and m["kind"] == "proposal":
+            self.answer(chat, m, action)
+        elif action == "pass":
             self.answer(chat, m, "pass")
         elif action == "redo":
             self.bot("editMessageReplyMarkup", chat_id=chat, message_id=m["chat_message_id"],
@@ -219,15 +260,20 @@ class Chat:
     def words(self, chat: int, msg: dict) -> None:
         text, to = msg["text"], (msg.get("reply_to_message") or {}).get("message_id")
         if text.startswith("/"):
-            self.say(chat, "Use the buttons under a clip or a question. Talking to the Strategist comes later.")
+            self.say(chat, "Use the buttons under a clip or a question. Anything else you write is kept for the Strategist.")
             return
         m = None
+        if to and (p := self.con.execute("select * from messages where kind = 'proposal' and chat_message_id = %s", [to]).fetchone()):
+            self.con.execute("select reply_to_proposal(%s, %s)", [p["proposal_id"], text])
+            self.say(chat, f"Skill change #{p['proposal_id']}: your words go to the Strategist.")
+            return
         if to:
             m = self.con.execute("""select * from messages where answered_at is null and (chat_message_id = %s
                                      or (waiting ->> 'prompt')::bigint = %s) order by id desc limit 1""", [to, to]).fetchone()
         m = m or self.con.execute("select * from messages where waiting is not null and answered_at is null").fetchone()
         if not m:
-            self.say(chat, "Reply to a clip or a question to answer it. Talking to the Strategist comes later.")
+            self.con.execute("select note_rule(%s)", [text])
+            self.say(chat, "Kept for the Strategist, exactly as you wrote it. It looks at it with the next clips.")
             return
         waiting = m["waiting"] or ({"for": "answer"} if m["kind"] == "alert" else {})
         kind = waiting.get("for")

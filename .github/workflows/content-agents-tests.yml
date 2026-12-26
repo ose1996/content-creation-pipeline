@@ -37,4 +37,4 @@ jobs:
           python -m venv .venv
           .venv/bin/python -m pip install -r cards/requirements.txt
       - name: Unit tests
-        run: .venv/bin/python -m unittest -v tests.test_cards tests.test_groundwork tests.test_listener tests.test_upkeep tests.test_clip tests.test_telegram
+        run: .venv/bin/python -m unittest -v tests.test_cards tests.test_groundwork tests.test_listener tests.test_upkeep tests.test_clip tests.test_telegram tests.test_strategist

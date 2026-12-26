@@ -314,10 +314,11 @@ class Alerts(Base):
         self.assertEqual([s["text"] for s in self.api.said()], ["Claude is signed out"])
         self.assertNotIn("reply_markup", self.api.said()[0])
 
-    def test_words_without_a_question_are_not_guessed_at(self):
+    def test_words_that_answer_nothing_are_kept_for_the_strategist(self):
         self.connect()
         self.update(text="Make the next one shorter")
-        self.assertIn("Strategist comes later", self.api.said()[-1]["text"])
+        self.assertIn("Kept for the Strategist", self.api.said()[-1]["text"])
+        self.assertEqual(self.sql("select kind, words, via from feedback order by id desc limit 1"), [("rule", "Make the next one shorter", "telegram")])
 
 
 class Folder(unittest.TestCase):

@@ -5,13 +5,17 @@ CREATE OR REPLACE FUNCTION cards.decide(p_card bigint, p_version integer, p_resu
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
-declare c cards; v_via text; v_id bigint;
+declare c cards; v_via text; v_id bigint; r jsonb;
 begin
   v_via := owner_via();
   c := lock_card(p_card);
   if p_result is distinct from 'drop' then
     if p_result = 'stuck' then perform refuse('bad_result', 'Use hold to keep a clip waiting'); end if;
-    return do_punch(c, p_version, 6, 'admin', v_via, null, p_result, p_scope, p_proof, p_reason);
+    r := do_punch(c, p_version, 6, 'admin', v_via, null, p_result, p_scope, p_proof, p_reason);
+    if p_result = 'redo' then                                    -- the admin's words, kept for the Strategist (ADR-0015)
+      perform add_feedback('redo', p_reason, v_via, c.id, p_version, (r ->> 'punch')::bigint);
+    end if;
+    return r;
   end if;
   if c.status in ('dropped', 'shelved', 'posted') then
     perform refuse('card_closed', format('Card #%s is closed (%s)', c.id, c.status));
@@ -23,6 +27,7 @@ begin
     perform refuse('sending_started', 'The Publisher has started sending this card');
   end if;
   v_id := set_dropped(c, 'admin', v_via, null, p_reason);
+  perform add_feedback('drop', p_reason, v_via, c.id, c.current_version, v_id);
   return jsonb_build_object('result', 'drop', 'punch', v_id, 'card', c.id, 'version', c.current_version, 'step', c.step);
 end $$;
 

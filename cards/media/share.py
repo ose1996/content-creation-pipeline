@@ -19,9 +19,9 @@ def folder() -> str:
     return f"{cfg['drive']['remote']}:{name}"
 
 
-def upload(card: int, version: int, path: Path, sha256: str) -> str:
-    """The link to this exact clip on Drive, uploading it first unless an identical copy is there."""
-    target = f"{folder()}/card{card}-v{version}-{sha256[:12]}.mp4"
+def upload(card: int, version: int, path: Path, sha256: str, name: str = "") -> str:
+    """The link to this exact clip on Drive, uploading it first unless an identical copy is there. name: put before the card, as for a trial."""
+    target = f"{folder()}/{name}card{card}-v{version}-{sha256[:12]}.mp4"
     with open(path, "rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != sha256:
             raise ValueError(f"{path.name} is not the clip that was checked")

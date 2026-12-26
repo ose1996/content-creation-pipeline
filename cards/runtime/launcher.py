@@ -22,8 +22,8 @@ from cards.media import media
 from cards.runtime import chores, procs
 
 ROOT = Path(__file__).resolve().parents[2]
-ROLES = ("producer", "editor", "checks", "critic", "publisher")
-BUILT = ("editor", "checks", "critic")
+ROLES = ("producer", "editor", "checks", "critic", "publisher", "strategist", "trial")
+BUILT = ("editor", "checks", "critic", "strategist", "trial")
 PASSES = {"producer": ("second_look",)}                         # passes that are built, of a role that is not yet
 
 
@@ -64,7 +64,7 @@ def _env(name) -> dict:
     return {"PATH": f"{ROOT / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(ROOT),
             "CARDS_HOME": str(server.home()), "CARDS_PORT": str(server.port()), "CARDS_STUDIO": str(media.STUDIO),
             procs.TAG: procs.tag(server.home(), name),
-            **{k: os.environ[k] for k in ("CARDS_CLAUDE", "CARDS_RCLONE", "CARDS_DISK_WAIT") if k in os.environ}}
+            **{k: os.environ[k] for k in ("CARDS_CLAUDE", "CARDS_RCLONE", "CARDS_DISK_WAIT", "CARDS_FFMPEG") if k in os.environ}}
 
 
 def build(role: dict, job: dict, report: Path) -> tuple[list, dict]:

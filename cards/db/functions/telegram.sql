@@ -10,7 +10,13 @@ begin
   select * into m from messages where id = p_msg for update;
   if m.id is null then perform refuse('no_message', 'There is no such message'); end if;
   if m.answered_at is not null then perform refuse('answered', 'This was already answered'); end if;
-  if m.kind = 'clip' and p_result in ('pass', 'redo', 'drop') then
+  if m.kind = 'proposal' and p_result in ('yes', 'no') then
+    r := decide_proposal(m.proposal_id, p_result = 'yes', p_words);
+  elsif m.kind = 'proposal' and p_result = 'rollback' then
+    r := roll_back(m.proposal_id);
+  elsif m.kind = 'proposal' and p_result = 'keep' then
+    r := jsonb_build_object('result', 'keep');
+  elsif m.kind = 'clip' and p_result in ('pass', 'redo', 'drop') then
     r := decide(m.card_id, m.version, p_result, p_scope,
                 case when p_time is null then '{}'::jsonb else jsonb_build_object('post_time', p_time) end, p_words);
   elsif m.card_id is not null and p_result = 'drop' then

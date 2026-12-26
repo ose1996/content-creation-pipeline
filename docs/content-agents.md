@@ -45,6 +45,8 @@ from certain footage, what a comparison shows and measures, and notes for each a
 | `cards approve 12`, `hold`, `drop 12 "why"`, `undo 12` | Your decisions. `--version 2` refuses if the card has moved on |
 | `cards redo 12 "what is wrong" --scope copy` | Sends it back to the Editor. Scope is `edit` (default) or `copy`, which keeps the video as it is |
 | `cards resolve 12 "feeling"` | Answers a question or unsticks a card |
+| `cards rule "never end on a question"` | Tells the Strategist something that holds for every clip, kept word for word |
+| `cards proposals`, `cards proposal 3`, `cards proposal 3 yes "why"` | The Strategist's skill changes; one with its trial; your answer (`yes`, `no`, `rollback`) |
 | `cards retry 3` | Gives source 3 back to the Producer after it failed twice |
 | `cards listener start`, `stop`, `status`, `log -f` | The background listener. `stop` lasts until you start it again |
 | `cards shelf`, `bring-back 4 "why"` | What was set aside and why; make it after all |
@@ -175,6 +177,17 @@ A bot (`cards/interfaces/telegram.py`, plain code) sends each clip that is ready
 - Each button works once: the database records the answer together with the decision. Messages wait in the database (`messages`)
   until they are sent, so nothing is lost while the Mac is off. It only hears of what happens after it was connected;
   `cards telegram send 9` sends a clip that was already waiting.
+- Anything typed that answers no message is kept for the Strategist as a rule. A proposed skill change comes with its old and new
+  wording, how each clip did before and after, links to both, and Yes / No; a reply to it goes to the Strategist.
+
+## How the system learns (ADR-0015)
+
+The admin's words with a redo or a drop, rules and replies are kept as said. The Strategist (`agents/strategist.md`, tools in
+`cards/agents/strategist_tools.py`) reads them with the clips and the skills and proposes the smallest change to one private skill or the
+pack's notes, or no change. `cards/agents/trial.py` tries it in a copy of the system that is deleted afterwards: the clips behind the words
+get the same words again, and a few approved clips are edited again, up to `settings.proposal_usd` dollars. Only the admin's yes writes
+it; the old version stays under `versions/` beside the skill, and a rise in redos offers a rollback. Switch it on with the roles
+`strategist` and `trial` in `agents.json` (the trial needs hours: `"trial": {"seconds": 30000}`).
 
 ## Jobs without an agent
 

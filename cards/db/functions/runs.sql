@@ -111,11 +111,16 @@ begin
   update deliveries set state = 'failed', lease_expires_at = null, last_error = v_reason
    where event_id = r.event_id and consumer = 'agents';
   v_name := case when r.pass = 'second_look' or r.agent = 'second_look' then 'The second look'
+                 when r.agent = 'trial' then 'The trial of a skill change'
                  when r.agent = 'checks' then 'The automatic checks' else 'The ' || initcap(r.agent) end;
   v_reason := format('%s failed twice: %s', v_name, v_reason);
   if r.pass = 'second_look' then
     update shelf set look = 'failed', look_note = v_reason
      where id = (select (payload ->> 'shelf')::bigint from events where id = r.event_id);
+  elsif r.agent = 'trial' then
+    update proposals set state = 'failed', trial = jsonb_build_object('failed', v_reason)
+     where id = (select (payload ->> 'proposal')::bigint from events where id = r.event_id) and state = 'trying';
+    perform emit('needs.admin', null, null, null, jsonb_build_object('reason', v_reason));
   elsif r.agent = 'critic' then
     insert into punches (card_id, version, step, actor, via, result, reason, run_id)
     values (c.id, c.current_version, 5, 'listener', 'listener', 'no_review', v_reason, r.id);
@@ -139,6 +144,24 @@ CREATE OR REPLACE FUNCTION cards.job_context(p_token text) RETURNS jsonb
 declare r runs; v jsonb;
 begin
   r := run_for(p_token);
+  if r.agent = 'trial' then
+    return trial_context(p_token) || jsonb_build_object('agent', r.agent);
+  end if;
+  if r.agent = 'strategist' then                                -- ADR-0015: the waiting feedback, its clips and the latest proposals
+    return jsonb_build_object('agent', r.agent, 'model', r.model, 'provider', r.provider,
+      'feedback', (select coalesce(jsonb_agg(jsonb_build_object('id', f.id, 'kind', f.kind, 'words', f.words, 'card', f.card_id,
+                     'version', f.version, 'proposal', f.proposal_id, 'at', f.created_at) order by f.id), '[]') from feedback f where f.run_id is null),
+      'cards', (select coalesce(jsonb_agg(jsonb_build_object('card', c.id, 'label', c.label, 'type', c.type, 'status', c.status,
+                  'versions', (select jsonb_agg(jsonb_build_object('version', v.version, 'clip_path', v.clip_path, 'redo_scope', v.redo_scope,
+                                 'copy', v.copy) order by v.version) from card_versions v where v.card_id = c.id),
+                  'punches', (select jsonb_agg(jsonb_build_object('version', k.version, 'step', k.step, 'actor', k.actor, 'result', k.result,
+                                 'scope', k.scope, 'reason', k.reason, 'proof', k.proof) order by k.id) from punches k where k.card_id = c.id))
+                  order by c.id), '[]')
+                  from cards c where c.id in (select card_id from feedback where run_id is null)),
+      'proposals', (select coalesce(jsonb_agg(jsonb_build_object('id', p.id, 'skill', p.skill, 'old', p.old_text, 'new', p.new_text, 'why', p.why,
+                      'state', p.state, 'trial', p.trial, 'replies', (select jsonb_agg(f.words) from feedback f where f.proposal_id = p.id))
+                      order by p.id desc), '[]') from (select * from proposals order by id desc limit 10) p));
+  end if;
   select jsonb_build_object('agent', r.agent, 'pass', r.pass, 'model', r.model, 'provider', r.provider, 'brief', to_jsonb(b) - 'created_at',
            'source', case when r.agent <> 'critic' then to_jsonb(s) end,
            'cards', (select coalesce(jsonb_agg(
@@ -193,6 +216,20 @@ begin
     end if;
     return;
   end if;
+  if e.type = 'feedback.received' then                       -- one Strategist run takes all that waits; one proposal at a time
+    if exists (select 1 from feedback where run_id is null)
+       and not exists (select 1 from events x where x.type = e.type and x.id > e.id)
+       and not exists (select 1 from proposals where state in ('trying', 'tried')) then
+      return query select 'strategist', null::int, null::text;
+    end if;
+    return;
+  end if;
+  if e.type = 'proposal.made' then
+    if exists (select 1 from proposals p where p.id = (e.payload ->> 'proposal')::bigint and p.state = 'trying') then
+      return query select 'trial', null::int, null::text;
+    end if;
+    return;
+  end if;
   if e.type <> all (v_types) then return; end if;
   -- Only the newest of a card's events counts.
   if exists (select 1 from events x where x.card_id = e.card_id and x.id > e.id and x.type = any (v_types)) then return; end if;
@@ -240,7 +277,7 @@ declare r runs;
 begin
   r := run_for(p_token);
   return job_context(p_token) || jsonb_build_object('job',
-    jsonb_build_object('card', r.card_id, 'version', r.version, 'step', r.step));
+    jsonb_build_object('run', r.id, 'card', r.card_id, 'version', r.version, 'step', r.step));
 end $$;
 
 CREATE OR REPLACE FUNCTION cards.note_skills(p_run bigint, p_skills text) RETURNS void

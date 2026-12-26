@@ -225,6 +225,41 @@ def cmd_redo(a) -> None:
     decide(a, "redo", scope=a.scope, reason=a.reason)
 
 
+def cmd_rule(a) -> None:
+    with admin() as con:
+        con.execute("select note_rule(%s)", [a.words])
+    print("Kept for the Strategist, exactly as written")
+
+
+def cmd_proposals(a) -> None:
+    with admin() as con:
+        rows = con.execute("select id, skill, state, cost_usd, why, created_at from proposals order by id desc limit 20").fetchall()
+    for p in rows:
+        print(f"#{p['id']:<4} {p['state']:<15} {p['skill']:<22} ${p['cost_usd'] or 0:<6.2f} {p['why'][:70]}")
+    if not rows:
+        print("No skill changes proposed yet")
+
+
+def cmd_proposal(a) -> None:
+    with admin() as con:
+        if a.answer is None:
+            p = con.execute("select * from proposals where id = %s", [a.proposal]).fetchone()
+            if not p:
+                raise SystemExit(f"There is no proposal #{a.proposal}")
+            print(f"#{p['id']} to {p['skill']}: {p['state']}\nWhy: {p['why']}\n\nWas:\n{p['old_text'] or '(added at the end)'}\n\nNow:\n{p['new_text']}")
+            for c in (p["trial"] or {}).get("clips", []):
+                print(f"\n#{c['card']} ({c['why']}): before {(c.get('old') or {}).get('link')}, after {(c.get('new') or {}).get('link')}")
+            return
+        if a.answer == "rollback":
+            con.execute("select roll_back(%s)", [a.proposal])
+        else:
+            con.execute("select decide_proposal(%s, %s, %s)", [a.proposal, a.answer == "yes", a.words])
+        if a.words and a.answer == "rollback":
+            con.execute("select reply_to_proposal(%s, %s)", [a.proposal, a.words])
+    print({"yes": "Accepted: the listener writes it into the skill and keeps the old version", "no": "Turned down",
+           "rollback": "The listener puts the old version back"}[a.answer])
+
+
 def cmd_undo(a) -> None:
     with admin() as con:
         r = con.execute("select undo(%s, %s) r", [a.card, a.reason]).fetchone()["r"]
@@ -666,6 +701,12 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("reason")
     s.add_argument("--scope", choices=["edit", "copy"], default="edit")
     add("resolve", cmd_resolve, "Answer a question or unstick a card", card=True).add_argument("note")
+    add("rule", cmd_rule, "Tell the Strategist something that holds for every clip").add_argument("words")
+    add("proposals", cmd_proposals, "The Strategist's skill changes and where each one is")
+    s = add("proposal", cmd_proposal, "Show one skill change, or answer it")
+    s.add_argument("proposal", type=lambda t: int(t.lstrip("#")))
+    s.add_argument("answer", nargs="?", choices=["yes", "no", "rollback"])
+    s.add_argument("words", nargs="?", help="why, for the Strategist")
     add("retry", cmd_retry, "Give a source back to the Producer after it failed twice").add_argument("source", type=int)
     add("shelf", cmd_shelf, "What was set aside, and why").add_argument("--dropped", action="store_true", help="also what did not fit the direction")
     s = add("bring-back", cmd_bring_back, "Take something off the shelf and make it")

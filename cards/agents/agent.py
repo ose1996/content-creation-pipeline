@@ -13,13 +13,13 @@ import sys
 import psycopg
 from psycopg.types.json import Jsonb
 
-from cards.agents import runner
+from cards.agents import runner, trial
 from cards.creator import pack, profile
 from cards.db import server
 from cards.media import clip, media
 
 NEAR = 300                                                       # seconds around the moment the Editor may use
-BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2}   # dollars for one run, a stop for a run that went wrong
+BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2, "strategist": 4}   # dollars for one run, a stop for a run that went wrong
 PAUSED = 75                                                      # exit code of a pause (ADR-0006)
 STEP = {"editor": 3, "checks": 4, "critic": 5}
 
@@ -53,7 +53,8 @@ class Agent:
         self.write_report(skills=", ".join(s[1] for s in skills))
         creator = profile.load()["creator"]
         system = folder / f"{name}.system.md"
-        system.write_text("\n\n".join([skills[0][2].replace("{creator}", creator), "# The brief\n" + self.brief(), *(s[2] for s in skills[1:])]))
+        brief = ["# The brief\n" + self.brief()] if self.job.get("brief") else []          # the Strategist works for no one brief
+        system.write_text("\n\n".join([skills[0][2].replace("{creator}", creator), *brief, *(s[2] for s in skills[1:])]))
         (folder / f"{name}.task.txt").write_text(task)
         config = folder / "mcp.json"
         env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(media.ROOT),
@@ -258,11 +259,35 @@ class Agent:
             self.ask("second_look", "agree", f"{a['note']}\n(It stays here: {e.diag.message_primary})")
 
 
+    def strategist(self) -> None:
+        """ADR-0015: the admin's waiting words, the clips behind them and the skills. One answer: a proposal or no change."""
+        folder = server.home() / "strategist" / f"run{self.job['job']['run']}"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        answer = folder / "answer.json"
+        if not answer.exists():
+            media.save(folder / "job.json", {k: self.job[k] for k in ("feedback", "cards", "proposals")})
+            words = "\n".join(f"#{f['id']} {f['kind']}" + (f" on card {f['card']} v{f['version']}" if f["card"] else "")
+                              + (f" (a reply to proposal {f['proposal']})" if f["proposal"] else "") + ": " + json.dumps(f["words"], ensure_ascii=False)
+                              for f in self.job["feedback"])
+            clips = "\n".join(f"Card {c['card']} ({c['type']}, {c['status']}): {c['label']}. Versions: "
+                              + ", ".join(str(v["version"]) for v in c["versions"] or []) for c in self.job["cards"]) or "none"
+            past = "\n".join(f"Proposal {p['id']} ({p['state']}) to {p['skill']}: {p['why']}"
+                             + (f" The admin replied: {json.dumps(p['replies'], ensure_ascii=False)}" if p["replies"] else "")
+                             for p in self.job["proposals"]) or "none yet"
+            self.claude(f"The admin's words that wait for you:\n{words}\n\nThe clips they are about:\n{clips}\n\nEarlier proposals:\n{past}",
+                        folder, "strategist_tools", {"SDIR": str(folder)})
+        if not answer.exists():
+            sys.exit("the Strategist ended without an answer")
+        a = json.loads(answer.read_text())
+        self.ask("strategist_answer", a["why"], a["covers"], a["skill"], a["old_text"], a["new_text"])
+
+
 def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))         # so everything open is closed properly
     a = Agent()
     print(a.role, "run", a.job.get("job", {}).get("run"), flush=True)
-    role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "producer.second_look": a.second_look}.get(a.work)
+    role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "producer.second_look": a.second_look, "strategist": a.strategist,
+            "trial": lambda: trial.run(a)}.get(a.work)
     if role is None:
         sys.exit(f"the {a.work} is not built yet")
     try:

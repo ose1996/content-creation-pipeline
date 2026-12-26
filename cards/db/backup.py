@@ -1,7 +1,7 @@
 """Backups of what cannot be made again: the database, the brief, rules, skills and settings. Never passwords or footage.
 
   backups/<day-time>/cards.dump     the database
-  backups/<day-time>/private.tar.gz profile, agents.json, plan, rules, skills, and the edit and verdict of every clip
+  backups/<day-time>/private.tar.gz profile, agents.json, plan, rules, skills, the creator pack, and the edit and verdict of every clip
 Restoring goes into an empty folder, so it can never overwrite a working system.
 """
 from datetime import datetime
@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tarfile
 
+from cards.creator import pack
 from cards.db import server
 
 KEEP = 14
@@ -26,21 +27,29 @@ def _pg(tool: str, *args) -> None:
         raise ValueError(f"{tool} failed: {p.stderr.strip()[-300:]}")
 
 
+def dump(into: Path) -> None:
+    """The database and the private files, into a folder that exists and is empty. A trial makes its copy from this too."""
+    home = server.home()
+    _pg("pg_dump", "-Fc", "-d", "cards", "-f", str(into / "cards.dump"))
+    with tarfile.open(into / "private.tar.gz", "w:gz") as tar:
+        some = [home / n for n in PRIVATE if (home / n).exists()]
+        if (f := pack.folder()) != pack.EXAMPLE and f.is_dir() and f.is_relative_to(home):     # ADR-0009
+            some.append(f)
+        some += [f for n in ("edit", "card", "submit", "verdict", "checks") for f in (home / "clips").glob(f"card*/v*/{n}.json")]
+        for f in some:
+            tar.add(f, f.relative_to(home))
+    for f in into.iterdir():
+        f.chmod(0o600)
+
+
 def make() -> str:
-    home, folder = server.home(), server.home() / "backups"
+    folder = server.home() / "backups"
     folder.mkdir(mode=0o700, exist_ok=True)
     name = datetime.now().strftime("%Y-%m-%d-%H%M%S")
     part = folder / f".{name}.part"
     part.mkdir(mode=0o700)
     try:
-        _pg("pg_dump", "-Fc", "-d", "cards", "-f", str(part / "cards.dump"))
-        with tarfile.open(part / "private.tar.gz", "w:gz") as tar:
-            some = [home / n for n in PRIVATE if (home / n).exists()]
-            some += [f for n in ("edit", "card", "submit", "verdict", "checks") for f in (home / "clips").glob(f"card*/v*/{n}.json")]
-            for f in some:
-                tar.add(f, f.relative_to(home))
-        for f in part.iterdir():
-            f.chmod(0o600)
+        dump(part)
         part.rename(folder / name)
     finally:
         shutil.rmtree(part, ignore_errors=True)
