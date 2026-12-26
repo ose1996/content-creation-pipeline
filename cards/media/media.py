@@ -128,10 +128,20 @@ def pcm(path) -> array.array:
     return samples
 
 
-def _whisper(sound, *options, threads=3) -> dict:
+SMALL = "small.en"                                              # the speech model that comes with whisper.cpp
+
+
+def speech_model() -> str:
+    """The model that times the words of new clips: the one put in models/ in the private folder, as ggml-<name>.bin, or the small one."""
+    own = sorted((server.home() / "models").glob("ggml-*.bin"))
+    return own[0].stem.removeprefix("ggml-") if own else SMALL
+
+
+def _whisper(sound, *options, threads=3, model=SMALL) -> dict:
     tool = STUDIO / "tools/src/whisper.cpp"
+    file = tool / "models/ggml-small.en.bin" if model == SMALL else server.home() / f"models/ggml-{model}.bin"
     out = Path(f"{sound}.json")
-    done = subprocess.run([str(tool / "build/bin/whisper-cli"), "-m", str(tool / "models/ggml-small.en.bin"), "-l", "en",
+    done = subprocess.run([str(tool / "build/bin/whisper-cli"), "-m", str(file), "-l", "en",
                            "-t", str(threads), *options, "-of", str(sound), "-f", str(sound)], capture_output=True)
     if done.returncode or not out.exists():
         raise ValueError("transcription failed")
@@ -147,10 +157,10 @@ def transcribe(sound) -> list:
             for g in _whisper(sound, "-oj", threads=4)["transcription"] if g["text"].strip()]
 
 
-def words(sound, offset=0.0) -> list:
+def words(sound, offset=0.0, model=SMALL) -> list:
     """[start, end, word, confidence]. The starts come from Whisper's own alignment (-dtw) and are close to exact."""
     out = []
-    for s in _whisper(sound, "-ml", "1", "-sow", "-dtw", "small.en", "-nfa", "-ojf")["transcription"]:
+    for s in _whisper(sound, "-ml", "1", "-sow", "-dtw", model.replace("-", "."), "-nfa", "-ojf", model=model)["transcription"]:
         tokens = [t for t in s.get("tokens", []) if not t["text"].startswith("[_")]
         text = s["text"].strip()
         if not tokens or text.startswith(("[", "(", ">>", "♪")) or not any(c.isalnum() for c in text):

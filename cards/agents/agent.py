@@ -3,7 +3,7 @@
 It holds a run token, does the job, punches the card, and writes a short report for the listener ($CARDS_REPORT). Finished
 work is saved in the version's folder first, so a run that is cut off is carried on (ADR-0004).
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 import json
 import os
@@ -15,7 +15,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from cards.agents import publisher, runner, trial
-from cards.creator import pack, profile
+from cards.creator import pack, profile, slots
 from cards.db import server
 from cards.media import clip, media, share
 
@@ -60,9 +60,10 @@ class Agent:
         return "\n".join(f"{name}: {b[key]}" for name, key in (("Goal", "goal"), ("Look for", "look_for"), ("Avoid", "avoid"), ("Tone", "tone"),
                                                               ("Must-have", "must_have")) if b[key])
 
-    def claude(self, task: str, folder: Path, tools: str, env: dict, budget: float | None = None) -> None:
-        name = f"{self.role}-{len(list(folder.glob(f'{self.role}-*.jsonl'))) + 1}"
-        skills = profile.skills(self.role)
+    def claude(self, task: str, folder: Path, tools: str, env: dict, budget: float | None = None, prompt: str | None = None) -> None:
+        prompt = prompt or self.role                              # another prompt than the role's own, for a small job within its run
+        name = f"{prompt}-{len(list(folder.glob(f'{prompt}-*.jsonl'))) + 1}"
+        skills = profile.skills(prompt)
         self.write_report(skills=", ".join(s[1] for s in skills))
         creator = profile.load()["creator"]
         system = folder / f"{name}.system.md"
@@ -183,7 +184,10 @@ class Agent:
             for k in ("path", "content_hash", "origin"):
                 del f[k]
         copied = profile.load()["copy_from"]
+        old = folder.parent / f"v{v['version'] - 1}" / "card.json"
+        same = keep and old.exists()                              # the kept clip's captions came from that version's words
         media.save(folder / "card.json", {
+            "speech": json.loads(old.read_text()).get("speech", media.SMALL) if same else media.speech_model(),
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
             "opener": opener, "must_open": bool(opener), "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
@@ -251,7 +255,28 @@ class Agent:
             sys.exit("the Critic ended without a verdict")
         v = json.loads(answer.read_text())
         reason = "; ".join(f"{d['at_seconds']} s: {d['what']} Fix: {d['smallest_fix']}" for d in v["defects"]) or v["reason"]
+        if (near := self.same_lesson(c, folder)):
+            v["close_to"] = near
         self.ask("punch", c["card"], c["version"], 5, v["result"], None, v, reason)
+
+    def same_lesson(self, c: dict, folder: Path) -> dict | None:
+        """An earlier post or planned clip that already gives this clip's lesson (ADR-0019). It holds the post time; it is no part of the verdict."""
+        days = slots.load().get("same_lesson_days")
+        since = datetime.now().astimezone() - timedelta(days=days or 0)
+        near = [x for x in self.job.get("recent") or [] if datetime.fromisoformat(x["on"]) > since]
+        if not days or not near:
+            return None
+        answer = folder / "repeats.json"
+        if not answer.exists():
+            listed = "\n".join(f"{i}. {x['on'][:10]}, {x['state']}: {json.dumps(x['about'], ensure_ascii=False)}" for i, x in enumerate(near, 1))
+            self.claude(f"The clip: {c['label']}\nIts point: {c['point']}\nIts copy: {json.dumps(c['copy'], ensure_ascii=False)}\n\nThe earlier ones:\n{listed}",
+                        folder, "repeat_tools", {"ANSWER": str(answer), "MANY": str(len(near))}, 0.5, "repeats")
+            if not answer.exists():
+                sys.exit("the look for the same lesson ended without an answer")
+            got = json.loads(answer.read_text())
+            media.save(answer, {**got, "near": near[got["number"] - 1] if got["number"] else None})     # the list changes by the day
+        got = json.loads(answer.read_text())
+        return {**got["near"], "why": got["why"]} if got.get("near") else None
 
     def second_look(self) -> None:
         """The Producer's second pass over a moment it set aside (ADR-0010)."""

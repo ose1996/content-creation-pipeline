@@ -83,6 +83,8 @@ def clip_text(con, m: dict) -> str | None:
         lines.append(f"{platform.capitalize()}: {copy['title']}\n{copy['caption']} {' '.join(copy.get('hashtags') or [])}".strip())
     when = slots.for_card(con, m["card_id"], m["version"])
     lines += ["", f"Post time if you approve now: {when.astimezone(slots.zone()):%a %d %b %H:%M}" if when else "Post time: none planned yet"]
+    if (near := slots.held(con, m["card_id"], m["version"])):
+        lines.append(f"It waits until then: the same lesson was in \"{near['about'][:120]}\" ({near['on'][:10]}). Another time sends it sooner.")
     if c["critic_not_satisfied"]:
         lines.append(f"The Critic would send it back: {c['critic_not_satisfied']}")
     return "\n".join(lines)
@@ -235,7 +237,7 @@ class Chat:
         self.say(chat, f"{head}: {done}.")
 
     def approved(self, m) -> str:
-        at = next((t for t, card, _ in slots.planned(self.con) if card == m["card_id"]), None)
+        at = next((t for t, card, *_ in slots.planned(self.con) if card == m["card_id"]), None)
         off = not self.con.execute("select posting_enabled p from settings").fetchone()["p"]
         around = slots.around(self.con, m["card_id"])
         return (f"Approved for {at.astimezone(slots.zone()):%a %d %b %H:%M}" if at else "Approved") + (

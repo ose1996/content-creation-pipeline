@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cards.agents import agent, publisher, timing, trial
 from cards.creator import skillbook, slots
 from cards.db import server
+from cards.interfaces import telegram
 from cards.media import share
 from tests import test_telegram
 from tests.test_cards import setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
@@ -53,8 +54,8 @@ class Times(Base):
     def fill(self, n, start, kind=None):
         taken = []
         for _ in range(n):
-            taken.append(slots.next_free(taken, start, kind))
-        return taken
+            taken.append((slots.next_free(taken, start, kind), False))
+        return [t for t, _ in taken]
 
     def test_three_a_day_never_ten_and_twelve_and_every_time_gets_its_turn(self):
         got = self.fill(24, at(4, "00:01"))
@@ -74,6 +75,18 @@ class Times(Base):
         self.times({**TIMES, "for": {"meal": {"days": ["sun"], "times": ["12:00"]}}})
         self.assertEqual(slots.next_free([], at(4, "09:00"), "meal"), at(10, "12:00"))
         self.assertEqual(slots.next_free([], at(4, "09:00"), "live_lift"), at(4, "10:00"))
+
+    def test_one_place_a_day_is_kept_for_the_daily_kind(self):
+        self.times({**TIMES, "daily": "bake"})
+        taken = [(t, False) for t in self.fill(6, at(4, "00:01"))]
+        self.assertEqual([t.day for t, _ in taken], [4, 4, 5, 5, 6, 6])
+        for day in (4, 5, 6, 7):                                                                # the first day without one, one a day
+            t = slots.next_free(taken, at(4, "00:01"), shows=True)
+            self.assertEqual(t.day, day)
+            taken.append((t, True))
+        self.assertEqual([slots.next_free(taken, at(4, "00:01")).day], [7])                     # and then the rest of that day is free
+        with self.assertRaises(ValueError):
+            slots.read(json.dumps({**TIMES, "daily": "dancing"}))
 
     def test_wrong_settings_are_refused(self):
         for bad in ({}, {"times": ["7:30"]}, {"times": ["07:30"], "days": ["monday"]}, {"times": ["07:30"], "most_per_day": 0},
@@ -127,7 +140,7 @@ class Posts(Base):
         said = self.api.said()[-1]["text"]
         self.assertIn("Approved for", said)
         self.assertIn("nothing is posted", said)
-        planned = next(t for t, c, _ in slots.planned(self.con["cards_admin"]) if c == card)
+        planned = next(t for t, c, *_ in slots.planned(self.con["cards_admin"]) if c == card)
         self.assertIn(f"{planned.astimezone(NY):%H:%M}", TIMES["times"])
         job = self.job("publisher")
         self.assertEqual((job["agent"], job["card"]), ("publisher", card))
@@ -147,6 +160,32 @@ class Posts(Base):
         self.publish(self.job("publisher"))
         posts = self.sql("select posts from dry_runs where card_id = %s", card)[0][0]
         self.assertTrue(all("not the one that was approved" in x["faults"][0] and x["send"]["media"] == [] for x in posts.values()))
+
+    def test_the_same_lesson_waits_and_the_admin_sees_why(self):
+        self.times({**TIMES, "same_lesson_days": 30})
+        now = datetime.now().astimezone()
+        self.sql("insert into published (platform, key, url, title, posted_at) values ('tiktok', 'near', 'u', 'Waiting on a machine', %s) returning id", now - timedelta(days=10))
+        self.addCleanup(self.sql, "delete from published where key = 'near' returning 1")
+        card = self.pick()
+        self.edit(card)
+        self.check(card)
+        job = self.job("critic")
+        c = self.call("cards_agent", "my_job", job["token"])["cards"][0]
+        folder = Path(self.cloud)
+
+        def claude(a, task, where, tools, env, *more):
+            line = next(x for x in task.splitlines() if "Waiting on a machine" in x)
+            Path(env["ANSWER"]).write_text(json.dumps({"number": int(line.split(".")[0]), "why": "same advice"}))
+        with mock.patch.dict(os.environ, {"CARDS_TOKEN": job["token"]}), mock.patch.object(agent.Agent, "claude", claude):
+            near = agent.Agent().same_lesson(c, folder)
+        self.assertEqual((near["about"], near["why"]), ("Waiting on a machine", "same advice"))
+        self.call("cards_agent", "punch", job["token"], card, 1, 5, "pass", None,
+                  {"scores": {}, "defects": [], "close_to": near}, "fine")
+        self.con["cards_listener"].execute("select finish_job(%s, 'ok')", [job["run"]])
+        when = slots.for_card(self.con["cards_admin"], card, 1)
+        self.assertEqual((when.astimezone(NY).date() - (now - timedelta(days=10)).astimezone(NY).date()).days, 30)
+        with server.connect("cards_telegram", row_factory=test_telegram.dict_row) as con:
+            self.assertIn("Waiting on a machine", telegram.clip_text(con, {"card_id": card, "version": 1, "link": "x"}))
 
     def test_no_dry_run_while_posting_is_on(self):
         card, _ = self.approve()

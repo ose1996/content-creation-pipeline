@@ -5,6 +5,7 @@ Run: .venv/bin/python -m unittest tests.test_clip
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -149,6 +150,20 @@ class Cuts(Base):
                          ["words-0-1.json", "words-1-2.json", "words-2-4.json", "words-4-5.json", "words-5-10.json"])
         for f in folder.glob("words-*.json"):
             f.unlink()
+
+    def test_a_version_keeps_the_speech_model_it_was_made_with(self):
+        self.assertEqual(media.speech_model(), media.SMALL)
+        models = server.home() / "models"
+        models.mkdir()
+        self.addCleanup(shutil.rmtree, models)
+        (models / "ggml-large-v3-turbo.bin").touch()
+        self.assertEqual(media.speech_model(), "large-v3-turbo")
+        v, folder = {**self.sources["2"]}, media.store(self.sources["2"]["sha256"])
+        self.addCleanup(lambda: [f.unlink() for n in ("words", "timed") for f in folder.glob(f"{n}-*.json")])
+        with mock.patch.object(media, "words", side_effect=lambda sound, at, model: [[2.5, 2.7, model, 1]]), mock.patch.object(media, "loud", return_value=[]):
+            self.assertEqual(clip.words(v, 2, 4)["words"][0][2], media.SMALL)                # made before: no model in its card.json
+            self.assertEqual(clip.words({**v, "speech": "large-v3-turbo"}, 2, 4)["words"][0][2], "large-v3-turbo")
+            self.assertEqual(clip.words(v, 2, 4)["words"][0][2], media.SMALL)
 
 
 class Topics(Base):
@@ -529,7 +544,7 @@ class Whole(Base):
         self.opener()
         e = editor_tools.Editor(self.dir)
         media.save(self.dir / "opening.json", {k: {"said": "", "shown": ""} for k in editor_tools.OPENING})
-        with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS[:4]]):
+        with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0, model=None: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS[:4]]):
             said = e.draft([{"footage": 7, "start": 2, "end": 4.6, "join_to_next": "fade"}, {"start": 3.4, "end": 4.4}],
                            [{"start": 0.8, "end": 4.4, "at": 0}], [])
             self.assertIn("draft 1, 3.60 s", said)
@@ -598,7 +613,7 @@ class Whole(Base):
         self.card(type="first_vs_latest", footage=self.rows)
         media.save(self.dir / "opening.json", {k: {"said": "", "shown": ""} for k in editor_tools.OPENING})
         e = editor_tools.Editor(self.dir)
-        with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS]
+        with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0, model=None: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS]
                                + [[w[0] + d, w[1] + d, *w[2:]] for d in (6.1, 9.7) for w in WORDS[:4]]):
             self.assertIn("left Dec 6, 2024 9 cm from 8.6 to 13.1 s", e.draft(self.shots, self.voice, []))
             e.finish(1, "First and latest", "Same loaf", [{"from": 0, "to": 13, "what": "all", "point_lands_without_it": "no"}], 1, title_top=300)

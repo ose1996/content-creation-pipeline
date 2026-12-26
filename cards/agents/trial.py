@@ -106,6 +106,8 @@ def run(a) -> None:
             (home / "logs").mkdir(exist_ok=True)
             if (real / "store").is_dir():
                 (home / "store").symlink_to(real / "store")    # saved words and frames are the same for the same video
+            if (real / "models").is_dir():
+                (home / "models").symlink_to(real / "models")
             server.migrate()
             skill = skillbook.editable()[p["skill"]]["path"]
             skill.write_text(skillbook.changed(skill.read_text(), p["old_text"], p["new_text"]))

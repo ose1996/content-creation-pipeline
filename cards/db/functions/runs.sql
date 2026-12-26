@@ -177,7 +177,7 @@ begin
            'source', case when r.agent <> 'critic' then to_jsonb(s) end,
            'cards', (select coalesce(jsonb_agg(
               case when r.agent = 'critic' then
-                jsonb_build_object('card', c.id, 'version', cv.version, 'clip_path', cv.clip_path, 'copy', cv.copy)
+                jsonb_build_object('card', c.id, 'version', cv.version, 'clip_path', cv.clip_path, 'copy', cv.copy, 'label', c.label, 'point', c.point)
               else
                 to_jsonb(c) || jsonb_build_object('version', to_jsonb(cv), 'last_redo', (
                   select jsonb_build_object('by', p.actor, 'scope', p.scope, 'reason', p.reason) from punches p
@@ -192,6 +192,15 @@ begin
               and cv.version = case when r.agent = 'producer' then c.current_version else r.version end
             where c.source_id = r.source_id and (r.agent = 'producer' or c.id = r.card_id)))
     into v from briefs b, sources s where b.id = r.brief_id and s.id = r.source_id;
+  if r.agent = 'critic' then                                    -- ADR-0019: for the look for the same lesson, never for the verdict
+    v := v || jsonb_build_object('recent', (select coalesce(jsonb_agg(to_jsonb(x) order by x."on" desc), '[]') from (
+      select 'posted' state, max(p.posted_at) "on", concat_ws(': ', p.title, left(p.caption, 300)) about from published p
+       where p.posted_at > now() - interval '1 year' and p.card_id is distinct from r.card_id group by 3
+      union all
+      select 'planned', (select (k.proof ->> 'post_time')::timestamptz from punches k where k.card_id = c.id and k.version = c.current_version and k.step = 6
+                          and k.result = 'pass' order by k.id desc limit 1), concat_ws(': ', c.label, c.point)
+        from cards c where c.status in ('open', 'stuck') and c.step = 7 and c.id <> r.card_id) x where x."on" is not null));
+  end if;
   if r.agent = 'producer' then
     v := v || jsonb_build_object('types', (select jsonb_agg(to_jsonb(t)) from video_types t where not t.retired),
       'shelf', (select coalesce(jsonb_agg(to_jsonb(h) - 'run_id'), '[]') from shelf h where h.source_id = r.source_id),

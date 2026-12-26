@@ -1,7 +1,7 @@
 """Everything code does to a clip: saved words, drafts, the finished render and the automatic checks. No AI.
 
 One folder per version, clips/card<id>/v<n>/:
-  card.json      what this version may use: its videos, the moment, stretches, footage, what it must open on
+  card.json      what this version may use: its speech model, its videos, the moment, stretches, footage, what it must open on
   d1.mp4 ...     drafts, each with d1.json (the edit) and d1.mp4.wav (its sound)
   final-1.mp4    a finished clip. It is never changed or replaced: the next one gets the next number
   edit.json      the edit behind the newest finished clip
@@ -55,36 +55,45 @@ class Material:
             raise ValueError(f"source {source} is not available for this clip")
         if not Path(s["path"]).exists():
             drive.bring_back(s)                                  # cleanup removed the Mac copy; the original is in Drive
-        return s
+        return {**s, "speech": self.speech}
+
+    @property
+    def speech(self) -> str:
+        """The model this version's words come from. A version keeps the one it was made with, so its captions can be checked again."""
+        return self.card.get("speech", media.SMALL)
 
 
 # ---------------------------------------------------------------- saved words, timed once per video (ADR-0004)
 
-def _windows(sha: str) -> list:
-    return sorted((json.loads(f.read_text()) for f in media.store(sha).glob("words-*.json")), key=lambda w: w["start"])
+def _name(model: str) -> str:
+    return "words" if model == media.SMALL else f"timed-{model}"
+
+
+def _windows(sha: str, model: str) -> list:
+    return sorted((json.loads(f.read_text()) for f in media.store(sha).glob(f"{_name(model)}-*.json")), key=lambda w: w["start"])
 
 
 def words(video: dict, start: float, end: float) -> dict:
     """Saved words and sound stretches between two times. Only seconds nobody has asked for before are timed."""
-    sha, folder = video["sha256"], media.store(video["sha256"])
+    sha, folder, model = video["sha256"], media.store(video["sha256"]), video.get("speech", media.SMALL)
     end = min(end, media.meta(sha, video["path"])["duration"])
     with open(folder / "timing.lock", "w") as lock:             # two agents asking at once: the second reads what the first saved
         fcntl.flock(lock, fcntl.LOCK_EX)
         at = start
-        for w in [*_windows(sha), {"start": end, "end": end}]:
+        for w in [*_windows(sha, model), {"start": end, "end": end}]:
             if at < end and w["start"] > at + 0.01:
                 to = min(w["start"], end)
                 sound = folder / f"new-{os.getpid()}.wav"
                 try:
                     media.wav(video["path"], at, to - at, sound)
-                    media.save(folder / f"words-{at:g}-{to:g}.json",
-                               {"start": at, "end": to, "words": media.words(sound, at), "sound": media.loud(sound, at)})
+                    media.save(folder / f"{_name(model)}-{at:g}-{to:g}.json",
+                               {"start": at, "end": to, "words": media.words(sound, at, model), "sound": media.loud(sound, at)})
                 finally:
                     sound.unlink(missing_ok=True)
                 note("words timed", video=sha[:8], start=at, end=to)
             at = max(at, w["end"])
         out, heard, at = [], [], float("-inf")
-        for w in _windows(sha):
+        for w in _windows(sha, model):
             out += [x for x in w["words"] if x[0] >= at]
             heard += [x for x in w["sound"] if x[0] >= at]
             at = max(at, w["end"])
@@ -440,7 +449,7 @@ def finish(m: Material, draft_file: Path, edit: dict, out: Path) -> str:
         sound = public / "heard.wav"
         media.wav(part, 0, total, sound)
         sha = media.sha256(part)
-        media.save(Path(f"{out}.words.json"), {"sha256": sha, "duration": total, "words": media.words(sound), "sound": media.loud(sound),
+        media.save(Path(f"{out}.words.json"), {"sha256": sha, "duration": total, "words": media.words(sound, model=m.speech), "sound": media.loud(sound),
                                                "captions": captions, "caption_fixes": edit["caption_fixes"], "dates": dates,
                                                "titles": {"title": edit["title"], "subheader": edit["subheader"], "from": title_starts, "until": title_ends}})
         part.replace(out)

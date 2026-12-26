@@ -193,7 +193,8 @@ what each platform would be given, checks it, and sends that as a message; `card
 
 Post times are in `posting.json` in the private folder (`cards/creator/slots.py`). With it, Approve takes the next free time and says which
 clips go out just before and after; "Another time" asks for one. After every 40 clips that have been up for a week, the Strategist looks at how
-times and days did and may propose a change to that file.
+times and days did and may propose a change to that file. `daily` keeps a place a day for one footage kind, and `same_lesson_days` holds a clip
+whose lesson was posted lately (ADR-0019).
 
 ## How the system learns (ADR-0015)
 
