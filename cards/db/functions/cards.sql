@@ -296,7 +296,8 @@ begin
   values (c.id, c.current_version, p_step, p_actor, p_via, p_result, v_proof, p_reason, p_run) returning id into v_id;
   update cards set step = least(p_step + 1, 7), status = case when p_step = 7 then 'posted' else 'open' end where id = c.id;
   perform emit((array['clip.edited', 'clip.checked', 'clip.reviewed', 'clip.approved', 'clip.posted'])[p_step - 2],
-               c.source_id, c.id, c.current_version, jsonb_build_object('punch', v_id));
+               c.source_id, c.id, c.current_version, jsonb_build_object('punch', v_id) || case when p_step = 6
+                 then jsonb_build_object('posting', (select posting_enabled from settings)) else '{}' end);
   if p_step = 5 then
     perform emit('clip.ready', c.source_id, c.id, c.current_version, case when p_result = 'would_send_back'
       then jsonb_build_object('critic', 'would_send_back', 'defects', v_proof -> 'defects') else '{"critic": "pass"}' end);

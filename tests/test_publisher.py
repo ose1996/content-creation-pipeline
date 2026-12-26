@@ -223,9 +223,8 @@ class Sending(Approved):
         return dict(self.sql("select platform, state from posts where card_id = %s", card))
 
     def on(self):
-        card, _ = self.approve()
         self.posting(True)
-        return card
+        return self.approve()[0]
 
     def test_a_draft_is_checked_then_scheduled_then_seen_live(self):
         card = self.on()
@@ -254,12 +253,21 @@ class Sending(Approved):
         self.assertIsNone(self.job("publisher"))
 
     def test_a_fault_holds_the_whole_clip(self):
-        card, clip = self.approve()
         self.posting(True)
+        card, clip = self.approve()
         clip.write_bytes(b"other")
         self.publish(self.job("publisher"))
         self.assertEqual((self.calls, self.states(card)), ([], {}))
         self.assertEqual(self.sql("select status, stuck_owner from cards where id = %s", card), [("stuck", "admin")])
+
+    def test_an_approval_still_waiting_for_its_dry_run_is_not_released_either(self):
+        card, _ = self.approve()
+        self.posting(True)
+        self.assertIsNone(self.job("publisher"))
+        self.assertEqual(self.states(card), {})
+        self.call("cards_admin", "send_approved", card)
+        self.publish(self.job("publisher"))
+        self.assertEqual(set(self.states(card).values()), {"scheduled"})
 
     def test_turning_posting_on_releases_nothing_by_itself(self):
         card, _ = self.approve()

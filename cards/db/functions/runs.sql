@@ -283,6 +283,9 @@ begin
       select 1 from dry_runs d where d.card_id = c.id and d.version = c.current_version and d.created_at > (
         select max(p.created_at) from punches p where p.card_id = c.id and p.version = c.current_version and p.step = 6 and p.result = 'pass')) then
     return;                                                  -- ADR-0018: its dry run is made, and that is all while posting is off
+  elsif c.status = 'open' and c.step = 7 and (select posting_enabled from settings) and e.type = 'clip.approved'
+        and not e.payload ? 'sent_by' and not coalesce((e.payload ->> 'posting')::boolean, false) then
+    return;                                                  -- ADR-0020: approved while posting was off, so the admin sends it by hand
   elsif c.status = 'open' and c.step = 7 and (select posting_enabled from settings) and not exists (
       select 1 from punches p, jsonb_array_elements_text(p.proof -> 'platforms') x where p.id = (
         select max(q.id) from punches q where q.card_id = c.id and q.version = c.current_version and q.step = 6 and q.result = 'pass')
