@@ -225,13 +225,16 @@ def schema(tables_only: bool = False) -> list[str]:
     lines = [line for line in out.splitlines() if not line.startswith(("\\restrict", "\\unrestrict"))]     # a random key per dump
     if not tables_only:
         return lines
-    kept, keep = [], True
+    blocks, keep = [[]], True
     for line in lines:
         if line.startswith("-- Name: "):
             keep = line.split("; Type: ")[1].split(";")[0] not in ("FUNCTION", "ACL", "TRIGGER", "VIEW")
-        if keep and line.strip() and not line.startswith("SET "):   # its settings and spacing fall under whichever object came before
-            kept.append(line)
-    return kept
+            blocks.append([])
+        # Settings, spacing, the "--" around each heading and the closing line fall under whichever object came before.
+        if keep and line.strip() and line != "--" and not line.startswith(("SET ", "-- PostgreSQL database dump")):
+            blocks[-1].append(line)
+    # pg_dump orders some objects by when they were made, so the same tables can come in another order: each object is kept whole, sorted.
+    return [line for block in sorted(blocks) for line in block]
 
 
 def reference_schema() -> list[str]:

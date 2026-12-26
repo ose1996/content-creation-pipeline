@@ -570,6 +570,17 @@ class Baseline(unittest.TestCase):
         self.assertNotIn(server.BASELINE, self.recorded())
         self.assertEqual(self.sql("select count(*) from pg_proc where proname = 'set_model' and pronargs = 2"), [(1,)])   # untouched
 
+    def test_the_same_tables_in_another_order_are_the_same(self):
+        def dump(*names, end=True):
+            text = "SET x = 0;\n\n" + "".join(f"--\n-- Name: {n}; Type: TABLE; Schema: cards; Owner: cards_owner\n--\n\nCREATE TABLE cards.{n} (\n    a int\n);\n\n" for n in names)
+            text += "--\n-- Name: f(); Type: FUNCTION; Schema: cards; Owner: cards_owner\n--\n\nCREATE FUNCTION cards.f() RETURNS int\n"
+            return mock.Mock(stdout=text + ("--\n-- PostgreSQL database dump complete\n--\n" if end else ""))
+        with mock.patch.object(server.subprocess, "run", side_effect=[dump("a", "b"), dump("b", "a", end=False), dump("a", "c")]):
+            one, other, third = (server.schema(tables_only=True) for _ in range(3))
+        self.assertEqual(one, other)          # how a database made by the old migrations dumped its tables
+        self.assertNotEqual(one, third)
+        self.assertNotIn("FUNCTION", "".join(one))
+
     def test_a_database_older_than_the_baseline_is_refused(self):
         self.sql("delete from public.migrations where name = '0012_telegram.sql'")
         with self.assertRaisesRegex(SystemExit, "older than the baseline"):
