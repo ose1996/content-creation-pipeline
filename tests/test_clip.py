@@ -437,13 +437,11 @@ class Lives(Base):
         self.assertEqual(clip.question_faults(m, self.voice, line), [])
         self.assertIn("a viewer asked", clip.question_faults(m, self.voice, "Then push")[0])
 
-    def test_the_caption_mentions_the_live(self):
+    def test_the_caption_need_not_mention_the_live(self):
         e = editor_tools.Editor(self.dir) if self.card() else None
         media.save(self.dir / "edit.json", {"title": "t", "subheader": "s", "sound": self.voice})
         with mock.patch.object(e, "finished", return_value=self.dir / "final-1.mp4"), mock.patch.object(clip, "heard", return_value={"captions": []}):
-            with self.assertRaisesRegex(ValueError, "from a live"):
-                e.submit(facts=[], copy=COPY)
-            e.submit(facts=[], copy={p: {**c, "caption": "I go live and answer questions."} for p, c in COPY.items()})
+            e.submit(facts=[], copy=COPY)
         self.assertTrue((self.dir / "submit.json").exists())
 
 

@@ -202,9 +202,6 @@ class Editor(Look):
             raise ValueError("; ".join(faults))
         if (faults := clip.comparison_text_faults(clip.Material(final.parent), edit.get("shots", []), written)):
             raise ValueError("; ".join(faults))
-        silent = [p for p, c in copy.items() if not re.search(r"\blives?\b", c["caption"], re.I)]
-        if silent and clip.from_live(clip.Material(final.parent), edit.get("sound", [])):
-            raise ValueError("this clip is from a live: say in one short line of the caption that they go live. Missing for " + ", ".join(silent))
         if (same := self.same_as_before(final, edit, copy)):
             raise ValueError(f"this is the same video, copy and edit plan as version {same}, so nothing changed. Read again why it was sent back "
                              "and change that, or use stuck if the footage can't do it")
