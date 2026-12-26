@@ -20,7 +20,6 @@ from psycopg import sql
 BIN = Path(os.environ.get("CARDS_PG_BIN") or "/Applications/Postgres.app/Contents/Versions/18/bin")   # CI points it at its own PostgreSQL 18
 MIGRATIONS = Path(__file__).parent / "migrations"
 LOGINS = ("cards_agent", "cards_listener", "cards_telegram", "cards_publisher", "cards_admin")
-RENAMED = {"cards_admin": ("cards_ose", "0009_admin_role.sql")}   # its name until that migration renamed it
 
 
 def home() -> Path:
@@ -108,37 +107,34 @@ log_min_error_statement = panic
 """)
 
 
+def earlier_admin(names) -> str | None:
+    """The admin's login in a database from before 0009_admin_role.sql, which renames it: the one login of ours with another name."""
+    extra = sorted({n for n in names if n.startswith("cards_") and n not in (*LOGINS, "cards_owner")})
+    if len(extra) > 1:
+        raise SystemExit(f"More than one login could be the admin: {', '.join(extra)}")
+    return extra[0] if extra else None
+
+
 def rename_secrets() -> None:
-    """Save a renamed login's password under its new name, once."""
+    """Save the admin's password under cards_admin, once its login has that name."""
     pw = passwords()
-    if any(old in pw and new not in pw for new, (old, _) in RENAMED.items()):
-        old_new = {old: new for new, (old, _) in RENAMED.items()}
-        part = home() / "secrets.json.part"
-        fd = os.open(part, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump({old_new.get(k, k): v for k, v in pw.items()}, f, indent=1)
-        part.replace(home() / "secrets.json")
+    if "cards_admin" in pw or not (old := earlier_admin(pw)):
+        return
+    part = home() / "secrets.json.part"
+    fd = os.open(part, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"cards_admin" if k == old else k: v for k, v in pw.items()}, f, indent=1)
+    part.replace(home() / "secrets.json")
 
 
-def applied(name: str) -> bool:
-    with connect("postgres", "postgres") as con:
-        if not con.execute("select 1 from pg_database where datname = 'cards'").fetchone():
-            return False
-    with connect("postgres") as con:
-        return bool(con.execute("select 1 from pg_tables where schemaname = 'public' and tablename = 'migrations'").fetchone()
-                    and con.execute("select 1 from public.migrations where name = %s", [name]).fetchone())
-
-
-def roles(renamed: set | None = None) -> None:
-    """Create the logins and an empty database if they are not there. renamed: the logins already under their new name,
-    if known; otherwise the database says."""
+def roles(admin_as: str | None = None) -> None:
+    """Create the logins and an empty database if they are not there. admin_as: the admin's login under its earlier name, for a
+    backup from before 0009_admin_role.sql; a database that still has that login keeps it until the migration renames it."""
     rename_secrets()
     pw = passwords()
-    if renamed is None:
-        renamed = {new for new, (_, migration) in RENAMED.items() if applied(migration)}
-    names = {role: RENAMED[role][0] if role in RENAMED and role not in renamed else role for role in LOGINS}
     with connect("postgres", "postgres") as con:
         have = {r[0] for r in con.execute("select rolname from pg_roles")}
+        names = {role: role for role in LOGINS} | {"cards_admin": admin_as or earlier_admin(have) or "cards_admin"}
         if "cards_owner" not in have:
             con.execute("create role cards_owner nologin")
         for role, name in names.items():

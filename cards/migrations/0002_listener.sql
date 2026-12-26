@@ -13,7 +13,7 @@ create index on deliveries (consumer, state, event_id);
 create index on events (card_id, id);
 
 alter table sources add column producer_done_at timestamptz, add column producer_note text,
-                    add column failed_reason text;       -- the Producer failed twice; waiting for Ose
+                    add column failed_reason text;       -- the Producer failed twice; waiting for the admin
 
 create table listener_status (
   only_row boolean primary key default true check (only_row),
@@ -35,7 +35,7 @@ begin
 end $$;
 
 -- Which agent does this event still call for? Decided from the card as it is now, never from the event's own words.
--- No row means nothing is left to do: the work was done, the card moved on, or it is Ose's turn.
+-- No row means nothing is left to do: the work was done, the card moved on, or it is the admin's turn.
 create function job_for(p_event bigint) returns table (agent text, step int) language plpgsql stable as $$
 declare e events; c cards;
 begin
@@ -65,18 +65,18 @@ begin
   end if;
 end $$;
 
--- An agent failed twice: the card waits for Ose. The step stays open.
+-- An agent failed twice: the card waits for the admin. The step stays open.
 create function fail_card(p_card bigint, p_run bigint, p_reason text) returns void language plpgsql as $$
 declare c cards;
 begin
   c := lock_card(p_card);
   insert into punches (card_id, version, step, actor, via, result, proof, reason, run_id)
-  values (c.id, c.current_version, c.step, 'listener', 'listener', 'stuck', '{"owner": "ose"}', p_reason, p_run);
-  update cards set status = 'stuck', stuck_owner = 'ose', stuck_reason = p_reason where id = c.id;  -- keeps redo_limit_hit
-  perform emit('needs.ose', c.source_id, c.id, c.current_version, jsonb_build_object('reason', p_reason, 'step', c.step));
+  values (c.id, c.current_version, c.step, 'listener', 'listener', 'stuck', '{"owner": "admin"}', p_reason, p_run);
+  update cards set status = 'stuck', stuck_owner = 'admin', stuck_reason = p_reason where id = c.id;  -- keeps redo_limit_hit
+  perform emit('needs.admin', c.source_id, c.id, c.current_version, jsonb_build_object('reason', p_reason, 'step', c.step));
 end $$;
 
--- Ends a run and settles its event: done, try once more, or hand it to Ose. Safe to call twice.
+-- Ends a run and settles its event: done, try once more, or hand it to the admin. Safe to call twice.
 --   p_status: ok, crashed, timeout, or interrupted (the listener stopped; that is not the agent's failure)
 create function finish_job(p_run bigint, p_status text, p_detail text default null, p_session text default null,
                            p_cost numeric default null, p_log text default null) returns text
@@ -129,7 +129,7 @@ begin
   v_reason := format('%s failed twice: %s', v_name, v_reason);
   if r.card_id is null then
     update sources set failed_reason = v_reason where id = r.source_id;
-    perform emit('needs.ose', r.source_id, null, null, jsonb_build_object('reason', v_reason));
+    perform emit('needs.admin', r.source_id, null, null, jsonb_build_object('reason', v_reason));
   else
     perform fail_card(r.card_id, r.id, v_reason);
   end if;
@@ -219,7 +219,7 @@ begin
   return jsonb_build_object('result', 'done', 'source', r.source_id, 'cards', n);
 end $$;
 
--- Ose sends a source back to the Producer after it failed twice.
+-- The admin sends a source back to the Producer after it failed twice.
 create function retry_source(p_source bigint) returns void
 language plpgsql security definer set search_path = cards, pg_temp as $$
 begin
@@ -241,7 +241,7 @@ begin
   if c.redo_limit_hit and c.stuck_owner = 'producer' then
     perform refuse('not_waiting', 'The Producer decides this one. You can drop it instead');
   end if;
-  update questions set answer = p_note, answered_by = 'ose', answered_at = clock_timestamp()
+  update questions set answer = p_note, answered_by = 'admin', answered_at = clock_timestamp()
    where card_id = c.id and answer is null;
   if c.redo_limit_hit then
     select reason into v_reason from punches where card_id = c.id and version = c.current_version and result = 'stuck'
@@ -251,7 +251,7 @@ begin
     update cards set status = 'open', stuck_owner = null, stuck_reason = null where id = c.id;
   end if;
   perform emit('card.resolved', c.source_id, c.id, c.current_version,
-               jsonb_build_object('step', c.step, 'by', 'ose', 'via', v_via, 'note', p_note));
+               jsonb_build_object('step', c.step, 'by', 'admin', 'via', v_via, 'note', p_note));
   return jsonb_build_object('result', 'resolved', 'card', c.id, 'version', c.current_version, 'step', c.step);
 end $$;
 
@@ -271,6 +271,6 @@ revoke all on function job_context(text) from cards_agent, cards_publisher;
 grant execute on function my_job(text) to cards_agent, cards_publisher;
 grant execute on function producer_done to cards_agent;
 grant execute on function start_next_job, finish_job, recover, beat to cards_listener;
-grant execute on function retry_source to cards_ose, cards_telegram;
-grant select on consumers, listener_status to cards_listener, cards_telegram, cards_publisher, cards_ose;
-grant select (event_id, step) on runs to cards_listener, cards_telegram, cards_publisher, cards_ose;
+grant execute on function retry_source to cards_admin, cards_telegram;
+grant select on consumers, listener_status to cards_listener, cards_telegram, cards_publisher, cards_admin;
+grant select (event_id, step) on runs to cards_listener, cards_telegram, cards_publisher, cards_admin;

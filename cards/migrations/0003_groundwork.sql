@@ -7,7 +7,7 @@ set local search_path = cards;
 -- ---------------------------------------------------------------- settings, roles and models
 
 alter table settings
-  add column critic_may_send_back boolean not null default false,   -- Ose decides this after enough agreement. No function changes it
+  add column critic_may_send_back boolean not null default false,   -- The admin decides this after enough agreement. No function changes it
   add column daily_runs  int not null default 40 check (daily_runs > 0),
   add column shelve_after interval not null default '3 days';
 
@@ -15,7 +15,7 @@ create table roles (name text primary key, ai boolean not null, renders boolean 
 insert into roles values ('producer', true, false), ('editor', true, true), ('checks', false, false), ('critic', true, false),
   ('second_look', true, false), ('publisher', false, false), ('strategist', true, false), ('results', true, false);
 
--- The newest row of a role is its model. Only Ose adds one, and old ones stay as history.
+-- The newest row of a role is its model. Only the admin adds one, and old ones stay as history.
 create table role_models (
   id     bigint generated always as identity primary key,
   role   text not null references roles,
@@ -41,7 +41,7 @@ update steps set proof = 'Pass or would send back, and one clear reason' where s
 alter table events drop constraint events_type_check;
 alter table events add constraint events_type_check check (type in (
   'source.received', 'card.created', 'clip.edited', 'clip.checked', 'clip.reviewed', 'redo.requested', 'redo.limit_reached',
-  'clip.ready', 'clip.approved', 'clip.held', 'clip.dropped', 'decision.undone', 'clip.posted', 'needs.ose', 'card.resolved',
+  'clip.ready', 'clip.approved', 'clip.held', 'clip.dropped', 'decision.undone', 'clip.posted', 'needs.admin', 'card.resolved',
   'run.failed', 'brief.saved', 'copy.revised', 'card.stuck',
   'source.added', 'clip.shelved', 'shelf.second_look', 'shelf.returned', 'work.paused', 'work.resumed', 'cap.reached',
   'checkin.needed', 'post.retry'));
@@ -68,18 +68,18 @@ alter table runs add constraint runs_agent_check foreign key (agent) references 
 create table video_types (
   name     text primary key,
   about    text not null,
-  physique text not null check (physique in ('opens', 'optional', 'subject'))   -- opens: always starts on his physique
+  physique text not null check (physique in ('opens', 'optional', 'subject'))   -- opens: always starts on their physique
 );
 insert into video_types values
-  ('talking_head',     'His face and words lead; footage only where it shows what he means', 'optional'),
-  ('room_talking_head','Him on camera, title and captions, little or no extra footage', 'optional'),
-  ('live_lift',        'A full set, with his explanation over it if he gave one', 'optional'),
+  ('talking_head',     'Their face and words lead; footage only where it shows what they mean', 'optional'),
+  ('room_talking_head','The creator on camera, title and captions, little or no extra footage', 'optional'),
+  ('live_lift',        'A full set, with their explanation over it if they gave one', 'optional'),
   ('live_moment',      'Mindset, a question answered or a conversation: the whole exchange', 'optional'),
-  ('voiceover',        'A narration he recorded on purpose, with matching footage', 'optional'),
-  ('meal',             'Physique, the food, his reason', 'opens'),
-  ('diet_talk',        'Him talking about food or diet', 'opens'),
+  ('voiceover',        'A narration they recorded on purpose, with matching footage', 'optional'),
+  ('meal',             'Physique, the food, their reason', 'opens'),
+  ('diet_talk',        'The creator talking about food or diet', 'opens'),
   ('day_of_eating',    'Each meal of a day in order', 'opens'),
-  ('physique_checkin', 'His physique throughout, with the date', 'subject'),
+  ('physique_checkin', 'Their physique throughout, with the date', 'subject'),
   ('then_vs_now',      'The same pose or lift on two real dates', 'subject');
 
 alter table sources
@@ -120,7 +120,7 @@ create table footage (
   check (end_s > start_s)
 );
 
-create table lines (                                       -- everything he said, from the saved transcripts
+create table lines (                                       -- everything they said, from the saved transcripts
   id        bigint generated always as identity primary key,
   source_id bigint not null references sources,
   start_s   numeric not null,
@@ -169,7 +169,7 @@ create table shelf (
   check (end_s > start_s)
 );
 
--- Everything on his profiles, whoever posted it, and one snapshot of its numbers a day. Missing numbers stay null.
+-- Everything on their profiles, whoever posted it, and one snapshot of its numbers a day. Missing numbers stay null.
 create table published (
   id         bigint generated always as identity primary key,
   platform   text not null check (platform in ('tiktok', 'youtube', 'instagram', 'facebook')),
@@ -244,7 +244,7 @@ begin
   return encode(sha256(convert_to(p_copy::text, 'UTF8')), 'hex');
 end $$;
 
--- A review that would send the clip back, or that never came, also opens Ose's step.
+-- A review that would send the clip back, or that never came, also opens the admin's step.
 create or replace function is_passed(p_card bigint, p_version int, p_step int) returns boolean language sql stable as $$
   select exists (select 1 from cards.punches p
     where p.card_id = p_card and p.version = p_version and p.step = p_step
@@ -412,7 +412,7 @@ begin
     perform refuse('bad_result', format('"%s" is not allowed at step %s', p_result, p_step));
   end if;
   if p_step = 5 and p_result = 'redo' and not (select critic_may_send_back from settings) then
-    perform refuse('critic_advises', 'The Critic only advises. Punch "would_send_back"; the clip still goes to Ose with your note');
+    perform refuse('critic_advises', 'The Critic only advises. Punch "would_send_back"; the clip still goes to the admin with your note');
   end if;
   if p_result <> 'redo' and p_scope is not null then
     perform refuse('bad_scope', 'Only a redo has a scope');
@@ -533,7 +533,7 @@ begin
   end loop;
 end $$;
 
--- Steps 1 and 2 together. Used when the Producer picks, when Ose brings something back and after a second look.
+-- Steps 1 and 2 together. Used when the Producer picks, when the admin brings something back and after a second look.
 create function make_card(s sources, p_brief bigint, p_label text, p_start numeric, p_end numeric, p_point text, p_why text,
                           p_type text, p_plan jsonb, p_time timestamptz, p_replaces bigint, p_actor text, p_via text, p_run bigint)
 returns jsonb language plpgsql as $$
@@ -548,9 +548,9 @@ begin
   select * into t from video_types where name = p_type;
   if not found then perform refuse('bad_proof', format('There is no video type "%s"', p_type)); end if;
   if t.physique = 'opens' then
-    v_plan := v_plan || '{"physique": true, "physique_why": "This type always opens on his physique"}';
+    v_plan := v_plan || '{"physique": true, "physique_why": "This type always opens on their physique"}';
   elsif t.physique = 'subject' then
-    v_plan := v_plan || '{"physique": false, "physique_why": "His physique is the whole clip"}';
+    v_plan := v_plan || '{"physique": false, "physique_why": "Their physique is the whole clip"}';
   elsif coalesce((v_plan ->> 'physique')::boolean, false) then
     perform need_text(v_plan ->> 'physique_why', 'physique_why');
   else
@@ -740,20 +740,20 @@ begin
   select * into h from shelf where id = p_shelf for update;
   if not found then perform refuse('no_such_card', format('There is nothing on the shelf with number %s', p_shelf)); end if;
   perform need_text(p_note, 'note');
-  if h.look = 'waiting' then update shelf set look = 'agreed', look_note = 'Ose brought it back' where id = h.id; end if;
-  return from_shelf(h, (select max(id) from briefs), p_note, null, null, null, 'ose', v_via, null);
+  if h.look = 'waiting' then update shelf set look = 'agreed', look_note = 'The admin brought it back' where id = h.id; end if;
+  return from_shelf(h, (select max(id) from briefs), p_note, null, null, null, 'admin', v_via, null);
 end $$;
 
--- Ose had shelve_after to answer. A clip he put on hold himself stays where it is.
+-- The admin had shelve_after to answer. A clip they put on hold themselves stays where it is.
 create function shelve_unanswered() returns int
 language plpgsql security definer set search_path = cards, pg_temp as $$
 declare c cards; n int := 0; v_after interval;
 begin
   select shelve_after into v_after from settings;
-  for c in select * from cards where (status = 'open' and step = 6) or (status = 'stuck' and stuck_owner = 'ose')
+  for c in select * from cards where (status = 'open' and step = 6) or (status = 'stuck' and stuck_owner = 'admin')
            order by id for update skip locked loop
     if (select max(created_at) from events where card_id = c.id) < clock_timestamp() - v_after then
-      perform shelve_card(c, 'listener', 'listener', null, 'No answer from Ose in ' || v_after, null, 'Bring it back when you want it', null);
+      perform shelve_card(c, 'listener', 'listener', null, 'No answer from the admin in ' || v_after, null, 'Bring it back when you want it', null);
       n := n + 1;
     end if;
   end loop;
@@ -780,7 +780,7 @@ begin
   select * into p from punches x where x.card_id = c.id and x.version = c.current_version and x.result = v_kind
      and (v_kind = 'drop' or x.step = 6) and not exists (select 1 from reversals v where v.punch_id = x.id)
    order by x.id desc limit 1;
-  insert into reversals (punch_id, actor, via, reason) values (p.id, 'ose', v_via, p_reason);
+  insert into reversals (punch_id, actor, via, reason) values (p.id, 'admin', v_via, p_reason);
   b := case when v_kind = 'drop' then p.proof -> 'before' else '{"status": "open"}' end;
   update cards set step = p.step, status = b ->> 'status', stuck_owner = b ->> 'stuck_owner',
          stuck_reason = b ->> 'stuck_reason', redo_limit_hit = coalesce((b ->> 'redo_limit_hit')::boolean, false)
@@ -800,7 +800,7 @@ begin
   c := lock_card(p_card);
   if p_result is distinct from 'drop' then
     if p_result = 'stuck' then perform refuse('bad_result', 'Use hold to keep a clip waiting'); end if;
-    return do_punch(c, p_version, 6, 'ose', v_via, null, p_result, p_scope, p_proof, p_reason);
+    return do_punch(c, p_version, 6, 'admin', v_via, null, p_result, p_scope, p_proof, p_reason);
   end if;
   if c.status in ('dropped', 'shelved', 'posted') then
     perform refuse('card_closed', format('Card #%s is closed (%s)', c.id, c.status));
@@ -811,14 +811,14 @@ begin
   if exists (select 1 from posts where card_id = c.id) then
     perform refuse('sending_started', 'The Publisher has started sending this card');
   end if;
-  v_id := set_dropped(c, 'ose', v_via, null, p_reason);
+  v_id := set_dropped(c, 'admin', v_via, null, p_reason);
   return jsonb_build_object('result', 'drop', 'punch', v_id, 'card', c.id, 'version', c.current_version, 'step', c.step);
 end $$;
 
 -- ---------------------------------------------------------------- physique footage
 
 -- Stretches the Editor may open on: filmed in the last 7 days, not from the video the last approved or posted clip used,
--- front before back, unused before used, newest first. If nothing fits, Ose is told once a day that a check-in is needed.
+-- front before back, unused before used, newest first. If nothing fits, the admin is told once a day that a check-in is needed.
 create function physique_for(p_token text) returns jsonb
 language plpgsql security definer set search_path = cards, pg_temp as $$
 declare r runs; v jsonb; v_last bigint;
@@ -1036,7 +1036,7 @@ end $$;
 
 -- ---------------------------------------------------------------- the queue
 
--- New here: the second look, and a failed post that Ose wants tried again.
+-- New here: the second look, and a failed post that the admin wants tried again.
 create or replace function job_for(p_event bigint) returns table (agent text, step int) language plpgsql stable as $$
 declare e events; c cards;
         v_types constant text[] := array['card.created', 'clip.edited', 'clip.checked', 'clip.approved', 'redo.requested', 'copy.revised',
@@ -1067,7 +1067,7 @@ begin
   end if;
 end $$;
 
--- Something outside the agents' control stopped work. One row per cause; telling Ose once is enough.
+-- Something outside the agents' control stopped work. One row per cause; telling the admin once is enough.
 create function pause_work(p_kind text, p_reason text, p_model text default null, p_retry timestamptz default null) returns timestamptz
 language plpgsql security definer set search_path = cards, pg_temp as $$
 declare p pauses; v_at timestamptz;
@@ -1169,7 +1169,7 @@ begin
     perform emit('clip.ready', c.source_id, c.id, c.current_version, jsonb_build_object('critic', 'no_review', 'reason', v_reason));
   elsif r.card_id is null then
     update sources set failed_reason = v_reason where id = r.source_id;
-    perform emit('needs.ose', r.source_id, null, null, jsonb_build_object('reason', v_reason));
+    perform emit('needs.admin', r.source_id, null, null, jsonb_build_object('reason', v_reason));
   else
     perform fail_card(r.card_id, r.id, v_reason);
   end if;
@@ -1270,7 +1270,7 @@ language sql stable security definer set search_path = cards, pg_temp as $$
    where r.id = any (p_runs) and r.ended_at is null and c.status in ('dropped', 'shelved')
   union all
   select r.id from runs r join events e on e.id = r.event_id join shelf h on h.id = (e.payload ->> 'shelf')::bigint
-   where r.id = any (p_runs) and r.ended_at is null and r.agent = 'second_look' and h.look <> 'waiting' and h.look_note = 'Ose brought it back'
+   where r.id = any (p_runs) and r.ended_at is null and r.agent = 'second_look' and h.look <> 'waiting' and h.look_note = 'The admin brought it back'
 $$;
 
 create function chore_started(p_name text) returns void
@@ -1285,7 +1285,7 @@ begin
          failures = case when p_error is null then 0 else failures + 1 end, note = coalesce(p_note, note)
    where name = p_name returning failures into n;
   if n = 3 then
-    perform emit('needs.ose', null, null, null, jsonb_build_object('reason', format('The %s job failed 3 times: %s', p_name, p_error)));
+    perform emit('needs.admin', null, null, null, jsonb_build_object('reason', format('The %s job failed 3 times: %s', p_name, p_error)));
   end if;
 end $$;
 create function note_arrival(p_id text, p_folder text, p_name text, p_size bigint, p_source bigint, p_error text default null) returns void
@@ -1296,12 +1296,12 @@ language sql security definer set search_path = cards, pg_temp as $$
     tries = arrivals.tries + 1, seen_at = clock_timestamp()
 $$;
 -- Anything holding up work that belongs to no card. The same words are not repeated within a day.
-create function tell_ose(p_reason text) returns void
+create function tell_admin(p_reason text) returns void
 language plpgsql security definer set search_path = cards, pg_temp as $$
 begin
-  if not exists (select 1 from events where type = 'needs.ose' and card_id is null and payload ->> 'reason' = p_reason
+  if not exists (select 1 from events where type = 'needs.admin' and card_id is null and payload ->> 'reason' = p_reason
                    and created_at > clock_timestamp() - interval '1 day') then
-    perform emit('needs.ose', null, null, null, jsonb_build_object('reason', p_reason));
+    perform emit('needs.admin', null, null, null, jsonb_build_object('reason', p_reason));
   end if;
 end $$;
 
@@ -1314,7 +1314,7 @@ begin
     perform refuse('no_such_role', format('"%s" is not a role that uses a model', p_role));
   end if;
   perform need_text(p_model, 'model');
-  insert into role_models (role, model, set_by) values (p_role, p_model, 'ose, ' || v_via);
+  insert into role_models (role, model, set_by) values (p_role, p_model, 'admin, ' || v_via);
 end $$;
 
 create function resume_now() returns int language plpgsql security definer set search_path = cards, pg_temp as $$
@@ -1363,12 +1363,12 @@ begin
   return v;
 end $$;
 
--- The Critic's verdict beside Ose's, for every version he decided on.
+-- The Critic's verdict beside the admin's, for every version they decided on.
 create view verdicts as
-  select p.card_id, p.version, p.result critic, p.reason critic_reason, d.result ose, d.reason ose_reason,
+  select p.card_id, p.version, p.result critic, p.reason critic_reason, d.result admin, d.reason admin_reason,
          (p.result = 'pass') = (d.result = 'pass') agree, d.created_at decided_at
     from punches p join lateral (select x.result, x.reason, x.created_at from punches x where x.card_id = p.card_id and x.version = p.version
-           and x.step = 6 and x.actor = 'ose' and x.result in ('pass', 'redo', 'drop')
+           and x.step = 6 and x.actor = 'admin' and x.result in ('pass', 'redo', 'drop')
            and not exists (select 1 from reversals v where v.punch_id = x.id) order by x.id desc limit 1) d on true
    where p.step = 5 and p.actor = 'critic' and p.result in ('pass', 'would_send_back');
 
@@ -1378,12 +1378,12 @@ revoke all on all functions in schema cards from public;
 revoke all on all tables in schema cards from public;
 grant execute on function pick_moment, shelve, second_look, physique_for, find_lines, find_footage to cards_agent;
 grant execute on function post_absent to cards_publisher;
-grant execute on function add_source, add_footage, add_lines, set_transcript to cards_listener, cards_ose;
+grant execute on function add_source, add_footage, add_lines, set_transcript to cards_listener, cards_admin;
 grant execute on function finish_job, beat, note_skills, runs_to_stop, pause_work, resume_work, shelve_unanswered, save_results,
-  chore_started, chore_ended, note_arrival, tell_ose to cards_listener;
-grant execute on function runs_today, current_model to cards_listener, cards_telegram, cards_ose;
-grant execute on function bring_back, produce, retry_post, resume_now to cards_ose, cards_telegram;
-grant execute on function set_model to cards_ose;
+  chore_started, chore_ended, note_arrival, tell_admin to cards_listener;
+grant execute on function runs_today, current_model to cards_listener, cards_telegram, cards_admin;
+grant execute on function bring_back, produce, retry_post, resume_now to cards_admin, cards_telegram;
+grant execute on function set_model to cards_admin;
 grant select on roles, role_models, video_types, card_stretches, footage, lines, uses, shelf, published, results, account_results,
-  pauses, chores, arrivals, verdicts to cards_listener, cards_telegram, cards_publisher, cards_ose;
-grant select (model, model_used, skills, turns) on runs to cards_listener, cards_telegram, cards_publisher, cards_ose;
+  pauses, chores, arrivals, verdicts to cards_listener, cards_telegram, cards_publisher, cards_admin;
+grant select (model, model_used, skills, turns) on runs to cards_listener, cards_telegram, cards_publisher, cards_admin;

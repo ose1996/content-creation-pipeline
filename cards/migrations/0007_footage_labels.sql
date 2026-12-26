@@ -1,4 +1,4 @@
--- New B-roll and photos get their labels by themselves: a look at the pictures says what is in them. Ose never names files.
+-- New B-roll and photos get their labels by themselves: a look at the pictures says what is in them. The admin never names files.
 set local role cards_owner;
 set local search_path = cards;
 
@@ -9,7 +9,7 @@ alter table sources add column labeled_at timestamptz, add column label_tries in
 update sources set labeled_at = clock_timestamp() where kind = 'broll';          -- what is here already was labelled by hand
 
 -- p_rows: [{kind, start, end, label, view, details}]. They take the place of the row that intake made from the file name.
--- p_dated: did the camera write the day? If not, nobody knows how old his physique is there, so it has no date until Ose says it.
+-- p_dated: did the camera write the day? If not, nobody knows how old their physique is there, so it has no date until the admin says it.
 create function save_labels(p_source bigint, p_rows jsonb, p_dated boolean) returns int
 language plpgsql security definer set search_path = cards, pg_temp as $$
 declare x jsonb; v_id bigint; n int := 0;
@@ -34,10 +34,10 @@ language plpgsql security definer set search_path = cards, pg_temp as $$
 declare n int;
 begin
   update sources set label_tries = label_tries + 1 where id = p_source returning label_tries into n;
-  if n = 3 then perform tell_ose(format('%s could not be labelled: %s', p_name, p_reason)); end if;
+  if n = 3 then perform tell_admin(format('%s could not be labelled: %s', p_name, p_reason)); end if;
 end $$;
 
--- Ose's word for the day a video was filmed, for everything in it.
+-- The admin's word for the day a video was filmed, for everything in it.
 create function set_filmed(p_footage bigint, p_day date) returns int
 language plpgsql security definer set search_path = cards, pg_temp as $$
 declare n int;
@@ -52,4 +52,4 @@ end $$;
 
 revoke all on function save_labels, label_failed, set_filmed from public;
 grant execute on function save_labels, label_failed to cards_listener;
-grant execute on function set_filmed to cards_ose;
+grant execute on function set_filmed to cards_admin;

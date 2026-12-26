@@ -1,4 +1,4 @@
--- A second look may not make a clip of a moment that another card already covers. Ose may, with bring_back.
+-- A second look may not make a clip of a moment that another card already covers. The admin may, with bring_back.
 set local role cards_owner;
 set local search_path = cards;
 

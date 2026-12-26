@@ -1,4 +1,4 @@
--- Food clips only come from footage of him eating or preparing a meal, or from a voiceover. Two more automatic checks.
+-- Food clips only come from footage of them eating or preparing a meal, or from a voiceover. Two more automatic checks.
 set local role cards_owner;
 set local search_path = cards;
 
@@ -6,7 +6,7 @@ alter table video_types add column food boolean not null default false, add colu
 update video_types set food = true where name in ('meal', 'day_of_eating', 'diet_talk');
 update video_types set retired = true where name = 'diet_talk';      -- kept for the cards that already have it
 
--- May food be talked about here? In a voiceover, or while the library says he is eating or preparing a meal.
+-- May food be talked about here? In a voiceover, or while the library says they are eating or preparing a meal.
 create function food_source(p_source bigint, p_start numeric, p_end numeric) returns boolean language sql stable as $$
   select exists (select 1 from cards.sources where id = p_source and kind = 'voiceover')
       or exists (select 1 from cards.footage f where f.source_id = p_source and f.kind = 'meal'
@@ -33,12 +33,12 @@ begin
       select 1 from jsonb_array_elements(case when jsonb_typeof(v_plan -> 'stretches') = 'array' then v_plan -> 'stretches' else '[]' end) x
        where x ->> 'use' in ('voice', 'both')
          and not food_source(coalesce((x ->> 'source')::bigint, s.id), (x ->> 'start_s')::numeric, (x ->> 'end_s')::numeric))) then
-    perform refuse('food_source', 'A food clip needs footage of him eating or preparing a meal, or a voiceover he recorded. Food talk from a live is not used');
+    perform refuse('food_source', 'A food clip needs footage of them eating or preparing a meal, or a voiceover they recorded. Food talk from a live is not used');
   end if;
   if t.physique = 'opens' then
-    v_plan := v_plan || '{"physique": true, "physique_why": "This type always opens on his physique"}';
+    v_plan := v_plan || '{"physique": true, "physique_why": "This type always opens on their physique"}';
   elsif t.physique = 'subject' then
-    v_plan := v_plan || '{"physique": false, "physique_why": "His physique is the whole clip"}';
+    v_plan := v_plan || '{"physique": false, "physique_why": "Their physique is the whole clip"}';
   elsif coalesce((v_plan ->> 'physique')::boolean, false) then
     perform need_text(v_plan ->> 'physique_why', 'physique_why');
   else

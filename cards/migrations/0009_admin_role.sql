@@ -1,36 +1,47 @@
--- The person who decides is the admin, not someone named, so the system works for any creator.
--- History keeps its meaning; only the name changes.
-alter role cards_ose rename to cards_admin;
+-- The person who decides is the admin, whoever the creator is. A database made before this had its own name for that login
+-- and for the actor it records. That name is read from the login itself, history is moved over to "admin" and keeps its meaning.
+-- A new database already says "admin" everywhere, so for it only the functions and the view below are written again.
+do $$
+declare v_old text[]; o text;
+begin
+  select array_agg(substr(rolname, 7)) into v_old from pg_roles
+   where rolname like 'cards\_%' and rolcanlogin
+     and rolname not in ('cards_agent', 'cards_listener', 'cards_telegram', 'cards_publisher', 'cards_admin');
+  if v_old is null then return; end if;
+  if cardinality(v_old) > 1 then raise exception 'More than one login could be the admin: %', v_old; end if;
+  o := v_old[1];
+  execute format('alter role %I rename to cards_admin', 'cards_' || o);
+
+  alter table cards.cards drop constraint cards_stuck_owner_check;
+  update cards.cards set stuck_owner = 'admin' where stuck_owner = o;
+  alter table cards.cards add constraint cards_stuck_owner_check check (stuck_owner in ('admin', 'producer', 'system'));
+  update cards.steps set actor = 'admin' where actor = o;
+  update cards.questions set answered_by = 'admin' where answered_by = o;
+  update cards.shelf set look_note = 'The admin brought it back' where look_note = initcap(o) || ' brought it back';
+  update cards.role_models set set_by = 'admin, ' || substr(set_by, length(o) + 3) where set_by like o || ', %';
+
+  -- Append-only tables: renaming the actor is not a change to what happened, so their guard is lifted for these updates only.
+  alter table cards.punches disable trigger append_only;
+  update cards.punches set actor = 'admin' where actor = o;
+  update cards.punches set proof = jsonb_set(proof, '{owner}', '"admin"') where proof ->> 'owner' = o;
+  alter table cards.punches enable trigger append_only;
+  alter table cards.reversals disable trigger append_only;
+  update cards.reversals set actor = 'admin' where actor = o;
+  alter table cards.reversals enable trigger append_only;
+  alter table cards.events drop constraint events_type_check;
+  alter table cards.events disable trigger append_only;
+  update cards.events set type = 'needs.admin' where type = 'needs.' || o;
+  update cards.events set payload = jsonb_set(payload, '{by}', '"admin"') where payload ->> 'by' = o;
+  alter table cards.events enable trigger append_only;
+  alter table cards.events add constraint events_type_check check (type in ('source.received', 'card.created', 'clip.edited', 'clip.checked',
+    'clip.reviewed', 'redo.requested', 'redo.limit_reached', 'clip.ready', 'clip.approved', 'clip.held', 'clip.dropped', 'decision.undone',
+    'clip.posted', 'needs.admin', 'card.resolved', 'run.failed', 'brief.saved', 'copy.revised', 'card.stuck', 'source.added', 'clip.shelved',
+    'shelf.second_look', 'shelf.returned', 'work.paused', 'work.resumed', 'cap.reached', 'checkin.needed', 'post.retry'));
+  execute format('alter function cards.%I(text) rename to tell_admin', 'tell_' || o);
+end $$;
+
 set local role cards_owner;
 set local search_path = cards;
-
-alter table cards drop constraint cards_stuck_owner_check;
-update cards set stuck_owner = 'admin' where stuck_owner = 'ose';
-alter table cards add constraint cards_stuck_owner_check check (stuck_owner in ('admin', 'producer', 'system'));
-update steps set actor = 'admin' where actor = 'ose';
-update questions set answered_by = 'admin' where answered_by = 'ose';
-update shelf set look_note = 'The admin brought it back' where look_note = 'Ose brought it back';
-update role_models set set_by = regexp_replace(set_by, '^ose, ', 'admin, ') where set_by like 'ose, %';
-
--- Append-only tables: renaming the actor is not a change to what happened, so their guard is lifted for these updates only.
-alter table punches disable trigger append_only;
-update punches set actor = 'admin' where actor = 'ose';
-update punches set proof = jsonb_set(proof, '{owner}', '"admin"') where proof ->> 'owner' = 'ose';
-alter table punches enable trigger append_only;
-alter table reversals disable trigger append_only;
-update reversals set actor = 'admin' where actor = 'ose';
-alter table reversals enable trigger append_only;
-alter table events drop constraint events_type_check;
-alter table events disable trigger append_only;
-update events set type = 'needs.admin' where type = 'needs.ose';
-update events set payload = jsonb_set(payload, '{by}', '"admin"') where payload ->> 'by' = 'ose';
-alter table events enable trigger append_only;
-alter table events add constraint events_type_check check (type in ('source.received', 'card.created', 'clip.edited', 'clip.checked',
-  'clip.reviewed', 'redo.requested', 'redo.limit_reached', 'clip.ready', 'clip.approved', 'clip.held', 'clip.dropped', 'decision.undone',
-  'clip.posted', 'needs.admin', 'card.resolved', 'run.failed', 'brief.saved', 'copy.revised', 'card.stuck', 'source.added', 'clip.shelved',
-  'shelf.second_look', 'shelf.returned', 'work.paused', 'work.resumed', 'cap.reached', 'checkin.needed', 'post.retry'));
-
-alter function tell_ose(text) rename to tell_admin;
 
 CREATE OR REPLACE FUNCTION cards.ask(p_token text, p_card bigint, p_version integer, p_question text, p_at_s numeric DEFAULT NULL::numeric)
  RETURNS jsonb

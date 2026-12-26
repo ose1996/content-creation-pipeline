@@ -8,6 +8,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -63,7 +64,7 @@ def restore(backup: Path) -> dict:
     server.start()
     schema = subprocess.run([str(server.BIN / "pg_restore"), "-s", "-f", "-", str(backup / "cards.dump")], env=server._env(),
                             capture_output=True, text=True, check=True).stdout
-    server.roles(renamed={new for new, (old, _) in server.RENAMED.items() if f" {old};" not in schema and f" {old}," not in schema})
+    server.roles(admin_as=server.earlier_admin(re.findall(r"^GRANT .* TO (\w+);$", schema, re.M)))
     _pg("pg_restore", "-d", "cards", "--exit-on-error", str(backup / "cards.dump"))
     with server.connect("postgres") as con:
         # Runs that were going when the backup was made are gone; the listener puts their work back when it starts.

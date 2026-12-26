@@ -19,10 +19,10 @@ insert into steps values
   (3, 'Edited',        'editor',    'Clip path, SHA-256, duration, summary of the edit'),
   (4, 'Checked',       'checks',    'Result of every automatic check'),
   (5, 'Reviewed',      'critic',    'Score for each criterion and one clear reason'),
-  (6, 'Approved',      'ose',       'Exact version, copy, platforms, post time'),
+  (6, 'Approved',      'admin',       'Exact version, copy, platforms, post time'),
   (7, 'Posted',        'publisher', 'Confirmed live URL for each platform');
 
--- Both stay false until Ose changes them. No function changes them in this phase.
+-- Both stay false until the admin changes them. No function changes them in this phase.
 create table settings (
   only_row        boolean primary key default true check (only_row),
   posting_enabled boolean not null default false,
@@ -62,7 +62,7 @@ create table cards (
   current_version int not null default 1,
   step            int not null references steps,          -- the step that is open now
   status          text not null default 'open' check (status in ('open', 'held', 'stuck', 'dropped', 'posted')),
-  stuck_owner     text check (stuck_owner in ('ose', 'producer', 'system')),
+  stuck_owner     text check (stuck_owner in ('admin', 'producer', 'system')),
   stuck_reason    text,
   redo_limit_hit  boolean not null default false,        -- stuck because the checks and Critic used both redos
   replaces        bigint references cards,
@@ -84,7 +84,7 @@ create table card_versions (
   copy_hash     text,
   proposed_time timestamptz,
   notes         text,
-  critic_not_satisfied text,                             -- set when the Producer sends it to Ose past the Critic
+  critic_not_satisfied text,                             -- set when the Producer sends it to the admin past the Critic
   created_at    timestamptz not null default clock_timestamp(),
   primary key (card_id, version),
   unique (card_id, video_sha256, copy_hash)
@@ -142,7 +142,7 @@ create table events (
   type       text not null check (type in (
     'source.received', 'card.created', 'clip.edited', 'clip.checked', 'clip.reviewed', 'redo.requested',
     'redo.limit_reached', 'clip.ready', 'clip.approved', 'clip.held', 'clip.dropped', 'decision.undone',
-    'clip.posted', 'needs.ose', 'card.resolved', 'run.failed', 'brief.saved',
+    'clip.posted', 'needs.admin', 'card.resolved', 'run.failed', 'brief.saved',
     'copy.revised', 'card.stuck')),                      -- these two are additions to the brief
   source_id  bigint references sources,
   card_id    bigint,
@@ -230,9 +230,9 @@ end $$;
 -- Who is a person's session? Decided by the database login, never by the caller.
 create function owner_via() returns text language plpgsql stable as $$
 begin
-  if session_user = 'cards_ose' then return 'cli'; end if;
+  if session_user = 'cards_admin' then return 'cli'; end if;
   if session_user = 'cards_telegram' then return 'telegram'; end if;
-  perform refuse('not_ose', 'Only Ose can do this');
+  perform refuse('not_admin', 'Only the admin can do this');
 end $$;
 
 create function run_for(p_token text) returns runs language plpgsql as $$
@@ -330,15 +330,15 @@ create function set_stuck(c cards, p_step int, p_actor text, p_via text, p_run b
 declare v_id bigint;
 begin
   perform need_text(p_reason, 'reason');
-  if p_owner is null or p_owner not in ('ose', 'producer', 'system') then
-    perform refuse('bad_proof', 'Stuck needs an "owner": ose, producer or system');
+  if p_owner is null or p_owner not in ('admin', 'producer', 'system') then
+    perform refuse('bad_proof', 'Stuck needs an "owner": admin, producer or system');
   end if;
   insert into punches (card_id, version, step, actor, via, result, proof, reason, run_id)
   values (c.id, c.current_version, p_step, p_actor, p_via, 'stuck',
           coalesce(p_proof, '{}') || jsonb_build_object('owner', p_owner), p_reason, p_run) returning id into v_id;
   update cards set status = 'stuck', stuck_owner = p_owner, stuck_reason = p_reason, redo_limit_hit = p_limit
    where id = c.id;
-  perform emit(case when p_limit then 'redo.limit_reached' when p_owner = 'ose' then 'needs.ose' else 'card.stuck' end,
+  perform emit(case when p_limit then 'redo.limit_reached' when p_owner = 'admin' then 'needs.admin' else 'card.stuck' end,
                c.source_id, c.id, c.current_version,
                jsonb_build_object('owner', p_owner, 'reason', p_reason, 'step', p_step));
   return v_id;
@@ -618,7 +618,7 @@ begin
   c := lock_card(p_card);
   perform check_cover(r, c, p_version);
   if p_result = 'drop' then
-    perform refuse('bad_result', 'Only Ose drops a card directly. The Producer drops one that is waiting for its decision');
+    perform refuse('bad_result', 'Only the admin drops a card directly. The Producer drops one that is waiting for its decision');
   end if;
   return do_punch(c, p_version, p_step, r.agent, 'run', r.id, p_result, p_scope, p_proof, p_reason);
 end $$;
@@ -687,7 +687,7 @@ begin
       perform refuse('not_waiting', 'Only a card that used up its redos can be sent past the Critic');
     end if;
     if c.step <> 5 or not is_passed(c.id, c.current_version, 4) then
-      perform refuse('checks_failed', 'This version failed the automatic checks, so it cannot be sent to Ose');
+      perform refuse('checks_failed', 'This version failed the automatic checks, so it cannot be sent to the admin');
     end if;
     insert into punches (card_id, version, step, actor, via, result, proof, reason, run_id)
     values (c.id, c.current_version, 5, 'producer', 'run', 'sent_anyway',
@@ -697,7 +697,7 @@ begin
     perform emit('clip.ready', c.source_id, c.id, c.current_version, jsonb_build_object('critic_not_satisfied', c.stuck_reason));
   elsif p_choice = 'resolve' then
     if c.redo_limit_hit then
-      perform refuse('bad_result', 'This card used up its redos: drop it, replace it or send it to Ose');
+      perform refuse('bad_result', 'This card used up its redos: drop it, replace it or send it to the admin');
     end if;
     update cards set status = 'open', stuck_owner = null, stuck_reason = null where id = c.id;
     perform emit('card.resolved', c.source_id, c.id, c.current_version,
@@ -708,7 +708,7 @@ begin
   return jsonb_build_object('result', p_choice, 'punch', v_id, 'card', c.id, 'version', c.current_version);
 end $$;
 
--- An agent asks Ose something. The card waits; the step stays open.
+-- An agent asks the admin something. The card waits; the step stays open.
 create function ask(p_token text, p_card bigint, p_version int, p_question text, p_at_s numeric default null)
 returns jsonb language plpgsql security definer set search_path = cards, pg_temp as $$
 declare r runs; c cards; v_q bigint; v_actor text;
@@ -727,7 +727,7 @@ begin
   end if;
   perform need_text(p_question, 'question');
   insert into questions (card_id, question, at_s, asked_by) values (c.id, p_question, p_at_s, r.agent) returning id into v_q;
-  perform set_stuck(c, c.step, r.agent, 'run', r.id, 'ose', p_question, jsonb_build_object('question_id', v_q));
+  perform set_stuck(c, c.step, r.agent, 'run', r.id, 'admin', p_question, jsonb_build_object('question_id', v_q));
   return jsonb_build_object('result', 'stuck', 'question', v_q, 'card', c.id, 'version', c.current_version);
 end $$;
 
@@ -758,7 +758,7 @@ end $$;
 
 -- ---------------------------------------------------------------- for the Publisher
 
--- Writes the "sending" row. From here on Ose can no longer undo.
+-- Writes the "sending" row. From here on the admin can no longer undo.
 create function post_begin(p_token text, p_card bigint, p_version int, p_platform text) returns jsonb
 language plpgsql security definer set search_path = cards, pg_temp as $$
 declare r runs; c cards; a jsonb;
@@ -858,7 +858,7 @@ begin
   if not found then perform refuse('bad_run', 'That run is not active'); end if;
 end $$;
 
--- ---------------------------------------------------------------- for Ose (terminal and Telegram)
+-- ---------------------------------------------------------------- for the admin (terminal and Telegram)
 
 create function save_brief(p_goal text, p_look_for text default '', p_avoid text default '', p_tone text default '',
                            p_must_have text default '') returns bigint
@@ -883,9 +883,9 @@ begin
   c := lock_card(p_card);
   if p_result is distinct from 'drop' then
     if p_result = 'stuck' then perform refuse('bad_result', 'Use hold to keep a clip waiting'); end if;
-    return do_punch(c, p_version, 6, 'ose', v_via, null, p_result, p_scope, p_proof, p_reason);
+    return do_punch(c, p_version, 6, 'admin', v_via, null, p_result, p_scope, p_proof, p_reason);
   end if;
-  -- Ose can drop a card at any step, including one that is stuck.
+  -- The admin can drop a card at any step, including one that is stuck.
   if c.status in ('dropped', 'posted') then perform refuse('card_closed', format('Card #%s is closed (%s)', c.id, c.status)); end if;
   if p_version is distinct from c.current_version then
     perform refuse('old_version', format('Card #%s is on v%s, not v%s', c.id, c.current_version, p_version));
@@ -893,7 +893,7 @@ begin
   if exists (select 1 from posts where card_id = c.id) then
     perform refuse('sending_started', 'The Publisher has started sending this card');
   end if;
-  v_id := set_dropped(c, 'ose', v_via, null, p_reason);
+  v_id := set_dropped(c, 'admin', v_via, null, p_reason);
   return jsonb_build_object('result', 'drop', 'punch', v_id, 'card', c.id, 'version', c.current_version, 'step', c.step);
 end $$;
 
@@ -913,7 +913,7 @@ begin
   select * into p from punches x where x.card_id = c.id and x.version = c.current_version and x.result = v_kind
      and (v_kind = 'drop' or x.step = 6) and not exists (select 1 from reversals v where v.punch_id = x.id)
    order by x.id desc limit 1;
-  insert into reversals (punch_id, actor, via, reason) values (p.id, 'ose', v_via, p_reason);
+  insert into reversals (punch_id, actor, via, reason) values (p.id, 'admin', v_via, p_reason);
   b := case when v_kind = 'drop' then p.proof -> 'before' else '{"status": "open"}' end;
   update cards set step = p.step, status = b ->> 'status', stuck_owner = b ->> 'stuck_owner',
          stuck_reason = b ->> 'stuck_reason', redo_limit_hit = coalesce((b ->> 'redo_limit_hit')::boolean, false)
@@ -935,11 +935,11 @@ begin
   if c.redo_limit_hit then
     perform refuse('not_waiting', 'The Producer decides this one. You can drop it instead');
   end if;
-  update questions set answer = p_note, answered_by = 'ose', answered_at = clock_timestamp()
+  update questions set answer = p_note, answered_by = 'admin', answered_at = clock_timestamp()
    where card_id = c.id and answer is null;
   update cards set status = 'open', stuck_owner = null, stuck_reason = null where id = c.id;
   perform emit('card.resolved', c.source_id, c.id, c.current_version,
-               jsonb_build_object('step', c.step, 'by', 'ose', 'via', v_via, 'note', p_note));
+               jsonb_build_object('step', c.step, 'by', 'admin', 'via', v_via, 'note', p_note));
   return jsonb_build_object('result', 'resolved', 'card', c.id, 'version', c.current_version, 'step', c.step);
 end $$;
 
@@ -948,16 +948,16 @@ end $$;
 revoke all on all functions in schema cards from public;
 revoke all on all tables in schema cards from public;
 
-grant usage on schema cards to cards_agent, cards_listener, cards_telegram, cards_publisher, cards_ose;
+grant usage on schema cards to cards_agent, cards_listener, cards_telegram, cards_publisher, cards_admin;
 
 grant execute on function punch, pick_moment, producer_decide, ask, my_job to cards_agent;
 grant execute on function punch, my_job, post_begin, post_update to cards_publisher;
 grant execute on function add_source, start_run, end_run to cards_listener;
-grant execute on function save_brief, decide, undo, resolve to cards_telegram, cards_ose;
-grant execute on function add_source to cards_ose;
+grant execute on function save_brief, decide, undo, resolve to cards_telegram, cards_admin;
+grant execute on function add_source to cards_admin;
 
 -- Agents read only through my_job. The others read the tables, but never a token hash.
 grant select on steps, settings, briefs, sources, cards, card_versions, punches, reversals, events, deliveries,
-  questions, posts to cards_listener, cards_telegram, cards_publisher, cards_ose;
+  questions, posts to cards_listener, cards_telegram, cards_publisher, cards_admin;
 grant select (id, agent, source_id, card_id, version, brief_id, session_id, expires_at, started_at, ended_at,
-  exit_status, cost_usd, log_path) on runs to cards_listener, cards_telegram, cards_publisher, cards_ose;
+  exit_status, cost_usd, log_path) on runs to cards_listener, cards_telegram, cards_publisher, cards_admin;

@@ -58,7 +58,7 @@ begin
     perform refuse('bad_result', format('"%s" is not allowed at step %s', p_result, p_step));
   end if;
   if p_step = 5 and p_result = 'redo' and not (select critic_may_send_back from settings) then
-    perform refuse('critic_advises', 'The Critic only advises. Punch "would_send_back"; the clip still goes to Ose with your note');
+    perform refuse('critic_advises', 'The Critic only advises. Punch "would_send_back"; the clip still goes to the admin with your note');
   end if;
   if p_result <> 'redo' and p_scope is not null then
     perform refuse('bad_scope', 'Only a redo has a scope');

@@ -23,7 +23,7 @@ for n in 1...count {
                let picture = CGImageSourceCreateImageAtIndex(source, 0, nil) { last[i] = picture }
             guard let picture = last[i] else { exit(1) }
             let (w, h) = (Double(picture.width), Double(picture.height)), frame = CGRect(x: at[0], y: 1920 - at[1] - h, width: w, height: h)
-            let more = (at[2] - 1) * Double(n - 1) / Double(max(count - 1, 1))         // most of what is lost is at the bottom: his head stays
+            let more = (at[2] - 1) * Double(n - 1) / Double(max(count - 1, 1))         // most of what is lost is at the bottom: the head stays
             page.saveGState()
             page.clip(to: frame)
             page.draw(picture, in: CGRect(x: frame.minX - w * more * at[3], y: frame.minY - h * more * 0.85, width: w * (1 + more), height: h * (1 + more)))
