@@ -130,10 +130,10 @@ class Base(unittest.TestCase):
         token = token or self.token(agent, card=card, version=version)
         return self.call("cards_agent", "punch", token, card, version, step, result, scope, proof or {}, reason)
 
-    def edit(self, card, video="video", copy=COPY, used=None, **kw):
+    def edit(self, card, video="video", copy=COPY, used=None, plan="plan", **kw):
         source = self.sql("select source_id from cards where id = %s", card)[0][0]
         return self.punch("editor", card, 3, "pass", proof={
-            "clip_path": "/tmp/c.mp4", "video_sha256": sha(video), "duration_s": 28, "summary": "SECRET editor note", "copy": copy,
+            "clip_path": "/tmp/c.mp4", "video_sha256": sha(video), "edit_sha256": sha(plan), "duration_s": 28, "summary": "SECRET editor note", "copy": copy,
             "used": used or [{"source": source, "start_s": 10, "end_s": 38, "how": "picture"}]}, **kw)
 
     def check(self, card, result="pass", scope=None, **kw):
@@ -261,7 +261,7 @@ class Order(Base):
             with server.connect("cards_agent") as con:
                 try:
                     con.execute("select punch(%s, %s, 1, 3, 'pass', null, %s)", [tokens[i], card, Jsonb(
-                        {"clip_path": "/c", "video_sha256": sha(i), "duration_s": 5, "summary": "s", "copy": COPY,
+                        {"clip_path": "/c", "video_sha256": sha(i), "edit_sha256": sha(i), "duration_s": 5, "summary": "s", "copy": COPY,
                          "used": [{"source": source, "start_s": 1, "end_s": 6, "how": "voice"}]})])
                     return "ok"
                 except psycopg.errors.RaiseException as e:
@@ -398,13 +398,27 @@ class Redos(Base):
         self.edit(card, "new video")
         self.assertEqual(self.check(card, "redo", "both")["result"], "redo_limit_reached")
 
-    def test_the_same_video_and_copy_is_refused(self):
+    def test_the_same_video_copy_and_plan_is_refused(self):
         card = self.pick()
         self.edit(card)
         self.check(card, "redo", "edit")
         with self.refused("unchanged"):
             self.edit(card)
         self.edit(card, "new video")
+
+    def test_a_new_plan_for_the_same_video_counts_as_a_change(self):
+        card = self.pick()
+        self.edit(card)
+        self.check(card, "redo", "edit")
+        self.edit(card, plan="a set listed by mistake is taken out")
+        self.assertEqual(self.sql("select count(distinct edit_sha256) from card_versions where card_id = %s", card), [(2,)])
+
+    def test_the_editor_hands_in_its_plan(self):
+        card = self.pick()
+        source = self.sql("select source_id from cards where id = %s", card)[0][0]
+        with self.refused("bad_proof"):
+            self.punch("editor", card, 3, "pass", proof={"clip_path": "/tmp/c.mp4", "video_sha256": sha("video"), "duration_s": 28, "summary": "s",
+                                                        "copy": COPY, "used": [{"source": source, "start_s": 1, "end_s": 2, "how": "voice"}]})
 
     def test_oses_redos_do_not_count(self):
         card = self.ready("v1")

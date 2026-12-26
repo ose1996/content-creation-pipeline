@@ -69,6 +69,8 @@ Where the brief left room, this is what was built:
   twice the clip goes on without a note and says so. The `verdicts` view keeps its view next to Ose's.
 - **A third redo from the checks isn't recorded as a redo.** The card becomes stuck with the Producer, who drops it, replaces
   it once, or sends it on. Sending is recorded as `sent_anyway`.
+- **A redo has to change something:** the video, the copy or the edit plan. The plan counts because the checks read it too: a set
+  listed by mistake can be fixed without changing a frame. The Editor's hand-in tool says so while it is still working.
 - **No moment twice.** A pick or shelf item that overlaps one already taken from that video is refused, so a Producer that
   starts again after a crash can't double its work.
 - **The shelf.** What fits the direction but isn't good enough is set aside with a reason and gets one second look. A ready
@@ -87,6 +89,8 @@ notification only wakes the listener, which also looks on start, after a reconne
 - **What to start comes from the card as it is now,** not from the event. Only a card's newest event counts, so an old or
   repeated event finds nothing to do. Claiming an event and starting its run is one database transaction.
 - **A run succeeded if the card no longer needs that agent,** also if the agent crashed after punching.
+- **When the database turns an agent's work down on purpose,** trying again would get the same answer. The card stops at once
+  with the database's reason, owned by the system, instead of counting as a crash.
 - **Otherwise it is tried once more** with a new token. After a second failure the card waits for you, with the reason.
   `cards resolve` lets it try again. A failed source shows in `cards status` and uses `cards retry`.
 - **At the time limit** the agent and everything it started are ended.

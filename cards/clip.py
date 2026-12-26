@@ -669,6 +669,13 @@ def food_faults(m: Material, spoken: str, written: str, facts: list) -> list[str
 
 # ---------------------------------------------------------------- the automatic checks
 
+def plan_sha(edit: dict) -> str:
+    """What the edit plan says beyond its frames: shots, sound and the sets it shows whole. The checks read the sets, so a set listed
+    by mistake can be fixed without changing the video, and that still counts as a change."""
+    plan = {k: edit.get(k, []) for k in ("shots", "sound", "sets")}
+    return hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
     j, about, results = heard(out), media.about(out), {}
     total = j["duration"]

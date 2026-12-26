@@ -203,9 +203,28 @@ class Editor(Look):
         silent = [p for p, c in copy.items() if not re.search(r"\blives?\b", c["caption"], re.I)]
         if silent and clip.from_live(clip.Material(final.parent), edit.get("sound", [])):
             raise ValueError("this clip is from a live: say in one short line of the caption that he goes live. Missing for " + ", ".join(silent))
+        if (same := self.same_as_before(edit, copy)):
+            raise ValueError(f"this is the same video, copy and edit plan as version {same}, so nothing changed. Read again why it was sent back "
+                             "and change that, or use stuck if the footage can't do it")
         opening = self.dir / "opening.json"
         media.save(self.dir / "submit.json", {**handover, "copy": copy, **({"opening_plan": json.loads(opening.read_text())} if opening.exists() else {})})
         return "handed over. You are done."
+
+    def same_as_before(self, edit: dict, copy: dict) -> int | None:
+        """An earlier version of this card with the same video, copy and edit plan, which the database would refuse."""
+        sha, plan = edit["sha256"], clip.plan_sha(edit)
+        for d in sorted(self.dir.parent.glob("v*")):
+            if d == self.dir or not (d / "submit.json").exists():
+                continue
+            had = json.loads((d / "submit.json").read_text())
+            card = json.loads((d / "card.json").read_text()) if (d / "card.json").exists() else {}
+            folder = Path(card["keep_clip"]).parent if card.get("keep_clip") else d
+            if not (folder / "edit.json").exists():
+                continue
+            before = json.loads((folder / "edit.json").read_text())
+            if before.get("sha256") == sha and clip.plan_sha(before) == plan and had.get("copy") == copy:
+                return int(d.name[1:])
+        return None
 
     def stuck(self, reason) -> str:
         media.save(self.dir / "submit.json", {"stuck": reason})
@@ -249,7 +268,8 @@ def tools(e: Editor) -> list:
          obj({**{k: obj({"said": TEXT, "shown": TEXT}) for k in OPENING}, "considered": TEXT}), e.opening),
         ("draft", 'Put a version together without title or captions. Shots play one after another; "at" is seconds into the clip. The picture is silent, '
          "so list every sound you want, the shots' own sound included. level 1 = the voice, about 0.1 = low under it. A join takes no extra time "
-         '(dissolve 0.27 s, fade 0.5 s). "sets": first to last rep of every set shown, in seconds of its video; empty if none. Tells you what the voice '
+         '(dissolve 0.27 s, fade 0.5 s). "sets": first to last rep of every set the clip shows as a set, in seconds of its video; empty if none. '
+         "A few reps of a set used as a cutaway over his words are not a set: leave them out. Tells you what the voice "
          "says and any cut that lands inside a word or sentence.",
          obj({"shots": many(shot), "sound": many(obj({"source": source, **stretch, "at": NUMBER, "level": NUMBER}, ["start", "end", "at"])),
               "sets": many(obj({"source": source, **stretch}, ["start", "end"]))}), e.draft),

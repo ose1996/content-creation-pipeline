@@ -8,10 +8,11 @@ import sys
 import unittest
 from unittest import mock
 
+import psycopg
 from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards import agent
+from cards import agent, clip, editor_tools
 from tests import test_listener
 from tests.test_cards import COPY, DEFECT, PLAN, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
 
@@ -384,6 +385,46 @@ class Redo(Base):
         task = agent.Agent.__new__(agent.Agent).edit_task(c, {"version": 3}, folder / "v3")
         for text in ("Version 1 was better", "Version 2's edit: ", "title 2", "Version 1's edit, only if the note asks for it", "title 1"):
             self.assertIn(text, task)
+
+
+    def test_a_refused_hand_in_stops_the_card_with_its_reason_instead_of_crashing(self):
+        card = self.pick()
+        source = self.source_of(card)
+        edit = {"shots": [{"start": 10, "end": 38}], "sound": [{"start": 10, "end": 38, "at": 0, "level": 1}], "sets": [],
+                "sha256": sha("video"), "duration": 28, "file": "final-1.mp4"}
+        self.punch("editor", card, 3, "pass", proof={"clip_path": "/tmp/c.mp4", "video_sha256": sha("video"), "edit_sha256": clip.plan_sha(edit),
+                                                     "duration_s": 28, "summary": "s", "copy": COPY,
+                                                     "used": [{"source": source, "start_s": 10, "end_s": 38, "how": "picture"}]})
+        self.check(card, "redo", "edit")
+        job = self.next({"editor": 60})
+        folder = self.home / "clips" / f"card{card}" / "v2"
+        folder.mkdir(parents=True)
+        (folder / "card.json").write_text(json.dumps({"source": source}))
+        (folder / "edit.json").write_text(json.dumps(edit))
+        (folder / "submit.json").write_text(json.dumps({"point_in_one_sentence": "p", "copy": COPY}))
+        with mock.patch.dict("os.environ", {"CARDS_TOKEN": job["token"]}), mock.patch.object(agent.profile, "complete", lambda c: c):
+            a = agent.Agent()
+            self.addCleanup(a.con.close)
+            with self.assertRaises(psycopg.errors.RaiseException) as refused:
+                a.editor()
+            a.refused(refused.exception)
+        [(status, owner, reason)] = self.sql("select status, stuck_owner, stuck_reason from cards where id = %s", card)
+        self.assertEqual((status, owner), ("stuck", "system"))
+        self.assertIn("all the same as v1", reason)
+        self.assertEqual(((folder / "submit.json").exists(), (folder / "refused.json").exists()), (False, True))
+
+    def test_the_editor_hears_at_hand_in_that_nothing_changed(self):
+        folder = self.home / "clips-same"
+        edit = {"shots": [{"start": 1, "end": 9}], "sound": [], "sets": [{"start": 1, "end": 9}], "sha256": sha("video")}
+        for v in (1, 2):
+            (folder / f"v{v}").mkdir(parents=True)
+            (folder / f"v{v}/edit.json").write_text(json.dumps(edit))
+        (folder / "v1/submit.json").write_text(json.dumps({"copy": COPY}))
+        e = editor_tools.Editor.__new__(editor_tools.Editor)
+        e.dir = folder / "v2"
+        self.assertEqual(e.same_as_before(edit, COPY), 1)
+        self.assertIsNone(e.same_as_before({**edit, "sets": []}, COPY))          # a cutaway taken off the list of sets is a change
+        self.assertIsNone(e.same_as_before(edit, {"youtube": {"title": "other", "caption": "c", "hashtags": []}}))
 
 
 class Libraries(Base):

@@ -52,7 +52,7 @@ def work(role: str) -> None:
     names = ("opens", "format", "audio_present", "lengths_match", "motion", "last_word", "hash", "captions", "copy_rules",
              "whole_sentences", "planned_words", "set_unbroken", "physique_fade", "titles", "food",
           "live", "dates", "opening")
-    proof = {"editor": {"clip_path": "/tmp/c.mp4", "video_sha256": video, "duration_s": 1, "summary": "s", "copy": COPY,
+    proof = {"editor": {"clip_path": "/tmp/c.mp4", "video_sha256": video, "edit_sha256": video, "duration_s": 1, "summary": "s", "copy": COPY,
                         "used": [{"source": (j["source"] or {}).get("id"), "start_s": 1, "end_s": 2, "how": "voice"}]},
              "checks": {"video_sha256": video, "checks": {n: {"ok": True} for n in names}, "flagged_words": []},
              "critic": {"scores": dict.fromkeys(("opens_strong", "one_point", "fits_brief", "captions", "ends_cleanly", "copy_matches"), 4)}}[role]

@@ -18,6 +18,7 @@ from . import claude, clip, media, profile, server
 NEAR = 300                                                       # seconds around the moment the Editor may use
 BUDGET = {"editor": 8, "critic": 3, "second_look": 2}            # dollars for one run, a stop for a run that went wrong
 PAUSED = 75                                                      # exit code: nobody's fault, put it back
+STEP = {"editor": 3, "checks": 4, "critic": 5}                  # the step each role punches
 
 
 class Agent:
@@ -72,6 +73,22 @@ class Agent:
         self.write_report(cost=got.get("cost"), session=got.get("session"), turns=got.get("turns"), model=got.get("model"))
         print(f"{name}: {got.get('turns')} turns, {got.get('subtype')}: {str(got.get('result'))[:300]}", flush=True)
 
+    def refused(self, e: psycopg.errors.RaiseException) -> None:
+        """The database said no on purpose. Stop the card with its own reason, so it isn't counted as a crash and run again for nothing."""
+        if self.role not in STEP:
+            raise e
+        c = self.card()
+        card = c["card"] if "card" in c else c["id"]
+        version = c["version"]["version"] if isinstance(c["version"], dict) else c["version"]
+        if self.role == "editor":                                 # a retry must not hand the same work in again
+            done = self.folder(card, version) / "submit.json"
+            if done.exists():
+                done.rename(done.with_name("refused.json"))
+        why = f"The database turned down the {self.role}'s work: {e.diag.message_primary}"
+        self.ask("punch", card, version, STEP[self.role], "stuck", None, {"owner": "system", "refused": e.diag.message_detail}, why)
+        self.write_report(refused=why)
+        print(why, flush=True)
+
     # ------------------------------------------------------------ folders
 
     def card(self) -> dict:
@@ -113,7 +130,7 @@ class Agent:
         edit = json.loads(((final.parent if final else folder) / "edit.json").read_text())
         final = final or folder / edit["file"]
         self.ask("punch", c["id"], v["version"], 3, "pass", None, {
-            "clip_path": str(final), "video_sha256": edit["sha256"], "duration_s": edit["duration"],
+            "clip_path": str(final), "video_sha256": edit["sha256"], "edit_sha256": clip.plan_sha(edit), "duration_s": edit["duration"],
             "summary": answer.get("point_in_one_sentence") or answer.get("what_changed") or "Copy changed",
             "copy": profile.complete(answer["copy"]),
             "used": clip.used(clip.Material(final.parent), edit), "handover": {k: x for k, x in answer.items() if k != "copy"}}, None)
@@ -237,6 +254,8 @@ def main() -> None:
         sys.exit(f"the {a.role} is not built yet")
     try:
         role()
+    except psycopg.errors.RaiseException as e:                    # the database said no on purpose: trying again gets the same answer
+        a.refused(e)
     except claude.Paused as p:
         a.write_report(paused={"kind": p.kind, "reason": p.reason, "retry_at": p.retry_at})
         print(f"paused: {p.reason}", flush=True)
