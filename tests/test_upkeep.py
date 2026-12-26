@@ -481,7 +481,7 @@ class Chores(Base):
         self.assertEqual(rows, [["labeler", "2", "32", "200", "0.75"], ["results", "1", "16", "100", "1.00"], ["all", "3", "48", "300", "1.75"]])
 
     def test_broken_settings_are_refused(self):
-        for bad in ({"chores": {"dance": 600}}, {"chores": {"fetch": 5}}, {"roles": {"producer": {"seconds": 5}}}, {"roles": {"editor": {}}},
+        for bad in ({"chores": {"dance": 600}}, {"chores": {"fetch": 5}}, {"roles": {"publisher": {"seconds": 5}}}, {"roles": {"editor": {}}},
                     {"roles": {"second_look": {"seconds": 900}}}, {"roles": {"producer": {"seconds": 900, "passes": ["dance"]}}},
                     {"roles": {"editor": {"seconds": 900, "passes": ["second_look"]}}}, {"roles": {"producer": {"seconds": 900, "passes": []}}}):
             (self.home / "agents.json").write_text(json.dumps(bad))

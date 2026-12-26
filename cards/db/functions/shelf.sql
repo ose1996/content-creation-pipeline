@@ -96,7 +96,7 @@ declare r runs; c cards; s sources; v_id bigint; v_kind text := coalesce(p_item 
         v_drop boolean := coalesce((p_item ->> 'off_direction')::boolean, false);
 begin
   r := run_for(p_token);
-  if r.agent <> 'producer' then perform refuse('wrong_actor', 'Only the Producer sets moments aside'); end if;
+  if r.agent <> 'producer' or r.pass is not null then perform refuse('wrong_actor', 'Only the Producer''s review sets moments aside'); end if;
   perform need_text(p_item ->> 'reason', 'reason');
   if v_kind = 'clip' and not v_drop then
     perform need_text(p_item ->> 'tried', 'tried');

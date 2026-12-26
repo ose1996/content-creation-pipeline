@@ -435,7 +435,9 @@ CREATE OR REPLACE FUNCTION cards.pick_moment(p_token text, p_label text, p_start
 declare r runs; s sources; old cards; v_same bigint; v jsonb;
 begin
   r := run_for(p_token);
-  if r.agent <> 'producer' then perform refuse('wrong_actor', 'Only the Producer picks moments'); end if;
+  if r.agent <> 'producer' or r.pass is not null and r.pass <> 'second_look' then
+    perform refuse('wrong_actor', 'Only the Producer''s review picks moments');
+  end if;
   select * into s from sources where id = r.source_id for update;            -- two Producers on one video take turns
   perform need_text(p_plan ->> 'hook', 'hook');
   perform need_text(p_plan ->> 'stay', 'stay');
@@ -473,6 +475,9 @@ begin
   perform owner_via();
   update sources set producer_done_at = null, producer_note = null, failed_reason = null where id = p_source and kind <> 'broll';
   if not found then perform refuse('bad_run', format('Source %s is not a video the Producer works on', p_source)); end if;
+  delete from passes_done where source_id = p_source;          -- the passes start again too (ADR-0016)
+  delete from seen where source_id = p_source;
+  delete from candidates where source_id = p_source;
   perform emit('source.received', p_source, null, null, '{"asked": true}');
 end $$;
 
@@ -530,7 +535,12 @@ begin
   r := run_for(p_token);
   if r.agent <> 'producer' then perform refuse('wrong_actor', 'Only the Producer finishes a source'); end if;
   if r.card_id is not null then perform refuse('bad_run', 'This run is about one card, not the whole source'); end if;
+  if r.pass is not null then perform refuse('wrong_actor', 'A pass finishes with pass_done'); end if;
   perform need_text(p_note, 'note');
+  if exists (select 1 from uncovered(r.source_id)) then
+    perform refuse('moments_left', format('Make, set aside or drop every moment you were given first. Left: %s',
+                                          (select string_agg(u::text, ', ') from uncovered(r.source_id) u)));
+  end if;
   update sources set producer_done_at = clock_timestamp(), producer_note = p_note where id = r.source_id;
   select count(*) into n from cards where source_id = r.source_id;
   return jsonb_build_object('result', 'done', 'source', r.source_id, 'cards', n);

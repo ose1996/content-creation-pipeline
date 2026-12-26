@@ -49,7 +49,7 @@ begin
   return v_id;
 end $$;
 
-CREATE OR REPLACE FUNCTION cards.find_footage(p_token text, p_kind text DEFAULT NULL::text, p_words text DEFAULT NULL::text) RETURNS jsonb
+CREATE OR REPLACE FUNCTION cards.find_footage(p_token text, p_kind text DEFAULT NULL::text, p_words text DEFAULT NULL::text, p_day date DEFAULT NULL::date) RETURNS jsonb
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
@@ -63,6 +63,7 @@ begin
                and c.status not in ('dropped', 'shelved')) times_used
       from footage f join sources s on s.id = f.source_id where (p_kind is null or f.kind = p_kind)
        and (p_words is null or f.label ilike '%' || p_words || '%' or f.details::text ilike '%' || p_words || '%')
+       and (p_day is null or coalesce(f.filmed_at, s.filmed_at)::date = p_day)
      order by f.filmed_at desc nulls last, f.id limit 100) x);
 end $$;
 

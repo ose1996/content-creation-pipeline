@@ -30,7 +30,8 @@ class Editor(Look):
         lines = [f"OPENER footage {f['footage']}: {f['start_s']}-{f['end_s']} s, {f['view'] or ''} {f['label']}, filmed {str(f['filmed_at'])[:10]}, "
                  f"used {f['times_used']} times" for f in c.get("opener", [])]
         lines += [f"footage {f['footage']} ({f['kind']}): {f['start_s']}-{f['end_s']} s, {f['label']}, filmed {f['filmed_on']}, "
-                  f"used {f['times_used']} times, {json.dumps(f['details'])}" for f in some[:40]]
+                  f"used {f['times_used']} times, {json.dumps(f['details'])}"
+                  + (f". The Producer chose it for this clip: {f['for_this']}" if f.get("for_this") else "") for f in some[:40]]
         return "\n".join(lines) or "Nothing in the library fits."
 
     def frames(self, times, source=None, footage=None) -> dict:
@@ -267,6 +268,9 @@ def tools(e: Editor) -> list:
          obj({"times": many(NUMBER), "source": source, "footage": NUMBER}, ["times"]), e.frames),
         ("footage", "The library: OPENER footage this clip may open on, then everything else it may show. Optionally only what matches some words.",
          obj({"words": TEXT}, []), e.footage),
+        ("seen", "What the Producer saw in the picture around this clip, with times, if it looked.", obj({}),
+         lambda: "\n".join(f"source {x['source_id']} {x['start_s']}-{x['end_s']} s {x['kind'] or ''} {x['view'] or ''}: {x['what']}"
+                           for x in e.m.card.get("seen", [])) or "Nothing was saved."),
         ("opening", "Plan the first 15 seconds as one piece, before the first draft: 0-3 s their strongest line on the point, 3-8 s why it matters, 8-15 s "
          "the first proof or useful detail. said: their exact words, empty if the picture does it alone; shown: what is on screen. "
          "considered: the other openings you weighed and why this one wins. Call it again if the plan changes.",

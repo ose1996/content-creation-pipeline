@@ -80,9 +80,18 @@ begin
   if not found then return 'already'; end if;
   if p_status = 'ok' and v_ai then perform resume_work(array['usage_limit', 'signed_out', 'outage', 'model'], r.model); end if;
 
-  -- A Producer that picked something and exited cleanly has finished with the source.
-  if r.agent = 'producer' and r.card_id is null and p_status = 'ok'
-     and (exists (select 1 from punches where run_id = r.id) or exists (select 1 from shelf where run_id = r.id)) then
+  -- A pass that said it was done hands the same event to what comes next (ADR-0016).
+  if r.agent = 'producer' and r.pass in ('picture', 'words', 'match') and p_status = 'ok'
+     and exists (select 1 from passes_done where source_id = r.source_id and pass = r.pass and run_id = r.id) then
+    update deliveries set state = 'pending', attempts = 0, lease_expires_at = null, last_error = null
+     where event_id = r.event_id and consumer = 'agents';
+    return 'next';
+  end if;
+
+  -- A Producer that picked something and exited cleanly has finished with the source, unless a moment it was given is left.
+  if r.agent = 'producer' and r.pass is null and r.card_id is null and p_status = 'ok'
+     and (exists (select 1 from punches where run_id = r.id) or exists (select 1 from shelf where run_id = r.id))
+     and not exists (select 1 from uncovered(r.source_id)) then
     update sources set producer_done_at = clock_timestamp() where id = r.source_id and producer_done_at is null;
   end if;
 
@@ -111,6 +120,7 @@ begin
   update deliveries set state = 'failed', lease_expires_at = null, last_error = v_reason
    where event_id = r.event_id and consumer = 'agents';
   v_name := case when r.pass = 'second_look' or r.agent = 'second_look' then 'The second look'
+                 when r.pass is not null then format('The Producer''s %s pass', r.pass)
                  when r.agent = 'trial' then 'The trial of a skill change'
                  when r.agent = 'checks' then 'The automatic checks' else 'The ' || initcap(r.agent) end;
   v_reason := format('%s failed twice: %s', v_name, v_reason);
@@ -187,6 +197,20 @@ begin
       'posted', (select coalesce(jsonb_agg(jsonb_build_object('platform', p.platform, 'title', p.title, 'caption', left(p.caption, 300),
                    'lesson', p.lesson, 'on', p.posted_at::date) order by p.posted_at desc), '[]') from published p));
   end if;
+  if r.agent = 'producer' then                                  -- ADR-0016: what the passes before this one saved
+    v := v || jsonb_build_object(
+      'seen', (select coalesce(jsonb_agg(to_jsonb(x) - 'run_id' - 'source_id' order by x.start_s), '[]') from seen x where x.source_id = r.source_id),
+      'moments', (select coalesce(jsonb_agg(to_jsonb(m) - 'run_id' - 'source_id'
+                    || jsonb_build_object('left', m.id in (select uncovered(r.source_id))) order by m.id), '[]')
+                    from candidates m where m.source_id = r.source_id),
+      'passes', (select coalesce(jsonb_object_agg(d.pass, d.note), '{}') from passes_done d where d.source_id = r.source_id));
+  elsif r.agent = 'editor' then                                -- what is seen around the moment
+    v := v || jsonb_build_object('seen', (select coalesce(jsonb_agg(to_jsonb(x) - 'run_id' order by x.source_id, x.start_s), '[]')
+      from seen x join cards k on k.id = r.card_id
+     where (x.source_id = k.source_id and x.end_s > k.start_s - 300 and x.start_s < k.end_s + 300)
+        or exists (select 1 from card_stretches y where y.card_id = k.id and y.source_id = x.source_id
+                     and x.end_s > y.start_s - 30 and x.start_s < y.end_s + 30)));
+  end if;
   if r.pass = 'second_look' then
     v := v || jsonb_build_object('shelved', (select to_jsonb(h) - 'run_id' from shelf h join events e on h.id = (e.payload ->> 'shelf')::bigint
                                               where e.id = r.event_id));
@@ -195,10 +219,10 @@ begin
 end $$;
 
 -- Which role, if any, an event is for, at which step, and in which of its passes. A second look is a Producer pass (ADR-0010).
-CREATE OR REPLACE FUNCTION cards.job_for(p_event bigint) RETURNS TABLE(agent text, step integer, pass text)
+CREATE OR REPLACE FUNCTION cards.job_for(p_event bigint, p_agents jsonb DEFAULT NULL::jsonb) RETURNS TABLE(agent text, step integer, pass text)
     LANGUAGE plpgsql STABLE
     AS $$
-declare e events; c cards;
+declare e events; c cards; v_pass text;
         v_types constant text[] := array['card.created', 'clip.edited', 'clip.checked', 'clip.approved', 'redo.requested', 'copy.revised',
                                          'redo.limit_reached', 'card.stuck', 'card.resolved', 'decision.undone', 'post.retry'];
 begin
@@ -206,6 +230,15 @@ begin
   if e.type = 'source.received' then
     if exists (select 1 from sources s where s.id = e.source_id and s.producer_done_at is null and s.failed_reason is null)
        and not exists (select 1 from events x where x.source_id = e.source_id and x.type = e.type and x.id > e.id) then
+      -- ADR-0016: the passes that are on and not done yet come first, in order. Without p_agents: whether there is work at all.
+      foreach v_pass in array array['picture', 'words', 'match'] loop
+        if (p_agents is null or p_agents ? ('producer.' || v_pass))
+           and not exists (select 1 from passes_done d where d.source_id = e.source_id and d.pass = v_pass)
+           and (v_pass <> 'match' or exists (select 1 from candidates m where m.source_id = e.source_id)) then
+          return query select 'producer', 2, v_pass;
+          return;
+        end if;
+      end loop;
       return query select 'producer', 2, null::text;
     end if;
     return;
@@ -403,7 +436,7 @@ begin
     if not found then continue; end if;
     select * into e from events where id = d.event_id;
     if e.card_id is not null then c := lock_card(e.card_id); end if;
-    select * into j from job_for(d.event_id);
+    select * into j from job_for(d.event_id, p_agents);
     if not found then
       update deliveries set state = 'done' where event_id = d.event_id and consumer = 'agents';
       continue;

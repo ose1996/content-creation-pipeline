@@ -19,7 +19,19 @@ from cards.db import server
 from cards.media import clip, media
 
 NEAR = 300                                                       # seconds around the moment the Editor may use
-BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2, "strategist": 4}   # dollars for one run, a stop for a run that went wrong
+BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2, "strategist": 4,     # dollars for one run, a stop for a run that went wrong
+          "producer": 5, "producer.picture": 1.5, "producer.words": 1, "producer.match": 0.5}
+REVIEW = 2                                                       # the Producer's main run when the passes did the finding (ADR-0016)
+TASKS = {
+    "picture": "Picture pass. Go through the whole video and save what is seen, with times, in the kinds and views below. Don't pick moments.",
+    "words": "Words pass. Read the whole transcript and save every moment that could be a clip, weak ones too with what may be missing. "
+             "Don't decide what is made: the review does.",
+    "match": "Match pass. For each moment, find footage from the library filmed the same day that shows what is said, and save it, "
+             "or say that nothing fits.",
+    "review": "Review. Look at every moment you are given with fresh eyes, and at what the video holds that they missed. Make each one a card, "
+              "set it aside or drop it, then say you are done.",
+    "alone": "Find the moments worth making in this whole video. Make each one a card, set it aside or drop it, then say you are done.",
+}
 PAUSED = 75                                                      # exit code of a pause (ADR-0006)
 STEP = {"editor": 3, "checks": 4, "critic": 5}
 
@@ -47,7 +59,7 @@ class Agent:
         return "\n".join(f"{name}: {b[key]}" for name, key in (("Goal", "goal"), ("Look for", "look_for"), ("Avoid", "avoid"), ("Tone", "tone"),
                                                               ("Must-have", "must_have")) if b[key])
 
-    def claude(self, task: str, folder: Path, tools: str, env: dict) -> None:
+    def claude(self, task: str, folder: Path, tools: str, env: dict, budget: float | None = None) -> None:
         name = f"{self.role}-{len(list(folder.glob(f'{self.role}-*.jsonl'))) + 1}"
         skills = profile.skills(self.role)
         self.write_report(skills=", ".join(s[1] for s in skills))
@@ -69,7 +81,7 @@ class Agent:
                 raise runner.Paused("disk", "The disk is almost full")
         model = self.job["model"]
         try:
-            got = runner.run(runner.Job(task, model, system, config, BUDGET[self.work], folder, name, watch=watch),
+            got = runner.run(runner.Job(task, model, system, config, budget or BUDGET[self.work], folder, name, watch=watch),
                              self.job.get("provider") or "claude_code")
         except runner.Paused as p:
             spent = getattr(p, "spent", {})
@@ -160,6 +172,11 @@ class Agent:
         library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != opening or subject]
         if compare and c["type"] == compare["type"] and not keep:  # asked for by itself, or the oldest would fall off the end of the list
             library = self.ask("find_footage", compare["kind"]) + [f for f in library if f["kind"] != compare["kind"]]
+        matched = {f["footage"]: f["use"] for f in plan.get("footage") or [] if f.get("footage") is not None}     # what the Producer's match pass chose (ADR-0016)
+        for f in library:
+            if f["footage"] in matched:
+                f["for_this"] = matched[f["footage"]]
+        library.sort(key=lambda f: "for_this" not in f)
         sources = self.sources(c["stretches"], opener, library)
         for f in [*opener, *library]:                             # where a file is does not concern the agent
             for k in ("path", "content_hash", "origin"):
@@ -168,7 +185,7 @@ class Agent:
         media.save(folder / "card.json", {
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
-            "opener": opener, "must_open": bool(opener), "footage": library, "sources": sources,
+            "opener": opener, "must_open": bool(opener), "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
             "question": plan.get("question"),
             "topics_allowed": [t["name"] for t in pack.topics() if any(t["found"].search(a["question"]) for a in c.get("answers") or [])],
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})
@@ -259,6 +276,42 @@ class Agent:
             self.ask("second_look", "agree", f"{a['note']}\n(It stays here: {e.diag.message_primary})")
 
 
+    def producer(self) -> None:
+        """The Producer's main work on one video, in passes or alone (ADR-0016). Each pass's work is in the database as it goes."""
+        s, step = self.job["source"], self.job.get("pass") or "review"
+        folder = server.home() / "producer" / f"source{s['id']}" / step
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        day = str(s["filmed_at"])[:10] if s.get("filmed_at") else None
+        library = self.ask("find_footage", None, None, day) if day and step in ("match", "review") else []
+        sources = self.sources(library)
+        for f in library:
+            for k in ("path", "content_hash", "origin"):
+                del f[k]
+        media.save(folder / "card.json", {"source": s["id"], "near": [0, float(s["duration_s"])], "footage": library, "sources": sources})
+        media.save(folder / "job.json", {k: self.job.get(k) or [] for k in ("seen", "moments", "posted", "shelf")})
+        left = [m for m in self.job["moments"] if m["left"]]
+        kind = "alone" if step == "review" and not self.job["moments"] else step
+        p = pack.load()
+        kinds = "\n".join(f"- {k}: {v.get('about', '')}" + (f" Views: {', '.join(v['views'])}." if v.get("views") else "")
+                          for k, v in p["kinds"].items())
+        types = "\n".join(f"- {t['name']} (opener: {t['opener']}): {t['about']}" for t in self.job["types"])
+        done = "\n".join(f"The {k} pass: {v}" for k, v in self.job.get("passes", {}).items())
+        task = "\n\n".join(x for x in [
+            TASKS[kind],
+            f"Video {s['id']}: {float(s['duration_s']):.0f} s, filmed {day or 'on a day not known'}.",
+            f"Footage kinds:\n{kinds}" if step == "picture" else "",
+            f"Video types:\n{types}" if step in ("words", "review") else "",
+            f"What the passes before said:\n{done}" if done else "",
+            f"{len(self.job['seen'])} things seen are saved: read them with the seen tool." if self.job["seen"] and step != "picture" else "",
+            f"Saved so far by an earlier try: {len(self.job['seen'])} things seen, up to {max(float(x['end_s']) for x in self.job['seen']):.0f} s. "
+            "Carry on from there." if self.job["seen"] and step == "picture" else "",
+            f"{len(self.job['moments'])} moments are saved, {len(left)} of them still to decide: read them with the moments tool."
+            if self.job["moments"] and step in ("match", "review", "words") else "",
+        ] if x)
+        self.claude(task, folder, "producer_tools", {"PDIR": str(folder), "PASS": step, "CARDS_TOKEN": os.environ["CARDS_TOKEN"],
+                                                     **{k: os.environ[k] for k in ("CARDS_PORT", "CARDS_LABEL") if k in os.environ}},
+                    budget=REVIEW if kind == "review" else None)
+
     def strategist(self) -> None:
         """ADR-0015: the admin's waiting words, the clips behind them and the skills. One answer: a proposal or no change."""
         folder = server.home() / "strategist" / f"run{self.job['job']['run']}"
@@ -287,6 +340,7 @@ def main() -> None:
     a = Agent()
     print(a.role, "run", a.job.get("job", {}).get("run"), flush=True)
     role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "producer.second_look": a.second_look, "strategist": a.strategist,
+            **{f"producer{p}": a.producer for p in ("", ".picture", ".words", ".match")},
             "trial": lambda: trial.run(a)}.get(a.work)
     if role is None:
         sys.exit(f"the {a.work} is not built yet")

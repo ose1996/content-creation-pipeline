@@ -133,6 +133,12 @@ the model asked for and the one that answered, input, output and cache tokens, c
 whole conversation is kept. An agent's row is tied to its run by the token, so it can't be written for another. `cards usage --by role`
 (or `day`, `card`, `model`; `--days 30`) adds them up.
 
+The Producer (`agents/producer.md`, tools in `cards/agents/producer_tools.py`) can work on a video in passes (ADR-0016): picture saves
+what is seen, words saves every moment that could be a clip, match gives each one footage from the same day (from the same video, or from
+the library), and the review, its main run, makes each moment a card, sets it aside or drops it. Switch them on by name in `agents.json`:
+`"producer": {"seconds": 3600, "passes": ["picture", "words", "match", "review", "second_look"]}`. Without `passes` it is the main run
+and the second look.
+
 The Editor works from saved word times and frames. Its drafts and finished clips are new files; a finished file never changes,
 and the original is read-only. The checks (`cards/media/clip.py`) are code: sound, black or frozen picture, format, captions, the hash,
 hashtags, cuts inside a sentence, actions shown whole, the opener's length and fade, that title and subheader stay on until that

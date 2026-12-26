@@ -23,8 +23,10 @@ from cards.runtime import chores, procs
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLES = ("producer", "editor", "checks", "critic", "publisher", "strategist", "trial")
-BUILT = ("editor", "checks", "critic", "strategist", "trial")
-PASSES = {"producer": ("second_look",)}                         # passes that are built, of a role that is not yet
+BUILT = ("producer", "editor", "checks", "critic", "strategist", "trial")
+PASSES = {"producer": ("picture", "words", "match", "review", "second_look")}   # review is the Producer's main run (ADR-0016)
+MAIN = "review"
+DEFAULT = {"producer": ("second_look",)}                        # on when no passes are named: the passes that find are switched on by name
 
 
 def load() -> dict:
@@ -55,8 +57,8 @@ def switches(roles: dict) -> dict:
     """What the database is told is on, with its time limit: a role and all its passes, or only the passes named for it."""
     on = {}
     for name, role in roles.items():
-        for p in role["passes"] if "passes" in role else [None, *PASSES.get(name, ())]:
-            on[f"{name}.{p}" if p else name] = role["seconds"]
+        for p in role["passes"] if "passes" in role else [None, *DEFAULT.get(name, ())]:
+            on[f"{name}.{p}" if p and p != MAIN else name] = role["seconds"]
     return on
 
 
