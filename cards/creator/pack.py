@@ -90,6 +90,12 @@ def sync(con) -> None:
     """Footage kinds, topics, video types and the opener in the database, as the pack says. A kind or type still in use is kept
     and marked retired, so old footage and cards keep their rows."""
     p = load()
+    if folder() == EXAMPLE:                                       # the example stands in only where nothing real is yet
+        used = con.execute("""select distinct kind from cards.footage where not (kind = any(%s)) union
+                              select distinct type from cards.cards where not (type = any(%s))""", [list(p["kinds"]), list(p["types"])]).fetchall()
+        if used:
+            raise SystemExit(f"This database has footage or cards of {', '.join(sorted(r[0] for r in used))}, which the example pack doesn't "
+                             "know. Put this creator's pack in the data folder and name it in profile.json (\"pack\") first. Nothing changed.")
     with con.transaction():
         for name, k in p["kinds"].items():
             con.execute("""insert into cards.footage_kinds (name, about, views, keep, dated, retired) values (%s, %s, %s, %s, %s, false)

@@ -424,6 +424,15 @@ class Pack(Base):
         self.addCleanup(back)
         server.migrate()
 
+    def test_the_example_pack_never_replaces_a_real_one(self):
+        db = self.con["postgres"]
+        db.execute("insert into cards.footage_kinds (name) values ('jar')")
+        db.execute("insert into cards.footage (source_id, kind, start_s, end_s) values (%s, 'jar', 0, 1)", [self.source()])
+        self.addCleanup(lambda: db.execute("delete from cards.footage where kind = 'jar'; delete from cards.footage_kinds where name = 'jar'"))
+        with self.assertRaisesRegex(SystemExit, "jar, which the example pack doesn't know"):
+            server.migrate()
+        self.assertEqual(self.sql("select retired from cards.footage_kinds where name = 'jar'"), [(False,)])
+
     def test_setup_fills_in_kinds_types_and_the_opener(self):
         example = json.loads((pack.EXAMPLE / "pack.json").read_text())
         self.assertEqual({r[0] for r in self.sql("select name from footage_kinds where not retired")}, set(example["kinds"]))
