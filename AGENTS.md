@@ -18,6 +18,16 @@ orchestrator: codex
 - During that pause or a lead change, the only writes allowed are the selector and checkpoint writes Ose authorized for
   that switch or recovery. All other work stays paused until the lead has reconciled the state (see "Changing the lead").
 
+## Exception: the content agents system
+
+The owner decided this on 2026-12-24, for the system in `cards/` and `agents/` (see `docs/content-agents.md`) only:
+
+- Work goes to whichever agent session the owner gives it to, Claude or another. It happens in its own worktree and branch and needs
+  no selector, vault checkpoint, delegation or handoff ID. The plan the owner approved is the scope, and only the owner turns posting on.
+- In it, the Editor owns edit plans and post copy, and the Producer owns which moments become clips. The current
+  pipeline's rules on who owns copy and edit plans don't apply to it.
+- Its database is its only source of truth. It never writes to the current pipeline's data, Notion or Obsidian.
+
 ## Roles
 - **Lead**: the one interactive session Ose chose for the selected role. It alone owns communication with Ose, the
   backlog, vault checkpoints, reviews and delegation. Opening a session, or matching the selector, doesn't make it lead.

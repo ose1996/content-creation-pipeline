@@ -1,0 +1,7 @@
+{
+ "cards_agent":     {"for": "agents, and only with their run token"},
+ "cards_listener":  {"for": "the listener and its jobs"},
+ "cards_telegram":  {"for": "the Telegram bot", "decides_as": "telegram"},
+ "cards_publisher": {"for": "the publisher"},
+ "cards_admin":     {"for": "the admin at the terminal", "decides_as": "cli"}
+}

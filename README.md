@@ -3,6 +3,8 @@
 Record a video on your phone → get back a finished, captioned short-form draft. Runs on your own Mac;
 nothing runs on GitHub. One shared engine, any number of **pipelines** (one per channel/brand).
 
+A second system, the **content agents**, lives in `cards/` and `agents/`: see [docs/content-agents.md](docs/content-agents.md).
+
 ## What you do
 
 1. Film yourself talking.

@@ -1,0 +1,23 @@
+# Architecture decisions
+
+System-wide decisions for the content agents system. What one agent does or must not do is in its own file in `agents/`.
+Code that follows a decision points here (`ADR-0001`), so the reason is written once. Each starts with a TL;DR.
+
+| ADR | Decision |
+|---|---|
+| [0001](0001-posting-is-off-in-the-database.md) | Posting is off in the database itself |
+| [0002](0002-the-database-is-the-only-source-of-truth.md) | The database is the only source of truth |
+| [0003](0003-no-ai-in-the-listener.md) | The listener has no AI in it |
+| [0004](0004-one-owner-per-job.md) | Each job has one owner, and no work is done twice |
+| [0005](0005-one-render-at-a-time.md) | One render at a time, under a lock the renderer owns |
+| [0006](0006-a-pause-is-not-a-failure.md) | A pause is not a failure |
+| [0007](0007-skills-change-through-approved-tests.md) | Skills change only through a tested proposal the admin approves |
+| [0008](0008-the-database-guards-itself.md) | The database guards itself, and login names are kept in one place |
+| [0009](0009-a-creator-pack.md) | The engine is the same for every creator; a creator pack holds what is theirs |
+| [0010](0010-the-second-look-is-a-producer-pass.md) | A second look is a pass of the Producer, not an agent of its own |
+| [0011](0011-no-platform-only-helpers.md) | Media work runs on any system |
+| [0012](0012-functions-in-files-tables-in-migrations.md) | Functions live in their own files; migrations change tables |
+| [0013](0013-a-runner-for-any-model.md) | Agents run through one runner, with a provider and model chosen per role |
+| [0014](0014-folders-by-what-the-code-serves.md) | Code is in folders by what it serves |
+| [0015](0015-the-strategist-learns-in-a-copy.md) | The Strategist proposes one skill change at a time, tried in a copy of the system |
+| [0016](0016-the-producer-finds-in-passes.md) | The Producer finds moments in passes, and only its review makes cards |

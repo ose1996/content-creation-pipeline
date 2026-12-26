@@ -60,14 +60,16 @@ export type ShortProps = {
   hook: {
     src: string; startFrom?: number; end: number;
     title: string; subtitle?: string; stamp?: string[];
-    stampSize?: number;     // px; default 40. The voiceover physique label is larger, to read on a phone
+    stampSize?: number;     // px; default 40. A larger stamp reads better on a phone
+    titleFrom?: number;     // seconds: title and subtitle fade in here, with the opener, when a face leads (unset or 0: from the first frame)
     persistTitle?: boolean; // keep title + subtitle on screen for the whole video
     subtitleUntil?: number; // seconds: the subtitle leaves here while the title stays (unset: as long as the title)
-    stampUntil?: number;    // seconds: the stamp (e.g. height/weight on a physique opener) leaves with that shot
-    stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (physique shots)
-    fadeOut?: boolean;      // the opening (shirtless) shot cross-fades into the next shot
+    stampUntil?: number;    // seconds: the stamp (such as measurements on an opener) leaves with that shot
+    stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (the opener shots)
+    dates?: { text: string; size?: string; side?: "left" | "right"; from: number; to: number }[]; // a comparison: the day a shot was filmed, and the measurements known for that day, above it; with a side, above that half
+    fadeOut?: boolean;      // the opening shot cross-fades into the next shot
   };
-  captionsLow?: { until?: number; windows?: { from: number; to: number }[]; top: number }; // captions sit lower over close physique shots
+  captionsLow?: { until?: number; windows?: { from: number; to: number }[]; top: number }; // captions sit lower over close opener shots
   shots: Shot[];
   words: Word[]; // verbatim transcript, word timestamps in seconds
   dataCard?: { lines: string[]; from: number; to?: number; underTitle?: boolean }; // underTitle: small, just below the title
@@ -166,6 +168,7 @@ const SUBTITLE: React.CSSProperties = { fontWeight: 600, fontSize: 42, marginTop
 
 // Shirtless/opener footage fades out (cross-fades into the next shot) over FADE frames.
 const FADE = 15;
+const PHOTO = { single: 305, half: 528, halfWidth: 534, captions: 1440 }; // where the text goes; the photos' own places are in cards/clip.py
 const FadeOut: React.FC<{ len: number; fade: number; fadeIn?: number; children: React.ReactNode }> = ({ len, fade, fadeIn = 0, children }) => {
   const frame = useCurrentFrame();
   const out = fade ? interpolate(frame, [len - fade, len], [1, 0], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }) : 1;
@@ -189,6 +192,9 @@ export const Short: React.FC<ShortProps> = (p) => {
   const hookFrames = Math.round(p.hook.end * FPS);
   const shots = [...p.shots].sort((a, b) => a.at - b.at);
   const titleFrames = p.hook.persistTitle ? durationInFrames : hookFrames;
+  const dates = p.hook.dates ?? [];
+  const low = dates.length ? { windows: dates, top: PHOTO.captions } : p.captionsLow;
+  const titleFrom = Math.min(titleFrames - 1, Math.round((p.hook.titleFrom ?? 0) * FPS));
 
   return (
     <ThemeCtx.Provider value={th}>
@@ -199,7 +205,7 @@ export const Short: React.FC<ShortProps> = (p) => {
         </Sequence>
       )}
 
-      {/* fading (shirtless) shots are drawn after the others so they fade over the next shot; text comes later still */}
+      {/* fading shots are drawn after the others so they fade over the next shot; text comes later still */}
       {shots.map((s, i) => ({ s, i })).sort((a, b) => Number(!!(a.s.fadeOut || a.s.fadeIn)) - Number(!!(b.s.fadeOut || b.s.fadeIn))).map(({ s, i }) => {
         const from = Math.max(hookFrames, Math.round(s.at * FPS));
         const to = i + 1 < shots.length ? Math.round(shots[i + 1].at * FPS) : durationInFrames;
@@ -219,11 +225,13 @@ export const Short: React.FC<ShortProps> = (p) => {
         </Sequence>
       )}
 
-      <Sequence durationInFrames={titleFrames}>
+      <Sequence from={titleFrom} durationInFrames={titleFrames - titleFrom}>
+        <FadeOut len={titleFrames - titleFrom} fade={0} fadeIn={titleFrom ? FADE : 0}>
         <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text, ...edge(th, 0.8) }}>
           <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
           {p.hook.subtitle && p.hook.subtitleUntil === undefined && <div style={SUBTITLE}>{p.hook.subtitle}</div>}
         </div>
+        </FadeOut>
       </Sequence>
       {p.hook.subtitle && p.hook.subtitleUntil !== undefined && Math.round(p.hook.subtitleUntil * FPS) > 0 && (
         <Sequence durationInFrames={Math.min(titleFrames, Math.round(p.hook.subtitleUntil * FPS))}>
@@ -250,6 +258,15 @@ export const Short: React.FC<ShortProps> = (p) => {
             <div style={{ marginTop: 14, marginLeft: 20, marginRight: 20, fontWeight: p.hook.stampSize ? 800 : 700, fontSize: p.hook.stampSize ?? 40, lineHeight: 1.25, ...edge(th, 0.7) }}>
               <FadeOut len={w.len} fade={FADE}>{p.hook.stamp!.map((s) => <div key={s}>{s}</div>)}</FadeOut>
             </div>
+          </div>
+        </Sequence>
+      ))}
+
+      {dates.map((d) => (
+        <Sequence key={`date${d.from}${d.side ?? ""}`} from={Math.round(d.from * FPS)} durationInFrames={Math.max(1, Math.round((d.to - d.from) * FPS))}>
+          <div style={{ position: "absolute", top: d.side ? PHOTO.half : PHOTO.single, [d.side ?? "left"]: 0, width: d.side ? PHOTO.halfWidth : "100%",
+            textAlign: "center", fontFamily, color: "#fff", fontWeight: 700, fontSize: d.side ? 44 : 54, lineHeight: 1.15 }}>
+            <div>{d.text}</div>{d.size && <div>{d.size}</div>}
           </div>
         </Sequence>
       ))}
@@ -284,7 +301,7 @@ export const Short: React.FC<ShortProps> = (p) => {
         </Sequence>
       )}
 
-      <Captions words={p.words} low={p.captionsLow} />
+      <Captions words={p.words} low={low} />
       {p.voice && <Audio src={staticFile(p.voice)} />}
     </AbsoluteFill>
     </ThemeCtx.Provider>

@@ -1,0 +1,40 @@
+# Unit tests for the content agents system (cards/, agents/). Runs on every pull request that touches it.
+# Each test run makes its own temporary database; nothing here reaches Claude, Drive, Metricool or any real footage.
+# The tests that render need the renderer (render/node_modules) and skip themselves here; run them locally.
+name: content-agents tests
+
+on:
+  pull_request:
+    paths: ["cards/**", "agents/**", "packs/**", "tests/**", "bin/cards", ".github/workflows/content-agents-tests.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: content-agents-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+          allow-prereleases: true
+      - name: PostgreSQL 18
+        run: |
+          brew install postgresql@18
+          echo "CARDS_PG_BIN=$(brew --prefix postgresql@18)/bin" >> "$GITHUB_ENV"
+      - name: ffmpeg
+        run: |
+          brew install ffmpeg
+          echo "CARDS_FFMPEG=$(brew --prefix)/bin/ffmpeg" >> "$GITHUB_ENV"
+      - name: Python packages
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r cards/requirements.txt
+      - name: Unit tests
+        run: .venv/bin/python -m unittest -v tests.test_cards tests.test_groundwork tests.test_listener tests.test_upkeep tests.test_clip tests.test_telegram tests.test_strategist tests.test_producer
