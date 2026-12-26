@@ -20,8 +20,8 @@ from cards.media import clip, media
 
 NEAR = 300                                                       # seconds around the moment the Editor may use
 BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2, "strategist": 4,     # dollars for one run, a stop for a run that went wrong
-          "producer": 5, "producer.picture": 1.5, "producer.words": 1, "producer.match": 0.5}
-REVIEW = 2                                                       # the Producer's main run when the passes did the finding (ADR-0016)
+          "producer": 5, "producer.picture": 1.5, "producer.words": 1.25, "producer.match": 0.5}
+REVIEW = 1.75                                                      # the Producer's main run when the passes did the finding (ADR-0016)
 TASKS = {
     "picture": "Picture pass. Go through the whole video and save what is seen, with times, in the kinds and views below. Don't pick moments.",
     "words": "Words pass. Read the whole transcript and save every moment that could be a clip, weak ones too with what may be missing. "
@@ -71,7 +71,7 @@ class Agent:
         config = folder / "mcp.json"
         env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(media.ROOT),
                "CARDS_HOME": str(server.home()), "CARDS_STUDIO": str(media.STUDIO), "WHO": f"{self.role} {folder.parent.name} {folder.name}",
-               **{k: os.environ[k] for k in ("CARDS_RUN", "CARDS_DISK_WAIT") if k in os.environ}, **env}
+               **{k: os.environ[k] for k in ("CARDS_RUN", "CARDS_DISK_WAIT", "CARDS_FFMPEG", "CARDS_PORT") if k in os.environ}, **env}
         media.save(config, {"mcpServers": {"clip": {"command": sys.executable, "args": ["-m", f"cards.agents.{tools}"], "env": env}}})
         held = folder / "paused"
         held.unlink(missing_ok=True)
@@ -308,8 +308,7 @@ class Agent:
             f"{len(self.job['moments'])} moments are saved, {len(left)} of them still to decide: read them with the moments tool."
             if self.job["moments"] and step in ("match", "review", "words") else "",
         ] if x)
-        self.claude(task, folder, "producer_tools", {"PDIR": str(folder), "PASS": step, "CARDS_TOKEN": os.environ["CARDS_TOKEN"],
-                                                     **{k: os.environ[k] for k in ("CARDS_PORT", "CARDS_LABEL") if k in os.environ}},
+        self.claude(task, folder, "producer_tools", {"PDIR": str(folder), "PASS": step, "CARDS_TOKEN": os.environ["CARDS_TOKEN"]},
                     budget=REVIEW if kind == "review" else None)
 
     def strategist(self) -> None:

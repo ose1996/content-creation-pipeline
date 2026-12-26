@@ -12,7 +12,7 @@ from unittest import mock
 from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards.agents import agent, producer_tools
+from cards.agents import agent, mcp, producer_tools
 from cards.runtime import launcher
 from tests import test_listener
 from tests.test_cards import PLAN, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
@@ -144,6 +144,64 @@ class Tools(Base):
                                              "stretches": [{"start_s": 9, "end_s": 20, "use": "picture", "note": "raises"}]})
             with self.assertRaisesRegex(ValueError, "no moment 8"):
                 seen["pick"](label="l", start=1, end=2, point="p", why="w", type="live_moment", plan={}, moment=8)
+
+    def test_every_pass_takes_its_calls_through_the_tool_checker(self):
+        folder = self.home / "producer/test2"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "card.json").write_text(json.dumps({"source": self.live, "near": [0, 600], "footage": [], "sources": {}}))
+        (folder / "job.json").write_text(json.dumps({"seen": [], "posted": [], "shelf": [], "moments": []}))
+        calls = {"picture": ("save", {"items": [{"start_s": 1, "end_s": 2, "what": "a set"}]}), "words": ("save", {"moment": MOMENT}),
+                 "match": ("match", {"moment": 1, "footage": [{"start_s": 1, "end_s": 2, "use": "the set"}], "note": "n"}),
+                 "review": ("pick", {"label": "l", "start": 1, "end": 2, "point": "p", "why": "w", "type": "live_moment",
+                                     "plan": {"hook": "h", "stretches": [{"start_s": 1}]}})}
+        for step, (name, args) in calls.items():
+            schemas = {}
+            with mock.patch.dict(os.environ, {"PDIR": str(folder), "PASS": step, "WHO": "test", "CARDS_TOKEN": "t"}), \
+                    mock.patch.object(producer_tools, "serve", side_effect=lambda t, who: schemas.update({n: s for n, _, s, _ in t})):
+                producer_tools.main()
+            self.assertIsNone(mcp.wrong(schemas[name], args), step)
+            self.assertIsNone(mcp.wrong(schemas["done"], {"note": "n"}), step)
+        self.assertEqual(mcp.wrong(schemas["shelve"], {"item": "not an object"}), "item must be an object")
+
+    def test_an_agents_tools_get_the_ffmpeg_and_the_database_it_was_given(self):
+        picture = self.job(want="picture")
+        with mock.patch.dict(os.environ, {"CARDS_TOKEN": picture["token"]}):
+            a = agent.Agent()
+            self.addCleanup(a.con.close)
+        with mock.patch.dict(os.environ, {"CARDS_TOKEN": picture["token"], "CARDS_FFMPEG": "/x/ffmpeg", "CARDS_PORT": "5999"}), \
+                mock.patch.object(agent.runner, "run", return_value={}), mock.patch.object(a, "log_call"):
+            a.claude("task", self.home, "producer_tools", {"PASS": "picture"})
+        env = json.loads((self.home / "mcp.json").read_text())["mcpServers"]["clip"]["env"]
+        self.assertEqual((env["CARDS_FFMPEG"], env["CARDS_PORT"], env["PASS"]), ("/x/ffmpeg", "5999", "picture"))
+
+    def test_the_tools_reach_the_database_with_what_a_model_sends(self):
+        folder = self.home / "producer/test3"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "card.json").write_text(json.dumps({"source": self.live, "near": [0, 600], "footage": [], "sources": {}}))
+        (folder / "job.json").write_text(json.dumps({"seen": [], "posted": [], "shelf": [], "moments": []}))
+
+        def tools(step, token):
+            got = {}
+            with mock.patch.dict(os.environ, {"PDIR": str(folder), "PASS": step, "WHO": "test", "CARDS_TOKEN": token}), \
+                    mock.patch.object(producer_tools, "serve", side_effect=lambda t, who: got.update({n: f for n, _, _, f in t})):
+                producer_tools.main()
+            return got
+        words = self.job({"producer": 60, "producer.words": 60}, "words")
+        with mock.patch.dict(os.environ, {"CARDS_TOKEN": words["token"]}):
+            t = tools("words", words["token"])
+            t["save"]({**MOMENT, "start_s": 100.5, "end_s": 140.25})              # numbers as a model sends them
+            t["done"]("One")
+        self.finish(words)
+        review = self.job({"producer": 60}, None)
+        with mock.patch.dict(os.environ, {"CARDS_TOKEN": review["token"]}):
+            t = tools("review", review["token"])
+            self.assertEqual(json.loads(t["pick"](label="Why I pause", start=100.5, end=140.25, point="p", why="w", type="live_moment",
+                                                  plan={"hook": "h", "stay": "s"}))["result"], "pass")
+            with self.assertRaisesRegex(ValueError, "no moment 2"):
+                t["pick"](label="Again", start=101.0, end=140.0, point="p", why="w", type="live_moment", plan={}, moment=2.0)
+            with self.assertRaisesRegex(ValueError, "Card #"):
+                t["pick"](label="Again", start=101.0, end=140.0, point="p", why="w", type="live_moment", plan={"hook": "h", "stay": "s"})
+            self.assertIn("You are done", t["done"]("One card"))
 
     def test_each_pass_is_told_what_it_does(self):
         picture = self.job(want="picture")

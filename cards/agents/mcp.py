@@ -30,6 +30,8 @@ def wrong(schema: dict, value, name="the call") -> str | None:
         return f"{name} must be {'an' if kind[0] in 'oa' else 'a'} {kind}"
     if "enum" in schema and value not in schema["enum"]:
         return f"{name} must be one of {', '.join(map(str, schema['enum']))}"
+    if kind == "object" and "properties" not in schema:          # a free-form object: the database checks what is in it
+        return None
     if kind == "object":
         for k in schema["required"]:
             if k not in value:

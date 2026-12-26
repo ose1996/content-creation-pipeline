@@ -3,6 +3,7 @@
 What a pass finds is saved in the database at once, so a run that is cut off carries on from it. The database says no to anything
 that breaks a rule, and the refusal is told to the agent.
 """
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -28,7 +29,9 @@ class Producer(Look):
     def ask(self, function: str, *args):
         q = f"select {function}({', '.join(['%s'] * (len(args) + 1))})"
         try:
-            return self.con.execute(q, [os.environ["CARDS_TOKEN"], *[Jsonb(a) if isinstance(a, (dict, list)) else a for a in args]]).fetchone()[0]
+            fit = [Jsonb(a) if isinstance(a, (dict, list)) else (int(a) if a.is_integer() else Decimal(str(a))) if isinstance(a, float) else a
+                   for a in args]                                  # the database takes exact numbers, and whole ones as numbers of things
+            return self.con.execute(q, [os.environ["CARDS_TOKEN"], *fit]).fetchone()[0]
         except psycopg.errors.RaiseException as e:
             raise ValueError(e.diag.message_primary) from None
 
