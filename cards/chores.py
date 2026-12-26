@@ -36,7 +36,7 @@ def filmed_at(path: Path) -> str | None:
 
 
 def from_name(name: str) -> tuple[str, dict]:
-    """What a file name says about footage: ("physique", {"weight": 210}) for "front 210.mov"."""
+    """What a file name says about footage: ("physique", {"weight": 185}) for "front 185.mov"."""
     stem = Path(name).stem
     details = {}
     if (view := re.search(r"\b(front|back|side)\b", stem, re.I)):

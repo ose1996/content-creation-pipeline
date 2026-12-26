@@ -224,7 +224,7 @@ else:
             return chores.fetch(con)
 
     def test_new_videos_are_fetched_once_transcribed_and_added(self):
-        live, pose = self.put("Lives", "a.mp4", 300), self.put("Broll", "front 210.mp4", 400)
+        live, pose = self.put("Lives", "a.mp4", 300), self.put("Broll", "front 185.mp4", 400)
         self.put("Lives", "uploading.mp4", 500, minutes_ago=0)
         self.assertEqual(self.fetch(), "2 new")
         self.assertEqual(self.fetch(), "0 new")
@@ -234,7 +234,7 @@ else:
         self.assertEqual(self.sql("select words from lines where source_id = %s", source), [("Keep the heel down",)])
         self.assertEqual(self.sql("select type from events where source_id = %s", source), [("source.received",)])
         self.assertEqual(self.sql("select f.kind, f.view, f.details from footage f join sources s on s.id = f.source_id where s.content_hash = %s", pose),
-                         [("physique", "front", {"weight": 210.0, "unlabelled": True})])
+                         [("physique", "front", {"weight": 185.0, "unlabelled": True})])
         self.assertEqual(self.sql("select e.type from events e join sources s on s.id = e.source_id where s.content_hash = %s", pose), [("source.added",)])
         self.assertEqual(self.heard.call_count, 1)
         self.assertNotRegex((self.cloud / "calls").read_text(), r"(?m)^(?!lsjson|copyto).")
@@ -364,7 +364,7 @@ if said:
             self.assertTrue(why in got if why else not got, (rows, got))
 
     def test_file_names(self):
-        for name, want in {"front 210.mov": ("physique", {"view": "front", "weight": 210.0}), "IMG_0232 210.MOV": ("other", {"weight": 210.0}),
+        for name, want in {"front 185.mov": ("physique", {"view": "front", "weight": 185.0}), "IMG_0232 185.MOV": ("other", {"weight": 185.0}),
                            "IMG_0326.MOV": ("other", {}), "chicken and rice after training.mov": ("meal", {"when": "after training"}),
                            "C2133.MP4": ("other", {})}.items():
             self.assertEqual(chores.from_name(name), want, name)

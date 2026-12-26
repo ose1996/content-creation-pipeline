@@ -422,9 +422,9 @@ class Redo(Base):
         (folder / "v1/submit.json").write_text(json.dumps({"copy": COPY}))
         e = editor_tools.Editor.__new__(editor_tools.Editor)
         e.dir = folder / "v2"
-        self.assertEqual(e.same_as_before(edit, COPY), 1)
-        self.assertIsNone(e.same_as_before({**edit, "sets": []}, COPY))          # a cutaway taken off the list of sets is a change
-        self.assertIsNone(e.same_as_before(edit, {"youtube": {"title": "other", "caption": "c", "hashtags": []}}))
+        self.assertEqual(e.same_as_before(None, edit, COPY), 1)
+        self.assertIsNone(e.same_as_before(None, {**edit, "sets": []}, COPY))          # a cutaway taken off the list of sets is a change
+        self.assertIsNone(e.same_as_before(None, edit, {"youtube": {"title": "other", "caption": "c", "hashtags": []}}))
 
 
 class Libraries(Base):

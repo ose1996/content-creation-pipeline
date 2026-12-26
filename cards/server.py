@@ -17,7 +17,7 @@ import subprocess
 import psycopg
 from psycopg import sql
 
-BIN = Path("/Applications/Postgres.app/Contents/Versions/18/bin")
+BIN = Path(os.environ.get("CARDS_PG_BIN") or "/Applications/Postgres.app/Contents/Versions/18/bin")   # CI points it at its own PostgreSQL 18
 MIGRATIONS = Path(__file__).parent / "migrations"
 LOGINS = ("cards_agent", "cards_listener", "cards_telegram", "cards_publisher", "cards_ose")
 

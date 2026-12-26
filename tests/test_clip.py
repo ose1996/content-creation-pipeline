@@ -67,7 +67,7 @@ class Base(unittest.TestCase):
         for i, n in ((4, "2024-12-06"), (5, "2026-12-21")):
             self.sources[str(i)] = {"path": str(films[n]), "sha256": media.sha256(films[n]), "origin": {}}
         row = {"kind": "physique", "start_s": 0, "end_s": 10, "view": "front", "label": "", "times_used": 0, "filmed_on": "2026-12-24", "details": {}}
-        self.rows = [{**row, "footage": 40, "source": 4, "details": {"weight": 210}}, {**row, "footage": 50, "source": 5},
+        self.rows = [{**row, "footage": 40, "source": 4, "details": {"weight": 185}}, {**row, "footage": 50, "source": 5},
                      {**row, "footage": 51, "source": 5, "view": "back"}, {**row, "footage": 20, "source": 2}]
         self.card(type="then_vs_now", footage=self.rows)
         self.old, self.new = {"footage": 40, "source": 4, "start": 1, "end": 4}, {"footage": 50, "source": 5, "start": 1, "end": 4}
@@ -199,8 +199,8 @@ class ThenAndNow(Base):
         self.assertEqual(clip.then_now_faults(self.m, self.shots, self.voice), [])
         labels = clip.date_labels(self.m, self.shots)
         self.assertEqual([(d["text"], d["size"], d.get("side"), round(d["from"], 2), round(d["to"], 2)) for d in labels],      # not the day of the export
-                         [("Dec 6, 2024", "210 lb", None, 2.6, 5.6), ("Dec 21, 2026", "", None, 5.6, 8.6),
-                          ("Dec 6, 2024", "210 lb", "left", 8.6, 13.1), ("Dec 21, 2026", "", "right", 8.6, 13.1)])
+                         [("Dec 6, 2024", "185 lb", None, 2.6, 5.6), ("Dec 21, 2026", "", None, 5.6, 8.6),
+                          ("Dec 6, 2024", "185 lb", "left", 8.6, 13.1), ("Dec 21, 2026", "", "right", 8.6, 13.1)])
         self.assertEqual(clip.title_times(self.m, {"shots": self.shots, "title_seconds": 9, "duration": 13.1}), (0, 2.6))
         self.assertEqual([u["footage"] for u in clip.used(self.m, {"shots": [self.both], "sound": []})], [40, 50])
         self.rows[1]["details"] = {"weight": 208, "height": "5′10″"}
@@ -242,7 +242,7 @@ class ThenAndNow(Base):
 
     def test_written_dates_and_weights_match_the_shots(self):
         said = lambda text: clip.then_now_text_faults(self.m, [self.both], text)
-        self.assertEqual(said("December 6 to Dec 21, 210 lbs"), [])
+        self.assertEqual(said("December 6 to Dec 21, 185 lbs"), [])
         self.assertEqual(len(said("Dec 22 at 205 lb")), 2)
 
 
@@ -593,7 +593,7 @@ class Whole(Base):
         e = editor_tools.Editor(self.dir)
         with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS]
                                + [[w[0] + d, w[1] + d, *w[2:]] for d in (6.1, 9.7) for w in WORDS[:4]]):
-            self.assertIn("left Dec 6, 2024 210 lb from 8.6 to 13.1 s", e.draft(self.shots, self.voice, []))
+            self.assertIn("left Dec 6, 2024 185 lb from 8.6 to 13.1 s", e.draft(self.shots, self.voice, []))
             e.finish(1, "Then and now", "Same pose", [{"from": 0, "to": 13, "what": "all", "point_lands_without_it": "no"}], 1, title_top=300)
         out, edit = self.dir / "final-1.mp4", json.loads((self.dir / "edit.json").read_text())
         light = lambda t, x, y: max(subprocess.run([FFMPEG, "-loglevel", "error", "-ss", str(t), "-i", out, "-frames:v", "1", "-vf", f"crop=80:20:{x}:{y},format=gray",

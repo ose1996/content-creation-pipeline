@@ -324,7 +324,7 @@ def cmd_measured(a) -> None:
     """Ose's height and weight on the day some footage was filmed, for all physique footage of that day."""
     height = re.fullmatch(r"""([4-7])\s*['′]\s*(\d|1[01])\s*["″]?""", a.height.strip()) if a.height else None
     if not 80 <= a.weight <= 500 or (a.height and not height):
-        raise SystemExit("""Weight in pounds and height like 5'10", for example: cards measured 30 210 --height "5'10" """.strip())
+        raise SystemExit("""Weight in pounds and height like 5'10", for example: cards measured 30 185 --height "5'10" """.strip())
     with ose() as con:
         rows = con.execute("""select f.*, coalesce(f.details ->> 'filmed_on', f.filmed_at::date::text) on_day from footage f where kind = 'physique'""").fetchall()
         day = next((f["on_day"] for f in rows if f["id"] == a.footage), None)

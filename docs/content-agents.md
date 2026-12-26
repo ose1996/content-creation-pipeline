@@ -135,8 +135,8 @@ older one may be a photo: a video that doesn't move, with `photo` in its details
 the day it was filmed and his height and weight that day. Title and subheader leave when the first physique comes. The day is the
 camera's own, never the file's general one, which can be the day of an export. If the camera wrote none, drafts are refused and the Editor
 asks; `cards filmed 9 2026-12-06` saves Ose's answer for everything in that video. New physique footage without a camera date has no date at
-all until then, so it is never taken for a recent check-in. Weight comes from the file name ("front 210.mov") or
-`cards measured 30 210 --height "5'10"`, which covers all physique footage of that day. Without a weight for that very day only the date
+all until then, so it is never taken for a recent check-in. Weight comes from the file name ("front 185.mov") or
+`cards measured 30 185 --height "5'10"`, which covers all physique footage of that day. Without a weight for that very day only the date
 shows. Dates and weights in titles and captions must match them.
 
 The first 15 seconds are planned before the first draft (`opening.json`). The check `opening` refuses more than 1 second before the first
@@ -168,3 +168,7 @@ for t in cards listener groundwork upkeep clip; do .venv/bin/python -m unittest 
 ```
 
 Each creates and deletes its own server in a temporary folder. Claude, Drive and Metricool are replaced by stand-ins.
+
+GitHub runs the same tests on every pull request that touches the system (`.github/workflows/content-agents-tests.yml`), on a Mac
+with Homebrew's PostgreSQL 18 (`CARDS_PG_BIN` says where it is). The tests that need the old pipeline's ffmpeg and renderer skip
+themselves there, so run those on the Mac.

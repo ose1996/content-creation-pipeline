@@ -203,16 +203,16 @@ class Editor(Look):
         silent = [p for p, c in copy.items() if not re.search(r"\blives?\b", c["caption"], re.I)]
         if silent and clip.from_live(clip.Material(final.parent), edit.get("sound", [])):
             raise ValueError("this clip is from a live: say in one short line of the caption that he goes live. Missing for " + ", ".join(silent))
-        if (same := self.same_as_before(edit, copy)):
+        if (same := self.same_as_before(final, edit, copy)):
             raise ValueError(f"this is the same video, copy and edit plan as version {same}, so nothing changed. Read again why it was sent back "
                              "and change that, or use stuck if the footage can't do it")
         opening = self.dir / "opening.json"
         media.save(self.dir / "submit.json", {**handover, "copy": copy, **({"opening_plan": json.loads(opening.read_text())} if opening.exists() else {})})
         return "handed over. You are done."
 
-    def same_as_before(self, edit: dict, copy: dict) -> int | None:
+    def same_as_before(self, final: Path, edit: dict, copy: dict) -> int | None:
         """An earlier version of this card with the same video, copy and edit plan, which the database would refuse."""
-        sha, plan = edit["sha256"], clip.plan_sha(edit)
+        sha, plan = None, clip.plan_sha(edit)
         for d in sorted(self.dir.parent.glob("v*")):
             if d == self.dir or not (d / "submit.json").exists():
                 continue
@@ -222,7 +222,10 @@ class Editor(Look):
             if not (folder / "edit.json").exists():
                 continue
             before = json.loads((folder / "edit.json").read_text())
-            if before.get("sha256") == sha and clip.plan_sha(before) == plan and had.get("copy") == copy:
+            if clip.plan_sha(before) != plan or had.get("copy") != copy:
+                continue
+            sha = sha or edit.get("sha256") or media.sha256(final)
+            if before.get("sha256") == sha:
                 return int(d.name[1:])
         return None
 
