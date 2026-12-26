@@ -82,8 +82,11 @@ def run(cmd: list, model: str, folder: Path, name: str, watch=None, stall: float
                         held.append(Paused("model", f"{model} was asked for, but {answered} answered"))
                         p.terminate()
                 if e.get("type") == "result":
+                    u = e.get("usage") or {}
                     out.update(cost=e.get("total_cost_usd"), session=e.get("session_id"), turns=e.get("num_turns"),
-                               result=str(e.get("result") or ""), subtype=e.get("subtype"))
+                               result=str(e.get("result") or ""), subtype=e.get("subtype"),
+                               tokens={"input": u.get("input_tokens"), "output": u.get("output_tokens"),
+                                       "cache_read": u.get("cache_read_input_tokens"), "cache_write": u.get("cache_creation_input_tokens")})
                 if (reason := why(e, limit)):
                     held.append(reason)
         reader = threading.Thread(target=read, daemon=True)
@@ -110,3 +113,11 @@ def run(cmd: list, model: str, folder: Path, name: str, watch=None, stall: float
         raise held[-1]
     out["code"] = p.returncode
     return out
+
+
+def record(got: dict, model: str, ended: str, **more) -> dict:
+    """One model call as the database's inference log takes it."""
+    t = got.get("tokens") or {}
+    return {"model_asked": model, "model_used": got.get("model"), "input_tokens": t.get("input"), "output_tokens": t.get("output"),
+            "cache_read_tokens": t.get("cache_read"), "cache_write_tokens": t.get("cache_write"), "cost_usd": got.get("cost"),
+            "turns": got.get("turns"), "session_id": got.get("session"), "transcript": str(got["events"]) if got.get("events") else None, "ended": ended, **more}

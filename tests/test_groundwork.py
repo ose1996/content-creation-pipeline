@@ -49,7 +49,7 @@ class Critic(Base):
         self.assertEqual(self.state(card), ("open", 6, 1))
         self.assertEqual(self.sql("select critic_not_satisfied from card_versions where card_id = %s", card), [("Clear and complete",)])
         self.decide(card, "pass")
-        self.assertEqual(self.sql("select critic, ose, agree from verdicts where card_id = %s", card), [("would_send_back", "pass", False)])
+        self.assertEqual(self.sql("select critic, admin, agree from verdicts where card_id = %s", card), [("would_send_back", "pass", False)])
 
     def test_it_cannot_send_a_clip_back(self):
         card = self.pick()
@@ -57,17 +57,17 @@ class Critic(Base):
         self.check(card)
         with self.refused("critic_advises"):
             self.review(card, "redo", "edit")
-        for role in ("cards_ose", "cards_listener", "cards_agent"):  # and no login can give it that power
+        for role in ("cards_admin", "cards_listener", "cards_agent"):  # and no login can give it that power
             with self.assertRaises(Exception):
                 self.con[role].execute("update settings set critic_may_send_back = true")
 
     def test_verdicts_are_kept_side_by_side(self):
-        for critic, ose, agree in (("pass", "pass", True), ("would_send_back", "drop", True), ("pass", "redo", False)):
+        for critic, admin, agree in (("pass", "pass", True), ("would_send_back", "drop", True), ("pass", "redo", False)):
             card = self.pick()
             self.edit(card)
             self.check(card)
             self.review(card, critic)
-            self.decide(card, ose, scope="edit" if ose == "redo" else None)
+            self.decide(card, admin, scope="edit" if admin == "redo" else None)
             self.assertEqual(self.sql("select agree from verdicts where card_id = %s", card), [(agree,)])
 
     def test_when_it_fails_twice_the_clip_goes_on_without_a_note(self):
@@ -108,7 +108,7 @@ class Moments(Base):
         with self.refused("already_replaced"):
             self.pick(source, at=300, replaces=card)
         with self.refused("already_replaced"):
-            self.call("cards_ose", "undo", card)
+            self.call("cards_admin", "undo", card)
         self.assertEqual((self.state(card)[0], self.state(new)[0]), ("dropped", "open"))
 
     def test_types_and_stretches(self):
@@ -163,7 +163,7 @@ class Shelf(Base):
     def test_a_second_look_can_make_it_a_card(self):
         self.shelve(self.token("producer", self.source()))
         job = self.next({"second_look": 60})
-        r = self.con["cards_agent"].execute("select second_look(%s, 'make', 'He says why right after', 100, 130, 'Why the jug')", [job["token"]]).fetchone()[0]
+        r = self.con["cards_agent"].execute("select second_look(%s, 'make', 'They say why right after', 100, 130, 'Why the jug')", [job["token"]]).fetchone()[0]
         self.assertEqual(self.sql("select label, end_s, status, step from cards where id = %s", r["card"]), [("Why the jug", 130, "open", 3)])
         self.assertEqual(self.done(job), "done")
         self.assertEqual(self.next({"editor": 60})["card"], r["card"])
@@ -202,12 +202,12 @@ class Shelf(Base):
         with self.refused("bad_proof"):
             self.shelve(token, start_s=300, end_s=310, tried="")
 
-    def test_ose_brings_back_what_was_dropped_or_shelved(self):
+    def test_the_admin_brings_back_what_was_dropped_or_shelved(self):
         shelf = self.shelve(self.token("producer", self.source()), off_direction=True)["shelf"]
-        r = self.call("cards_ose", "bring_back", shelf, "I like it")
+        r = self.call("cards_admin", "bring_back", shelf, "I like it")
         self.assertEqual(self.state(r["card"]), ("open", 3, 1))
         with self.refused("not_waiting"):
-            self.call("cards_ose", "bring_back", shelf, "again")
+            self.call("cards_admin", "bring_back", shelf, "again")
 
     def test_a_waiting_card_can_be_shelved_and_comes_back_where_it_was(self):
         card = self.pick()
@@ -216,7 +216,7 @@ class Shelf(Base):
         self.assertEqual(self.state(card)[0], "shelved")
         with self.refused("card_closed"):
             self.edit(card)
-        self.call("cards_ose", "bring_back", shelf, "End on the rack")
+        self.call("cards_admin", "bring_back", shelf, "End on the rack")
         self.assertEqual(self.state(card), ("open", 3, 1))
         self.assertEqual(self.next({"editor": 60})["card"], card)
 
@@ -227,14 +227,14 @@ class Shelf(Base):
         self.con["cards_listener"].execute("select shelve_unanswered()")
         self.assertEqual([self.state(c)[0] for c in (ready, held, fresh)], ["shelved", "held", "open"])
         shelf = self.sql("select id from shelf where card_id = %s", ready)[0][0]
-        self.call("cards_ose", "bring_back", shelf, "Yes")
+        self.call("cards_admin", "bring_back", shelf, "Yes")
         self.assertEqual(self.state(ready), ("open", 6, 1))      # ready again, nothing is made twice
         self.con["cards_listener"].execute("select shelve_unanswered()")
         self.assertEqual(self.state(ready)[0], "open")
 
 
 class Pauses(Base):
-    def test_a_pause_is_nobodys_failure_and_ose_is_told_once(self):
+    def test_a_pause_is_nobodys_failure_and_the_admin_is_told_once(self):
         card = self.pick()
         before = len(self.events("work.paused"))
         for _ in range(9):
@@ -307,15 +307,15 @@ class Models(Base):
         self.assertEqual(self.sql("select model, model_used, skills, cost_usd::float, turns from runs where id = %s", job["run"]),
                          [("claude-opus-5-6", "claude-opus-5-6", "editor 1 abc", 0.5, 3)])
 
-    def test_only_ose_changes_a_model(self):
+    def test_only_the_admin_changes_a_model(self):
         for role in ("cards_agent", "cards_listener", "cards_telegram"):
             with self.assertRaises(Exception):
                 self.con[role].execute("select set_model('critic', 'claude-haiku-5-5')")
-        self.call("cards_ose", "set_model", "critic", "claude-opus-5-6")
+        self.call("cards_admin", "set_model", "critic", "claude-opus-5-6")
         self.assertEqual(self.sql("select current_model('critic'), current_model('checks')"), [("claude-opus-5-6", "none (code)")])
-        self.call("cards_ose", "set_model", "critic", "claude-sonnet-5-6")
+        self.call("cards_admin", "set_model", "critic", "claude-sonnet-5-6")
         with self.refused("no_such_role"):
-            self.call("cards_ose", "set_model", "checks", "x")
+            self.call("cards_admin", "set_model", "checks", "x")
 
 
 class Physique(Base):
@@ -364,7 +364,7 @@ class Physique(Base):
         (folder / "v2/edit.json").write_text(json.dumps({"shots": [{"footage": back[1]}]}))
         self.assertEqual(set(offered(3)), {front[1], back[1]})   # also what an earlier version had
 
-    def test_nothing_recent_tells_ose_once(self):
+    def test_nothing_recent_tells_the_admin_once(self):
         self.age_events("type = 'checkin.needed'", 2)
         before = len(self.events("checkin.needed"))
         for _ in range(3):
@@ -381,7 +381,7 @@ class Redo(Base):
         (folder / "v3/edit.json").unlink()
         (folder / "v3/card.json").write_text('{"must_open_on_physique": false}')
         c = {"id": 1, "type": "meal", "label": "l", "point": "p", "start_s": 1, "end_s": 2, "source_id": 1, "stretches": [], "answers": [],
-             "plan": PLAN, "last_redo": {"by": "ose", "scope": "edit", "reason": "Version 1 was better"}}
+             "plan": PLAN, "last_redo": {"by": "admin", "scope": "edit", "reason": "Version 1 was better"}}
         task = agent.Agent.__new__(agent.Agent).edit_task(c, {"version": 3}, folder / "v3")
         for text in ("Version 1 was better", "Version 2's edit: ", "title 2", "Version 1's edit, only if the note asks for it", "title 1"):
             self.assertIn(text, task)
@@ -482,7 +482,7 @@ class PostingAgain(Base):
         self.call("cards_publisher", "post_begin", token, card, 1, "tiktok")
         update("unclear")
         with self.refused("not_failed"):
-            self.call("cards_ose", "retry_post", card, "tiktok")
+            self.call("cards_admin", "retry_post", card, "tiktok")
         with self.refused("already_sent"):
             self.call("cards_publisher", "post_begin", token, card, 1, "tiktok")
         with self.refused("already_sent"):

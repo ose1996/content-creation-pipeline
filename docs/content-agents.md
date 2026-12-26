@@ -1,6 +1,6 @@
 # Content agents: the punch card
 
-A second system beside the older pipeline. Agents pick, edit and review clips; Ose approves; a private Postgres
+A second system beside the older pipeline. Agents pick, edit and review clips; the admin approves; a private Postgres
 database decides what may happen next. It only reads from Drive and Metricool and never touches the older pipeline's data or Notion.
 
 Built so far: the punch card, the listener, and **the groundwork**: the Editor, the automatic checks, the Critic, the second
@@ -65,8 +65,8 @@ Where the brief left room, this is what was built:
 
 - **The Editor writes the copy, after the edit.** It is part of step 3's proof, so every redo reopens step 3. For `copy` the
   finished video carries forward unchanged.
-- **The Critic only advises.** It can say it would send a clip back, and why, but the clip always goes on to Ose. If it fails
-  twice the clip goes on without a note and says so. The `verdicts` view keeps its view next to Ose's.
+- **The Critic only advises.** It can say it would send a clip back, and why, but the clip always goes on to the admin. If it fails
+  twice the clip goes on without a note and says so. The `verdicts` view keeps its view next to the admin's.
 - **A third redo from the checks isn't recorded as a redo.** The card becomes stuck with the Producer, who drops it, replaces
   it once, or sends it on. Sending is recorded as `sent_anyway`.
 - **A redo has to change something:** the video, the copy or the edit plan. The plan counts because the checks read it too: a set
@@ -95,8 +95,8 @@ notification only wakes the listener, which also looks on start, after a reconne
   `cards resolve` lets it try again. A failed source shows in `cards status` and uses `cards retry`.
 - **At the time limit** the agent and everything it started are ended.
 - **What isn't an agent's fault is a pause, not a failure:** a usage limit, an outage, being signed out, a model that isn't
-  available, a full disk. The work goes back, one run tries again later, and Ose is told once. No other model steps in.
-- **At most 40 AI runs a day** (`settings.daily_runs`). Ose is told once when it is reached.
+  available, a full disk. The work goes back, one run tries again later, and the admin is told once. No other model steps in.
+- **At most 40 AI runs a day** (`settings.daily_runs`). The admin is told once when it is reached.
 - **Time the Mac was asleep is given back** to the run.
 - **Dropping or shelving a clip ends its agent.**
 - **Leftovers are swept.** Every process a run starts carries a tag in its environment (`cards/procs.py`). They are stopped
@@ -108,7 +108,7 @@ notification only wakes the listener, which also looks on start, after a reconne
 - **The Mac stays awake** while a run is going.
 
 Roles are switched on in `~/.content-agents/agents.json`, which `cards/launcher.py` describes. Events for a role that is
-off wait until it is on. `max_runs` is how many agents may work at once (1 if it isn't set; Ose chose 3 on 2026-12-24).
+off wait until it is on. `max_runs` is how many agents may work at once (1 if it isn't set).
 A card still has one agent at a time. Renders stay one at a time whatever the limit, sharing the older pipeline's lock. A dead
 render's lock is cleared only if the note left with it proves it was ours. No Editor starts under 16 GB free, no render under 15.
 Restart the listener after a change. Logs are in `~/.content-agents/logs`: `listener.log`
@@ -120,36 +120,41 @@ Restart the listener after a change. Logs are in `~/.content-agents/logs`: `list
 no shell, database login or other connection, then checks the result and punches. `agents/*.md` are the prompts. The model
 asked for must be the one that answered. Each run records its model, skill versions, cost and turns.
 
+Every model call, from an agent or from a job (`label`, `results`), adds a row to the append-only `inference` table: role, run or source,
+the model asked for and the one that answered, input, output and cache tokens, cost, turns, how it ended (a pause too) and where its
+whole conversation is kept. An agent's row is tied to its run by the token, so it can't be written for another. `cards usage --by role`
+(or `day`, `card`, `model`; `--days 30`) adds them up.
+
 The Editor works from saved word times and frames. Its drafts and finished clips are new files; a finished file never changes,
 and the original is read-only. The checks (`cards/clip.py`) are code: sound, black or frozen picture, format, captions, the hash,
 hashtags, cuts inside a sentence, whole sets, the physique opener's length and fade, that title and subheader stay on until that
-fade is done (his face may lead for 2 seconds; they then come in with the physique), and food talk.
+fade is done (their face may lead for 2 seconds; they then come in with the physique), and food talk.
 
 A clip whose voice is from a live mentions the lives in its captions. When the plan holds a viewer's
 `question`, the subheader is a fixed line saying so; without one that line is refused. The text is in the profile (`live`); without it nothing changes.
 
-A `then_vs_now` clip makes one point with four pictures: he talks to the camera, then an older physique, the newer one, and both beside each
-other (`beside` on the last shot), all under his voice. They play as video on black (`cards/mac/page.swift`) and are filmed a year or more apart. The
+A `then_vs_now` clip makes one point with four pictures: they talk to the camera, then an older physique, the newer one, and both beside each
+other (`beside` on the last shot), all under their voice. They play as video on black (`cards/mac/page.swift`) and are filmed a year or more apart. The
 older one may be a photo: a video that doesn't move, with `photo` in its details, and it always gets a slow, slight zoom and drift
 (`ZOOM` in `cards/clip.py`), here and in any other clip. Above each stands
-the day it was filmed and his height and weight that day. Title and subheader leave when the first physique comes. The day is the
+the day it was filmed and their height and weight that day. Title and subheader leave when the first physique comes. The day is the
 camera's own, never the file's general one, which can be the day of an export. If the camera wrote none, drafts are refused and the Editor
-asks; `cards filmed 9 2026-12-06` saves Ose's answer for everything in that video. New physique footage without a camera date has no date at
+asks; `cards filmed 9 2026-12-06` saves the admin's answer for everything in that video. New physique footage without a camera date has no date at
 all until then, so it is never taken for a recent check-in. Weight comes from the file name ("front 185.mov") or
 `cards measured 30 185 --height "5'10"`, which covers all physique footage of that day. Without a weight for that very day only the date
 shows. Dates and weights in titles and captions must match them.
 
 The first 15 seconds are planned before the first draft (`opening.json`). The check `opening` refuses more than 1 second before the first
-word, 2 seconds of silence made by a cut, or 3.5 seconds of his own pause, unless a whole set is on screen. The
+word, 2 seconds of silence made by a cut, or 3.5 seconds of their own pause, unless a whole set is on screen. The
 Critic judges those seconds before it can see the rest, and `cards show` prints that as advice.
 
-Food is only talked about in a voiceover, or while the library says he is eating or preparing a meal (`footage` of kind `meal`).
+Food is only talked about in a voiceover, or while the library says they are eating or preparing a meal (`footage` of kind `meal`).
 The database refuses other food clips, and drafts refuse such lines as a voice. Code knows them by a word list, so it can miss an
-unusual food. The Editor lists every food, amount and claim; `cards show` prints them for Ose to confirm.
+unusual food. The Editor lists every food, amount and claim; `cards show` prints them for the admin to confirm.
 
 ## Jobs without an agent
 
-Switched on under `chores` in `agents.json`, in seconds between runs. Three failures in a row and Ose is told.
+Switched on under `chores` in `agents.json`, in seconds between runs. Three failures in a row and the admin is told.
 
 | Job | Does |
 |---|---|
@@ -157,7 +162,7 @@ Switched on under `chores` in `agents.json`, in seconds between runs. Three fail
 | `label` | Looks at each new B-roll video or photo once and adds every set, pose or meal to the library, with its times (`agents/labeler.md`, Sonnet). Five per run. What it can't tell becomes a question in `cards status`; `cards label 41 "..."` answers it |
 | `results` | Reads each post's numbers from Metricool. A small Claude run makes the calls; the numbers are taken from the server's answer, not from what the model says |
 | `backup` | Database and private files, the newest 14 kept, on this Mac. The password file is left out |
-| `cleanup` | Removes local copies that Drive has with the same hash and old work files that can be made again. Never physique footage. Logged in `logs/cleanup.log` |
+| `cleanup` | Removes local copies that Drive has with the same hash and old work files that can be made again. Never physique footage. Logged in `logs/cleanup.log`. Conversations of clips closed and labels made 14 days ago are compressed, never deleted |
 
 Restore: `CARDS_HOME=/new/empty/folder CARDS_PORT=5555 cards restore <backup folder>`, look at it, then move it into place.
 

@@ -5,6 +5,7 @@ Run: .venv/bin/python -m unittest tests.test_upkeep
 """
 import contextlib
 from datetime import date, datetime, timedelta, timezone
+import gzip
 import io
 import json
 import os
@@ -68,11 +69,11 @@ class Leftovers(Base):
         self.assertEqual(ours.wait(5), -15)
         self.assertEqual([p.poll() for p in others], [None] * 3)
 
-    def test_ose_hears_of_one_that_will_not_stop(self):
+    def test_the_admin_hears_of_one_that_will_not_stop(self):
         li = self.listen()
         with mock.patch.object(procs, "stop", return_value={4242: "x"}):
             li.stop_all({4242: "x"})
-        self.assertIn("4242", self.sql("select payload ->> 'reason' from events where type = 'needs.ose' order by id desc limit 1")[0][0])
+        self.assertIn("4242", self.sql("select payload ->> 'reason' from events where type = 'needs.admin' order by id desc limit 1")[0][0])
 
     def test_dropping_a_clip_ends_its_agent(self):
         self.roles(only=["editor"], seconds=60)
@@ -96,9 +97,9 @@ class Pausing(Base):
         li = self.listen()
         self.idle(li)
         self.assertEqual((self.state(card), self.runs(card)), (("open", 3, 1), [("editor", "paused")]))
-        with server.connect("cards_ose", row_factory=cli.dict_row) as con:
+        with server.connect("cards_admin", row_factory=cli.dict_row) as con:
             self.assertIn("Out of usage", str(cli.alerts(con)))
-        self.call("cards_ose", "resume_now")
+        self.call("cards_admin", "resume_now")
         self.idle(li)
         self.assertEqual(self.state(card), ("open", 4, 1))
 
@@ -145,6 +146,13 @@ class Claude(Base):
     def test_a_good_run_reports_model_cost_and_turns(self):
         got = self.run_(self.said(), self.END)
         self.assertEqual((got["model"], got["cost"], got["turns"]), ("claude-opus-5-6", 0.2, 4))
+
+    def test_a_run_reports_its_tokens_for_the_log(self):
+        usage = {"input_tokens": 12, "output_tokens": 2584, "cache_read_input_tokens": 92436, "cache_creation_input_tokens": 24036}
+        logged = claude.record(self.run_(self.said(), {**self.END, "usage": usage}), "claude-opus-5-6", "success")
+        self.assertEqual([logged[k] for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "model_used", "cost_usd")],
+                         [12, 2584, 92436, 24036, "claude-opus-5-6", 0.2])
+        self.assertTrue(logged["transcript"].endswith("x.jsonl"))
 
     def test_causes_outside_the_agent_are_told_apart(self):
         fake = "<synthetic>"
@@ -247,7 +255,7 @@ else:
                 self.fetch()
         self.assertEqual(self.fetch(), "0 new")
         self.assertEqual(self.sql("select state from arrivals where name = 'good.mp4'"), [("done",)])
-        self.assertIn("bad.mp4", self.sql("select payload ->> 'reason' from events where type = 'needs.ose' order by id desc limit 1")[0][0])
+        self.assertIn("bad.mp4", self.sql("select payload ->> 'reason' from events where type = 'needs.admin' order by id desc limit 1")[0][0])
 
     def test_cleanup_removes_only_what_drive_has_and_never_physique(self):
         shas = {n: self.put("Broll", n, tone) for n, tone in (("bench.mp4", 610), ("back.mp4", 620), ("gone.mp4", 630), ("needed.mp4", 640))}
@@ -294,7 +302,7 @@ if said:
         return self.sql("""select f.id, f.kind, f.start_s::float, f.end_s::float, f.label, f.view, f.details, f.filmed_at from footage f
                            join sources s on s.id = f.source_id where s.content_hash = %s order by f.start_s""", sha256)
 
-    def test_new_footage_is_labelled_once_and_ose_answers_what_is_unclear(self):
+    def test_new_footage_is_labelled_once_and_the_admin_answers_what_is_unclear(self):
         self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
         pose = self.put("Broll", "IMG_0777 208.mov", 710)
         self.fetch()
@@ -311,9 +319,13 @@ if said:
         self.assertEqual(a[1:7], ("physique", 0, 1, "relaxed front", "front", {"weight": 208.0, "outfit": "grey sweatpants", "others": "none"}))
         self.assertEqual((b[1:6], b[6]["question"]), (("lift", 1, 2, "chest press", None), "Which machine is this?"))
         self.assertIsNone(a[7])                                      # the upload day is not the day it was filmed
+        source = self.sql("select id from sources where content_hash = %s", pose)[0][0]
+        calls = self.sql("select ended from inference where role = 'labeler' and source_id = %s order by id", source)
+        self.assertEqual(len(calls), 3)                              # the pause too; the fourth time nothing was asked
+        self.assertTrue(calls[0][0].startswith("paused"))
 
         def told():
-            with server.connect("cards_ose", row_factory=cli.dict_row) as con:
+            with server.connect("cards_admin", row_factory=cli.dict_row) as con:
                 return [t for _, t in cli.alerts(con) if "IMG_0777" in t]
         self.assertEqual(len(told()), 2)
         with contextlib.redirect_stdout(io.StringIO()):
@@ -416,7 +428,35 @@ class Chores(Base):
         for n in (2, 3):
             self.sql("update chores set started_at = now() - interval '30 minutes' returning 1")
             self.assertEqual(once()[0], n)
-        self.assertIn("results job failed 3 times", str(self.sql("select payload from events where type = 'needs.ose' order by id desc limit 1")))
+        self.assertIn("results job failed 3 times", str(self.sql("select payload from events where type = 'needs.admin' order by id desc limit 1")))
+
+    def test_old_conversations_are_compressed_and_kept(self):
+        source = self.source()
+        self.sql("update sources set labeled_at = now() - interval '20 days' where id = %s returning 1", source)
+        fresh = source + 1000                                                             # labelled just now, or not at all
+        logs = []
+        for s in (source, fresh):
+            (self.home / "labels" / str(s)).mkdir(parents=True, exist_ok=True)
+            logs.append(self.home / "labels" / str(s) / "labeler.jsonl")
+            logs[-1].write_text('{"type": "result"}\n' * 500)
+        with server.connect("cards_listener") as con:
+            chores.cleanup(con)
+        self.assertFalse(logs[0].exists())
+        with gzip.open(f"{logs[0]}.gz", "rt") as f:
+            self.assertEqual(f.read(), '{"type": "result"}\n' * 500)
+        self.assertTrue(logs[1].exists())
+
+    def test_usage_adds_up_calls_tokens_and_cost(self):
+        with server.connect("cards_listener") as con:
+            for role, cost in (("labeler", 0.5), ("labeler", 0.25), ("results", 1)):
+                con.execute("select log_inference(null, %s)", [test_cards.Jsonb({"role": role, "model_asked": "m", "ended": "success",
+                                                                                 "input_tokens": 10, "cache_read_tokens": 5, "cache_write_tokens": 1,
+                                                                                 "output_tokens": 100, "cost_usd": cost})])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.cmd_usage(mock.Mock(by="role", days=7))
+        rows = [line.split() for line in out.getvalue().splitlines()[1:]]
+        self.assertEqual(rows, [["labeler", "2", "32", "200", "0.75"], ["results", "1", "16", "100", "1.00"], ["all", "3", "48", "300", "1.75"]])
 
     def test_broken_settings_are_refused(self):
         for bad in ({"chores": {"dance": 600}}, {"chores": {"fetch": 5}}, {"roles": {"producer": {"seconds": 5}}}, {"roles": {"editor": {}}}):
@@ -444,7 +484,7 @@ class Backup(Base):
                 self.assertEqual((Path(new) / "rules/words.md").read_text(), "Let the words breathe")
                 with server.connect("postgres") as con:
                     self.assertEqual(con.execute("select (select count(*) from punches), (select count(*) from events)").fetchall(), want)
-                with server.connect("cards_ose") as con:                                  # and it still works, with its rules
+                with server.connect("cards_admin") as con:                                  # and it still works, with its rules
                     con.execute("select decide(%s, 1, 'pass')", [card])
                     with self.assertRaises(test_cards.psycopg.errors.InsufficientPrivilege):
                         con.execute("delete from punches")

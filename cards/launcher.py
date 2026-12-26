@@ -7,7 +7,7 @@ agents.json in the private folder switches things on. A role that is not in it s
    "chores": {"fetch": 600, "results": 86400}}
 
 A role without a command runs cards/agent.py. The process gets its run token in CARDS_TOKEN, and nothing else that is secret.
-Which model a role uses is kept in the database (cards model), because only Ose changes it.
+Which model a role uses is kept in the database (cards model), because only the admin changes it.
 """
 import json
 import os

@@ -1,13 +1,10 @@
-# Unit tests for the content agents system (cards/, agents/). Runs on every pull request and push that touches it.
+# Unit tests for the content agents system (cards/, agents/). Runs on every pull request that touches it.
 # Each test run makes its own temporary database; nothing here reaches Claude, Drive, Metricool or any real footage.
 # The video tests need the old pipeline's ffmpeg and renderer and skip themselves here; run them on the Mac.
 name: content-agents tests
 
 on:
   pull_request:
-    paths: ["cards/**", "agents/**", "tests/**", "bin/cards", ".github/workflows/content-agents-tests.yml"]
-  push:
-    branches: [content-agents]
     paths: ["cards/**", "agents/**", "tests/**", "bin/cards", ".github/workflows/content-agents-tests.yml"]
 
 permissions:
@@ -32,6 +29,8 @@ jobs:
           brew install postgresql@18
           echo "CARDS_PG_BIN=$(brew --prefix postgresql@18)/bin" >> "$GITHUB_ENV"
       - name: Python packages
-        run: python -m pip install -r cards/requirements.txt
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r cards/requirements.txt
       - name: Unit tests
-        run: python -m unittest -v tests.test_cards tests.test_groundwork tests.test_listener tests.test_upkeep tests.test_clip
+        run: .venv/bin/python -m unittest -v tests.test_cards tests.test_groundwork tests.test_listener tests.test_upkeep tests.test_clip

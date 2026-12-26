@@ -149,7 +149,7 @@ class Cuts(Base):
 
 
 class Food(Base):
-    """Food may only be talked about in a voiceover or while he eats or prepares a meal."""
+    """Food may only be talked about in a voiceover or while they eat or prepare a meal."""
 
     def setUp(self):
         super().setUp()
@@ -212,9 +212,9 @@ class ThenAndNow(Base):
     def test_only_one_point_with_two_physiques_passes(self):
         talk, old, new, both = self.shots
         back = {"footage": 51, "source": 5, "start": 1, "end": 4}
-        for shots, why in (([talk, old, both], "Nothing else"), ([talk, old, new], "Nothing else"), ([old, new, both], "talks to the camera"),
+        for shots, why in (([talk, old, both], "Nothing else"), ([talk, old, new], "Nothing else"), ([old, new, both], "talk to the camera"),
                            ([talk, back, old, new, both], "Nothing else"), ([talk, old, new, both, talk], "Nothing else"),
-                           ([{**talk, "end": 2}, old, new, both], "talks to the camera"), ([{**talk, "join_to_next": "fade"}, old, new, both], "plain cut"),
+                           ([{**talk, "end": 2}, old, new, both], "talk to the camera"), ([{**talk, "join_to_next": "fade"}, old, new, both], "plain cut"),
                            ([talk, {**old, "end": 2}, new, both], "older physique: 1.0 s"), ([talk, old, new, {**both, "end": 4}], "both: 3.0 s"),
                            ([talk, new, old, {**both, **new, "end": 5.5, "beside": {"footage": 40, "source": 4, "start": 1}}], "older one comes first"),
                            ([talk, old, back, {**both, "beside": {"footage": 51, "source": 5, "start": 1}}], "same pose"),
@@ -229,7 +229,7 @@ class ThenAndNow(Base):
             self.card(type="then_vs_now", footage=self.rows)
             (self.assertIn if why else self.assertEqual)(why, faults())
 
-    def test_without_a_date_it_asks_and_ose_can_answer(self):
+    def test_without_a_date_it_asks_and_the_admin_can_answer(self):
         unknown = {"footage": 20, "source": 2, "start": 1, "end": 4}
         shots = [self.shots[0], unknown, self.new, {**self.both, "footage": 20, "source": 2}]
         e = editor_tools.Editor(self.dir)
@@ -252,7 +252,7 @@ class Opening(Base):
         return [(f["at"], f["why"][-19:]) for f in clip.opening_faults(self.m, shots or [{"start": 0, "end": total}], sound, list(sets), total)]
 
     def test_slow_starts_and_long_silences_are_found(self):
-        self.assertEqual(self.faults([(0.8, 7.5, 0)], total=7), [])                        # his own pause of 2 s
+        self.assertEqual(self.faults([(0.8, 7.5, 0)], total=7), [])                        # their own pause of 2 s
         self.assertEqual(self.faults([(0.8, 7.5, 3)], total=10)[0], (0, "so it starts slowly"))
         self.assertEqual(len(self.faults([(0.8, 3.4, 0), (4.8, 7.5, 6)], total=9)), 1)     # a gap the edit made
         self.assertEqual(len(self.faults([], total=9)), 1)                                 # nothing at all
@@ -270,7 +270,7 @@ class Opening(Base):
         e, shots, sound = editor_tools.Editor(self.dir), [{"start": 0.8, "end": 7.5}], [{"start": 0.8, "end": 7.5, "at": 0}]
         with self.assertRaisesRegex(ValueError, "plan the first 15 seconds"):
             e.draft(shots, sound, [])
-        line = lambda said: {"said": said, "shown": "him"}
+        line = lambda said: {"said": said, "shown": "them"}
         e.opening(strongest_line=line("Then push up"), why_it_matters=line("Something else entirely"), first_proof=line(""), considered="one")
         told = e.said({"shots": shots, "sound": sound, "sets": [], "duration": 6.7})
         self.assertIn('strongest_line: "Then push up" starts at 4.7 s, planned before 3 s', told)
@@ -298,7 +298,7 @@ class Tools(Base):
             with self.assertRaises(ValueError):
                 e._opener(e._named(shots))
         e._opener(e._named([good, talk]))
-        face = {"start": 1, "end": 2.7, "join_to_next": "fade"}                      # his face may lead for a moment
+        face = {"start": 1, "end": 2.7, "join_to_next": "fade"}                      # their face may lead for a moment
         e._opener(e._named([face, good, talk]))
         for shots in ([{**face, "end": 3.5}, good, talk], [{**face, "join_to_next": "cut"}, good, talk], [face, {**good, "join_to_next": "dissolve"}, talk],
                       [face, talk, good]):
@@ -567,7 +567,7 @@ class Whole(Base):
         self.assertEqual(failing({}, sha=sha("other")), {"hash"})
         self.assertIn("whole_sentences", failing({"sound": [{"start": 0.8, "end": 1.95, "at": 0}]}))
 
-        old = self.dir / "full.mp4"                                              # the color range that did not play for Ose
+        old = self.dir / "full.mp4"                                              # the color range that did not play
         subprocess.run([FFMPEG, "-loglevel", "error", "-i", out, "-vf", "scale=in_range=tv:out_range=pc,format=yuvj420p", "-c:a", "copy", old], check=True)
         words = json.loads(Path(f"{out}.words.json").read_text())
         media.save(Path(f"{old}.words.json"), {**words, "sha256": media.sha256(old)})

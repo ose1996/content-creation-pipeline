@@ -20,10 +20,10 @@ orchestrator: codex
 
 ## Exception: the content agents system
 
-Ose decided this on 2026-12-24, for the system in `cards/` and `agents/` (see `docs/content-agents.md`) only:
+The owner decided this on 2026-12-24, for the system in `cards/` and `agents/` (see `docs/content-agents.md`) only:
 
-- Work goes to whichever agent session Ose gives it to, Claude or another. It happens in its own worktree and branch and needs
-  no selector, vault checkpoint, delegation or handoff ID. The plan Ose approved is the scope, and only Ose turns posting on.
+- Work goes to whichever agent session the owner gives it to, Claude or another. It happens in its own worktree and branch and needs
+  no selector, vault checkpoint, delegation or handoff ID. The plan the owner approved is the scope, and only the owner turns posting on.
 - In it, the Editor owns edit plans and post copy, and the Producer owns which moments become clips. Not Dot, who still owns
   copy and edit plans in the current pipeline.
 - Its database is its only source of truth. It never writes to the current pipeline's data, Notion or Obsidian.

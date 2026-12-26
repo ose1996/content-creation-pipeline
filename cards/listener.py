@@ -1,4 +1,4 @@
-"""The listener: waits for events, starts one agent per event, and makes sure every run ends. There is no AI in it.
+"""The listener: waits for events, starts one agent per event, and makes sure every run ends (ADR-0003).
 
 The database decides what needs doing and keeps the queue; a notification is only a wake-up. Everything outstanding is
 looked at on start, after a reconnect and every 30 seconds. It also runs the chores (chores.py), puts clips nobody answered
@@ -29,8 +29,8 @@ STRAYS = 180        # seconds between looks for processes that belong to no run
 GRACE = 5           # seconds between asking a process group to stop and killing it
 KEEP_LOGS = 300     # run logs kept
 LOCK = 727401       # one listener per database
-MIN_FREE = 16e9     # bytes free before a role that renders is started; rendering itself stops at 15 GB
-PAUSED = 75         # exit code of a run that stopped for something outside its control
+MIN_FREE = 16e9     # bytes free before a role that renders is started (ADR-0005)
+PAUSED = 75         # exit code of a pause (ADR-0006)
 CHORE_SECONDS = {"fetch": 4 * 3600}  # the others get half an hour
 log = logging.getLogger("cards")
 
@@ -62,7 +62,7 @@ class Listener:
         self.stopping = False
         self.con = self.ears = None
         self.due = {}            # when each periodic look is next, on the monotonic clock
-        self.disk_low = None     # not known yet
+        self.disk_low = None
         self.runs = server.home() / "runs"            # who is running, for the listener after a crash
         self.logs = server.home() / "logs" / "runs"
         for d in (self.runs, self.logs):
@@ -73,8 +73,6 @@ class Listener:
             return False
         self.due[name] = time.monotonic() + seconds
         return True
-
-    # ------------------------------------------------------------ connection
 
     def open(self) -> None:
         self.close()
@@ -114,11 +112,11 @@ class Listener:
             log.info("put back %s interrupted run(s)", n)
 
     def stop_all(self, who: dict, grace: float = GRACE) -> None:
-        """Only ever given processes that a run of ours started. Ose hears of one that will not stop."""
+        """Only ever given processes that a run of ours started. The admin hears of one that will not stop."""
         left = procs.stop(who, grace)
         if left:
             log.error("could not stop %s", left)
-            self.con.execute("select tell_ose(%s)", [f"A leftover process could not be stopped: {', '.join(map(str, sorted(left)))}. "
+            self.con.execute("select tell_admin(%s)", [f"A leftover process could not be stopped: {', '.join(map(str, sorted(left)))}. "
                                                     "Restart the Mac when convenient"])
 
     def strays(self) -> None:
@@ -127,8 +125,6 @@ class Listener:
         if left:
             log.warning("stopping %s leftover process(es): %s", len(left), sorted(left))
             self.stop_all(left)
-
-    # ------------------------------------------------------------ work
 
     def step(self) -> None:
         """Close finished runs, start waiting ones."""
@@ -261,8 +257,6 @@ class Listener:
             f.unlink(missing_ok=True)
         log.info("run %s: %s, %s", run, detail or status, result)
 
-    # ------------------------------------------------------------ chores
-
     def start_chore(self) -> None:
         if self.chore or self.stopping:
             return
@@ -293,8 +287,6 @@ class Listener:
             self.chore = None
         self.reap()
         self.close()
-
-    # ------------------------------------------------------------ loop
 
     def wait(self) -> None:
         until = time.monotonic() + SWEEP

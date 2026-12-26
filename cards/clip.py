@@ -31,17 +31,17 @@ VOICE = 0.6                                # sound at this level or above is mea
 REAL_PAUSE = 1.5                           # seconds of quiet that end a thought even without a full stop
 JOINS = {"cut": 0, "dissolve": 8, "fade": 15}  # pictures
 OPENER = (2.5, 6.0)                        # seconds a physique opener may last
-FACE_FIRST = 2.0                           # seconds his face may lead before the physique opener
+FACE_FIRST = 2.0                           # seconds their face may lead before the physique opener
 SUBHEADER = 42                             # characters that fit on one line
 THEN_NOW = "then_vs_now"
 ALONE, PAIR = (3.0, 6.0), (4.5, 8.0)       # seconds each physique stays, and both beside each other
-ZOOM = 1.06                                # how much a photo grows while it is shown, so that it never stands still (Ose, 2026-12-25)
+ZOOM = 1.06                                # how much a photo grows while it is shown, so that it never stands still
 YEARS_AGO = 365                            # days between them at least: a few weeks of progress carry no message
-TALK = 2.0                                 # seconds he talks to the camera at least before the first physique
+TALK = 2.0                                 # seconds they talk to the camera at least before the first physique
 SINGLE, HALF = (1080, 1200), (534, 760)    # pixels of one physique alone, and of each beside the other
 SINGLE_AT, HALVES_AT = (0, 440), ((0, 640), (546, 640))   # from the top left. Short.tsx writes the dates above them
 FIRST = 15.0                               # seconds that decide whether a stranger stays
-SLOW, GAP, OWN_PAUSE = 1.0, 2.0, 3.5       # seconds of silence there: before the first word, made by the edit, his own pause
+SLOW, GAP, OWN_PAUSE = 1.0, 2.0, 3.5       # seconds of silence there: before the first word, made by the edit, their own pause
 FOOD_TYPES = ("meal", "day_of_eating")
 FOOD = re.compile(r"\b(meals?|foods?|diet(s|ing|ary)?|calori(es?|c)|kcal|protein|carbs?|carbohydrates?|macros?|eat(s|ing|en)?|ate|breakfast|lunch|dinner|"
                   r"snack(s|ing)?|chicken|beef|turkey|salmon|tuna|fish|steak|rice|pasta|potato(es)?|oats?|oatmeal|eggs?|bread|milk|yogh?urt|cheese|"
@@ -65,7 +65,7 @@ class Material:
         return s
 
 
-# ---------------------------------------------------------------- saved words: timed once per video
+# ---------------------------------------------------------------- saved words, timed once per video (ADR-0004)
 
 def _windows(sha: str) -> list:
     return sorted((json.loads(f.read_text()) for f in media.store(sha).glob("words-*.json")), key=lambda w: w["start"])
@@ -98,7 +98,7 @@ def words(video: dict, start: float, end: float) -> dict:
     return {"words": [w for w in out if start - 1 <= w[0] <= end + 1], "sound": [s for s in heard if s[1] >= start - 1 and s[0] <= end + 1]}
 
 
-# ---------------------------------------------------------------- one render at a time, never below the disk floor
+# ---------------------------------------------------------------- rendering (ADR-0005)
 
 @contextlib.contextmanager
 def render_turn(what: str, folder: Path):
@@ -416,7 +416,7 @@ def title_look(draft_file: Path, title: str, subheader: str, top: float, at: flo
 
 def title_times(m: Material, edit: dict) -> tuple[float, float]:
     """When title and subheader come and go. With a physique opener that isn't a choice: they come in with the physique, from the
-    first frame unless his face leads, and stay until the fade after it is done."""
+    first frame unless their face leads, and stay until the fade after it is done."""
     face, opener = physique_opener(m, edit["shots"])
     if opener and len(face + opener) < len(edit["shots"]):
         pictures = [sum(round((s["end"] - s["start"]) * FPS) for s in some) for some in (face, face + opener)]
@@ -475,7 +475,7 @@ def used(m: Material, edit: dict) -> list:
 
 
 def physique_opener(m: Material, shots: list) -> tuple[list, list]:
-    """The shot of his face that may lead for a moment, and the shots after it that show the physique."""
+    """The shot of their face that may lead for a moment, and the shots after it that show the physique."""
     ours = {f["footage"] for f in m.card.get("physique", [])}
     shows = [s.get("footage") in ours for s in shots]
     lead = 1 if shows[:2] == [False, True] and shots[0]["end"] - shots[0]["start"] <= FACE_FIRST + 0.05 else 0
@@ -486,18 +486,18 @@ def physique_opener(m: Material, shots: list) -> tuple[list, list]:
 def opener_faults(m: Material, shots: list) -> list[str]:
     face, opener = physique_opener(m, shots)
     if not opener:
-        return [f"it should open on the physique: first, or after at most {FACE_FIRST:g} s of his face"] if m.card.get("must_open_on_physique") else []
+        return [f"it should open on the physique: first, or after at most {FACE_FIRST:g} s of their face"] if m.card.get("must_open_on_physique") else []
     if len(face + opener) == len(shots):
         return []
     out, seconds = [], sum(s["end"] - s["start"] for s in opener)
     if not OPENER[0] - 0.05 <= seconds <= OPENER[1] + 0.05:
         out.append(f"the physique opener is {seconds:.1f} s; it lasts {OPENER[0]} to {OPENER[1]} s")
     if any(s.get("join_to_next") != "fade" for s in [*face, opener[-1]]):
-        out.append("a physique opener always fades, in from his face and out into the next shot: join_to_next must be fade")
+        out.append("a physique opener always fades, in from their face and out into the next shot: join_to_next must be fade")
     return out
 
 
-# ---------------------------------------------------------------- then and now: he talks, one physique, the other, both; with the real day, height and weight
+# ---------------------------------------------------------------- then and now (agents/editor.md)
 
 def timeline(shots: list) -> list[tuple[int, int]]:
     """First and last picture of each shot in the clip. A join comes after the shot's last picture and takes the next one's first ones."""
@@ -514,7 +514,7 @@ def _library(m: Material, shot: dict) -> dict | None:
 
 
 def filmed_on(m: Material, shot: dict) -> date | None:
-    """The day a library shot was filmed: the one Ose confirmed, else the camera's own. Never a guess from the file."""
+    """The day a library shot was filmed: the one the admin confirmed, else the camera's own. Never a guess from the file."""
     f = _library(m, shot)
     if not f:
         return None
@@ -524,7 +524,7 @@ def filmed_on(m: Material, shot: dict) -> date | None:
 
 
 def size(f: dict | None) -> str:
-    """Height and weight Ose confirmed for the day this footage was filmed. Nothing without a weight: never one from another day."""
+    """Height and weight the admin confirmed for the day this footage was filmed. Nothing without a weight: never one from another day."""
     d = (f or {}).get("details") or {}
     return " · ".join([*([d["height"].replace("′", "'").replace("″", '"')] if d.get("height") else []), f"{float(d['weight']):g} lb"]) if d.get("weight") else ""
 
@@ -542,18 +542,18 @@ def date_labels(m: Material, shots: list) -> list[dict]:
 
 
 def then_now_faults(m: Material, shots: list, sound: list) -> list[str]:
-    """One point: he talks to the camera, the older physique, the newer one, then both beside each other. Nothing else."""
+    """One point: they talk to the camera, the older physique, the newer one, then both beside each other. Nothing else."""
     if m.card.get("type") != THEN_NOW:
         return ["only a then-and-now clip puts two videos beside each other"] if any(s.get("beside") for s in shots) else []
     talk, poses = shots[:-3], shots[-3:]
     if (len(poses) < 3 or not all(_library(m, s) for s in poses) or any(s.get("footage") is not None for s in talk)
             or [bool(s.get("beside")) for s in poses] != [False, False, True] or not _library(m, poses[2]["beside"])):
-        return ["the pictures are: him talking, the older physique, the newer one, then both (the older one with the newer under beside). Nothing else"]
+        return ["the pictures are: the creator talking, the older physique, the newer one, then both (the older one with the newer under beside). Nothing else"]
     out = []
     if sum(s["end"] - s["start"] for s in talk) < TALK - 0.05:
-        out.append(f"he talks to the camera for {TALK:g} s or more before the first physique")
+        out.append(f"they talk to the camera for {TALK:g} s or more before the first physique")
     if not planned(m, sound, timeline(shots)[-1][1] / FPS):
-        out.append("two silent poses are not a clip: his voice runs through all of it")
+        out.append("two silent poses are not a clip: their voice runs through all of it")
     if any(s.get("join_to_next", "cut") != "cut" for s in shots[len(talk) - 1:-1]):
         out.append("each physique comes in with a plain cut")
     for s, (least, most), name in zip(poses, (ALONE, ALONE, PAIR), ("the older physique", "the newer physique", "both")):
@@ -571,13 +571,13 @@ def then_now_faults(m: Material, shots: list, sound: list) -> list[str]:
     for s in (old, new):
         days[s["footage"]] = filmed_on(m, s)
         if not days[s["footage"]]:
-            out.append(f"nobody knows when footage {s['footage']} was filmed: the camera wrote no date in it. Say you are stuck and ask Ose for "
-                       f"the day; he saves it with: cards filmed {s['footage']} YYYY-MM-DD")
+            out.append(f"nobody knows when footage {s['footage']} was filmed: the camera wrote no date in it. Say you are stuck and ask the admin for "
+                       f"the day; the admin saves it with: cards filmed {s['footage']} YYYY-MM-DD")
     if all(days.values()) and not days[old["footage"]] < days[new["footage"]]:
         out.append("the older one comes first")
     elif all(days.values()) and (days[new["footage"]] - days[old["footage"]]).days < YEARS_AGO:
         out.append(f"they are {(days[new['footage']] - days[old['footage']]).days} days apart, and the older one is from a year or more before. If the library "
-                   "has none, say you are stuck and ask Ose for one from when he was younger")
+                   "has none, say you are stuck and ask the admin for one from when they were younger")
     return out
 
 
@@ -636,10 +636,10 @@ def heard_at(said: list, line: str) -> float | None:
     return said[-i][0] if score >= 0.6 else None
 
 
-# ---------------------------------------------------------------- food: only where he eats, prepares a meal or recorded a voiceover
+# ---------------------------------------------------------------- food (agents/editor.md)
 
 def food_talk(m: Material, sound: list, total: float) -> list[dict]:
-    """Food words in the voice that come from anywhere else: [{at, word}]. Ose can allow it by answering a question about it."""
+    """Food words in the voice that come from anywhere else: [{at, word}]. The admin can allow it by answering a question about it."""
     if m.card.get("food_allowed"):
         return []
     out, meals = [], [f for f in m.card.get("footage", []) if f["kind"] == "meal"]
@@ -655,7 +655,7 @@ def food_talk(m: Material, sound: list, total: float) -> list[dict]:
 
 
 def food_faults(m: Material, spoken: str, written: str, facts: list) -> list[str]:
-    """What is missing from the list of foods, amounts and claims that Ose confirms."""
+    """What is missing from the list of foods, amounts and claims that the admin confirms."""
     if m.card.get("type") not in FOOD_TYPES and not FOOD.search(f"{spoken} {written}") and not facts:
         return []
     if not facts:

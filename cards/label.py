@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sys
 
+from psycopg.types.json import Jsonb
+
 from . import claude, media, profile, server
 from .clip import Material
 
@@ -19,7 +21,7 @@ def label(con) -> str:
     for source, path, sha, seconds, origin in con.execute("""select id, path, content_hash, duration_s, origin from sources
             where kind = 'broll' and labeled_at is null and label_tries < 3 order by label_tries, received_at desc limit %s""", [AT_ONCE]).fetchall():
         name = origin.get("photo") or Path(path).name
-        try:                                                     # a pause (no usage left, an outage) is nobody's failure: it ends the job
+        try:                                                     # ADR-0006
             one(con, source, path, sha, float(seconds), origin)
             done += 1
         except claude.Paused:
@@ -39,7 +41,7 @@ def one(con, source: int, path: str, sha: str, seconds: float, origin: dict) -> 
                                       "sources": {str(source): {"path": path, "sha256": sha, "origin": origin, "kind": "broll"}}})
     Material(folder).video(source)                               # brings it back from Drive if the Mac copy is gone
     answer = folder / "answer.json"
-    if not answer.exists():                                      # a run cut off after the answer is not paid for twice
+    if not answer.exists():                                      # ADR-0004
         ask(con, folder, source, seconds, origin)
     if not answer.exists():
         raise ValueError("no answer was given")
@@ -48,7 +50,7 @@ def one(con, source: int, path: str, sha: str, seconds: float, origin: dict) -> 
 
 
 def rows(con, source: int, said: list, origin: dict) -> list:
-    """The answer as footage. What the file's name said about his weight stays with his physique."""
+    """The answer as footage. What the file's name said about their weight stays with their physique."""
     named = con.execute("select details from footage where source_id = %s and details ? 'unlabelled'", [source]).fetchone()
     known = {k: v for k, v in (named[0] if named else {}).items() if k in ("weight", "when")}
     out = []
@@ -70,4 +72,10 @@ def ask(con, folder: Path, source: int, seconds: float, origin: dict) -> None:
     task = (f"This is a photo, stored as a video of {seconds:g} s that doesn't move. Label it." if origin.get("photo")
             else f"A new video of {seconds:.2f} s. Label what is in it.")
     cmd = claude.command(task, model, system, config, "mcp__clip", BUDGET, {}, ["--no-session-persistence"])
-    claude.run(cmd, model, folder, "labeler", stall=600)
+    log = lambda got, ended: con.execute("select log_inference(null, %s)", [Jsonb(claude.record(got, model, ended, role="labeler", source=source))])
+    try:
+        got = claude.run(cmd, model, folder, "labeler", stall=600)
+    except claude.Paused as p:
+        log(getattr(p, "spent", {}), f"paused: {p.kind}")
+        raise
+    log(got, got.get("subtype") or "ok")

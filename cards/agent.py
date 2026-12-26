@@ -1,7 +1,7 @@
 """What the listener starts for a role. Checks is plain code; the Editor, the Critic and the second look run Claude.
 
 It holds a run token, does the job, punches the card, and writes a short report for the listener ($CARDS_REPORT). Finished
-work is saved in the version's folder first, so a run that is cut off is carried on, not repeated.
+work is saved in the version's folder first, so a run that is cut off is carried on (ADR-0004).
 """
 from decimal import Decimal
 import json
@@ -17,8 +17,8 @@ from . import claude, clip, media, profile, server
 
 NEAR = 300                                                       # seconds around the moment the Editor may use
 BUDGET = {"editor": 8, "critic": 3, "second_look": 2}            # dollars for one run, a stop for a run that went wrong
-PAUSED = 75                                                      # exit code: nobody's fault, put it back
-STEP = {"editor": 3, "checks": 4, "critic": 5}                  # the step each role punches
+PAUSED = 75                                                      # exit code of a pause (ADR-0006)
+STEP = {"editor": 3, "checks": 4, "critic": 5}
 
 
 class Agent:
@@ -69,9 +69,17 @@ class Agent:
         except claude.Paused as p:
             spent = getattr(p, "spent", {})
             self.write_report(cost=spent.get("cost"), session=spent.get("session"), turns=spent.get("turns"), model=spent.get("model"))
+            self.log_call(spent, model, f"paused: {p.kind}")
             raise
         self.write_report(cost=got.get("cost"), session=got.get("session"), turns=got.get("turns"), model=got.get("model"))
+        self.log_call(got, model, got.get("subtype") or "ok")
         print(f"{name}: {got.get('turns')} turns, {got.get('subtype')}: {str(got.get('result'))[:300]}", flush=True)
+
+    def log_call(self, got: dict, model: str, ended: str) -> None:
+        try:
+            self.ask("log_inference", claude.record(got, model, ended))
+        except psycopg.Error as e:                                # the run's own work matters more than its log line
+            print(f"the model call was not logged: {e}", flush=True)
 
     def refused(self, e: psycopg.errors.RaiseException) -> None:
         """The database said no on purpose. Stop the card with its own reason, so it isn't counted as a crash and run again for nothing."""
@@ -80,7 +88,7 @@ class Agent:
         c = self.card()
         card = c["card"] if "card" in c else c["id"]
         version = c["version"]["version"] if isinstance(c["version"], dict) else c["version"]
-        if self.role == "editor":                                 # a retry must not hand the same work in again
+        if self.role == "editor":                                 # ADR-0004
             done = self.folder(card, version) / "submit.json"
             if done.exists():
                 done.rename(done.with_name("refused.json"))
@@ -88,8 +96,6 @@ class Agent:
         self.ask("punch", card, version, STEP[self.role], "stuck", None, {"owner": "system", "refused": e.diag.message_detail}, why)
         self.write_report(refused=why)
         print(why, flush=True)
-
-    # ------------------------------------------------------------ folders
 
     def card(self) -> dict:
         return self.job["cards"][0]
@@ -107,8 +113,6 @@ class Agent:
             kinds[n] = kinds.get(n) or r.get("source_kind")
             out[n] = {"path": r["path"], "sha256": r["content_hash"], "origin": r["origin"], "kind": kinds[n]}
         return out
-
-    # ------------------------------------------------------------ roles
 
     def editor(self) -> None:
         c = self.card()
@@ -158,7 +162,7 @@ class Agent:
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
             "physique": physique, "must_open_on_physique": bool(physique), "footage": library, "sources": sources,
             "question": plan.get("question"),
-            "food_allowed": any(clip.FOOD.search(a["question"]) for a in c.get("answers") or []),   # Ose was asked, and answered
+            "food_allowed": any(clip.FOOD.search(a["question"]) for a in c.get("answers") or []),
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})
 
     def edit_task(self, c: dict, v: dict, folder: Path) -> str:
@@ -170,8 +174,8 @@ class Agent:
         if plan.get("question"):
             t.append(f"A viewer asked: {plan['question']}. The subheader says that this answers a viewer; the caption may use the question.")
         if c["type"] == clip.THEN_NOW:
-            t.append("Then and now, one point and nothing else: he says it to the camera, then the older physique, then the newer one, then both beside each other, "
-                     "while he keeps talking. The day, height and weight are written above for you, and the title leaves when the first physique comes.")
+            t.append("Then and now, one point and nothing else: they say it to the camera, then the older physique, then the newer one, then both beside each other, "
+                     "while they keep talking. The day, height and weight are written above for you, and the title leaves when the first physique comes.")
         for s in c["stretches"]:
             t.append(f"Also use source {s['source_id']}, {s['start_s']} to {s['end_s']} s, for its {s['use']}. {s['note']}")
         if json.loads((folder / "card.json").read_text())["must_open_on_physique"]:
@@ -254,7 +258,7 @@ def main() -> None:
         sys.exit(f"the {a.role} is not built yet")
     try:
         role()
-    except psycopg.errors.RaiseException as e:                    # the database said no on purpose: trying again gets the same answer
+    except psycopg.errors.RaiseException as e:                    # ADR-0006
         a.refused(e)
     except claude.Paused as p:
         a.write_report(paused={"kind": p.kind, "reason": p.reason, "retry_at": p.retry_at})

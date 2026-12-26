@@ -85,7 +85,7 @@ class Editor(Look):
             raise ValueError("; ".join(faults))
         length = sum(round((s["end"] - s["start"]) * clip.FPS) for s in shots) / clip.FPS
         if (food := clip.food_talk(self.m, sound, length)):
-            raise ValueError("food talk is only used from a voiceover, or while he eats or prepares a meal. Leave these lines out: "
+            raise ValueError("food talk is only used from a voiceover, or while they eat or prepare a meal. Leave these lines out: "
                              + ", ".join(f"{f['at']} s {f['word']}" for f in food) + ". If a word isn't about food, say you are stuck and ask")
         edit, out = {"shots": shots, "sound": sound, "sets": sets}, self.dir / f"d{n}.mp4"
         part = self.dir / f"d{n}.part.mp4"
@@ -112,7 +112,7 @@ class Editor(Look):
                 + ("\nOPENING TO FIX (the automatic checks send a clip back for these): " + "; ".join(f"{f['at']} s: {f['why']}" for f in slow) if slow else "")
                 + ("\nThe opening you planned: " + "; ".join(first) if first else "")
                 + (f"\nWritten above for you: {dates}" if dates else "")
-                + "".join(f"\nAt {t['at']} s it stops at a pause after \"{t['after']}\", where he went on with \"{t['next']}\". Keep that only if the thought is complete."
+                + "".join(f"\nAt {t['at']} s it stops at a pause after \"{t['after']}\", where they went on with \"{t['next']}\". Keep that only if the thought is complete."
                           for t in turns))
 
     def _draft(self, n) -> Path:
@@ -202,7 +202,7 @@ class Editor(Look):
             raise ValueError("; ".join(faults))
         silent = [p for p, c in copy.items() if not re.search(r"\blives?\b", c["caption"], re.I)]
         if silent and clip.from_live(clip.Material(final.parent), edit.get("sound", [])):
-            raise ValueError("this clip is from a live: say in one short line of the caption that he goes live. Missing for " + ", ".join(silent))
+            raise ValueError("this clip is from a live: say in one short line of the caption that they go live. Missing for " + ", ".join(silent))
         if (same := self.same_as_before(final, edit, copy)):
             raise ValueError(f"this is the same video, copy and edit plan as version {same}, so nothing changed. Read again why it was sent back "
                              "and change that, or use stuck if the footage can't do it")
@@ -265,20 +265,20 @@ def tools(e: Editor) -> list:
          obj({"times": many(NUMBER), "source": source, "footage": NUMBER}, ["times"]), e.frames),
         ("footage", "The library: physique footage this clip may open on, and lifts, meals and other footage. Optionally only what matches some words.",
          obj({"words": TEXT}, []), e.footage),
-        ("opening", "Plan the first 15 seconds as one piece, before the first draft: 0-3 s his strongest line on the point, 3-8 s why it matters, 8-15 s "
-         "the first proof or useful detail. said: his exact words, empty if the picture does it alone; shown: what is on screen. "
+        ("opening", "Plan the first 15 seconds as one piece, before the first draft: 0-3 s their strongest line on the point, 3-8 s why it matters, 8-15 s "
+         "the first proof or useful detail. said: their exact words, empty if the picture does it alone; shown: what is on screen. "
          "considered: the other openings you weighed and why this one wins. Call it again if the plan changes.",
          obj({**{k: obj({"said": TEXT, "shown": TEXT}) for k in OPENING}, "considered": TEXT}), e.opening),
         ("draft", 'Put a version together without title or captions. Shots play one after another; "at" is seconds into the clip. The picture is silent, '
          "so list every sound you want, the shots' own sound included. level 1 = the voice, about 0.1 = low under it. A join takes no extra time "
          '(dissolve 0.27 s, fade 0.5 s). "sets": first to last rep of every set the clip shows as a set, in seconds of its video; empty if none. '
-         "A few reps of a set used as a cutaway over his words are not a set: leave them out. Tells you what the voice "
+         "A few reps of a set used as a cutaway over their words are not a set: leave them out. Tells you what the voice "
          "says and any cut that lands inside a word or sentence.",
          obj({"shots": many(shot), "sound": many(obj({"source": source, **stretch, "at": NUMBER, "level": NUMBER}, ["start", "end", "at"])),
               "sets": many(obj({"source": source, **stretch}, ["start", "end"]))}), e.draft),
         view, clip_words,
         ("try_title", "One frame of a draft with title and subheader on it, in about 20 seconds. title_top is pixels from the top of the 1920 high frame, "
-         "200 to 900; captions start at 1180. On a physique shot they may cover his face but never his torso. On any other shot they stay clear of his face "
+         "200 to 900; captions start at 1180. On a physique shot they may cover their face but never their torso. On any other shot they stay clear of their face "
          "and of what it shows.",
          obj({"draft": NUMBER, "title": TEXT, "subheader": TEXT, "title_top": NUMBER, "at": NUMBER}), e.try_title),
         ("finish", 'Make the finished clip from a draft: 1080x1920, title, subheader and word-by-word captions. Slow, so do it once the draft is right. '

@@ -1,6 +1,6 @@
 """cards: the punch card from the terminal.
 
-Ose's commands use the cards_ose login. The agent commands (job, pick, shelve, done, punch, ask, decide) need a run token in
+The admin's commands use the cards_admin login. The agent commands (job, pick, shelve, done, punch, ask, decide) need a run token in
 CARDS_TOKEN and use the cards_agent login, which can do nothing without one.
 """
 import argparse
@@ -26,8 +26,8 @@ MIN_FREE_GB = 15
 BRIEF = {"goal": "goal", "look for": "look_for", "avoid": "avoid", "tone": "tone", "must-have": "must_have", "must have": "must_have"}
 
 
-def ose():
-    return server.connect("cards_ose", row_factory=dict_row)
+def admin():
+    return server.connect("cards_admin", row_factory=dict_row)
 
 
 def when(t) -> str:
@@ -66,9 +66,9 @@ def board(con) -> list[tuple]:
         note = f"{c['step'] - 1} of 7, {c['actor'].capitalize()}"
         group = "Working"
         if c["status"] == "stuck":
-            group = "Needs you" if c["stuck_owner"] == "ose" else "Stuck"
+            group = "Needs you" if c["stuck_owner"] == "admin" else "Stuck"
             note = c["stuck_reason"]
-            if c["stuck_owner"] == "ose":
+            if c["stuck_owner"] == "admin":
                 note += f" (at {clock(c['at_s'])})" if c["at_s"] is not None else ""
             else:
                 note += f" ({c['stuck_owner']})"
@@ -96,7 +96,7 @@ def board(con) -> list[tuple]:
 
 
 def alerts(con) -> list[tuple[str, str]]:
-    """What holds work up, or needs Ose, without belonging to one card."""
+    """What holds work up, or needs the admin, without belonging to one card."""
     out = []
     if con.execute("select count(*) n from briefs").fetchone()["n"] == 0:
         out.append(("Needs you", "There is no brief, so nothing starts. Save one: cards brief FILE"))
@@ -108,7 +108,7 @@ def alerts(con) -> list[tuple[str, str]]:
     if runs["n"] >= runs["daily_runs"]:
         out.append(("Paused", f"All {runs['daily_runs']} agent runs of today are used. Work goes on after midnight"))
     for e in con.execute("""select distinct on (type, payload ->> 'reason') * from events where card_id is null and source_id is null
-                              and type = 'needs.ose' and created_at > now() - interval '1 day' order by type, payload ->> 'reason', id desc"""):
+                              and type = 'needs.admin' and created_at > now() - interval '1 day' order by type, payload ->> 'reason', id desc"""):
         out.append(("Needs you", f"{e['payload']['reason']} ({when(e['created_at'])})"))
     for f in con.execute("""select f.id, f.kind, f.filmed_at, f.details, coalesce(s.origin ->> 'photo', regexp_replace(s.path, '.*/', '')) as name from footage f
                               join sources s on s.id = f.source_id where not f.details ? 'unlabelled'
@@ -125,7 +125,7 @@ def alerts(con) -> list[tuple[str, str]]:
 
 
 def cmd_status(a) -> None:
-    with ose() as con:
+    with admin() as con:
         rows = board(con)
         told = alerts(con)
         sources = con.execute("select * from sources where failed_reason is not null or producer_done_at is null order by id").fetchall()
@@ -144,7 +144,7 @@ def cmd_status(a) -> None:
 
 
 def cmd_show(a) -> None:
-    with ose() as con:
+    with admin() as con:
         row = next((r for r in board(con) if r[1]["id"] == a.card), None)
         if not row:
             raise SystemExit(f"There is no card #{a.card}")
@@ -182,15 +182,15 @@ def cmd_show(a) -> None:
 
 
 def cmd_legend(a) -> None:
-    with ose() as con:
+    with admin() as con:
         for s in con.execute("select * from steps order by step"):
             print(f"{s['step']}  {s['name']:<15}{s['actor']:<11}{s['proof']}")
 
 
-# ---------------------------------------------------------------- Ose's decisions
+# ---------------------------------------------------------------- the admin's decisions
 
 def decide(a, result, scope=None, proof=None, reason=None) -> None:
-    with ose() as con:
+    with admin() as con:
         version = a.version
         if version is None:  # typed without a version: the one that is current as the command runs
             row = con.execute("select current_version from cards where id = %s", [a.card]).fetchone()
@@ -222,25 +222,25 @@ def cmd_redo(a) -> None:
 
 
 def cmd_undo(a) -> None:
-    with ose() as con:
+    with admin() as con:
         r = con.execute("select undo(%s, %s) r", [a.card, a.reason]).fetchone()["r"]
     print(f"Undone: the {'approval' if r['undone'] == 'pass' else r['undone']} of card #{r['card']}. It is back at step {r['step']}")
 
 
 def cmd_resolve(a) -> None:
-    with ose() as con:
+    with admin() as con:
         r = con.execute("select resolve(%s, %s) r", [a.card, a.note]).fetchone()["r"]
     print(f"Card #{r['card']} is moving again at step {r['step']}")
 
 
 def cmd_retry(a) -> None:
-    with ose() as con:
+    with admin() as con:
         con.execute("select retry_source(%s)", [a.source])
     print(f"Source {a.source} is back with the Producer")
 
 
 def cmd_shelf(a) -> None:
-    with ose() as con:
+    with admin() as con:
         rows = con.execute("select h.*, s.path from shelf h join sources s on s.id = h.source_id where h.state = any(%s) order by h.id",
                            [["shelved", "dropped"] if a.dropped else ["shelved"]]).fetchall()
     if not rows:
@@ -254,31 +254,31 @@ def cmd_shelf(a) -> None:
 
 
 def cmd_bring_back(a) -> None:
-    with ose() as con:
+    with admin() as con:
         r = con.execute("select bring_back(%s, %s) r", [a.shelf, a.note]).fetchone()["r"]
     print(f"Card #{r['card']} is moving again at step {r['step'] if r['step'] != 2 else 3}")
 
 
 def cmd_retry_post(a) -> None:
-    with ose() as con:
+    with admin() as con:
         con.execute("select retry_post(%s, %s)", [a.card, a.platform])
     print(f"The Publisher will look for the {a.platform} post of card #{a.card}, and send it again only if nothing is there")
 
 
 def cmd_produce(a) -> None:
-    with ose() as con:
+    with admin() as con:
         con.execute("select produce(%s)", [a.source])
     print(f"Source {a.source} goes to the Producer")
 
 
 def cmd_resume(a) -> None:
-    with ose() as con:
+    with admin() as con:
         n = con.execute("select resume_now() n").fetchone()["n"]
     print("Trying again now" if n else "Nothing was paused")
 
 
 def cmd_model(a) -> None:
-    with ose() as con:
+    with admin() as con:
         if a.role:
             if not a.model:
                 raise SystemExit("Name the model too")
@@ -288,7 +288,7 @@ def cmd_model(a) -> None:
 
 
 def cmd_footage(a) -> None:
-    with ose() as con:
+    with admin() as con:
         for f in con.execute("""select f.*, s.path, (select count(distinct u.card_id) from uses u where u.footage_id = f.id) used from footage f
                                 join sources s on s.id = f.source_id where %s::text is null or f.kind = %s order by f.kind, f.filmed_at desc nulls last""",
                              [a.kind, a.kind]):
@@ -297,21 +297,21 @@ def cmd_footage(a) -> None:
 
 
 def cmd_tag(a) -> None:
-    with ose() as con:
+    with admin() as con:
         n = con.execute("select add_footage(%s, %s, %s::numeric, %s::numeric, %s, %s) n", [a.source, a.kind, a.start, a.end, a.label, a.view]).fetchone()["n"]
     print(f"Saved as footage {n}")
 
 
 def cmd_filmed(a) -> None:
-    """Ose's word for the day some footage was filmed. It is used on screen instead of the camera's own date."""
-    with ose() as con:
+    """The admin's word for the day some footage was filmed. It is used on screen instead of the camera's own date."""
+    with admin() as con:
         n = con.execute("select set_filmed(%s, %s) n", [a.footage, a.day]).fetchone()["n"]
     print(f"Footage {a.footage} was filmed on {a.day:%b} {a.day.day}, {a.day.year}" + (f", with {n - 1} more from the same video" if n > 1 else ""))
 
 
 def cmd_label(a) -> None:
-    """Ose's answer to a question about footage, or a better label."""
-    with ose() as con:
+    """The admin's answer to a question about footage, or a better label."""
+    with admin() as con:
         f = con.execute("select * from footage where id = %s", [a.footage]).fetchone()
         if not f:
             raise SystemExit(f"There is no footage {a.footage}")
@@ -321,11 +321,11 @@ def cmd_label(a) -> None:
 
 
 def cmd_measured(a) -> None:
-    """Ose's height and weight on the day some footage was filmed, for all physique footage of that day."""
+    """The creator's height and weight on the day some footage was filmed, for all physique footage of that day."""
     height = re.fullmatch(r"""([4-7])\s*['′]\s*(\d|1[01])\s*["″]?""", a.height.strip()) if a.height else None
     if not 80 <= a.weight <= 500 or (a.height and not height):
         raise SystemExit("""Weight in pounds and height like 5'10", for example: cards measured 30 185 --height "5'10" """.strip())
-    with ose() as con:
+    with admin() as con:
         rows = con.execute("""select f.*, coalesce(f.details ->> 'filmed_on', f.filmed_at::date::text) on_day from footage f where kind = 'physique'""").fetchall()
         day = next((f["on_day"] for f in rows if f["id"] == a.footage), None)
         if not day:
@@ -338,10 +338,27 @@ def cmd_measured(a) -> None:
 
 
 def cmd_lines(a) -> None:
-    with ose() as con:
+    with admin() as con:
         for x in con.execute("""select l.*, s.path from lines l join sources s on s.id = l.source_id where l.search @@ websearch_to_tsquery('english', %s)
                                 order by ts_rank(l.search, websearch_to_tsquery('english', %s)) desc limit 30""", [a.words, a.words]):
             print(f"source {x['source_id']} {clock(x['start_s'])}  {x['words']}")
+
+
+USAGE_BY = {"day": "to_char(at, 'YYYY-MM-DD')", "role": "role", "card": "coalesce('card ' || card_id, 'source ' || source_id, '-')",
+            "model": "coalesce(model_used, model_asked)"}
+
+
+def cmd_usage(a) -> None:
+    by = USAGE_BY[a.by]
+    with admin() as con:
+        rows = con.execute(f"""select {by} as what, count(*) as calls, sum(input_tokens + cache_read_tokens + cache_write_tokens) as tokens_in,
+                                      sum(output_tokens) as tokens_out, round(sum(cost_usd), 2) as cost
+                                 from inference where at > now() - make_interval(days => %s) group by 1 order by 1""", [a.days]).fetchall()
+    print(f"{a.by:<16}{'calls':>7}{'tokens in':>14}{'tokens out':>12}{'cost $':>10}")
+    for r in rows:
+        print(f"{str(r['what']):<16}{r['calls']:>7}{r['tokens_in'] or 0:>14,}{r['tokens_out'] or 0:>12,}{r['cost'] or 0:>10}")
+    print(f"{'all':<16}{sum(r['calls'] for r in rows):>7}{sum(r['tokens_in'] or 0 for r in rows):>14,}"
+          f"{sum(r['tokens_out'] or 0 for r in rows):>12,}{sum(r['cost'] or 0 for r in rows):>10}")
 
 
 def parse_brief(text: str) -> dict:
@@ -368,7 +385,7 @@ def cmd_brief(a) -> None:
         print(f"{label}: {b.get(key) or '(empty)'}")
     if not a.yes and input("\nSave this brief? It applies to new cards only. [y/N] ").strip().lower() != "y":
         raise SystemExit("Not saved")
-    with ose() as con:
+    with admin() as con:
         n = con.execute("select save_brief(%(goal)s, %(look_for)s, %(avoid)s, %(tone)s, %(must_have)s) n",
                         {k: b.get(k, "") for k in ("goal", "look_for", "avoid", "tone", "must_have")}).fetchone()["n"]
     print(f"Saved as brief {n}")
@@ -382,7 +399,7 @@ def cmd_add(a) -> None:
         seconds = media.shape(path)["duration"]
     except ValueError as e:
         raise SystemExit(str(e)) from None
-    with ose() as con:
+    with admin() as con:
         n = con.execute("select add_source(%s, %s, %s::numeric, null, %s, %s) n",
                         [str(path), media.sha256(path), seconds, a.kind, chores.filmed_at(path)]).fetchone()["n"]
     print(f"Received as source {n}: {path.name}, {clock(seconds)}")
@@ -467,7 +484,7 @@ def cmd_chore(a) -> None:
 
 def beat():
     """Seconds since the listener last reported, or None."""
-    with ose() as con:
+    with admin() as con:
         row = con.execute("select extract(epoch from clock_timestamp() - beat_at) s from listener_status").fetchone()
     return row and float(row["s"])
 
@@ -492,7 +509,7 @@ def checks():
     if up:
         left = server.pending()
         yield "Migrations", not left, "up to date" if not left else f"Not applied: {', '.join(left)}. Run: cards setup"
-        with ose() as con:
+        with admin() as con:
             s = con.execute("select * from settings").fetchone()
             jobs = con.execute("select * from chores order by name").fetchall() if not left else []
         yield "Posting", True, f"POSTING_ENABLED={str(s['posting_enabled']).lower()}, AUTO_APPROVE={str(s['auto_approve']).lower()}"
@@ -535,7 +552,7 @@ def cmd_doctor(a) -> None:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="cards", description="The punch card. Ose's commands first, then the agents'.")
+    p = argparse.ArgumentParser(prog="cards", description="The punch card. The admin's commands first, then the agents'.")
     sub = p.add_subparsers(dest="cmd", required=True, metavar="command")
 
     def add(name, fn, about, card=False, version=False):
@@ -597,6 +614,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("weight", type=float, help="in pounds")
     s.add_argument("--height", help="like 5'10")
     add("lines", cmd_lines, "Search everything that was said").add_argument("words")
+    s = add("usage", cmd_usage, "Model calls, tokens and cost, by day, role, card or model")
+    s.add_argument("--by", choices=list(USAGE_BY), default="day")
+    s.add_argument("--days", type=int, default=7, help="how far back (default 7)")
     s = add("listener", cmd_listener, "Start, stop or check the listener, or read its log")
     s.add_argument("action", choices=["start", "stop", "status", "log"])
     s.add_argument("-f", "--follow", action="store_true", help="keep showing new log lines")
@@ -613,7 +633,7 @@ def parser() -> argparse.ArgumentParser:
     for f in ("label", "start", "end", "point", "why"):
         s.add_argument(f"--{f}", required=True)
     s.add_argument("--type", required=True, help="a video type, see: cards job")
-    s.add_argument("--plan", type=as_json, required=True, help="JSON: hook, stay, stretches, physique, physique_why, question (what a viewer asked, only if he answers one), notes")
+    s.add_argument("--plan", type=as_json, required=True, help="JSON: hook, stay, stretches, physique, physique_why, question (what a viewer asked, only if they answer one), notes")
     s.add_argument("--time", type=a_time)
     s.add_argument("--replaces", type=int, help="the card this one takes over from")
     s = add("shelve", cmd_shelve, "Producer: set a moment, or a card waiting for it, aside")
@@ -627,7 +647,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--scope", choices=["edit", "copy", "both"])
     s.add_argument("--proof", type=as_json, default=Jsonb({}), help="JSON")
     s.add_argument("--reason")
-    s = add("ask", cmd_ask, "Agent: ask Ose a question", card=True)
+    s = add("ask", cmd_ask, "Agent: ask the admin a question", card=True)
     s.add_argument("version", type=int)
     s.add_argument("question")
     s.add_argument("--at", help="seconds into the source")

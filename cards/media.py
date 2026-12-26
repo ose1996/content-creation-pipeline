@@ -16,7 +16,7 @@ import subprocess
 from . import server
 
 ROOT = Path(__file__).resolve().parents[1]
-STUDIO = Path(os.environ.get("CARDS_STUDIO") or ROOT.parent / "content-studio")  # the old pipeline: read, never written
+STUDIO = Path(os.environ.get("CARDS_STUDIO") or ROOT.parent / "content-studio")  # the older pipeline: its tools are used, nothing is written (ADR-0002)
 
 
 def _codec() -> Path:

@@ -29,7 +29,7 @@ COPY2 = {**COPY, "tiktok": {**COPY["tiktok"], "caption": "Front heel stays down"
 CHECKS = ("opens", "format", "audio_present", "lengths_match", "motion", "last_word", "hash", "captions", "copy_rules",
           "whole_sentences", "planned_words", "set_unbroken", "physique_fade", "titles", "food",
           "live", "dates", "opening")
-DEFECT = {"at_seconds": 3, "what": "The title covers his eyes", "smallest_fix": "Move it up"}
+DEFECT = {"at_seconds": 3, "what": "The title covers their eyes", "smallest_fix": "Move it up"}
 PLAN = {"hook": "Keep the heel down", "stay": "It fixes a common mistake"}
 CRITERIA = ("opens_strong", "one_point", "fits_brief", "captions", "ends_cleanly", "copy_matches")
 LATER = datetime.now(timezone.utc) + timedelta(days=2)
@@ -70,7 +70,7 @@ class Base(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.con = {r: server.connect(r) for r in (*server.LOGINS, "postgres")}
-        cls.call(cls, "cards_ose", "save_brief", "Useful training clips")
+        cls.call(cls, "cards_admin", "save_brief", "Useful training clips")
 
     @classmethod
     def tearDownClass(cls):
@@ -149,7 +149,7 @@ class Base(unittest.TestCase):
                           "Clear and complete", **kw)
 
     def critic_power(self, on=True):
-        """What Ose may decide later: the Critic can send clips back."""
+        """What the admin may decide later: the Critic can send clips back."""
         self.sql("update settings set critic_may_send_back = %s returning 1", on)
         if on:
             self.addCleanup(self.critic_power, False)
@@ -161,7 +161,7 @@ class Base(unittest.TestCase):
         self.review(card)
         return card
 
-    def decide(self, card, result, version=None, scope=None, proof=None, reason="because", role="cards_ose"):
+    def decide(self, card, result, version=None, scope=None, proof=None, reason="because", role="cards_admin"):
         return self.call(role, "decide", card, version or self.version(card), result, scope, proof or {}, reason)
 
     def posting(self, on):
@@ -302,13 +302,13 @@ class Tokens(Base):
     def test_tokens_are_stored_hashed_and_hidden(self):
         token = self.token("producer", self.source())
         self.assertEqual(self.sql("select count(*) from runs where token_hash = %s", token), [(0,)])
-        for role in ("cards_listener", "cards_telegram", "cards_publisher", "cards_ose"):
+        for role in ("cards_listener", "cards_telegram", "cards_publisher", "cards_admin"):
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 self.con[role].execute("select token_hash from runs")
 
 
 class Permissions(Base):
-    def test_agents_cannot_read_or_write_tables_or_act_as_ose(self):
+    def test_agents_cannot_read_or_write_tables_or_act_as_admin(self):
         card = self.ready()
         for q in ("select * from cards", "update cards set step = 7", "insert into settings default values",
                   "select decide(1, 1, 'pass')", "select * from start_run('editor', 1)", "select refuse('a', 'b')",
@@ -317,6 +317,21 @@ class Permissions(Base):
                 self.con["cards_agent"].execute(q)
         with self.refused("wrong_actor"):
             self.punch("critic", card, 6, "pass")
+
+    def test_every_model_call_is_logged_against_its_own_run(self):
+        card = self.ready()
+        run, token = self.run_("critic", card=card, version=1)[:2]
+        call = {"model_asked": "claude-opus-5-6", "model_used": "claude-opus-5-6", "input_tokens": 12, "output_tokens": 2584,
+                "cache_read_tokens": 92436, "cache_write_tokens": 24036, "cost_usd": 0.26, "turns": 4, "ended": "success", "role": "producer"}
+        self.con["cards_agent"].execute("select log_inference(%s, %s)", [token, Jsonb(call)])
+        self.assertEqual(self.sql("select role, run_id, card_id, version, output_tokens, cost_usd::float from inference"),
+                         [("critic", run, card, 1, 2584, 0.26)])                           # who it was comes from the token, not the call
+        with self.refused("bad_proof"):
+            self.con["cards_listener"].execute("select log_inference(null, %s)", [Jsonb({"model_asked": "m", "ended": "ok"})])
+        with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+            self.con["cards_admin"].execute("select log_inference(null, %s)", [Jsonb({**call, "role": "labeler"})])
+        with self.refused("append_only"):
+            self.sql("update inference set cost_usd = 0")
 
     def test_no_login_can_write_a_table(self):
         for role in server.LOGINS:
@@ -369,7 +384,7 @@ class Redos(Base):
         with self.refused("bad_result"):
             self.producer(failed, "resolve")
         with self.refused("not_waiting"):
-            self.call("cards_ose", "resolve", failed, "try again")
+            self.call("cards_admin", "resolve", failed, "try again")
         self.producer(failed, "drop")
         self.assertEqual(self.state(failed)[0], "dropped")
 
@@ -475,17 +490,17 @@ class Decisions(Base):
         card = self.ready()
         for result in ("pass", "hold", "drop"):
             self.decide(card, result)
-            self.assertEqual(self.call("cards_ose", "undo", card)["undone"], result)
+            self.assertEqual(self.call("cards_admin", "undo", card)["undone"], result)
             self.assertEqual(self.state(card), ("open", 6, 1))
         self.assertEqual(self.sql("select count(*) from punches where card_id = %s and step = 6", card), [(3,)])
         with self.refused("nothing_to_undo"):
-            self.call("cards_ose", "undo", card)
+            self.call("cards_admin", "undo", card)
         self.decide(card, "hold")
         self.decide(card, "pass")
         token = self.token("publisher", card=card, version=1)
         self.call("cards_publisher", "post_begin", token, card, 1, "tiktok")
         with self.refused("sending_started"):
-            self.call("cards_ose", "undo", card)
+            self.call("cards_admin", "undo", card)
         with self.refused("sending_started"):
             self.decide(card, "drop")
         with self.refused("already_sent"):
@@ -498,14 +513,14 @@ class Decisions(Base):
         with self.refused("posting_off"):
             self.call("cards_publisher", "post_begin", token, card, 1, "tiktok")
         self.posting(True)
-        self.call("cards_ose", "undo", card)
+        self.call("cards_admin", "undo", card)
         with self.refused("not_approved"):
             self.call("cards_publisher", "post_begin", token, card, 1, "tiktok")
 
     def test_a_new_brief_leaves_cards_underway_alone(self):
         card = self.pick()
         before = self.sql("select brief_id from cards where id = %s", card)
-        new = self.call("cards_ose", "save_brief", "Something else")
+        new = self.call("cards_admin", "save_brief", "Something else")
         self.edit(card)
         self.assertEqual(self.sql("select brief_id from cards where id = %s", card), before)
         self.assertEqual(self.call("cards_agent", "my_job", self.token("checks", card=card, version=1))["brief"]["id"], before[0][0])
@@ -524,23 +539,23 @@ class Stuck(Base):
         self.review(two)
         self.assertEqual((self.state(one)[0], self.state(two)), ("stuck", ("open", 6, 1)))
 
-    def test_a_question_waits_for_ose_and_reopens_the_same_step(self):
+    def test_a_question_waits_for_the_admin_and_reopens_the_same_step(self):
         card = self.pick()
         token = self.token("editor", card=card, version=1)
         self.call("cards_agent", "ask", token, card, 1, "Is it sealing or feeling?", 24)
-        self.assertEqual(self.sql("select type from events where card_id = %s order by id desc limit 1", card), [("needs.ose",)])
-        self.call("cards_ose", "resolve", card, "feeling")
+        self.assertEqual(self.sql("select type from events where card_id = %s order by id desc limit 1", card), [("needs.admin",)])
+        self.call("cards_admin", "resolve", card, "feeling")
         self.assertEqual(self.state(card), ("open", 3, 1))
-        self.assertEqual(self.sql("select answer, answered_by from questions where card_id = %s", card), [("feeling", "ose")])
+        self.assertEqual(self.sql("select answer, answered_by from questions where card_id = %s", card), [("feeling", "admin")])
         self.edit(card, token=token)
 
     def test_undoing_a_drop_brings_back_a_stuck_card_as_stuck(self):
         card = self.pick()
-        self.punch("editor", card, 3, "stuck", proof={"owner": "ose"}, reason="No usable ending")
+        self.punch("editor", card, 3, "stuck", proof={"owner": "admin"}, reason="No usable ending")
         self.decide(card, "drop")
         with self.refused("card_closed"):
             self.edit(card)
-        self.call("cards_ose", "undo", card)
+        self.call("cards_admin", "undo", card)
         self.assertEqual(self.state(card), ("stuck", 3, 1))
 
     def test_stuck_needs_an_owner_and_a_reason(self):
@@ -548,7 +563,7 @@ class Stuck(Base):
         with self.refused("bad_proof"):
             self.punch("editor", card, 3, "stuck", reason="x")
         with self.refused("bad_proof"):
-            self.punch("editor", card, 3, "stuck", proof={"owner": "ose"})
+            self.punch("editor", card, 3, "stuck", proof={"owner": "admin"})
 
 
 class Terminal(Base):
@@ -558,7 +573,7 @@ class Terminal(Base):
             cli.main([str(a) for a in args])
         return out.getvalue()
 
-    def test_ose_can_run_a_card_from_the_terminal(self):
+    def test_the_admin_can_run_a_card_from_the_terminal(self):
         with tempfile.NamedTemporaryFile("w", suffix=".txt") as f:
             f.write("Goal: Clips people save\nLook for: one clear cue\nmore cues\nAvoid:\nTone: calm\nMust-have: a full sentence\n")
             f.flush()
@@ -621,7 +636,7 @@ class Terminal(Base):
         self.assertEqual((Path(temp.name) / "secrets.json").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.sql("show listen_addresses"), [("",)])
         with self.assertRaises(psycopg.OperationalError):
-            psycopg.connect(host=temp.name, port=server.port(), user="cards_ose", password="wrong", dbname="cards")
+            psycopg.connect(host=temp.name, port=server.port(), user="cards_admin", password="wrong", dbname="cards")
 
 
 if __name__ == "__main__":

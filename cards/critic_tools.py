@@ -42,7 +42,6 @@ def main() -> None:
     def verdict(**v) -> str:
         opened()
         v["opening"] = json.loads(first.read_text())
-        # a tangent is a defect like any other: when it starts, what it is and what to cut
         starts = [t["from_seconds"] for t in v["tangents"]]
         v["defects"] = [d for d in v["defects"] if not (d["what"].lower().startswith("tangent") and any(abs(d["at_seconds"] - s) < 1 for s in starts))] + [{"at_seconds": t["from_seconds"], "what": f"Tangent: {t['what']}",
                                         "smallest_fix": f"Cut {t['from_seconds']} to {t['to_seconds']} s"} for t in v["tangents"]]
@@ -54,7 +53,7 @@ def main() -> None:
     score = {"type": "integer", "enum": [1, 2, 3, 4, 5]}
     serve([
         ("opening", "Start here: frames and words of the first 15 seconds alone.", obj({}), opening),
-        ("judge_opening", "Your verdict on the first 15 seconds alone, as a stranger who has never heard of him. Advice only: it never decides the result. "
+        ("judge_opening", "Your verdict on the first 15 seconds alone, as a stranger who has never heard of them. Advice only: it never decides the result. "
          "at_seconds: the second where a stranger would scroll away; 15 if they stay. why: what makes them leave or stay there, in one or two plain sentences.",
          obj({"stranger": one_of("stays", "scrolls_away"), "at_seconds": NUMBER, "why": TEXT}), judge_opening),
         ("words", "The finished clip's saved transcript: word times, sound stretches and the captions as shown. Made once from this exact file.", obj({}), words),

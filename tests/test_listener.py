@@ -112,7 +112,7 @@ class Queue(Base):
             self.edit(card, token=first["token"])
         self.edit(card, token=second["token"])
 
-    def test_endless_interruptions_end_with_ose(self):
+    def test_endless_interruptions_end_with_the_admin(self):
         card = self.pick()
         results = [self.finish(self.next({"editor": 60}), "interrupted") for _ in range(6)]
         self.assertEqual(results, ["interrupted"] * 5 + ["failed"])
@@ -126,14 +126,14 @@ class Queue(Base):
             self.edit(card, token=job["token"])
         self.assertEqual(self.finish(job, "crashed"), "done")
 
-    def test_when_the_deciding_producer_fails_ose_hands_it_back(self):
+    def test_when_the_deciding_producer_fails_the_admin_hands_it_back(self):
         card, _ = self.limit()
         self.sql("update sources set producer_done_at = now() returning 1")  # it had finished picking
         for _ in range(2):
             result = self.finish(self.next({"producer": 60}), "crashed")
         self.assertEqual(result, "failed")
-        self.assertEqual(self.sql("select stuck_owner from cards where id = %s", card), [("ose",)])
-        self.call("cards_ose", "resolve", card, "try again")
+        self.assertEqual(self.sql("select stuck_owner from cards where id = %s", card), [("admin",)])
+        self.call("cards_admin", "resolve", card, "try again")
         self.assertEqual(self.sql("select stuck_owner, stuck_reason, redo_limit_hit from cards where id = %s", card),
                          [("producer", "Clear and complete", True)])
         job = self.next({"producer": 60})
@@ -141,7 +141,7 @@ class Queue(Base):
         self.assertEqual((self.finish(job), self.state(card)[1]), ("done", 6))
 
     def test_only_the_listener_may_run_the_queue(self):
-        for role in ("cards_agent", "cards_ose", "cards_telegram", "cards_publisher"):
+        for role in ("cards_agent", "cards_admin", "cards_telegram", "cards_publisher"):
             with self.assertRaises(test_cards.psycopg.errors.InsufficientPrivilege):
                 self.con[role].execute("select start_next_job('{}')")
 
@@ -177,7 +177,7 @@ class Failures(Base):
         self.assertEqual(self.runs(card), [("editor", "crashed"), ("editor", "ok")])
         self.assertEqual(self.state(card), ("open", 4, 1))
 
-    def test_two_failures_end_with_ose_and_the_reason(self):
+    def test_two_failures_end_with_the_admin_and_the_reason(self):
         for mode, why in (("crash", "it crashed (exit code 3)"), ("nothing", "it finished without punching")):
             self.roles(only=["editor"])
             self.plan(editor=[mode])
@@ -186,10 +186,10 @@ class Failures(Base):
             self.idle(li)
             li.shut_down()
             self.assertEqual(self.sql("select status, stuck_owner, stuck_reason from cards where id = %s", card),
-                             [("stuck", "ose", f"The Editor failed twice: {why}")])
+                             [("stuck", "admin", f"The Editor failed twice: {why}")])
             self.assertEqual(len(self.runs(card)), 2)
             types = [r[0] for r in self.sql("select type from events where card_id = %s order by id", card)]
-            self.assertEqual(types, ["card.created", "run.failed", "run.failed", "needs.ose"])
+            self.assertEqual(types, ["card.created", "run.failed", "run.failed", "needs.admin"])
 
     def test_a_crash_after_punching_is_not_a_failure(self):
         self.roles(only=["editor"])
@@ -215,7 +215,7 @@ class Failures(Base):
 
 
 class Limits(Base):
-    def test_a_failed_source_waits_for_ose_then_runs_again(self):
+    def test_a_failed_source_waits_for_the_admin_then_runs_again(self):
         self.roles(only=["producer"])
         self.plan(producer=["crash", "crash", "punch"])
         source = self.source()
@@ -223,7 +223,7 @@ class Limits(Base):
         self.idle(li)
         self.assertEqual(self.sql("select failed_reason from sources where id = %s", source),
                          [("The Producer failed twice: it crashed (exit code 3)",)])
-        self.call("cards_ose", "retry_source", source)
+        self.call("cards_admin", "retry_source", source)
         self.idle(li)
         self.assertEqual(self.sql("select count(*) from cards where source_id = %s", source), [(2,)])
 

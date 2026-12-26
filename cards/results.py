@@ -10,6 +10,8 @@ from pathlib import Path
 import tempfile
 from zoneinfo import ZoneInfo
 
+from psycopg.types.json import Jsonb
+
 from . import claude, media, profile
 
 SERVER = {"type": "http", "url": "https://ai.metricool.com/mcp"}
@@ -130,6 +132,7 @@ def snapshot(con) -> str:
         cmd = claude.command(task, model, folder / "system.md", folder / "mcp.json", READ, 1.5, {"MAX_MCP_OUTPUT_TOKENS": "250000"},
                              ["--disallowedTools", ",".join(DENIED), "--no-session-persistence"])
         got = claude.run(cmd, model, folder, "read", stall=600)
+        con.execute("select log_inference(null, %s)", [Jsonb(claude.record(got | {"events": None}, model, got.get("subtype") or "ok", role="results"))])
         read = answers(got["events"], wanted)
     told = []
     for platform in POSTS:
