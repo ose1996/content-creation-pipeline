@@ -302,7 +302,8 @@ class Models(Base):
     def test_every_run_records_its_model_and_skills(self):
         self.pick()
         job = self.next(AI)
-        self.assertEqual(job["model"], "claude-opus-5-6")
+        self.assertEqual((job["model"], job["provider"]), ("claude-opus-5-6", "claude_code"))
+        self.assertEqual(self.sql("select provider from runs where id = %s", job["run"]), [("claude_code",)])
         self.con["cards_listener"].execute("select note_skills(%s, 'editor 1 abc')", [job["run"]])
         self.done(job, "crashed", {"model": "claude-opus-5-6", "cost": 0.5, "turns": 3, "session": "s"})
         self.assertEqual(self.sql("select model, model_used, skills, cost_usd::float, turns from runs where id = %s", job["run"]),
@@ -317,6 +318,21 @@ class Models(Base):
         self.call("cards_admin", "set_model", "critic", "claude-sonnet-5-6")
         with self.refused("no_such_role"):
             self.call("cards_admin", "set_model", "checks", "x")
+
+    def test_each_role_has_a_provider_that_every_run_records(self):
+        self.call("cards_admin", "set_model", "critic", "some-model", "another_provider")
+        self.addCleanup(self.call, "cards_admin", "set_model", "critic", "claude-opus-5-6", "claude_code")
+        self.assertEqual(self.sql("select current_model('critic'), current_provider('critic'), current_provider('editor')"),
+                         [("some-model", "another_provider", "claude_code")])
+        self.assertEqual(self.sql("select set_by from role_models order by id desc limit 1"), [("admin, cli",)])
+
+    def test_who_decides_comes_from_the_logins_list(self):
+        self.assertEqual(self.sql("select name, decides_as from logins where decides_as is not null order by name"),
+                         [("cards_admin", "cli"), ("cards_telegram", "telegram")])
+        self.sql("update logins set decides_as = null where name = 'cards_telegram' returning 1")
+        self.addCleanup(self.sql, "update logins set decides_as = 'telegram' where name = 'cards_telegram' returning 1")
+        with self.refused("not_admin"):
+            self.call("cards_telegram", "save_brief", "Goal: a brief from a login that no longer decides")
 
 
 class Physique(Base):

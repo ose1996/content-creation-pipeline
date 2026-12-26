@@ -66,7 +66,7 @@ def rows(con, source: int, said: list, origin: dict) -> list:
 
 
 def ask(con, folder: Path, source: int, seconds: float, origin: dict) -> None:
-    model = con.execute("select current_model('labeler')").fetchone()[0]
+    model, provider = con.execute("select current_model('labeler'), current_provider('labeler')").fetchone()
     system, config = folder / "system.md", folder / "mcp.json"
     system.write_text("\n\n".join(s[2] for s in profile.skills("labeler")).replace("{creator}", profile.load()["creator"]))
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(media.ROOT), "CARDS_HOME": str(server.home()),
@@ -76,7 +76,7 @@ def ask(con, folder: Path, source: int, seconds: float, origin: dict) -> None:
             else f"A new video of {seconds:.2f} s. Label what is in it.")
     log = lambda got, ended: con.execute("select log_inference(null, %s)", [Jsonb(runner.record(got, model, ended, role="labeler", source=source))])
     try:
-        got = runner.run(runner.Job(task, model, system, config, BUDGET, folder, "labeler", keep_session=False, stall=600))
+        got = runner.run(runner.Job(task, model, system, config, BUDGET, folder, "labeler", keep_session=False, stall=600), provider or "claude_code")
     except runner.Paused as p:
         log(getattr(p, "spent", {}), f"paused: {p.kind}")
         raise

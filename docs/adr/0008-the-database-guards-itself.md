@@ -13,8 +13,9 @@ functions and in Python, so renaming one meant finding every copy.
 - `cards_owner` owns every table and function and cannot log in. Migrations run as the database superuser and hand everything to it.
 - Each part has its own login: agents (only with a run token), the listener, Telegram, the publisher and the admin. No login can write a
   table; functions are the only way in, and each checks who is calling by the login, never by what the caller says.
-- `cards/db/logins.json` lists every login and what it stands for (for a person: where the decision came from, the terminal or Telegram).
-  Setup copies it into the `logins` table; functions and Python read it from there or from the file.
+- `cards/db/logins.json` lists every login and what it is for; a login the admin decides through also names where the decision came
+  from (`decides_as`: the terminal or Telegram). Setup copies it into the `logins` table. `owner_via()` reads the table, and Python reads
+  the file.
 
 **Consequences.** A new way for the admin to decide (another app) is one line in the constants file and its permissions, not an edit to
 every function. The checks stay in the database, where no caller can skip them.

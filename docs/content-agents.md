@@ -29,7 +29,7 @@ folder that has `tools/`), Xcode's command line tools for two small Swift helper
 is missing.
 
 What belongs to one creator is not in this repo. `~/.content-agents/profile.json` holds the name, which skill and rule files
-each agent reads, the allowed hashtags, the Drive folders and the Metricool brand; `cards/profile.py` describes it.
+each agent reads, the allowed hashtags, the Drive folders and the Metricool brand; `cards/creator/profile.py` describes it.
 
 ## Use
 
@@ -56,7 +56,8 @@ The agents' commands (`job`, `pick`, `done`, `punch`, `ask`, `decide`) do nothin
 
 ## How the rules are kept
 
-`cards/migrations/0001_punch_card.sql` holds the tables and every rule. No login can write to a table; each may only
+The tables are in `cards/db/migrations/` and every rule is a function in `cards/db/functions/`, one file per subject (ADR-0012);
+the logins are listed in `cards/db/logins.json` (ADR-0008). No login can write to a table; each may only
 call its own functions, which lock the card, check the rules, and write the punch and its event together. Who is
 acting comes from the run token or the database login, never from the caller. Punches, reversals, events and briefs
 can't be edited or deleted.
@@ -83,7 +84,7 @@ Where the brief left room, this is what was built:
 
 ## The listener
 
-`cards/listener.py` has no AI in it. The database is the queue: each event waits there until it is dealt with, and a
+`cards/runtime/listener.py` has no AI in it. The database is the queue: each event waits there until it is dealt with, and a
 notification only wakes the listener, which also looks on start, after a reconnect and every 30 seconds.
 
 - **What to start comes from the card as it is now,** not from the event. Only a card's newest event counts, so an old or
@@ -99,7 +100,7 @@ notification only wakes the listener, which also looks on start, after a reconne
 - **At most 40 AI runs a day** (`settings.daily_runs`). The admin is told once when it is reached.
 - **Time the Mac was asleep is given back** to the run.
 - **Dropping or shelving a clip ends its agent.**
-- **Leftovers are swept.** Every process a run starts carries a tag in its environment (`cards/procs.py`). They are stopped
+- **Leftovers are swept.** Every process a run starts carries a tag in its environment (`cards/runtime/procs.py`). They are stopped
   when the run ends, when the listener starts and every few minutes. Only tagged ones, or children seen under a tagged one,
   are ever stopped. One of Apple's own programs that detaches within the two seconds between looks can be missed.
 - **Stopping the listener, or it dying, doesn't count against an agent.** Its work goes back in the queue. After six
@@ -107,7 +108,7 @@ notification only wakes the listener, which also looks on start, after a reconne
 - **A Producer that finds nothing says so** with `cards done "why"`, so it isn't taken for a failed run.
 - **The Mac stays awake** while a run is going.
 
-Roles are switched on in `~/.content-agents/agents.json`, which `cards/launcher.py` describes. Events for a role that is
+Roles are switched on in `~/.content-agents/agents.json`, which `cards/runtime/launcher.py` describes. Events for a role that is
 off wait until it is on. `max_runs` is how many agents may work at once (1 if it isn't set).
 A card still has one agent at a time. Renders stay one at a time whatever the limit, sharing the older pipeline's lock. A dead
 render's lock is cleared only if the note left with it proves it was ours. No Editor starts under 16 GB free, no render under 15.
@@ -116,7 +117,7 @@ Restart the listener after a change. Logs are in `~/.content-agents/logs`: `list
 
 ## The agents
 
-`cards/agent.py` runs one job: it writes what the agent may use to a folder, starts Claude Code with only that role's tools and
+`cards/agents/agent.py` runs one job: it writes what the agent may use to a folder, starts Claude Code with only that role's tools and
 no shell, database login or other connection, then checks the result and punches. `agents/*.md` are the prompts. The model
 asked for must be the one that answered. Each run records its model, skill versions, cost and turns.
 
@@ -126,7 +127,7 @@ whole conversation is kept. An agent's row is tied to its run by the token, so i
 (or `day`, `card`, `model`; `--days 30`) adds them up.
 
 The Editor works from saved word times and frames. Its drafts and finished clips are new files; a finished file never changes,
-and the original is read-only. The checks (`cards/clip.py`) are code: sound, black or frozen picture, format, captions, the hash,
+and the original is read-only. The checks (`cards/media/clip.py`) are code: sound, black or frozen picture, format, captions, the hash,
 hashtags, cuts inside a sentence, whole sets, the physique opener's length and fade, that title and subheader stay on until that
 fade is done (their face may lead for 2 seconds; they then come in with the physique), and food talk.
 
@@ -134,9 +135,9 @@ A clip whose voice is from a live mentions the lives in its captions. When the p
 `question`, the subheader is a fixed line saying so; without one that line is refused. The text is in the profile (`live`); without it nothing changes.
 
 A `then_vs_now` clip makes one point with four pictures: they talk to the camera, then an older physique, the newer one, and both beside each
-other (`beside` on the last shot), all under their voice. They play as video on black (`cards/mac/page.swift`) and are filmed a year or more apart. The
+other (`beside` on the last shot), all under their voice. They play as video on black (`cards/media/mac/page.swift`) and are filmed a year or more apart. The
 older one may be a photo: a video that doesn't move, with `photo` in its details, and it always gets a slow, slight zoom and drift
-(`ZOOM` in `cards/clip.py`), here and in any other clip. Above each stands
+(`ZOOM` in `cards/media/clip.py`), here and in any other clip. Above each stands
 the day it was filmed and their height and weight that day. Title and subheader leave when the first physique comes. The day is the
 camera's own, never the file's general one, which can be the day of an export. If the camera wrote none, drafts are refused and the Editor
 asks; `cards filmed 9 2026-12-06` saves the admin's answer for everything in that video. New physique footage without a camera date has no date at
@@ -154,7 +155,7 @@ unusual food. The Editor lists every food, amount and claim; `cards show` prints
 
 ## Telegram
 
-A bot (`cards/telegram.py`, plain code) sends each clip that is ready, and anything that waits for the admin, as soon as it happens.
+A bot (`cards/interfaces/telegram.py`, plain code) sends each clip that is ready, and anything that waits for the admin, as soon as it happens.
 
 - Setup: make a bot with @BotFather, then `cards telegram setup` asks for its token without showing it and keeps it in
   `secrets.json`. It prints a code; sending `/start <code>` to the bot connects that account, the only one it obeys. Running setup

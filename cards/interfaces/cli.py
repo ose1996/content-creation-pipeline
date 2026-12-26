@@ -285,9 +285,9 @@ def cmd_model(a) -> None:
         if a.role:
             if not a.model:
                 raise SystemExit("Name the model too")
-            con.execute("select set_model(%s, %s)", [a.role, a.model])
-        for r in con.execute("select name, current_model(name) model from roles where ai order by name"):
-            print(f"{r['name']:<12} {r['model'] or 'no model chosen: it waits'}")
+            con.execute("select set_model(%s, %s, %s)", [a.role, a.model, a.provider])
+        for r in con.execute("select name, current_model(name) model, current_provider(name) provider from roles where ai order by name"):
+            print(f"{r['name']:<12} {r['model'] or 'no model chosen: it waits'}" + (f"  ({r['provider']})" if r["model"] else ""))
 
 
 def cmd_footage(a) -> None:
@@ -646,6 +646,7 @@ def parser() -> argparse.ArgumentParser:
     s = add("model", cmd_model, "Which model each role uses, or change one")
     s.add_argument("role", nargs="?")
     s.add_argument("model", nargs="?")
+    s.add_argument("--provider", default="claude_code", help="what runs the model (default claude_code)")
     add("footage", cmd_footage, "The footage library").add_argument("kind", nargs="?", choices=["physique", "lift", "meal", "other"])
     s = add("tag", cmd_tag, "Add a stretch of a video to the footage library")
     s.add_argument("source", type=int)

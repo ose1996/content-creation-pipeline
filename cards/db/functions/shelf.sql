@@ -1,0 +1,174 @@
+-- Moments set aside, brought back or given a second look. Applied at every setup (ADR-0012).
+
+CREATE OR REPLACE FUNCTION cards.bring_back(p_shelf bigint, p_note text) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare h shelf; v_via text;
+begin
+  v_via := owner_via();
+  select * into h from shelf where id = p_shelf for update;
+  if not found then perform refuse('no_such_card', format('There is nothing on the shelf with number %s', p_shelf)); end if;
+  perform need_text(p_note, 'note');
+  if h.look = 'waiting' then update shelf set look = 'agreed', look_note = 'The admin brought it back' where id = h.id; end if;
+  return from_shelf(h, (select max(id) from briefs), p_note, null, null, null, 'admin', v_via, null);
+end $$;
+
+-- Takes something off the shelf: a moment becomes a card, a shelved card goes back to work.
+CREATE OR REPLACE FUNCTION cards.from_shelf(h cards.shelf, p_brief bigint, p_note text, p_start numeric, p_end numeric, p_label text, p_actor text, p_via text, p_run bigint) RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+declare s sources; c cards; p punches; v jsonb;
+begin
+  if h.state = 'returned' then perform refuse('not_waiting', format('Shelf %s was already brought back', h.id)); end if;
+  if h.kind <> 'clip' then perform refuse('bad_result', 'This is saved audio or footage, not a clip'); end if;
+  if h.card_id is null then
+    select * into s from sources where id = h.source_id;
+    v := make_card(s, p_brief, coalesce(p_label, h.label), coalesce(p_start, h.start_s), coalesce(p_end, h.end_s),
+                   coalesce(nullif(h.point, ''), h.label), p_note, h.type,
+                   jsonb_build_object('hook', '', 'notes', p_note, 'from_shelf', h.id, 'physique', false), null, null, p_actor, p_via, p_run);
+  else
+    c := lock_card(h.card_id);
+    if c.status <> 'shelved' then perform refuse('not_waiting', format('Card #%s is not on the shelf', c.id)); end if;
+    select * into p from punches where card_id = c.id and result = 'shelve' order by id desc limit 1;
+    if c.step = 6 then                                       -- it was ready and only waiting for an answer
+      update cards set status = 'open' where id = c.id;
+      v := jsonb_build_object('result', 'returned', 'card', c.id, 'version', c.current_version, 'step', 6);
+    elsif c.step in (4, 5) then
+      v := open_redo(c, p_actor, p_via, p_run, 'both', jsonb_build_object('from_shelf', h.id), p_note);
+    else
+      update cards set status = 'open' where id = c.id;
+      perform emit('card.resolved', c.source_id, c.id, c.current_version,
+                   jsonb_build_object('step', c.step, 'by', p_actor, 'via', p_via, 'note', p_note));
+      v := jsonb_build_object('result', 'returned', 'card', c.id, 'version', c.current_version, 'step', c.step);
+    end if;
+  end if;
+  update shelf set state = 'returned', returned_card = (v ->> 'card')::bigint where id = h.id;
+  perform emit('shelf.returned', h.source_id, null, null, jsonb_build_object('shelf', h.id, 'card', v -> 'card', 'by', p_actor));
+  return v;
+end $$;
+
+-- The admin sends a source back to the Producer after it failed twice.
+CREATE OR REPLACE FUNCTION cards.retry_source(p_source bigint) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+begin
+  perform owner_via();
+  update sources set failed_reason = null where id = p_source and failed_reason is not null;
+  if not found then perform refuse('not_stuck', format('Source %s is not waiting for you', p_source)); end if;
+  perform emit('source.received', p_source, null, null, '{"retry": true}');
+end $$;
+
+-- The one second look. "make" puts it back to work, with a better start, end or title if one was found.
+CREATE OR REPLACE FUNCTION cards.second_look(p_token text, p_choice text, p_note text, p_start numeric DEFAULT NULL::numeric, p_end numeric DEFAULT NULL::numeric, p_label text DEFAULT NULL::text) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare r runs; h shelf; v_same bigint;
+begin
+  r := run_for(p_token);
+  if r.agent <> 'second_look' then perform refuse('wrong_actor', 'This is for the second look'); end if;
+  select x.* into h from shelf x join events e on x.id = (e.payload ->> 'shelf')::bigint where e.id = r.event_id for update of x;
+  if h.look is distinct from 'waiting' then perform refuse('step_closed', 'This already had its second look'); end if;
+  perform need_text(p_note, 'note');
+  if p_choice = 'agree' then
+    update shelf set look = 'agreed', look_note = p_note where id = h.id;
+    return jsonb_build_object('result', 'agreed', 'shelf', h.id);
+  elsif p_choice = 'make' then
+    perform 1 from sources where id = h.source_id for update;      -- as pick_moment does, so two cannot slip in together
+    select id into v_same from cards c where c.source_id = h.source_id and c.id is distinct from h.card_id
+       and same_moment(c.start_s, c.end_s, coalesce(p_start, h.start_s), coalesce(p_end, h.end_s)) order by id limit 1;
+    if found then perform refuse('same_moment', format('Card #%s already covers this moment', v_same)); end if;
+    update shelf set look = 'make', look_note = p_note where id = h.id;
+    return from_shelf(h, r.brief_id, p_note, p_start, p_end, p_label, 'second_look', 'run', r.id);
+  end if;
+  perform refuse('bad_result', 'Choose agree or make');
+end $$;
+
+-- The Producer sets a moment or a waiting card aside. p_item: label, start_s, end_s, point, type, kind, reason, tried, rescue,
+-- use_by, and off_direction: true for a drop. Saving live audio or footage is not a rejection, so it gets no second look.
+CREATE OR REPLACE FUNCTION cards.shelve(p_token text, p_item jsonb, p_card bigint DEFAULT NULL::bigint) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare r runs; c cards; s sources; v_id bigint; v_kind text := coalesce(p_item ->> 'kind', 'clip');
+        v_drop boolean := coalesce((p_item ->> 'off_direction')::boolean, false);
+begin
+  r := run_for(p_token);
+  if r.agent <> 'producer' then perform refuse('wrong_actor', 'Only the Producer sets moments aside'); end if;
+  perform need_text(p_item ->> 'reason', 'reason');
+  if v_kind = 'clip' and not v_drop then
+    perform need_text(p_item ->> 'tried', 'tried');
+    perform need_text(p_item ->> 'rescue', 'rescue');
+  end if;
+  if p_card is not null then
+    c := lock_card(p_card);
+    perform check_cover(r, c, c.current_version);
+    if c.status <> 'stuck' or c.stuck_owner <> 'producer' then
+      perform refuse('not_waiting', format('Card #%s is not waiting for the Producer', c.id));
+    end if;
+    if v_drop then perform refuse('bad_result', 'Use the drop choice for a card that does not fit the direction'); end if;
+    v_id := shelve_card(c, 'producer', 'run', r.id, p_item ->> 'reason', p_item ->> 'tried', p_item ->> 'rescue', 'waiting');
+    return jsonb_build_object('result', 'shelved', 'shelf', v_id, 'card', c.id);
+  end if;
+  select * into s from sources where id = r.source_id for update;
+  if need_number(p_item, 'start_s') < 0 or need_number(p_item, 'end_s') <= need_number(p_item, 'start_s')
+     or need_number(p_item, 'end_s') > s.duration_s then
+    perform refuse('bad_proof', format('Start and end must be in order and inside the video (0 to %s s)', s.duration_s));
+  end if;
+  perform need_text(p_item ->> 'label', 'label');
+  select id into v_id from shelf h where h.source_id = s.id and h.kind = v_kind
+     and same_moment(h.start_s, h.end_s, (p_item ->> 'start_s')::numeric, (p_item ->> 'end_s')::numeric) limit 1;
+  if found then perform refuse('same_moment', format('This is already on the shelf as %s', v_id)); end if;
+  insert into shelf (source_id, kind, label, start_s, end_s, point, type, reason, tried, rescue, use_by, state, look, added_by, run_id)
+  values (s.id, v_kind, p_item ->> 'label', (p_item ->> 'start_s')::numeric, (p_item ->> 'end_s')::numeric,
+          coalesce(p_item ->> 'point', ''), coalesce(p_item ->> 'type', 'live_moment'), p_item ->> 'reason',
+          coalesce(p_item ->> 'tried', ''), coalesce(p_item ->> 'rescue', ''), (p_item ->> 'use_by')::date,
+          case when v_drop then 'dropped' else 'shelved' end, case when v_kind = 'clip' and not v_drop then 'waiting' end,
+          'producer', r.id) returning id into v_id;
+  if v_kind = 'clip' and not v_drop then
+    perform emit('shelf.second_look', s.id, null, null, jsonb_build_object('shelf', v_id));
+  end if;
+  return jsonb_build_object('result', case when v_drop then 'dropped' else 'shelved' end, 'shelf', v_id);
+end $$;
+
+-- Puts a card on the shelf as it is now. Returns the shelf number.
+CREATE OR REPLACE FUNCTION cards.shelve_card(c cards.cards, p_actor text, p_via text, p_run bigint, p_reason text, p_tried text, p_rescue text, p_look text) RETURNS bigint
+    LANGUAGE plpgsql
+    AS $$
+declare v_id bigint;
+begin
+  perform need_text(p_reason, 'reason');
+  if exists (select 1 from posts where card_id = c.id) then
+    perform refuse('sending_started', 'The Publisher has started sending this card');
+  end if;
+  insert into punches (card_id, version, step, actor, via, result, reason, run_id, proof)
+  values (c.id, c.current_version, c.step, p_actor, p_via, 'shelve', p_reason, p_run,
+          jsonb_build_object('redo_limit_hit', c.redo_limit_hit, 'status', c.status));
+  insert into shelf (source_id, card_id, kind, label, start_s, end_s, point, type, reason, tried, rescue, look, added_by, run_id)
+  values (c.source_id, c.id, 'clip', c.label, c.start_s, c.end_s, c.point, c.type, p_reason, coalesce(p_tried, ''),
+          coalesce(p_rescue, ''), p_look, p_actor, p_run) returning id into v_id;
+  update cards set status = 'shelved', stuck_owner = null, stuck_reason = null, redo_limit_hit = false where id = c.id;
+  perform emit('clip.shelved', c.source_id, c.id, c.current_version, jsonb_build_object('shelf', v_id, 'reason', p_reason));
+  if p_look = 'waiting' then perform emit('shelf.second_look', c.source_id, null, null, jsonb_build_object('shelf', v_id)); end if;
+  return v_id;
+end $$;
+
+-- The admin had shelve_after to answer. A clip they put on hold themselves stays where it is.
+CREATE OR REPLACE FUNCTION cards.shelve_unanswered() RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare c cards; n int := 0; v_after interval;
+begin
+  select shelve_after into v_after from settings;
+  for c in select * from cards where (status = 'open' and step = 6) or (status = 'stuck' and stuck_owner = 'admin')
+           order by id for update skip locked loop
+    if (select max(created_at) from events where card_id = c.id) < clock_timestamp() - v_after then
+      perform shelve_card(c, 'listener', 'listener', null, 'No answer from the admin in ' || v_after, null, 'Bring it back when you want it', null);
+      n := n + 1;
+    end if;
+  end loop;
+  return n;
+end $$;

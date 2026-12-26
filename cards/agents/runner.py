@@ -38,7 +38,7 @@ def run(job: Job, provider: str = "claude_code") -> dict:
     """{model, cost, tokens: {input, output, cache_read, cache_write}, turns, session, result, subtype, events, code}"""
     if provider not in PROVIDERS:
         raise ValueError(f"No provider called {provider}. Known: {', '.join(PROVIDERS)}")
-    return importlib.import_module(PROVIDERS[provider]).run(job)
+    return importlib.import_module(PROVIDERS[provider]).run(job) | {"provider": provider}
 
 
 def record(got: dict, model: str, ended: str, **more) -> dict:
@@ -47,4 +47,4 @@ def record(got: dict, model: str, ended: str, **more) -> dict:
     return {"model_asked": model, "model_used": got.get("model"), "input_tokens": t.get("input"), "output_tokens": t.get("output"),
             "cache_read_tokens": t.get("cache_read"), "cache_write_tokens": t.get("cache_write"), "cost_usd": got.get("cost"),
             "turns": got.get("turns"), "session_id": got.get("session"), "transcript": str(got["events"]) if got.get("events") else None,
-            "ended": ended, **more}
+            "ended": ended, "provider": got.get("provider"), **more}

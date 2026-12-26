@@ -10,9 +10,14 @@ hold only tables and data. Everything up to 0012 is one baseline.
 
 **Decision.**
 - `cards/db/functions/*.sql` hold every function, view, trigger and grant, current version only. Setup applies them after the migrations,
-  in one transaction; they are written so that applying them again changes nothing.
-- `cards/db/migrations/` hold tables, columns, constraints and data changes, never a function body.
-- `0001_baseline.sql` is the schema as of 0012. A database made before is compared with the baseline (the same comparison the tests use); if
-  it matches, it is marked as at the baseline, otherwise setup stops and shows the difference. Nothing is rebuilt.
+  in one transaction: it first drops every function in the schema (and the triggers and views with them), so an old function or an old
+  version of one never stays. `grants.sql` runs last and takes every permission away before giving the ones it lists.
+- `cards/db/migrations/` hold tables, columns, constraints and data changes, never a function body. A migration that changes a function's
+  arguments needs nothing more: the old version is dropped at the next setup.
+- `0001_baseline.sql` is the schema as of 0012. A database made before is compared with it, tables, constraints, indexes and sequences
+  only, before anything is changed. If they match it is marked as at the baseline and the later migrations follow; otherwise setup stops,
+  shows the difference and changes nothing. A database part of the way to 0012 is refused: it is brought to 0012 by an earlier version
+  first.
+- The tests check that the functions in a new database are exactly the ones in the files.
 
 **Consequences.** A function change is a normal diff of one file. History of a function is in git, not in the migrations.

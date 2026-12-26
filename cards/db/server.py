@@ -8,18 +8,26 @@ Everything lives in one owner-only folder outside the repo (CARDS_HOME, default 
   store/, clips/, media/, backups/              saved words, every version of every clip, fetched videos, backups
   .s.PGSQL.*     the socket. The server does not listen on the network at all.
 """
+import difflib
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess
+import tempfile
 
 import psycopg
 from psycopg import sql
 
 BIN = Path(os.environ.get("CARDS_PG_BIN") or "/Applications/Postgres.app/Contents/Versions/18/bin")   # CI points it at its own PostgreSQL 18
 MIGRATIONS = Path(__file__).parent / "migrations"
-LOGINS = ("cards_agent", "cards_listener", "cards_telegram", "cards_publisher", "cards_admin")
+FUNCTIONS = Path(__file__).parent / "functions"
+LAST = ("views.sql", "triggers.sql", "grants.sql")        # applied after the functions, in this order
+BASELINE = "0001_baseline.sql"
+BEFORE_BASELINE = ("0001_punch_card.sql", "0002_listener.sql", "0003_groundwork.sql", "0004_second_look_overlap.sql", "0005_food_and_titles.sql",
+                   "0006_dates_and_openings.sql", "0007_footage_labels.sql", "0008_plan_counts_as_change.sql", "0009_admin_role.sql",
+                   "0010_inference_log.sql", "0011_neutral_words.sql", "0012_telegram.sql")
+LOGINS = tuple(json.loads((Path(__file__).parent / "logins.json").read_text()))   # ADR-0008
 
 
 def home() -> Path:
@@ -107,14 +115,6 @@ log_min_error_statement = panic
 """)
 
 
-def earlier_admin(names) -> str | None:
-    """The admin's login in a database from before 0009_admin_role.sql, which renames it: the one login of ours with another name."""
-    extra = sorted({n for n in names if n.startswith("cards_") and n not in (*LOGINS, "cards_owner")})
-    if len(extra) > 1:
-        raise SystemExit(f"More than one login could be the admin: {', '.join(extra)}")
-    return extra[0] if extra else None
-
-
 def save_secrets(changes: dict) -> None:
     """Change secrets.json in one step, readable by this user only. A value of None takes the key away."""
     pw = {k: v for k, v in (passwords() | changes).items() if v is not None}
@@ -125,21 +125,12 @@ def save_secrets(changes: dict) -> None:
     part.replace(home() / "secrets.json")
 
 
-def rename_secrets() -> None:
-    """Save the admin's password under cards_admin, once its login has that name."""
-    pw = passwords()
-    if "cards_admin" not in pw and (old := earlier_admin(pw)):
-        save_secrets({"cards_admin": pw[old], old: None})
-
-
-def roles(admin_as: str | None = None) -> None:
-    """Create the logins and an empty database if they are not there. admin_as: the admin's login under its earlier name, for a
-    backup from before 0009_admin_role.sql; a database that still has that login keeps it until the migration renames it."""
-    rename_secrets()
+def roles() -> None:
+    """Create the logins and an empty database if they are not there."""
     pw = passwords()
     with connect("postgres", "postgres") as con:
         have = {r[0] for r in con.execute("select rolname from pg_roles")}
-        names = {role: role for role in LOGINS} | {"cards_admin": admin_as or earlier_admin(have) or "cards_admin"}
+        names = {role: role for role in LOGINS}
         if "cards_owner" not in have:
             con.execute("create role cards_owner nologin")
         for role, name in names.items():
@@ -164,13 +155,17 @@ def helpers() -> None:
         mark.write_text(text)
 
 
-def migrate() -> list[str]:
-    """Create what is missing, then apply each new migration in its own transaction."""
+def migrate(upto: str | None = None) -> list[str]:
+    """Create what is missing, apply each new migration in its own transaction, then every function file (ADR-0012). upto: stop
+    after that migration."""
     roles()
     done = []
     with connect("postgres") as con:
         con.execute("create table if not exists public.migrations (name text primary key, applied_at timestamptz default now())")
         have = {r[0] for r in con.execute("select name from public.migrations")}
+        if have and BASELINE not in have:
+            reach_baseline(con, have)
+            have.add(BASELINE)
         for f in sorted(MIGRATIONS.glob("*.sql")):
             if f.name in have:
                 continue
@@ -179,7 +174,79 @@ def migrate() -> list[str]:
                 con.execute("reset role")
                 con.execute("insert into public.migrations (name) values (%s)", [f.name])
             done.append(f.name)
+            if f.name == upto:
+                break
+        functions(con)
+        if upto:
+            return done
+        with con.transaction():
+            about = json.loads((Path(__file__).parent / "logins.json").read_text())
+            con.execute("delete from cards.logins where not (name = any(%s))", [list(about)])
+            for name, a in about.items():
+                con.execute("""insert into cards.logins values (%s, %s, %s)
+                               on conflict (name) do update set about = excluded.about, decides_as = excluded.decides_as""",
+                            [name, a["for"], a.get("decides_as")])
     return done
+
+
+def functions(con) -> None:
+    files = sorted(f for f in FUNCTIONS.glob("*.sql") if f.name not in LAST) + [FUNCTIONS / n for n in LAST]
+    with con.transaction():
+        con.execute("set local check_function_bodies = off")
+        con.execute("set local role cards_owner")
+        # Only what the files hold: an old function, or an old version of one, does not stay. Triggers and views go with them.
+        con.execute("""do $$ declare f regprocedure; begin
+                         for f in select p.oid from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'cards' loop
+                           execute format('drop function %s cascade', f);
+                         end loop; end $$""")
+        for f in files:
+            con.execute(f.read_text())
+        con.execute("reset role")
+
+
+def reach_baseline(con, have: set) -> None:
+    """A database made by the migrations before the baseline is marked as at it, once it is shown to be the same as a new one."""
+    if not set(BEFORE_BASELINE) <= have:
+        raise SystemExit(f"This database is older than the baseline: bring it to {BEFORE_BASELINE[-1]} with an earlier version first")
+    mine, new = schema(tables_only=True), reference_schema()
+    if mine != new:
+        diff = "\n".join(list(difflib.unified_diff(new, mine, "a new database", "this one", lineterm="", n=1))[:60])
+        raise SystemExit(f"This database differs from the baseline, so it was not marked. Nothing else changed.\n{diff}")
+    con.execute("insert into public.migrations (name) values (%s)", [BASELINE])
+
+
+def schema(tables_only: bool = False) -> list[str]:
+    """The schema as pg_dump writes it. tables_only: without functions, views, triggers and grants, which setup rebuilds."""
+    out = subprocess.run([str(BIN / "pg_dump"), "-h", str(home()), "-p", str(port()), "-U", "postgres", "-s", "-n", "cards", "cards"],
+                         env={**_env(), "PGPASSWORD": passwords()["postgres"]}, capture_output=True, text=True, check=True).stdout
+    lines = [line for line in out.splitlines() if not line.startswith(("\\restrict", "\\unrestrict"))]     # a random key per dump
+    if not tables_only:
+        return lines
+    kept, keep = [], True
+    for line in lines:
+        if line.startswith("-- Name: "):
+            keep = line.split("; Type: ")[1].split(";")[0] not in ("FUNCTION", "ACL", "TRIGGER", "VIEW")
+        if keep:
+            kept.append(line)
+    return kept
+
+
+def reference_schema() -> list[str]:
+    """The tables of a new database made from the baseline, in a server of its own that is gone afterwards."""
+    before = os.environ.get("CARDS_HOME")
+    with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+        os.environ["CARDS_HOME"] = tmp
+        try:
+            create()
+            start()
+            migrate(upto=BASELINE)
+            return schema(tables_only=True)
+        finally:
+            stop()
+            if before is None:
+                del os.environ["CARDS_HOME"]
+            else:
+                os.environ["CARDS_HOME"] = before
 
 
 def pending() -> list[str]:

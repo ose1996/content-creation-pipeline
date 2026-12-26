@@ -501,51 +501,61 @@ class Backup(Base):
                 server.stop()
 
 
-class EarlierAdmin(Base):
-    """A database from before 0009 named the admin's login and actor otherwise; here "boss" stands for that name."""
-    EARLIER = [(r"\bcards_admin\b", "cards_boss"), (r"\btell_admin\b", "tell_boss"), (r"\bneeds\.admin\b", "needs.boss"), (r"'admin, '", "'boss, '"),
-               (r"'admin'", "'boss'"), (r'"admin"', '"boss"'), ("The admin brought it back", "Boss brought it back")]
+class Baseline(Base):
+    """ADR-0012: a database made by the migrations before the baseline is marked as at it only when it is the same as a new one."""
 
-    def schema(self):
-        dump = subprocess.run([str(server.BIN / "pg_dump"), "-h", str(server.home()), "-p", str(server.port()), "-U", "postgres", "-s", "-n", "cards", "cards"],
-                              env={**server._env(), "PGPASSWORD": server.passwords()["postgres"]}, capture_output=True, text=True, check=True).stdout
+    AFTER = [f.name for f in sorted(server.MIGRATIONS.glob("*.sql")) if f.name != server.BASELINE]
+
+    def made_before(self):
+        """Turn the test database back into one the old migrations made: no later migration, the old names recorded."""
         with server.connect("postgres") as con:
-            return dump, con.execute("select * from cards.video_types order by name").fetchall()
+            con.execute("""drop table cards.logins;
+                           alter table cards.role_models drop column provider; alter table cards.runs drop column provider;
+                           alter table cards.inference drop column provider;
+                           create function cards.set_model(p_role text, p_model text) returns void language sql as 'select'""")
+            con.execute("delete from public.migrations where name = any(%s)", [[server.BASELINE, *self.AFTER]])
+            for name in server.BEFORE_BASELINE:
+                con.execute("insert into public.migrations (name) values (%s)", [name])
+        self.addCleanup(self.back_to_now)
 
-    def test_an_earlier_database_ends_up_like_a_new_one(self):
-        fresh = self.schema()
-        with tempfile.TemporaryDirectory(dir="/tmp") as new, tempfile.TemporaryDirectory(dir="/tmp") as old, \
-                mock.patch.dict(os.environ, {"CARDS_HOME": new, "CARDS_PORT": "5571"}):
-            for f in sorted(server.MIGRATIONS.glob("000[1-8]_*.sql")):
-                text = f.read_text()
-                for a, b in self.EARLIER:
-                    text = re.sub(a, b, text)
-                (Path(old) / f.name).write_text(text)
-            try:
-                server.create()
-                pw = server.passwords()
-                (Path(new) / "secrets.json").write_text(json.dumps({("cards_boss" if k == "cards_admin" else k): v for k, v in pw.items()}))
-                server.start()
-                with mock.patch.object(server, "MIGRATIONS", Path(old)):
-                    server.roles(admin_as="cards_boss")
-                    server.migrate()
-                boss = test_cards.psycopg.connect(host=new, port=5571, user="cards_boss", password=pw["cards_admin"], dbname="cards", autocommit=True)
-                with boss:
-                    boss.execute("select cards.set_model('editor', 'claude-opus-5-6')")
-                with server.connect("cards_listener") as con:
-                    con.execute("select tell_boss('the disk is full')")
-                self.assertEqual(server.migrate(), [f.name for f in sorted(server.MIGRATIONS.glob("*.sql")) if f.name >= "0009"])
-                self.assertIn("cards_admin", server.passwords())
-                with server.connect("cards_admin") as con:
-                    self.assertEqual(con.execute("select set_by from role_models where role = 'editor' order by id desc limit 1").fetchone()[0], "admin, cli")
-                    self.assertEqual(con.execute("select type from events where payload ->> 'reason' = 'the disk is full'").fetchone()[0], "needs.admin")
-                    self.assertEqual(con.execute("select count(*) from pg_roles where rolname = 'cards_boss'").fetchone()[0], 0)
-                upgraded = self.schema()
-            finally:
-                server.stop()
-        self.assertEqual(upgraded[1], fresh[1])
-        same = lambda dump: [line for line in dump.splitlines() if not line.startswith(("\\restrict", "\\unrestrict"))]     # a random key per dump
-        self.assertEqual(same(upgraded[0]), same(fresh[0]))
+    def back_to_now(self):
+        with server.connect("postgres") as con:
+            con.execute("delete from public.migrations where name = any(%s)", [list(server.BEFORE_BASELINE)])
+            con.execute("insert into public.migrations (name) values (%s) on conflict do nothing", [server.BASELINE])
+        server.migrate()
+
+    def test_the_same_database_is_marked_and_nothing_else_changes(self):
+        before = server.schema()
+        self.made_before()
+        self.assertEqual(server.migrate(), self.AFTER)
+        self.assertIn(server.BASELINE, {r[0] for r in self.sql("select name from public.migrations")})
+        self.assertEqual(server.schema(), before)
+
+    def test_a_different_database_is_not_marked(self):
+        self.made_before()
+        self.sql_plain("alter table cards.settings add column extra int")
+        self.addCleanup(self.sql_plain, "alter table cards.settings drop column extra")
+        with self.assertRaisesRegex(SystemExit, "differs from the baseline(.|\\n)*extra integer"):
+            server.migrate()
+        self.assertEqual(self.sql("select count(*) from pg_proc where proname = 'set_model' and pronargs = 2"), [(1,)])   # untouched
+        self.assertNotIn(server.BASELINE, {r[0] for r in self.sql("select name from public.migrations")})
+
+    def test_the_functions_in_the_database_are_the_ones_in_the_files(self):
+        import re
+        files = {m.lower() for f in server.FUNCTIONS.glob("*.sql") for m in re.findall(r"^CREATE OR REPLACE FUNCTION cards\.(\w+)\(", f.read_text(), re.M)}
+        have = {r[0] for r in self.sql("""select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                                          where n.nspname = 'cards'""")}
+        self.assertEqual(have, files)
+
+    def test_a_database_older_than_the_baseline_is_refused(self):
+        self.made_before()
+        self.sql_plain("delete from public.migrations where name = '0012_telegram.sql'")
+        with self.assertRaisesRegex(SystemExit, "older than the baseline"):
+            server.migrate()
+
+    def sql_plain(self, q):
+        with server.connect("postgres") as con:
+            con.execute(q)
 
 
 if __name__ == "__main__":

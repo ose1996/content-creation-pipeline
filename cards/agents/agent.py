@@ -67,7 +67,8 @@ class Agent:
                 raise runner.Paused("disk", "The disk is almost full")
         model = self.job["model"]
         try:
-            got = runner.run(runner.Job(task, model, system, config, BUDGET[self.role], folder, name, watch=watch))
+            got = runner.run(runner.Job(task, model, system, config, BUDGET[self.role], folder, name, watch=watch),
+                             self.job.get("provider") or "claude_code")
         except runner.Paused as p:
             spent = getattr(p, "spent", {})
             self.write_report(cost=spent.get("cost"), session=spent.get("session"), turns=spent.get("turns"), model=spent.get("model"))
