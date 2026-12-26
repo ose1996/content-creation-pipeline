@@ -22,7 +22,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from cards.creator import skillbook
+from cards.creator import skillbook, slots
 from cards.db import server
 from cards.runtime import launcher, procs
 
@@ -160,6 +160,8 @@ class Listener:
             self.con.execute("select skill_written(%s, %s, %s)", [p["id"], before, after])
             log.info("skill %s: %s -> %s (proposal %s, %s)", p["skill"], before, after, p["id"], p["state"])
         self.con.execute("select offer_rollbacks()")
+        if slots.path().exists():
+            self.con.execute("select review_timing()")                  # ADR-0018
 
     def look(self) -> None:
         """Note what the runs have started, end runs whose card was closed, and clear up what belongs to no run."""

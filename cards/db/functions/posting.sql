@@ -24,6 +24,28 @@ begin
   update posts set state = 'failed', absent_at = clock_timestamp(), absent_proof = p_proof where card_id = c.id and platform = p_platform;
 end $$;
 
+-- Posting is off: the Publisher keeps what it would have sent and tells the admin (ADR-0018). Never touches posts.
+CREATE OR REPLACE FUNCTION cards.dry_run(p_token text, p_card bigint, p_version integer, p_posts jsonb, p_text text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare r runs; c cards;
+begin
+  r := run_for(p_token);
+  c := lock_card(p_card);
+  perform check_cover(r, c, p_version);
+  if r.agent <> 'publisher' then perform refuse('wrong_actor', 'Only the Publisher makes a dry run'); end if;
+  if (select posting_enabled from settings) then perform refuse('posting_on', 'Posting is on, so this would not be a dry run'); end if;
+  if p_version is distinct from c.current_version or c.status <> 'open' or c.step <> 7 or not is_passed(c.id, c.current_version, 6) then
+    perform refuse('not_approved', format('Card #%s v%s is not approved', c.id, p_version));
+  end if;
+  if jsonb_typeof(p_posts) is distinct from 'object' or p_posts = '{}' then perform refuse('bad_proof', 'A dry run needs its posts'); end if;
+  perform need_text(p_text, 'text');
+  insert into dry_runs (card_id, version, posts, run_id) values (c.id, p_version, p_posts, r.id)
+  on conflict (card_id, version) do update set posts = excluded.posts, run_id = excluded.run_id, created_at = clock_timestamp();
+  insert into messages (kind, card_id, version, reason) values ('alert', c.id, p_version, p_text);
+end $$;
+
 -- The Publisher starts a post, only while posting is on (ADR-0001). A failed post may be sent again only within 10 minutes of a look
 -- that found nothing there, so a post is never made twice.
 CREATE OR REPLACE FUNCTION cards.post_begin(p_token text, p_card bigint, p_version integer, p_platform text) RETURNS jsonb

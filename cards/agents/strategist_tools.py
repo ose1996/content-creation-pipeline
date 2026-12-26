@@ -3,8 +3,9 @@ import json
 import os
 from pathlib import Path
 
+from cards.agents import timing
 from cards.agents.mcp import TEXT, many, obj, serve
-from cards.creator import skillbook
+from cards.creator import skillbook, slots
 from cards.db import server
 from cards.media import media
 
@@ -37,6 +38,9 @@ def main() -> None:
             out["editor_task"] = tasks[-1].read_text()           # what the Editor was asked, with the redo note
         return json.dumps(out, ensure_ascii=False)[:40000]
 
+    def times() -> str:
+        return json.dumps(timing.summary(job.get("timing") or [], str(slots.zone())), ensure_ascii=False)[:40000]
+
     def answer(why, covers, skill=None, old_text=None, new_text=None) -> str:
         waiting = {f["id"] for f in job["feedback"]}
         if not covers or not set(covers) <= waiting:
@@ -48,7 +52,9 @@ def main() -> None:
                 raise ValueError("a proposal changes the wording: give new_text")
             if len(new_text) - len(old_text or "") > MOST:
                 raise ValueError(f"that adds more than {MOST} characters. Make the smallest change; prefer replacing or removing a line")
-            skillbook.changed(book[skill]["path"].read_text(), old_text or "", new_text)    # refuses wording that isn't there once
+            after = skillbook.changed(book[skill]["path"].read_text(), old_text or "", new_text)    # refuses wording that isn't there once
+            if skill == slots.NAME:
+                slots.read(after)
         media.save(folder / "answer.json", {"why": why, "covers": covers, "skill": skill, "old_text": old_text, "new_text": new_text})
         return "recorded. You are done."
 
@@ -57,6 +63,7 @@ def main() -> None:
         ("skill", "One skill's whole text.", obj({"name": TEXT}), skill),
         ("clip", "What one version of a clip was made from: the edit plan, the Editor's handover and task, the checks and the Critic's verdict.",
          obj({"card": {"type": "integer"}, "version": {"type": "integer"}}), clip),
+        ("timing", "How posts did by time of day, by day and by kind of clip, a week after they went up.", obj({}), times),
         ("answer", "Your one answer. Ends the job. With skill, old_text and new_text it proposes a change: old_text is quoted exactly "
                    "from the skill (empty adds new_text at the end). Without them it says no change, and why says what is missing.",
          obj({"why": TEXT, "covers": many({"type": "integer"}), "skill": TEXT, "old_text": TEXT, "new_text": TEXT}, ["why", "covers"]), answer),

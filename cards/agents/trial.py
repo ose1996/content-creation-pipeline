@@ -20,7 +20,7 @@ import time
 
 from psycopg.rows import dict_row
 
-from cards.creator import skillbook
+from cards.creator import skillbook, slots
 from cards.db import backup, server
 from cards.media import media, share
 from cards.runtime import launcher
@@ -80,6 +80,9 @@ def side(con, card: int, version: int) -> dict:
 def run(a) -> None:
     j, real = a.job, server.home()
     p, limit = j["proposal"], float(j["limit_usd"])
+    if p["skill"] == slots.NAME:                                  # ADR-0018: only posting shows whether a time is better
+        a.ask("trial_done", {"clips": []}, 0)
+        return
     picks = [{"card": f["card"], "version": f["version"], "scope": f["scope"] or "both", "words": f["words"], "why": "feedback"}
              for f in j["feedback"] if f["kind"] == "redo"]
     picks += [{"card": o["card"], "version": o["version"], "scope": "edit", "words": AGAIN, "why": "other"} for o in j["others"]]

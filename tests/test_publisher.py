@@ -1,0 +1,212 @@
+"""ADR-0018: post times, dry runs and learning when to post. Nothing leaves the Mac: Telegram and rclone are stand-ins.
+
+Run: .venv/bin/python -m unittest tests.test_publisher
+"""
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import sys
+from unittest import mock
+from zoneinfo import ZoneInfo
+
+from psycopg.types.json import Jsonb
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from cards.agents import agent, publisher, timing, trial
+from cards.creator import skillbook, slots
+from cards.db import server
+from cards.media import share
+from tests import test_telegram
+from tests.test_cards import setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
+
+NY = ZoneInfo("America/New_York")
+TIMES = {"times": ["07:30", "10:00", "12:00", "18:00"], "most_per_day": 3, "apart_minutes": 150, "lead_minutes": 30}
+COPY = {"title": "Heel down", "caption": "Keep the heel down.", "hashtags": ["#squat"]}
+
+
+def at(day, clock):
+    return datetime.fromisoformat(f"2027-01-{day:02} {clock}").replace(tzinfo=NY)
+
+
+class Base(test_telegram.Base):
+    def setUp(self):
+        super().setUp()
+        f = self.home / "profile.json"
+        before = f.read_text()
+        f.write_text(json.dumps({**json.loads(before), "metricool": {"timezone": "America/New_York"}}))
+        self.addCleanup(f.write_text, before)
+        self.times(TIMES)
+        self.addCleanup(lambda: slots.path().unlink(missing_ok=True))
+        self.sql("update deliveries set state = 'done', lease_expires_at = null returning 1")
+        self.sql("update runs set ended_at = now() where ended_at is null returning 1")
+        self.sql("update settings set daily_runs = 100000 returning 1")
+
+    def times(self, cfg):
+        slots.path().write_text(json.dumps(cfg))
+
+    def job(self, name):
+        return self.con["cards_listener"].execute("select start_next_job(%s)", [Jsonb({name: 60})]).fetchone()[0]
+
+
+class Times(Base):
+    def fill(self, n, start, kind=None):
+        taken = []
+        for _ in range(n):
+            taken.append(slots.next_free(taken, start, kind))
+        return taken
+
+    def test_three_a_day_never_ten_and_twelve_and_every_time_gets_its_turn(self):
+        got = self.fill(24, at(4, "00:01"))
+        days = {}
+        for t in got:
+            days.setdefault(t.date(), []).append(f"{t:%H:%M}")
+        self.assertTrue(all(len(d) <= 3 and not {"10:00", "12:00"} <= set(d) for d in days.values()), days)
+        used = {t: sum(d.count(t) for d in days.values()) for t in TIMES["times"]}
+        self.assertTrue(all(used.values()), used)
+        self.assertLessEqual(abs(used["10:00"] - used["12:00"]), 2, used)
+        self.assertEqual(len(set(got)), 24)
+
+    def test_a_time_that_is_too_soon_is_not_used(self):
+        self.assertEqual(slots.next_free([], at(4, "17:45")), at(5, "07:30"))
+
+    def test_a_kind_of_clip_can_have_its_own_days_and_times(self):
+        self.times({**TIMES, "for": {"meal": {"days": ["sun"], "times": ["12:00"]}}})
+        self.assertEqual(slots.next_free([], at(4, "09:00"), "meal"), at(10, "12:00"))
+        self.assertEqual(slots.next_free([], at(4, "09:00"), "live_lift"), at(4, "10:00"))
+
+    def test_wrong_settings_are_refused(self):
+        for bad in ({}, {"times": ["7:30"]}, {"times": ["07:30"], "days": ["monday"]}, {"times": ["07:30"], "most_per_day": 0},
+                    {"times": ["07:30"], "for": {"meal": {"most_per_day": 2}}}, {"times": ["07:30"], "posting": True}):
+            with self.assertRaises(ValueError, msg=bad):
+                slots.read(json.dumps(bad))
+
+
+class Posts(Base):
+    def test_the_post_is_the_approved_words_and_says_what_is_wrong(self):
+        long = {**COPY, "title": "x" * 95}
+        proof = {"post_time": "2027-01-05T12:30:00+00:00", "platforms": ["facebook", "tiktok", "youtube"],
+                 "copy": {"facebook": COPY, "tiktok": long, "youtube": long}}
+        got = publisher.build(proof, "https://d/x", 120, 1000, "America/New_York", at(4, "09:00"))
+        self.assertEqual(got["youtube"]["send"]["text"], "Keep the heel down.\n\n#squat")
+        self.assertEqual(got["youtube"]["send"]["publicationDate"], {"dateTime": "2027-01-05T07:30:00", "timezone": "America/New_York"})
+        self.assertIs(got["youtube"]["send"]["youtubeData"]["madeForKids"], False)
+        self.assertEqual(got["youtube"]["faults"], [])
+        self.assertIn("120 s", got["facebook"]["faults"][0])
+        self.assertIn("95 characters", got["tiktok"]["faults"][0])
+        self.assertIn("passed", publisher.build(proof, "https://d/x", 30, 1, "UTC", at(6, "09:00"))["youtube"]["faults"][0])
+
+    def approve(self):
+        """A clip with a real file, approved with one tap."""
+        card = self.pick()
+        clip = Path(self.cloud) / "final.mp4"
+        clip.write_bytes(b"video")
+        self.sql("update card_versions set proposed_time = null where card_id = %s returning 1", card)
+        with mock.patch.object(type(self), "edit", type(self).edit):
+            source = self.sql("select source_id from cards where id = %s", card)[0][0]
+            self.punch("editor", card, 3, "pass", proof={"clip_path": str(clip), "video_sha256": sha("video"), "edit_sha256": sha("plan"),
+                       "duration_s": 28, "summary": "note", "copy": test_telegram.test_cards.COPY,
+                       "used": [{"source": source, "start_s": 10, "end_s": 38, "how": "picture"}]})
+        self.check(card)
+        self.review(card)
+        self.sql("update deliveries set state = 'done', lease_expires_at = null where consumer = 'agents' returning 1")
+        self.connect()
+        self.call("cards_admin", "telegram_send", card)
+        self.round()
+        m = self.sql("select id from messages where card_id = %s and kind = 'clip'", card)[0][0]
+        self.update(data=f"m{m}:pass")
+        return card, clip
+
+    def publish(self, job):
+        with mock.patch.dict(os.environ, {"CARDS_TOKEN": job["token"]}), mock.patch.object(share, "opens", return_value=True):
+            agent.Agent().publisher()
+        return self.con["cards_listener"].execute("select finish_job(%s, 'ok')", [job["run"]]).fetchone()[0]
+
+    def test_an_approval_gets_the_next_time_and_one_dry_run_and_nothing_is_posted(self):
+        card, _ = self.approve()
+        said = self.api.said()[-1]["text"]
+        self.assertIn("Approved for", said)
+        self.assertIn("nothing is posted", said)
+        planned = next(t for t, c, _ in slots.planned(self.con["cards_admin"]) if c == card)
+        self.assertIn(f"{planned.astimezone(NY):%H:%M}", TIMES["times"])
+        job = self.job("publisher")
+        self.assertEqual((job["agent"], job["card"]), ("publisher", card))
+        self.assertEqual(self.publish(job), "done")
+        posts = self.sql("select posts from dry_runs where card_id = %s", card)[0][0]
+        self.assertTrue(posts)
+        self.assertEqual([x["faults"] for x in posts.values()], [[]] * len(posts))
+        self.assertEqual(self.sql("select count(*) from posts where card_id = %s", card), [(0,)])
+        self.assertEqual(self.sql("select status, step from cards where id = %s", card), [("open", 7)])
+        self.round()
+        self.assertIn("Dry run, nothing was posted", self.api.said()[-1]["text"])
+        self.assertIsNone(self.job("publisher"))                                                # once per approval
+
+    def test_a_changed_file_is_told_and_not_linked(self):
+        card, clip = self.approve()
+        clip.write_bytes(b"other")
+        self.publish(self.job("publisher"))
+        posts = self.sql("select posts from dry_runs where card_id = %s", card)[0][0]
+        self.assertTrue(all("not the one that was approved" in x["faults"][0] and x["send"]["media"] == [] for x in posts.values()))
+
+    def test_no_dry_run_while_posting_is_on(self):
+        card, _ = self.approve()
+        job = self.job("publisher")
+        self.posting(True)
+        with self.refused("posting_on"):
+            self.con["cards_publisher"].execute("select dry_run(%s, %s, 1, %s, 'x')", [job["token"], card, Jsonb({"tiktok": {}})])
+
+
+class Learning(Base):
+    def setUp(self):
+        super().setUp()
+        for t in ("feedback", "results", "published"):
+            self.sql(f"delete from {t} returning 1")
+        self.sql("update proposals set state = 'declined' where state in ('trying', 'tried') returning 1")
+
+    def post(self, n, views, clock="12:00", age=7, platform="tiktok"):
+        up = datetime.combine((datetime.now() - timedelta(days=30 + n)).date(), datetime.strptime(clock, "%H:%M").time(), NY)
+        i = self.sql("insert into published (platform, key, url, title, posted_at) values (%s, %s, 'u', 'Squats', %s) returning id", platform, f"k{n}", up)[0][0]
+        self.sql("insert into results (published_id, day, numbers) values (%s, %s, %s) returning 1", i, up.date() + timedelta(days=age), Jsonb({"views": views}))
+
+    def test_posts_are_compared_at_the_same_age_with_their_own_platform(self):
+        for n in range(6):
+            self.post(n, 200 if n < 2 else 100, "18:00" if n < 2 else "07:30")
+        self.post(6, 90000, "18:00", age=60)                                                    # read too late to compare
+        posts = [dict(zip(("clip", "platform", "posted_at", "type", "about", "views", "read_on"), r)) for r in self.sql("select * from week_old_posts()")]
+        got = timing.summary([{**p, "posted_at": p["posted_at"].isoformat(), "views": float(p["views"])} for p in posts], "America/New_York")
+        self.assertEqual({g["time"]: (g["clips"], g["against_usual"]) for g in got["by_time"]}, {"07:00": (4, 1.0), "18:00": (2, 2.0)})
+
+    def test_enough_new_posts_ask_the_strategist_once_and_a_yes_writes_the_times(self):
+        ask = lambda n: self.con["cards_listener"].execute("select review_timing(%s)", [n]).fetchone()[0]      # noqa: E731
+        for n in range(5):
+            self.post(n, 100)
+        self.assertIsNone(ask(6))
+        first = ask(5)
+        self.assertIsNotNone(first)
+        self.assertIsNone(ask(5))
+        job = self.job("strategist")
+        context = self.call("cards_agent", "my_job", job["token"])
+        self.assertEqual((context["feedback"][0]["kind"], len(context["timing"])), ("timing", 5))
+        self.assertIn(slots.NAME, skillbook.editable())
+        p = self.con["cards_agent"].execute("select strategist_answer(%s, 'Evenings do better', %s, %s, '\"12:00\"', '\"13:00\"')",
+                                            [job["token"], Jsonb([first]), slots.NAME]).fetchone()[0]["proposal"]
+        self.con["cards_listener"].execute("select finish_job(%s, 'ok')", [job["run"]])
+        job = self.job("trial")
+        with mock.patch.dict(os.environ, {"CARDS_TOKEN": job["token"]}):
+            trial.run(agent.Agent())                                                            # no clip is edited for it
+        self.con["cards_listener"].execute("select finish_job(%s, 'ok')", [job["run"]])
+        self.assertEqual(self.sql("select state, cost_usd from proposals where id = %s", p), [("tried", 0)])
+        self.assertEqual(slots.load()["times"], TIMES["times"])
+        row = dict(zip(("skill", "old_text", "new_text"), self.sql("select skill, old_text, new_text from proposals where id = %s", p)[0]))
+        before, _ = skillbook.apply(row)
+        self.assertEqual(slots.load()["times"], ["07:30", "10:00", "13:00", "18:00"])
+        skillbook.restore({**row, "version_before": before})
+        self.assertEqual(slots.load(), TIMES)
+        with self.assertRaises(ValueError):
+            skillbook.apply({**row, "new_text": '"noon"'})
+        self.assertEqual(slots.load(), TIMES)
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

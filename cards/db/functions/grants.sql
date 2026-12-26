@@ -7,7 +7,7 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA cards FROM PUBLIC, cards_admin, cards_agen
 
 GRANT USAGE ON SCHEMA cards TO cards_admin, cards_agent, cards_listener, cards_publisher, cards_telegram;
 GRANT SELECT ON TABLE cards.account_results, cards.arrivals, cards.briefs, cards.card_stretches, cards.card_versions,
-  cards.candidates, cards.cards, cards.chores, cards.consumers, cards.deliveries, cards.events, cards.feedback, cards.footage, cards.footage_kinds, cards.inference, cards.lines, cards.logins,
+  cards.candidates, cards.cards, cards.chores, cards.consumers, cards.deliveries, cards.dry_runs, cards.events, cards.feedback, cards.footage, cards.footage_kinds, cards.inference, cards.lines, cards.logins,
   cards.listener_status, cards.passes_done, cards.pauses, cards.posts, cards.proposals, cards.published, cards.punches, cards.questions, cards.results,
   cards.reversals, cards.role_models, cards.roles, cards.seen, cards.settings, cards.shelf, cards.sources, cards.steps, cards.topics, cards.uses,
   cards.verdicts, cards.video_types TO cards_admin, cards_listener, cards_publisher, cards_telegram;
@@ -27,7 +27,7 @@ GRANT EXECUTE ON FUNCTION cards.my_job, cards.punch TO cards_agent, cards_publis
 GRANT EXECUTE ON FUNCTION cards.beat, cards.chore_ended, cards.chore_started, cards.end_run, cards.finish_job,
   cards.label_failed, cards.note_arrival, cards.note_skills, cards.pause_work, cards.recover, cards.resume_work,
   cards.runs_to_stop, cards.save_labels, cards.save_results, cards.shelve_unanswered, cards.start_next_job, cards.start_run,
-  cards.tell_admin, cards.offer_rollbacks, cards.skill_written TO cards_listener;
-GRANT EXECUTE ON FUNCTION cards.post_absent, cards.post_begin, cards.post_update TO cards_publisher;
+  cards.tell_admin, cards.offer_rollbacks, cards.review_timing, cards.skill_written TO cards_listener;
+GRANT EXECUTE ON FUNCTION cards.dry_run, cards.post_absent, cards.post_begin, cards.post_update TO cards_publisher;
 GRANT EXECUTE ON FUNCTION cards.telegram_answer, cards.telegram_claim, cards.telegram_failed, cards.telegram_linked,
   cards.telegram_sent, cards.telegram_skip, cards.telegram_take, cards.telegram_wait TO cards_telegram;

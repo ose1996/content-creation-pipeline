@@ -1,6 +1,6 @@
 """The skills the Strategist may change, and writing a change the admin accepted (ADR-0015).
 
-Changeable: each role's private skills (profile.json "skills") and the pack's notes for a role. The roles' own prompts in agents/
+Changeable: each role's private skills (profile.json "skills"), the pack's notes for a role, and the post times (ADR-0018). The roles' own prompts in agents/
 belong to the engine and change only through code review. Every version that is replaced is kept, under versions/<hash>.md beside
 the file, so a change can always be rolled back.
 """
@@ -8,7 +8,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from cards.creator import pack, profile
+from cards.creator import pack, profile, slots
 from cards.db import server
 
 ROLES = ("producer", "editor", "critic", "labeler")
@@ -24,6 +24,8 @@ def editable() -> dict[str, dict]:
             found.append((path.parent.name if path.name == "SKILL.md" else path.stem, path))
         for name, path in found:
             out.setdefault(name, {"path": Path(path), "roles": []})["roles"].append(role)
+    if slots.path().exists():
+        out[slots.NAME] = {"path": slots.path(), "roles": ["publisher"]}
     return out
 
 
@@ -66,6 +68,8 @@ def apply(p: dict) -> tuple[str, str]:
     """Write an accepted proposal. Returns the labels before and after."""
     path = editable()[p["skill"]]["path"]
     before = path.read_text()
+    if p["skill"] == slots.NAME:
+        slots.read(changed(before, p["old_text"], p["new_text"]))
     after = _bump(changed(before, p["old_text"], p["new_text"]))
     _keep(path, before)
     path.write_text(after)

@@ -3,6 +3,7 @@
 It holds a run token, does the job, punches the card, and writes a short report for the listener ($CARDS_REPORT). Finished
 work is saved in the version's folder first, so a run that is cut off is carried on (ADR-0004).
 """
+from datetime import datetime
 from decimal import Decimal
 import json
 import os
@@ -13,10 +14,10 @@ import sys
 import psycopg
 from psycopg.types.json import Jsonb
 
-from cards.agents import runner, trial
+from cards.agents import publisher, runner, trial
 from cards.creator import pack, profile
 from cards.db import server
-from cards.media import clip, media
+from cards.media import clip, media, share
 
 NEAR = 300                                                       # seconds around the moment the Editor may use
 BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2, "strategist": 4,     # dollars for one run, a stop for a run that went wrong
@@ -311,13 +312,37 @@ class Agent:
         self.claude(task, folder, "producer_tools", {"PDIR": str(folder), "PASS": step, "CARDS_TOKEN": os.environ["CARDS_TOKEN"]},
                     budget=min(BUDGET["producer"], round(REVIEW + MOMENT * len(left), 2)) if kind == "review" else None)
 
+    def publisher(self) -> None:
+        """ADR-0018: what would be posted, exactly as approved. Plain code, with the Publisher's own login."""
+        c = self.card()
+        v = c["version"]
+        with server.connect("cards_publisher") as con:
+            if con.execute("select posting_enabled from settings").fetchone()[0]:
+                sys.exit("posting is on, but the Publisher can only make dry runs so far")
+            approved = con.execute("""select proof from punches where card_id = %s and version = %s and step = 6 and result = 'pass'
+                                       order by id desc limit 1""", [c["id"], v["version"]]).fetchone()[0]
+            path, link, wrong = Path(approved["clip_path"]), "", []
+            if not path.exists() or media.sha256(path) != approved["video_sha256"]:
+                wrong.append("the video file is not the one that was approved")
+            else:
+                try:
+                    link = share.upload(c["id"], v["version"], path, approved["video_sha256"])
+                    if not share.opens(link):
+                        wrong.append("the Drive link doesn't open for everyone")
+                except ValueError as e:
+                    wrong.append(f"the video has no link: {e}")
+            zone = profile.load()["metricool"].get("timezone", "UTC")
+            posts = publisher.build(approved, link, float(v["duration_s"]), path.stat().st_size if path.exists() else 0, zone,
+                                    datetime.now().astimezone(), wrong)
+            con.execute("select dry_run(%s, %s, %s, %s, %s)", [os.environ["CARDS_TOKEN"], c["id"], v["version"], Jsonb(posts), publisher.told(posts, zone)])
+
     def strategist(self) -> None:
         """ADR-0015: the admin's waiting words, the clips behind them and the skills. One answer: a proposal or no change."""
         folder = server.home() / "strategist" / f"run{self.job['job']['run']}"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         answer = folder / "answer.json"
         if not answer.exists():
-            media.save(folder / "job.json", {k: self.job[k] for k in ("feedback", "cards", "proposals")})
+            media.save(folder / "job.json", {k: self.job[k] for k in ("feedback", "cards", "proposals", "timing")})
             words = "\n".join(f"#{f['id']} {f['kind']}" + (f" on card {f['card']} v{f['version']}" if f["card"] else "")
                               + (f" (a reply to proposal {f['proposal']})" if f["proposal"] else "") + ": " + json.dumps(f["words"], ensure_ascii=False)
                               for f in self.job["feedback"])
@@ -338,7 +363,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))         # so everything open is closed properly
     a = Agent()
     print(a.role, "run", a.job.get("job", {}).get("run"), flush=True)
-    role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "producer.second_look": a.second_look, "strategist": a.strategist,
+    role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "producer.second_look": a.second_look, "strategist": a.strategist, "publisher": a.publisher,
             **{f"producer{p}": a.producer for p in ("", ".picture", ".words", ".match")},
             "trial": lambda: trial.run(a)}.get(a.work)
     if role is None:

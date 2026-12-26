@@ -23,7 +23,6 @@ from cards.runtime import chores, procs
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLES = ("producer", "editor", "checks", "critic", "publisher", "strategist", "trial")
-BUILT = ("producer", "editor", "checks", "critic", "strategist", "trial")
 PASSES = {"producer": ("picture", "words", "match", "review", "second_look")}   # review is the Producer's main run (ADR-0016)
 MAIN = "review"
 DEFAULT = {"producer": ("second_look",)}                        # on when no passes are named: the passes that find are switched on by name
@@ -41,8 +40,6 @@ def load() -> dict:
         passes = role.get("passes")
         if passes is not None and (not passes or not set(passes) <= set(PASSES.get(name, ()))):
             raise ValueError(f"agents.json: the {name}'s passes are {', '.join(PASSES.get(name, ())) or 'none'}")
-        if "command" not in role and name not in BUILT and not passes:
-            raise ValueError(f"agents.json: the {name} is not built yet, so it needs a command")
         if "command" in role and not (role["command"] and os.path.isabs(role["command"][0])):
             raise ValueError(f"agents.json: {name} needs a command with an absolute path")
         if not isinstance(role.get("seconds"), int) or role["seconds"] < 1:

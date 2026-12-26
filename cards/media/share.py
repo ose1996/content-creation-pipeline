@@ -6,6 +6,8 @@ The link is open to anyone who has it, so it can be watched on a phone and used 
 import hashlib
 import json
 from pathlib import Path
+import urllib.request
+from urllib.parse import urlsplit
 
 from cards.creator import profile
 from cards.media import drive
@@ -35,6 +37,15 @@ def upload(card: int, version: int, path: Path, sha256: str, name: str = "") -> 
         if not same(target, path.stat().st_size, sha256, md5):
             raise ValueError("The copy on Drive is not complete")
     return drive._rclone("link", target).strip()
+
+
+def opens(link: str) -> bool:
+    """Can anyone with the link open it, without signing in?"""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(link, method="GET"), timeout=20) as r:
+            return r.status == 200 and "accounts." not in urlsplit(r.url).netloc
+    except (OSError, ValueError):
+        return False
 
 
 def same(target: str, size: int, sha256: str, md5: str) -> bool:

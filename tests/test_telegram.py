@@ -190,16 +190,17 @@ class Connecting(Base):
 
 
 class Clips(Base):
-    def test_a_ready_clip_comes_as_a_checked_link_with_three_buttons(self):
+    def test_a_ready_clip_comes_as_a_checked_link_with_its_buttons(self):
         old = self.clip()                                                                # ready before Telegram was connected
         self.connect()
         card = self.clip()
         self.round()
         self.assertIsNone(self.message(old))
         m = self.message(card)
-        text, keys = self.api.said()[-1]["text"], self.api.said()[-1]["reply_markup"]["inline_keyboard"][0]
+        text = self.api.said()[-1]["text"]
+        keys = [k for row in self.api.said()[-1]["reply_markup"]["inline_keyboard"] for k in row]
         self.assertIn(f"https://drive.example/Clips/card{card}-v1-", text)
-        self.assertEqual([k["text"] for k in keys], ["Approve", "Redo", "Drop"])
+        self.assertEqual([k["text"] for k in keys], ["Approve", "Another time", "Redo", "Drop"])
         self.assertEqual(m["link"].split("/")[-1], text.split("\n")[1].split("/")[-1])
         uploaded = (self.cloud / m["link"].split("drive.example/")[1]).read_bytes()
         self.assertEqual(uploaded, Path(self.sql("select clip_path from card_versions where card_id = %s", card)[0][0]).read_bytes())

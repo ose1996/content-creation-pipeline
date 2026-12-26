@@ -22,3 +22,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0015](0015-the-strategist-learns-in-a-copy.md) | The Strategist proposes one skill change at a time, tried in a copy of the system |
 | [0016](0016-the-producer-finds-in-passes.md) | The Producer finds moments in passes, and only its review makes cards |
 | [0017](0017-a-clip-covers-what-is-said-in-it.md) | A clip covers what is said in it, and the review's limit grows with its moments |
+| [0018](0018-posting-is-plain-code.md) | Posting is plain code, tried as a dry run, at times the results can change |

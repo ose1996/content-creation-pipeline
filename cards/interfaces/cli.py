@@ -17,7 +17,8 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from cards.creator import pack, profile
+from cards.agents import publisher
+from cards.creator import pack, profile, slots
 from cards.db import backup, server
 from cards.media import media
 from cards.runtime import chores, launcher, service
@@ -159,6 +160,8 @@ def cmd_show(a) -> None:
         print(f"Clip    {v['clip_path'] or 'not made yet'}\nTime    {when(v['proposed_time'])}")
         for platform, copy in (v["copy"] or {}).items():
             print(f"{platform.capitalize():<10}{copy['title']}\n          {copy['caption']} {' '.join(copy['hashtags'])}")
+        if d := con.execute("select posts from dry_runs where card_id = %s and version = %s", [a.card, c["current_version"]]).fetchone():
+            print("\n" + publisher.told(d["posts"], str(slots.zone())))
         if c["facts"]:
             print("\nFacts: confirm each of these before you approve")
             for f in c["facts"]:
@@ -208,6 +211,11 @@ def cmd_approve(a) -> None:
     proof = {}
     if a.time:
         proof["post_time"] = a.time.isoformat()
+    else:
+        with admin() as con:
+            row = con.execute("select current_version v from cards where id = %s", [a.card]).fetchone()
+            if row and (slot := slots.for_card(con, a.card, a.version or row["v"])):
+                proof["post_time"] = slot.isoformat()
     if a.platform:
         proof["platforms"] = sorted(set(a.platform))
     decide(a, "pass", proof=proof)
@@ -657,8 +665,12 @@ def checks():
     except (OSError, ValueError):
         off = False
     yield "Claude updates", off, "automatic updates are off" if off else 'DISABLE_AUTOUPDATER is not "1" in ~/.claude/settings.json'
-    for name, phase in (("Producer", 5), ("Publisher", 7)):
-        yield name, None, f"not built yet (step {phase})"
+    yield "Producer", None, "not built yet (step 5)"
+    yield "Publisher", None, "makes dry runs only; it can't post yet (ADR-0018)"
+    try:
+        yield "Post times", bool(slots.load()) or None, ", ".join(slots.load().get("times", [])) or "no posting.json, so approving asks for a time"
+    except (ValueError, TypeError) as e:
+        yield "Post times", False, str(e)
 
 
 def cmd_doctor(a) -> None:

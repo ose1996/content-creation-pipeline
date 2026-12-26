@@ -176,7 +176,7 @@ A bot (`cards/interfaces/telegram.py`, plain code) sends each clip that is ready
 - A clip is uploaded through rclone to the Drive folder in `profile.json` (`"telegram": {"clips_folder": "..."}`), checked by size and
   hash, and sent as a link anyone who has it can open, with Approve, Redo and Drop. Each version is its own file; nothing there is
   changed or deleted. A clip that can't be uploaded or sent is tried three times, then becomes an alert.
-- Approve records the approval only; posting is a separate switch. Without a planned post time the bot asks for one. Redo asks what to
+- Approve records the approval only; posting is a separate switch. Without `posting.json` or a planned post time the bot asks for one. Redo asks what to
   change (the video, only the words or both) and what is wrong; drop asks why. The words go on exactly as typed, as the admin's.
 - A question or a stuck card can be answered by replying to it, which sends the card on, or dropped. Work that stopped for everyone
   (signed out, the daily limit) is one message.
@@ -185,6 +185,15 @@ A bot (`cards/interfaces/telegram.py`, plain code) sends each clip that is ready
   `cards telegram send 9` sends a clip that was already waiting.
 - Anything typed that answers no message is kept for the Strategist as a rule. A proposed skill change comes with its old and new
   wording, how each clip did before and after, links to both, and Yes / No; a reply to it goes to the Strategist.
+
+## The Publisher (ADR-0018)
+
+Dry runs only so far: it can't post. Switch it on with the role `publisher` in `agents.json` (`{"seconds": 600}`). After an approval it builds
+what each platform would be given, checks it, and sends that as a message; `cards show 12` prints it too.
+
+Post times are in `posting.json` in the private folder (`cards/creator/slots.py`). With it, Approve takes the next free time and says which
+clips go out just before and after; "Another time" asks for one. After every 40 clips that have been up for a week, the Strategist looks at how
+times and days did and may propose a change to that file.
 
 ## How the system learns (ADR-0015)
 

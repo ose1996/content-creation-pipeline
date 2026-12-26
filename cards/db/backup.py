@@ -1,7 +1,7 @@
 """Backups of what cannot be made again: the database, the brief, rules, skills and settings. Never passwords or footage.
 
   backups/<day-time>/cards.dump     the database
-  backups/<day-time>/private.tar.gz profile, agents.json, plan, rules, skills, the creator pack, and the edit and verdict of every clip
+  backups/<day-time>/private.tar.gz profile, post times, agents.json, plan, rules, skills, the creator pack, and the edit and verdict of every clip
 Restoring goes into an empty folder, so it can never overwrite a working system.
 """
 from datetime import datetime
@@ -16,7 +16,7 @@ from cards.creator import pack
 from cards.db import server
 
 KEEP = 14
-PRIVATE = ("profile.json", "agents.json", "plan.md", "plan-gaps.md", "HANDOFF.md", "rules", "skills", "share")
+PRIVATE = ("profile.json", "posting.json", "versions", "agents.json", "plan.md", "plan-gaps.md", "HANDOFF.md", "rules", "skills", "share")
 
 
 def _pg(tool: str, *args) -> None:

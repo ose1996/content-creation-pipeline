@@ -27,6 +27,32 @@ begin
   return add_feedback('rule', p_words, v_via);
 end $$;
 
+-- Posts whose views were read about a week after they went up, the first such reading of each (ADR-0018). Not granted to anyone.
+CREATE OR REPLACE FUNCTION cards.week_old_posts() RETURNS TABLE(clip text, platform text, posted_at timestamptz, type text, about text, views numeric, read_on date)
+    LANGUAGE sql STABLE
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+  select distinct on (p.id) coalesce('card ' || p.card_id, 'posted ' || to_char(p.posted_at at time zone 'UTC', 'YYYY-MM-DD HH24')), p.platform,
+         p.posted_at, c.type, coalesce(c.label, nullif(p.title, ''), left(p.caption, 120)), (r.numbers ->> 'views')::numeric, r.day
+    from published p join results r on r.published_id = p.id left join cards c on c.id = p.card_id
+   where r.day - p.posted_at::date between 7 and 9 and r.numbers ->> 'views' is not null
+   order by p.id, r.day
+$$;
+
+-- Asks the Strategist to look at the post times once enough new clips are a week old. One question at a time.
+CREATE OR REPLACE FUNCTION cards.review_timing(p_clips integer DEFAULT 40) RETURNS bigint
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare v_last date; n int;
+begin
+  if exists (select 1 from feedback where kind = 'timing' and run_id is null) then return null; end if;
+  select max(created_at)::date into v_last from feedback where kind = 'timing';
+  select count(distinct clip) into n from week_old_posts() where v_last is null or read_on > v_last;
+  if n < p_clips then return null; end if;
+  return add_feedback('timing', format('%s more clips have been up for a week. Which times and days did what kind of clip do well at?', n), 'system');
+end $$;
+
 -- The Strategist's answer, once per run: a proposal or no change. Either way it has read all the feedback that was waiting.
 CREATE OR REPLACE FUNCTION cards.strategist_answer(p_token text, p_why text, p_feedback jsonb, p_skill text DEFAULT NULL::text, p_old text DEFAULT NULL::text, p_new text DEFAULT NULL::text) RETURNS jsonb
     LANGUAGE plpgsql SECURITY DEFINER
@@ -159,7 +185,7 @@ CREATE OR REPLACE FUNCTION cards.offer_rollbacks() RETURNS integer
     AS $$
 declare p proposals; v_after numeric; v_before numeric; n int := 0; v_count int;
 begin
-  for p in select * from proposals where state = 'applied' and rollback_offered_at is null for update loop
+  for p in select * from proposals where state = 'applied' and rollback_offered_at is null and skill <> 'posting-times' for update loop
     select count(*), avg((result = 'redo')::int) into v_count, v_after from (
       select result from punches where step = 6 and actor = 'admin' and result in ('pass', 'redo') and created_at > p.applied_at
        order by id limit 5) x;

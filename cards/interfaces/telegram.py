@@ -20,6 +20,7 @@ import urllib.request
 import psycopg
 from psycopg.rows import dict_row
 
+from cards.creator import slots
 from cards.db import server
 from cards.media import share
 
@@ -80,8 +81,8 @@ def clip_text(con, m: dict) -> str | None:
     lines = [f"#{m['card_id']} v{m['version']}: {c['label']}", m["link"], ""]
     for platform, copy in sorted((c["copy"] or {}).items()):
         lines.append(f"{platform.capitalize()}: {copy['title']}\n{copy['caption']} {' '.join(copy.get('hashtags') or [])}".strip())
-    when = c["proposed_time"]
-    lines += ["", f"Post time: {when.astimezone():%a %d %b %H:%M}" if when else "Post time: none planned yet"]
+    when = slots.for_card(con, m["card_id"], m["version"])
+    lines += ["", f"Post time if you approve now: {when.astimezone(slots.zone()):%a %d %b %H:%M}" if when else "Post time: none planned yet"]
     if c["critic_not_satisfied"]:
         lines.append(f"The Critic would send it back: {c['critic_not_satisfied']}")
     return "\n".join(lines)
@@ -125,6 +126,7 @@ def proposal_text(con, m: dict) -> tuple[str, dict]:
     t = p["trial"] or {}
     lines = [f"Skill change #{p['id']} to {p['skill']}", f"Why: {p['why']}", "",
              f"Was: {_quote(p['old_text'])}" if p["old_text"] else "Added at the end:", f"Now: {_quote(p['new_text'])}", "",
+             "A post time can't be tried on old clips. The next weeks' posts will show it." if p["skill"] == slots.NAME else
              f"Tried on {len(t.get('clips', []))} clip(s), ${p['cost_usd'] or 0:.2f}" + (f", {t['stopped']}" if t.get("stopped") else "") + ":"]
     for c in t.get("clips", []):
         about = f"your words {_quote(c['words'], 200)}" if c["why"] == "feedback" else "approved before, edited again"
@@ -148,8 +150,8 @@ def send_due(con, bot: Bot, chat: int) -> None:
                         continue
                     m["link"] = share.upload(m["card_id"], m["version"], Path(v["clip_path"]), v["video_sha256"])
                     con.execute("select telegram_linked(%s, %s)", [m["id"], m["link"]])
-                text, keys = clip_text(con, m), buttons([[("Approve", f"m{m['id']}:pass"), ("Redo", f"m{m['id']}:redo"),
-                                                          ("Drop", f"m{m['id']}:drop")]])
+                text, keys = clip_text(con, m), buttons([[("Approve", f"m{m['id']}:pass"), ("Another time", f"m{m['id']}:time")],
+                                                         [("Redo", f"m{m['id']}:redo"), ("Drop", f"m{m['id']}:drop")]])
                 if text is None:
                     con.execute("select telegram_skip(%s, 'it moved on before it was sent')", [m["id"]])
                     continue
@@ -209,6 +211,8 @@ class Chat:
         return self.con.execute("select * from messages where id = %s", [mid]).fetchone()
 
     def answer(self, chat: int, m, result: str, **kw) -> None:
+        if result == "pass" and m["kind"] == "clip" and not kw.get("time"):
+            kw["time"] = slots.for_card(self.con, m["card_id"], m["version"])
         try:
             r = self.con.execute("select telegram_answer(%s, %s, %s, %s, %s) r",
                                  [m["id"], result, kw.get("scope"), kw.get("words"), kw.get("time")]).fetchone()["r"]
@@ -223,12 +227,19 @@ class Chat:
                 self.bot("editMessageReplyMarkup", chat_id=chat, message_id=m["chat_message_id"], reply_markup={"inline_keyboard": []})
             except Refused:
                 pass
-        done = {"pass": "Approved. Posting is off, so nothing is posted",
+        done = {"pass": self.approved(m) if result == "pass" else "",
                 "redo": "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on",
                 "yes": "Accepted. It is written into the skill in a minute", "no": "Turned down", "keep": "Kept",
                 "rollback": "The old version goes back in a minute"}[result]
         head = f"Skill change #{m['proposal_id']}" if m["kind"] == "proposal" else f"#{m['card_id']} v{r.get('version', m['version'])}"
         self.say(chat, f"{head}: {done}.")
+
+    def approved(self, m) -> str:
+        at = next((t for t, card, _ in slots.planned(self.con) if card == m["card_id"]), None)
+        off = not self.con.execute("select posting_enabled p from settings").fetchone()["p"]
+        around = slots.around(self.con, m["card_id"])
+        return (f"Approved for {at.astimezone(slots.zone()):%a %d %b %H:%M}" if at else "Approved") + (
+            ". Posting is off, so nothing is posted" if off else "") + (f".\n{around}" if around else "")
 
     def ask(self, chat: int, m, waiting: dict, text: str, keys: dict | None = None) -> None:
         prompt = self.say(chat, text, reply_markup=keys or {"force_reply": True, "input_field_placeholder": "Your words"})
@@ -246,6 +257,8 @@ class Chat:
             self.answer(chat, m, action)
         elif action == "pass":
             self.answer(chat, m, "pass")
+        elif action == "time" and m["kind"] == "clip":
+            self.ask(chat, m, {"for": "time"}, f"#{m['card_id']}: when should it be posted? Like 2026-12-27 19:00. That approves it.")
         elif action == "redo":
             self.bot("editMessageReplyMarkup", chat_id=chat, message_id=m["chat_message_id"],
                      reply_markup=buttons([[(text, f"m{m['id']}:{key}") for key, text in SCOPES.items()]]))
@@ -285,7 +298,8 @@ class Chat:
             self.answer(chat, m, "answer", words=text)
         elif kind == "time":
             try:
-                when = datetime.fromisoformat(text.strip()).astimezone()
+                when = datetime.fromisoformat(text.strip())
+                when = when if when.tzinfo else when.replace(tzinfo=slots.zone())
             except ValueError:
                 self.say(chat, "That is not a time. Send one like 2026-12-27 19:00")
                 return

@@ -159,6 +159,7 @@ begin
   end if;
   if r.agent = 'strategist' then                                -- ADR-0015: the waiting feedback, its clips and the latest proposals
     return jsonb_build_object('agent', r.agent, 'model', r.model, 'provider', r.provider,
+      'timing', (select coalesce(jsonb_agg(to_jsonb(w) order by w.posted_at), '[]') from week_old_posts() w),
       'feedback', (select coalesce(jsonb_agg(jsonb_build_object('id', f.id, 'kind', f.kind, 'words', f.words, 'card', f.card_id,
                      'version', f.version, 'proposal', f.proposal_id, 'at', f.created_at) order by f.id), '[]') from feedback f where f.run_id is null),
       'cards', (select coalesce(jsonb_agg(jsonb_build_object('card', c.id, 'label', c.label, 'type', c.type, 'status', c.status,
@@ -269,6 +270,10 @@ begin
   select * into c from cards where id = e.card_id;
   if c.status = 'stuck' and c.stuck_owner = 'producer' then
     return query select 'producer', c.step, null::text;
+  elsif c.status = 'open' and c.step = 7 and not (select posting_enabled from settings) and exists (
+      select 1 from dry_runs d where d.card_id = c.id and d.version = c.current_version and d.created_at > (
+        select max(p.created_at) from punches p where p.card_id = c.id and p.version = c.current_version and p.step = 6 and p.result = 'pass')) then
+    return;                                                  -- ADR-0018: its dry run is made, and that is all while posting is off
   elsif c.status = 'open' and c.step in (3, 4, 5, 7) then
     return query select s.actor, s.step, null::text from steps s where s.step = c.step;
   end if;

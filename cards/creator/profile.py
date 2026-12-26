@@ -1,4 +1,5 @@
 """What belongs to this creator, not to the engine: profile.json in the private folder. Every setting is optional.
+When approved clips are posted is in posting.json beside it; cards/creator/slots.py describes that.
 
   creator            the name agents use
   pack               the creator pack's folder in the private home (ADR-0009); without it, packs/example
