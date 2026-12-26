@@ -205,7 +205,7 @@ export const Short: React.FC<ShortProps> = (p) => {
         </Sequence>
       )}
 
-      {/* fading (shirtless) shots are drawn after the others so they fade over the next shot; text comes later still */}
+      {/* fading shots are drawn after the others so they fade over the next shot; text comes later still */}
       {shots.map((s, i) => ({ s, i })).sort((a, b) => Number(!!(a.s.fadeOut || a.s.fadeIn)) - Number(!!(b.s.fadeOut || b.s.fadeIn))).map(({ s, i }) => {
         const from = Math.max(hookFrames, Math.round(s.at * FPS));
         const to = i + 1 < shots.length ? Math.round(shots[i + 1].at * FPS) : durationInFrames;

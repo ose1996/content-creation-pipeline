@@ -229,7 +229,7 @@ CREATE TABLE cards.footage (
     kind text NOT NULL,
     start_s numeric NOT NULL,
     end_s numeric NOT NULL,
-    label text DEFAULT '' NOT NULL,   -- the exercise, meal or pose
+    label text DEFAULT '' NOT NULL,   -- what the footage shows
     view text,
     filmed_at timestamp with time zone,
     details jsonb DEFAULT '{}'::jsonb NOT NULL,   -- outfit, weight from the file name, before or after training
