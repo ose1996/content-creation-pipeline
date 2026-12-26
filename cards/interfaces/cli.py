@@ -588,7 +588,7 @@ def checks():
         age = beat() if not left else None
         on = service.loaded()
         good = on and age is not None and age < 90
-        yield "Listener", good, (f"heard from {age:.0f} s ago; roles on: {', '.join(launcher.load()['roles']) or 'none'}" if good
+        yield "Listener", good, (f"heard from {age:.0f} s ago; roles on: {', '.join(launcher.switches(launcher.load()['roles'])) or 'none'}" if good
                                  else "running, but not reporting. Run: cards listener log" if on else "Stopped. Run: cards listener start")
         if not left:
             with admin() as con:
