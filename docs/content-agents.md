@@ -199,5 +199,5 @@ for t in cards listener groundwork upkeep clip; do .venv/bin/python -m unittest 
 Each creates and deletes its own server in a temporary folder. Claude, Drive and Metricool are replaced by stand-ins.
 
 GitHub runs the same tests on every pull request that touches the system (`.github/workflows/content-agents-tests.yml`), on a Mac
-with Homebrew's PostgreSQL 18 (`CARDS_PG_BIN` says where it is). The tests that need ffmpeg (`CARDS_FFMPEG`) and the renderer
-skip themselves there, so run those locally.
+with Homebrew's PostgreSQL 18 (`CARDS_PG_BIN` says where it is) and ffmpeg (`CARDS_FFMPEG`). The tests that render need the
+renderer and skip themselves there, so run those locally.
