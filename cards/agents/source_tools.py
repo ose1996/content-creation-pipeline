@@ -23,7 +23,7 @@ class Look:
         card, source = self.m.card, int(source or self.m.card["source"])
         ranges = [card["near"]] if source == card["source"] else []
         ranges += [[x["start_s"] - 30, x["end_s"] + 30] for x in card.get("stretches", []) if x["source"] == source]
-        ranges += [[x["start_s"], x["end_s"]] for x in [*card.get("physique", []), *card.get("footage", [])] if x["source"] == source]
+        ranges += [[x["start_s"], x["end_s"]] for x in [*card.get("opener", []), *card.get("footage", [])] if x["source"] == source]
         if not any(lo - 0.05 <= a and b <= hi + 0.05 for lo, hi in ranges):
             raise ValueError(f"source {source} may be used here: " + ("; ".join(f"{max(0, lo):.1f} to {hi:.1f}" for lo, hi in ranges) or "not at all"))
         return self.m.video(source)

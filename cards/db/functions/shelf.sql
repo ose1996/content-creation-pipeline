@@ -26,7 +26,7 @@ begin
     select * into s from sources where id = h.source_id;
     v := make_card(s, p_brief, coalesce(p_label, h.label), coalesce(p_start, h.start_s), coalesce(p_end, h.end_s),
                    coalesce(nullif(h.point, ''), h.label), p_note, h.type,
-                   jsonb_build_object('hook', '', 'notes', p_note, 'from_shelf', h.id, 'physique', false), null, null, p_actor, p_via, p_run);
+                   jsonb_build_object('hook', '', 'notes', p_note, 'from_shelf', h.id, 'opener', false), null, null, p_actor, p_via, p_run);
   else
     c := lock_card(h.card_id);
     if c.status <> 'shelved' then perform refuse('not_waiting', format('Card #%s is not on the shelf', c.id)); end if;

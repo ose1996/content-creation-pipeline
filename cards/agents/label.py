@@ -1,4 +1,4 @@
-"""New B-roll and photos say what they are by themselves: a model looks at the pictures and names each set, pose or meal, with its times.
+"""New B-roll and photos say what they are by themselves: a model looks at the pictures and names each stretch worth using, with its kind and times.
 
 One small Claude run per video, once. Code checks the answer; the day comes from the camera, never from the model.
 """
@@ -10,7 +10,7 @@ import sys
 from psycopg.types.json import Jsonb
 
 from cards.agents import runner
-from cards.creator import profile
+from cards.creator import pack, profile
 from cards.db import server
 from cards.media import media
 from cards.media.clip import Material
@@ -53,22 +53,29 @@ def one(con, source: int, path: str, sha: str, seconds: float, origin: dict) -> 
 
 
 def rows(con, source: int, said: list, origin: dict) -> list:
-    """The answer as footage. What the file's name said about their weight stays with their physique."""
-    named = con.execute("select details from footage where source_id = %s and details ? 'unlabelled'", [source]).fetchone()
-    known = {k: v for k, v in (named[0] if named else {}).items() if k in ("weight", "when")}
+    """The answer as footage."""
     out = []
     for r in said:
         details = {k: r[k].strip() for k in ("outfit", "others", "question") if (r.get(k) or "").strip()}
-        details |= (known if r["kind"] == "physique" else {}) | ({"photo": True} if origin.get("photo") else {})
+        details |= {"photo": True} if origin.get("photo") else {}
         out.append({"kind": r["kind"], "start": r["start"], "end": r["end"], "label": ("PHOTO: " if origin.get("photo") else "") + r["label"].strip(),
-                    "view": r.get("view") if r["kind"] == "physique" else None, "details": details})
+                    "view": r.get("view"), "details": details})
     return out
+
+
+def kinds() -> str:
+    """The pack's footage kinds, for the Labeler's instructions (ADR-0009)."""
+    lines = ["# Footage kinds"]
+    for name, k in pack.load()["kinds"].items():
+        lines.append(f"- {name}: {k.get('about', '')}" + (f" Say which view: {', '.join(k['views'])}; a turn starts a new entry." if k.get("views") else ""))
+    return "\n".join(lines)
 
 
 def ask(con, folder: Path, source: int, seconds: float, origin: dict) -> None:
     model, provider = con.execute("select current_model('labeler'), current_provider('labeler')").fetchone()
     system, config = folder / "system.md", folder / "mcp.json"
-    system.write_text("\n\n".join(s[2] for s in profile.skills("labeler")).replace("{creator}", profile.load()["creator"]))
+    skills = profile.skills("labeler")
+    system.write_text("\n\n".join([skills[0][2], kinds(), *(s[2] for s in skills[1:])]).replace("{creator}", profile.load()["creator"]))
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "PYTHONPATH": str(media.ROOT), "CARDS_HOME": str(server.home()),
            "CARDS_STUDIO": str(media.STUDIO), "WHO": f"labeler source{source}", "VDIR": str(folder), **{k: os.environ[k] for k in ("CARDS_RUN",) if k in os.environ}}
     media.save(config, {"mcpServers": {"clip": {"command": sys.executable, "args": ["-m", "cards.agents.label_tools"], "env": env}}})

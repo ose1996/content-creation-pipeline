@@ -1,7 +1,7 @@
 """Everything code does to a clip: saved words, drafts, the finished render and the automatic checks. No AI.
 
 One folder per version, clips/card<id>/v<n>/:
-  card.json      what this version may use: its videos, the moment, stretches, footage, whether it opens on physique
+  card.json      what this version may use: its videos, the moment, stretches, footage, what it must open on
   d1.mp4 ...     drafts, each with d1.json (the edit) and d1.mp4.wav (its sound)
   final-1.mp4    a finished clip. It is never changed or replaced: the next one gets the next number
   edit.json      the edit behind the newest finished clip
@@ -21,7 +21,7 @@ import subprocess
 import time
 import wave
 
-from cards.creator import profile
+from cards.creator import pack, profile
 from cards.db import server
 from cards.media import drive, media
 from cards.agents.mcp import note
@@ -32,23 +32,14 @@ RATE = 48000
 VOICE = 0.6                                # sound at this level or above is meant to be heard as speech
 REAL_PAUSE = 1.5                           # seconds of quiet that end a thought even without a full stop
 JOINS = {"cut": 0, "dissolve": 8, "fade": 15}  # pictures
-OPENER = (2.5, 6.0)                        # seconds a physique opener may last
-FACE_FIRST = 2.0                           # seconds their face may lead before the physique opener
 SUBHEADER = 42                             # characters that fit on one line
-THEN_NOW = "then_vs_now"
-ALONE, PAIR = (3.0, 6.0), (4.5, 8.0)       # seconds each physique stays, and both beside each other
+ALONE, PAIR = (3.0, 6.0), (4.5, 8.0)       # comparison: seconds each shot stays, and both beside each other
 ZOOM = 1.06                                # how much a photo grows while it is shown, so that it never stands still
-YEARS_AGO = 365                            # days between them at least: a few weeks of progress carry no message
-TALK = 2.0                                 # seconds they talk to the camera at least before the first physique
-SINGLE, HALF = (1080, 1200), (534, 760)    # pixels of one physique alone, and of each beside the other
+TALK = 2.0                                 # comparison: seconds they talk to the camera at least before the first shot
+SINGLE, HALF = (1080, 1200), (534, 760)    # comparison: pixels of one shot alone, and of each beside the other
 SINGLE_AT, HALVES_AT = (0, 440), ((0, 640), (546, 640))   # from the top left. Short.tsx writes the dates above them
 FIRST = 15.0                               # seconds that decide whether a stranger stays
 SLOW, GAP, OWN_PAUSE = 1.0, 2.0, 3.5       # seconds of silence there: before the first word, made by the edit, their own pause
-FOOD_TYPES = ("meal", "day_of_eating")
-FOOD = re.compile(r"\b(meals?|foods?|diet(s|ing|ary)?|calori(es?|c)|kcal|protein|carbs?|carbohydrates?|macros?|eat(s|ing|en)?|ate|breakfast|lunch|dinner|"
-                  r"snack(s|ing)?|chicken|beef|turkey|salmon|tuna|fish|steak|rice|pasta|potato(es)?|oats?|oatmeal|eggs?|bread|milk|yogh?urt|cheese|"
-                  r"fruits?|bananas?|vegetables?|veggies|broccoli|whey|creatine|supplements?)\b", re.I)
-AMOUNT = re.compile(r"\b(\d[\d.,]*|two|three|four|five|six|seven|eight|nine|ten|twelve|fifteen|twenty|thirty|forty|fifty|hundred|thousand|half)\b", re.I)
 NODE = Path.home() / ".nvm/versions/node/v22.14.0/bin"
 
 
@@ -168,19 +159,23 @@ def _region(shot: dict, size: dict, shape: tuple = (9, 16)) -> tuple[int, int, i
 
 
 def _framed(m: Material, shot: dict) -> bool:
-    """On a then-and-now clip footage from the library stands on a black page, with the day above it."""
-    return m.card.get("type") == THEN_NOW and shot.get("footage") is not None
+    """In a comparison footage from the library stands on a black page, with the day above it."""
+    return is_comparison(m) and shot.get("footage") is not None
+
+
+def is_comparison(m: Material) -> bool:
+    return bool((c := pack.comparison()) and m.card.get("type") == c["type"])
 
 
 def _still(m: Material, shot: dict) -> bool:
     """Is it a photo? Those come into the library as a video that doesn't move."""
     if (m.card["sources"].get(str(shot.get("source") or m.card["source"]), {}).get("origin") or {}).get("photo"):
         return True
-    return any((f.get("details") or {}).get("photo") for k in ("physique", "footage") for f in m.card.get(k, []) if f["footage"] == shot.get("footage"))
+    return any((f.get("details") or {}).get("photo") for k in ("opener", "footage") for f in m.card.get(k, []) if f["footage"] == shot.get("footage"))
 
 
 def _page(m: Material, shot: dict, count: int, encode: list, width: int, height: int, out: Path) -> None:
-    """One physique running on black, or two beside each other, for this many pictures. In any other clip: one photo that fills the picture."""
+    """One compared shot running on black, or two beside each other, for this many pictures. In any other clip: one photo that fills the picture."""
     folder = Path(f"{out}.page")
     folder.mkdir()
     both, places = [shot, shot["beside"]] if shot.get("beside") else [shot], []
@@ -191,7 +186,7 @@ def _page(m: Material, shot: dict, count: int, encode: list, width: int, height:
         media.ffmpeg("-ss", s["start"], "-i", v["path"], "-vf", f"crop={w}:{h}:{x}:{y},scale={shape[0]}:{shape[1]}", "-an", "-r", FPS, "-frames:v", count,
                      "-q:v", 2, folder / f"s{i}-%04d.jpg")
         if len(list(folder.glob(f"s{i}-*.jpg"))) < count - 2 and not _still(m, s):
-            raise ValueError("a physique video ends before its shot does. Choose an earlier start")
+            raise ValueError("a compared video ends before its shot does. Choose an earlier start")
         places += [folder / f"s{i}-", *at, *((ZOOM, 0.25 if len(both) == 2 else 0.75) if _still(m, s) else (1, 0))]
     subprocess.run([str(server.home() / "bin/page"), str(folder / "p"), str(count), *map(str, places)], check=True)
     media.ffmpeg("-framerate", FPS, "-i", folder / "p%04d.jpg", "-vf", f"scale={width}:{height}:in_range=pc:out_range=tv,format=yuv420p",
@@ -417,13 +412,13 @@ def title_look(draft_file: Path, title: str, subheader: str, top: float, at: flo
 
 
 def title_times(m: Material, edit: dict) -> tuple[float, float]:
-    """When title and subheader come and go. With a physique opener that isn't a choice: they come in with the physique, from the
-    first frame unless their face leads, and stay until the fade after it is done."""
-    face, opener = physique_opener(m, edit["shots"])
+    """When title and subheader come and go. With an opener that isn't a choice: they come in with it, from the first frame unless
+    their face leads, and stay until the fade after it is done."""
+    face, opener = opener_shots(m, edit["shots"])
     if opener and len(face + opener) < len(edit["shots"]):
         pictures = [sum(round((s["end"] - s["start"]) * FPS) for s in some) for some in (face, face + opener)]
         return pictures[0] / FPS, (pictures[1] + JOINS["fade"]) / FPS
-    if (dates := date_labels(m, edit["shots"])):                # then the physiques have the screen to themselves
+    if (dates := date_labels(m, edit["shots"])):                # then the compared shots have the screen to themselves
         return 0, dates[0]["from"]
     return 0, min(float(edit["title_seconds"]), edit["duration"])
 
@@ -476,30 +471,33 @@ def used(m: Material, edit: dict) -> list:
             + [{"source": int(source or main), "start_s": a, "end_s": b, "how": "voice"} for source, a, b, _ in speech(edit["sound"])])
 
 
-def physique_opener(m: Material, shots: list) -> tuple[list, list]:
-    """The shot of their face that may lead for a moment, and the shots after it that show the physique."""
-    ours = {f["footage"] for f in m.card.get("physique", [])}
+def opener_shots(m: Material, shots: list) -> tuple[list, list]:
+    """The shot of their face that may lead for a moment, and the shots after it that show the opener footage."""
+    ours = {f["footage"] for f in m.card.get("opener", [])}
     shows = [s.get("footage") in ours for s in shots]
-    lead = 1 if shows[:2] == [False, True] and shots[0]["end"] - shots[0]["start"] <= FACE_FIRST + 0.05 else 0
+    face_first = (pack.opener() or {}).get("face_first", 2.0)
+    lead = 1 if shows[:2] == [False, True] and shots[0]["end"] - shots[0]["start"] <= face_first + 0.05 else 0
     end = next((i for i in range(lead, len(shots)) if not shows[i]), len(shots))
     return (shots[:lead], shots[lead:end]) if end > lead else ([], [])
 
 
 def opener_faults(m: Material, shots: list) -> list[str]:
-    face, opener = physique_opener(m, shots)
+    o = pack.opener() or {}
+    kind, face_first, (least, most) = o.get("kind", "opener"), o.get("face_first", 2.0), o.get("seconds", (2.5, 6.0))
+    face, opener = opener_shots(m, shots)
     if not opener:
-        return [f"it should open on the physique: first, or after at most {FACE_FIRST:g} s of their face"] if m.card.get("must_open_on_physique") else []
+        return [f"it should open on the {kind} footage: first, or after at most {face_first:g} s of their face"] if m.card.get("must_open") else []
     if len(face + opener) == len(shots):
         return []
     out, seconds = [], sum(s["end"] - s["start"] for s in opener)
-    if not OPENER[0] - 0.05 <= seconds <= OPENER[1] + 0.05:
-        out.append(f"the physique opener is {seconds:.1f} s; it lasts {OPENER[0]} to {OPENER[1]} s")
+    if not least - 0.05 <= seconds <= most + 0.05:
+        out.append(f"the opener is {seconds:.1f} s; it lasts {least} to {most} s")
     if any(s.get("join_to_next") != "fade" for s in [*face, opener[-1]]):
-        out.append("a physique opener always fades, in from their face and out into the next shot: join_to_next must be fade")
+        out.append("an opener always fades, in from their face and out into the next shot: join_to_next must be fade")
     return out
 
 
-# ---------------------------------------------------------------- then and now (agents/editor.md)
+# ---------------------------------------------------------------- the comparison (ADR-0009)
 
 def timeline(shots: list) -> list[tuple[int, int]]:
     """First and last picture of each shot in the clip. A join comes after the shot's last picture and takes the next one's first ones."""
@@ -526,13 +524,20 @@ def filmed_on(m: Material, shot: dict) -> date | None:
 
 
 def size(f: dict | None) -> str:
-    """Height and weight the admin confirmed for the day this footage was filmed. Nothing without a weight: never one from another day."""
-    d = (f or {}).get("details") or {}
-    return " · ".join([*([d["height"].replace("′", "'").replace("″", '"')] if d.get("height") else []), f"{float(d['weight']):g} lb"]) if d.get("weight") else ""
+    """The measurements the admin confirmed for the day this footage was filmed, in the pack's order. Nothing without the needed
+    ones: never a number from another day."""
+    d, shown = (f or {}).get("details") or {}, []
+    for x in (pack.comparison() or {}).get("measurements", []):
+        if (v := d.get(x["name"])) is None:
+            if x.get("needed"):
+                return ""
+            continue
+        shown.append(f"{float(v):g} {x['unit']}" if isinstance(v, (int, float)) else str(v))
+    return " · ".join(shown)
 
 
 def date_labels(m: Material, shots: list) -> list[dict]:
-    """What the renderer writes above each physique: [{text, size, from, to}], with a side when two stand beside each other."""
+    """What the renderer writes above each compared shot: [{text, size, from, to}], with a side when two stand beside each other."""
     out = []
     for s, (a, b) in zip(shots, timeline(shots)):
         if not _framed(m, s):
@@ -543,22 +548,23 @@ def date_labels(m: Material, shots: list) -> list[dict]:
     return out
 
 
-def then_now_faults(m: Material, shots: list, sound: list) -> list[str]:
-    """One point: they talk to the camera, the older physique, the newer one, then both beside each other. Nothing else."""
-    if m.card.get("type") != THEN_NOW:
-        return ["only a then-and-now clip puts two videos beside each other"] if any(s.get("beside") for s in shots) else []
+def comparison_faults(m: Material, shots: list, sound: list) -> list[str]:
+    """One point: they talk to the camera, the older shot, the newer one, then both beside each other. Nothing else."""
+    if not is_comparison(m):
+        return ["only a comparison puts two videos beside each other"] if any(s.get("beside") for s in shots) else []
+    least_days = pack.comparison().get("days", 0)
     talk, poses = shots[:-3], shots[-3:]
     if (len(poses) < 3 or not all(_library(m, s) for s in poses) or any(s.get("footage") is not None for s in talk)
             or [bool(s.get("beside")) for s in poses] != [False, False, True] or not _library(m, poses[2]["beside"])):
-        return ["the pictures are: the creator talking, the older physique, the newer one, then both (the older one with the newer under beside). Nothing else"]
+        return ["the pictures are: the creator talking, the older shot, the newer one, then both (the older one with the newer under beside). Nothing else"]
     out = []
     if sum(s["end"] - s["start"] for s in talk) < TALK - 0.05:
-        out.append(f"they talk to the camera for {TALK:g} s or more before the first physique")
+        out.append(f"they talk to the camera for {TALK:g} s or more before the first compared shot")
     if not planned(m, sound, timeline(shots)[-1][1] / FPS):
         out.append("two silent poses are not a clip: their voice runs through all of it")
     if any(s.get("join_to_next", "cut") != "cut" for s in shots[len(talk) - 1:-1]):
-        out.append("each physique comes in with a plain cut")
-    for s, (least, most), name in zip(poses, (ALONE, ALONE, PAIR), ("the older physique", "the newer physique", "both")):
+        out.append("each compared shot comes in with a plain cut")
+    for s, (least, most), name in zip(poses, (ALONE, ALONE, PAIR), ("the older shot", "the newer shot", "both")):
         if not least - 0.05 <= s["end"] - s["start"] <= most + 0.05:
             out.append(f"{name}: {s['end'] - s['start']:.1f} s, it is {least:g} to {most:g} s")
     old, new, both = poses
@@ -566,7 +572,7 @@ def then_now_faults(m: Material, shots: list, sound: list) -> list[str]:
         out.append("the last picture shows the same two again: the older one on the left, the newer one under beside")
     a, b = _library(m, old), _library(m, new)
     if (a["kind"], a.get("view")) != (b["kind"], b.get("view")):
-        out.append("both show the same pose or lift, from the same side")
+        out.append("both show the same kind of footage, from the same side")
     if _still(m, new):
         out.append("the newer one is a video, not a photo")
     days = {}
@@ -577,26 +583,34 @@ def then_now_faults(m: Material, shots: list, sound: list) -> list[str]:
                        f"the day; the admin saves it with: cards filmed {s['footage']} YYYY-MM-DD")
     if all(days.values()) and not days[old["footage"]] < days[new["footage"]]:
         out.append("the older one comes first")
-    elif all(days.values()) and (days[new["footage"]] - days[old["footage"]]).days < YEARS_AGO:
-        out.append(f"they are {(days[new['footage']] - days[old['footage']]).days} days apart, and the older one is from a year or more before. If the library "
-                   "has none, say you are stuck and ask the admin for one from when they were younger")
+    elif all(days.values()) and (days[new["footage"]] - days[old["footage"]]).days < least_days:
+        out.append(f"they are {(days[new['footage']] - days[old['footage']]).days} days apart, and the older one is from {least_days} days or more before. "
+                   "If the library has none, say you are stuck and ask the admin for an older one")
     return out
 
 
 MONTH_DAY = re.compile(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?!\d)", re.I)
-WEIGHT = re.compile(r"\b(\d{2,3}(?:\.\d)?)\s*-?\s*(?:lbs?|pounds?)\b", re.I)
 
 
-def then_now_text_faults(m: Material, shots: list, written: str) -> list[str]:
-    """Dates and weights in a written line that are not the real ones."""
-    if m.card.get("type") != THEN_NOW:
+def measured(text: str) -> list[tuple[str, str, float]]:
+    """Each measurement written with one of its units: (as written, name, number)."""
+    out = []
+    for x in (pack.comparison() or {}).get("measurements", []):
+        units = "|".join(re.escape(u) for u in sorted(x.get("say") or [x["unit"]], key=len, reverse=True))
+        out += [(w[0], x["name"], float(w[1])) for w in re.finditer(rf"(?<![\w.])(\d+(?:\.\d+)?)\s*-?\s*(?:{units})(?!\w)", text, re.I)]
+    return out
+
+
+def comparison_text_faults(m: Material, shots: list, written: str) -> list[str]:
+    """Days and measurements in a written line that are not the real ones."""
+    if not is_comparison(m):
         return []
     shots = [x for s in shots for x in (s, s.get("beside")) if x]
     days = {d for s in shots if (d := filmed_on(m, s))}
     known = {(f"{d:%b}".lower(), d.day) for d in days}
-    weights = {float(w) for s in shots if (f := _library(m, s)) and (w := (f.get("details") or {}).get("weight"))}
+    confirmed = {(k, float(v)) for s in shots if (f := _library(m, s)) for k, v in (f.get("details") or {}).items() if isinstance(v, (int, float))}
     return ([f'"{x[0]}" is not a day these shots were filmed' for x in MONTH_DAY.finditer(written) if (x[1].lower(), int(x[2])) not in known]
-            + [f'nobody confirmed "{x[0]}" for these shots' for x in WEIGHT.finditer(written) if float(x[1]) not in weights])
+            + [f'nobody confirmed "{w}" for these shots' for w, name, v in measured(written) if (name, v) not in confirmed])
 
 
 # ---------------------------------------------------------------- the first 15 seconds
@@ -638,35 +652,45 @@ def heard_at(said: list, line: str) -> float | None:
     return said[-i][0] if score >= 0.6 else None
 
 
-# ---------------------------------------------------------------- food (agents/editor.md)
+# ---------------------------------------------------------------- restricted topics (ADR-0009)
 
-def food_talk(m: Material, sound: list, total: float) -> list[dict]:
-    """Food words in the voice that come from anywhere else: [{at, word}]. The admin can allow it by answering a question about it."""
-    if m.card.get("food_allowed"):
-        return []
-    out, meals = [], [f for f in m.card.get("footage", []) if f["kind"] == "meal"]
-    for source, a, b, at in speech(sound):
-        number = int(source or m.card["source"])
-        if m.card["sources"][str(number)].get("kind") == "voiceover":
+def topic_talk(m: Material, sound: list, total: float) -> list[dict]:
+    """Words of a restricted topic in the voice that come from anywhere it may be talked about: [{at, word, topic}]. The admin can allow a
+    topic for a card by answering a question about it."""
+    out, allowed = [], set(m.card.get("topics_allowed") or [])
+    for t in pack.topics():
+        if t["name"] in allowed:
             continue
-        for w in words(m.video(source), a, b)["words"]:
-            if (a - 0.05 <= w[0] < min(b, a + total - at) - 0.05 and FOOD.search(w[2])
-                    and not any(f["source"] == number and f["start_s"] <= w[0] <= f["end_s"] for f in meals)):
-                out.append({"at": round(at + w[0] - a, 2), "word": w[2]})
+        over = [f for f in m.card.get("footage", []) if f["kind"] in t.get("kinds", [])]
+        for source, a, b, at in speech(sound):
+            number = int(source or m.card["source"])
+            if t.get("voiceover") and m.card["sources"][str(number)].get("kind") == "voiceover":
+                continue
+            for w in words(m.video(source), a, b)["words"]:
+                if (a - 0.05 <= w[0] < min(b, a + total - at) - 0.05 and t["found"].search(w[2])
+                        and not any(f["source"] == number and f["start_s"] <= w[0] <= f["end_s"] for f in over)):
+                    out.append({"at": round(at + w[0] - a, 2), "word": w[2], "topic": t["name"]})
     return out
 
 
-def food_faults(m: Material, spoken: str, written: str, facts: list) -> list[str]:
-    """What is missing from the list of foods, amounts and claims that the admin confirms."""
-    if m.card.get("type") not in FOOD_TYPES and not FOOD.search(f"{spoken} {written}") and not facts:
-        return []
-    if not facts:
-        return ["food is in this clip, so list every food, amount and claim in food_facts"]
+def facts_faults(m: Material, spoken: str, written: str, facts: list) -> list[str]:
+    """What is missing from the list of facts the admin confirms, for each topic that wants one."""
+    out = []
+    for t in pack.topics():
+        if not t.get("facts"):
+            continue
+        mine = (pack.topic_of(m.card.get("type", "")) or {}).get("name") == t["name"]
+        if not mine and not t["found"].search(f"{spoken} {written}") and not facts:
+            continue
+        if not facts:
+            out.append(f"{t['name']} is in this clip, so list {t['facts']} in facts")
+            continue
 
-    def named(text):
-        return {re.sub(r"(?<=..)s$", "", _plain(x[0])) for r in (FOOD, AMOUNT) for x in r.finditer(text)} - {"eat", "ate", "eating", "eaten", "food", "meal"}
-    listed = named(" ".join(f["fact"] for f in facts))
-    return [f'food_facts leaves out "{x}"' for x in sorted(named(f"{spoken} {written}") - listed)]
+        def named(text, t=t):
+            return {re.sub(r"(?<=..)s$", "", _plain(x[0])) for r in (t["found"], t["counted"]) if r for x in r.finditer(text)} - set(t.get("plain", []))
+        listed = named(" ".join(f["fact"] for f in facts))
+        out += [f'facts leaves out "{x}"' for x in sorted(named(f"{spoken} {written}") - listed)]
+    return out
 
 
 # ---------------------------------------------------------------- the automatic checks
@@ -720,23 +744,24 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
         for s in edit["shots"])]
     check("set_unbroken", not broken, "; ".join(f"the set {x['start']} to {x['end']} is not inside one shot" for x in broken))
     wrong = opener_faults(m, edit["shots"])
-    check("physique_fade", not wrong, "; ".join(wrong))
+    check("opener_fade", not wrong, "; ".join(wrong))
     shown, (starts, until) = j.get("titles") or {}, title_times(m, edit)
     check("titles", (shown.get("title") or "").strip() and (shown.get("subheader") or "").strip() and shown.get("from", 0) <= starts + 0.01
           and shown["until"] >= until - 0.01,
           f"title and subheader on from {shown.get('from', 0):.2f} to {shown.get('until', 0):.2f} s, needed from {starts:.2f} to {until:.2f}")
     wrong = question_faults(m, edit["sound"], shown.get("subheader") or "")
     check("live", not wrong, "; ".join(wrong))
-    wrong = then_now_faults(m, edit["shots"], edit["sound"]) + then_now_text_faults(m, edit["shots"], " ".join(
+    wrong = comparison_faults(m, edit["shots"], edit["sound"]) + comparison_text_faults(m, edit["shots"], " ".join(
         [shown.get("title") or "", shown.get("subheader") or "", *(f"{c['title']} {c['caption']}" for c in copy.values())]))
     labels = date_labels(m, edit["shots"])
     if j.get("dates", []) != labels:
-        wrong.append("the dates, heights or weights on screen are not the ones known for these shots")
+        wrong.append("the days or measurements on screen are not the ones known for these shots")
     check("dates", not wrong, "; ".join(wrong) or ", ".join(f"{d['text']} {d['size']} from {d['from']:.2f} to {d['to']:.2f} s" for d in labels))
     slow = opening_faults(m, edit["shots"], edit["sound"], edit.get("sets", []), total)
     check("opening", not slow, "; ".join(f"{f['at']} s: {f['why']}" for f in slow))
-    food = food_talk(m, edit["sound"], total)
-    check("food", not food, "food talk that isn't from a voiceover or a meal: " + ", ".join(f"{f['at']} s {f['word']}" for f in food) if food else "")
+    talk = topic_talk(m, edit["sound"], total)
+    check("topics", not talk, "talk about a restricted topic from where it may not come: " + ", ".join(f"{f['at']} s {f['word']} ({f['topic']})" for f in talk)
+          if talk else "")
     wrong = profile.copy_faults(copy)
     check("copy_rules", not wrong, "; ".join(wrong))
     return {"video_sha256": sha, "checks": results, "flagged_words": [{"at": w[0], "word": w[2]} for w in j["captions"] if w[3] < 0.4]}

@@ -157,7 +157,7 @@ def helpers() -> None:
 
 def migrate(upto: str | None = None) -> list[str]:
     """Create what is missing, apply each new migration in its own transaction, then every function file (ADR-0012). upto: stop
-    after that migration."""
+    after that migration, before any function file."""
     roles()
     done = []
     with connect("postgres") as con:
@@ -175,10 +175,8 @@ def migrate(upto: str | None = None) -> list[str]:
                 con.execute("insert into public.migrations (name) values (%s)", [f.name])
             done.append(f.name)
             if f.name == upto:
-                break
+                return done                                  # tables only: the function files may need later migrations
         functions(con)
-        if upto:
-            return done
         with con.transaction():
             about = json.loads((Path(__file__).parent / "logins.json").read_text())
             con.execute("delete from cards.logins where not (name = any(%s))", [list(about)])
@@ -186,6 +184,8 @@ def migrate(upto: str | None = None) -> list[str]:
                 con.execute("""insert into cards.logins values (%s, %s, %s)
                                on conflict (name) do update set about = excluded.about, decides_as = excluded.decides_as""",
                             [name, a["for"], a.get("decides_as")])
+        from cards.creator import pack                       # the pack reads the profile, which lives in this module's home
+        pack.sync(con)
     return done
 
 
@@ -226,7 +226,7 @@ def schema(tables_only: bool = False) -> list[str]:
     for line in lines:
         if line.startswith("-- Name: "):
             keep = line.split("; Type: ")[1].split(";")[0] not in ("FUNCTION", "ACL", "TRIGGER", "VIEW")
-        if keep:
+        if keep and line.strip() and not line.startswith("SET "):   # its settings and spacing fall under whichever object came before
             kept.append(line)
     return kept
 

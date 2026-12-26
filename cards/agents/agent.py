@@ -14,7 +14,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from cards.agents import runner
-from cards.creator import profile
+from cards.creator import pack, profile
 from cards.db import server
 from cards.media import clip, media
 
@@ -145,27 +145,30 @@ class Agent:
     def prepare_edit(self, c: dict, v: dict, folder: Path) -> None:
         """Writes card.json: exactly what this version may use."""
         plan, keep = c["plan"], v["clip_path"] if v["redo_scope"] == "copy" else None
-        physique = self.ask("physique_for") if plan.get("physique") and not keep else []
+        p, compare = pack.load(), pack.comparison()
+        opening = (p.get("opener") or {}).get("kind")
+        opener = self.ask("opener_for") if plan.get("opener") and not keep else []
         if v["version"] == 1:
-            physique = [f for f in physique if not f["times_used"]] or physique
+            opener = [f for f in opener if not f["times_used"]] or opener
         else:                                                     # a redo keeps the shots it had, and its note may ask for any of them
             had = {y.get("footage") for e in folder.parent.glob("v*/edit.json") for x in json.loads(e.read_text())["shots"] for y in (x, x.get("beside") or {})}
-            physique.sort(key=lambda f: (f["footage"] not in had, f["times_used"] > 0))
-        physique = physique[:6]
-        library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != "physique" or c["type"] == "physique_checkin"]
-        if c["type"] == clip.THEN_NOW and not keep:               # asked for by itself, or the oldest would fall off the end of the list
-            library = self.ask("find_footage", "physique") + library
-        sources = self.sources(c["stretches"], physique, library)
-        for f in [*physique, *library]:                           # where a file is does not concern the agent
+            opener.sort(key=lambda f: (f["footage"] not in had, f["times_used"] > 0))
+        opener = opener[:6]
+        subject = p["types"].get(c["type"], {}).get("opener") == "subject"
+        library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != opening or subject]
+        if compare and c["type"] == compare["type"] and not keep:  # asked for by itself, or the oldest would fall off the end of the list
+            library = self.ask("find_footage", compare["kind"]) + [f for f in library if f["kind"] != compare["kind"]]
+        sources = self.sources(c["stretches"], opener, library)
+        for f in [*opener, *library]:                             # where a file is does not concern the agent
             for k in ("path", "content_hash", "origin"):
                 del f[k]
         copied = profile.load()["copy_from"]
         media.save(folder / "card.json", {
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
-            "physique": physique, "must_open_on_physique": bool(physique), "footage": library, "sources": sources,
+            "opener": opener, "must_open": bool(opener), "footage": library, "sources": sources,
             "question": plan.get("question"),
-            "food_allowed": any(clip.FOOD.search(a["question"]) for a in c.get("answers") or []),
+            "topics_allowed": [t["name"] for t in pack.topics() if any(t["found"].search(a["question"]) for a in c.get("answers") or [])],
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})
 
     def edit_task(self, c: dict, v: dict, folder: Path) -> str:
@@ -176,15 +179,16 @@ class Agent:
         t += [f"{name}: {plan[key]}" for name, key in (("Hook line", "hook"), ("Why someone stays", "stay"), ("Notes", "notes")) if plan.get(key)]
         if plan.get("question"):
             t.append(f"A viewer asked: {plan['question']}. The subheader says that this answers a viewer; the caption may use the question.")
-        if c["type"] == clip.THEN_NOW:
-            t.append("Then and now, one point and nothing else: they say it to the camera, then the older physique, then the newer one, then both beside each other, "
-                     "while they keep talking. The day, height and weight are written above for you, and the title leaves when the first physique comes.")
+        if (compare := pack.comparison()) and c["type"] == compare["type"]:
+            t.append(f"A comparison, one point and nothing else: they say it to the camera, then the older {compare['kind']} footage, then the newer one, then both "
+                     "beside each other, while they keep talking. The day and measurements are written above for you, and the title leaves when the first one comes.")
         for s in c["stretches"]:
             t.append(f"Also use source {s['source_id']}, {s['start_s']} to {s['end_s']} s, for its {s['use']}. {s['note']}")
-        if json.loads((folder / "card.json").read_text())["must_open_on_physique"]:
-            t.append(f"Open on the physique: {plan.get('physique_why')}. Choose the stretch from the footage list, the first one listed unless the picture says otherwise.")
-        elif plan.get("physique"):
-            t.append("This clip should open on the physique, but there is no recent footage. Open on its strongest picture instead.")
+        kind = (pack.opener() or {}).get("kind", "opener")
+        if json.loads((folder / "card.json").read_text())["must_open"]:
+            t.append(f"Open on the {kind} footage: {plan.get('opener_why')}. Choose the stretch from the OPENER list, the first one listed unless the picture says otherwise.")
+        elif plan.get("opener"):
+            t.append(f"This clip should open on {kind} footage, but there is none recent. Open on its strongest picture instead.")
         for a in c["answers"] or []:
             t.append(f"A question was asked: {a['question']}\nThe answer: {a['answer']}")
         redo, before = c["last_redo"], folder.parent / f"v{n - 1}"
@@ -246,8 +250,8 @@ class Agent:
         a = json.loads(answer.read_text())
         try:
             self.ask("second_look", a["choice"], a["note"], a["start"], a["end"], a["title"])
-        except psycopg.errors.RaiseException as e:                # a clip already, or food talk from a live
-            if e.diag.message_detail not in ("same_moment", "food_source", "retired_type"):
+        except psycopg.errors.RaiseException as e:                # a clip already, or a restricted topic from where it may not come
+            if e.diag.message_detail not in ("same_moment", "topic_source", "retired_type"):
                 raise
             self.ask("second_look", "agree", f"{a['note']}\n(It stays here: {e.diag.message_primary})")
 

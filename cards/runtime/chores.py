@@ -1,7 +1,7 @@
 """Work the listener starts on a schedule, each as its own process: python -m cards.runtime.chores <name>
 
   fetch     new videos from Drive: copy, transcribe, add to the libraries
-  label     what is in each new B-roll video or photo: the lift, pose or meal, and its times (label.py)
+  label     what is in each new B-roll video or photo: each stretch worth using, its kind and times (label.py)
   results   a snapshot of every post's numbers, once a day
   backup    the database and the private rules, skills and settings
   cleanup   Mac copies that Drive also has, and working files that can be made again
@@ -26,7 +26,6 @@ VIDEO = (".mov", ".mp4", ".m4v")
 PHOTO = (".jpg", ".jpeg", ".heic", ".png")   # in a B-roll folder
 PHOTO_SECONDS = 10
 SOUND = (".m4a", ".mp3", ".wav", ".aac")
-MEAL = re.compile(r"\b(meal|food|breakfast|lunch|dinner|snack|cook\w*|rice|chicken|steak|eggs?|oats?|shake)\b", re.I)
 KEEP_DAYS = 14
 LOG_DAYS = 14                                # a model call's conversation is compressed this long after its card closed
 
@@ -36,21 +35,6 @@ def filmed_at(path: Path) -> str | None:
     text = media.about(path)
     found = re.search(r"com\.apple\.quicktime\.creationdate\s*:\s*(\S+)", text) or re.search(r"creation_time\s*:\s*(\S+)", text)
     return found and found[1]
-
-
-def from_name(name: str) -> tuple[str, dict]:
-    """What a file name says about footage: ("physique", {"weight": 185}) for "front 185.mov"."""
-    stem = Path(name).stem
-    details = {}
-    if (view := re.search(r"\b(front|back|side)\b", stem, re.I)):
-        details["view"] = view[1].lower()
-    if (weight := re.search(r"(?<![\w.])(1\d\d|2\d\d)(?:\.\d)?\s*(?:lbs?)?$", stem, re.I)):
-        details["weight"] = float(weight[0].lower().rstrip("lbs ").strip())
-    if (when := re.search(r"\b(before|after)\b.*\b(training|workout|gym)\b", stem, re.I)):
-        details["when"] = f"{when[1].lower()} training"
-    if "view" in details or re.search(r"\b(physique|pose|posing|check.?in)\b", stem, re.I):
-        return "physique", details
-    return ("meal" if MEAL.search(stem) else "other"), details
 
 
 def transcribe(con, source: int, sha: str, path: Path) -> int:
@@ -139,17 +123,16 @@ def receive(con, folder: dict, f: dict) -> int:
                 sound.unlink(missing_ok=True)
     source = con.execute("select add_source(%s, %s, %s::numeric, null, %s, %s, %s::jsonb)",
                          [str(path), sha, size["duration"], kind, filmed_at(path) or (None if kind == "broll" else f["ModTime"]), json.dumps(origin)]).fetchone()[0]
-    if kind == "broll":
-        what, details = from_name(f["Name"])
-        con.execute("select add_footage(%s, %s, 0, %s::numeric, %s, %s, null, %s::jsonb)",
-                    [source, what, size["duration"], Path(f["Name"]).stem, details.pop("view", None), json.dumps({**details, "unlabelled": True, **({"photo": True} if photo else {})})])
+    if kind == "broll":                                          # a file's name says nothing: the Labeler looks at it (ADR-0009)
+        con.execute("select add_footage(%s, 'other', 0, %s::numeric, '', null, null, %s::jsonb)",
+                    [source, size["duration"], json.dumps({"unlabelled": True, **({"photo": True} if photo else {})})])
     else:
         transcribe(con, source, sha, path)
     return source
 
 
 def cleanup(con) -> str:
-    """Only this system's own folders. Physique footage always stays, and so does anything an open clip needs."""
+    """Only this system's own folders. Footage of a kind the pack keeps always stays, and so does anything an open clip needs."""
     home, freed = server.home(), 0
 
     def gone(path: Path, reason: str) -> int:
@@ -163,7 +146,7 @@ def cleanup(con) -> str:
             select s.path, s.content_hash, s.origin from sources s
              where s.received_at < now() - make_interval(days => %s)
                and case when s.kind = 'broll' then s.labeled_at else s.producer_done_at end is not null
-               and not exists (select 1 from footage f where f.source_id = s.id and f.kind = 'physique')
+               and not exists (select 1 from footage f join footage_kinds k on k.name = f.kind where f.source_id = s.id and k.keep)
                and not exists (select 1 from uses u where u.source_id = s.id and u.used_at > now() - make_interval(days => %s))
                and not exists (select 1 from cards c where c.status not in ('dropped', 'shelved', 'posted') and (c.source_id = s.id
                  or exists (select 1 from card_stretches x where x.card_id = c.id and x.source_id = s.id)))""", [KEEP_DAYS, KEEP_DAYS]).fetchall():

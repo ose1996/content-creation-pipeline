@@ -241,7 +241,7 @@ else:
             return chores.fetch(con)
 
     def test_new_videos_are_fetched_once_transcribed_and_added(self):
-        live, pose = self.put("Lives", "a.mp4", 300), self.put("Broll", "front 185.mp4", 400)
+        live, pose = self.put("Lives", "a.mp4", 300), self.put("Broll", "top 185.mp4", 400)
         self.put("Lives", "uploading.mp4", 500, minutes_ago=0)
         self.assertEqual(self.fetch(), "2 new")
         self.assertEqual(self.fetch(), "0 new")
@@ -251,7 +251,7 @@ else:
         self.assertEqual(self.sql("select words from lines where source_id = %s", source), [("Keep the heel down",)])
         self.assertEqual(self.sql("select type from events where source_id = %s", source), [("source.received",)])
         self.assertEqual(self.sql("select f.kind, f.view, f.details from footage f join sources s on s.id = f.source_id where s.content_hash = %s", pose),
-                         [("physique", "front", {"weight": 185.0, "unlabelled": True})])
+                         [("other", None, {"unlabelled": True})])     # a file's name says nothing: the Labeler looks
         self.assertEqual(self.sql("select e.type from events e join sources s on s.id = e.source_id where s.content_hash = %s", pose), [("source.added",)])
         self.assertEqual(self.heard.call_count, 1)
         self.assertNotRegex((self.cloud / "calls").read_text(), r"(?m)^(?!lsjson|copyto).")
@@ -266,13 +266,14 @@ else:
         self.assertEqual(self.sql("select state from arrivals where name = 'good.mp4'"), [("done",)])
         self.assertIn("bad.mp4", self.sql("select payload ->> 'reason' from events where type = 'needs.admin' order by id desc limit 1")[0][0])
 
-    def test_cleanup_removes_only_what_drive_has_and_never_physique(self):
+    def test_cleanup_removes_only_what_drive_has_and_never_a_kind_it_keeps(self):
         shas = {n: self.put("Broll", n, tone) for n, tone in (("bench.mp4", 610), ("back.mp4", 620), ("gone.mp4", 630), ("needed.mp4", 640))}
         self.fetch()
         rows = {n: self.sql("select id, path from sources where content_hash = %s", h)[0] for n, h in shas.items()}
         listed = [f for f in json.loads((self.cloud / "Broll/list.json").read_text()) if f["Name"] != "gone.mp4"]
         (self.cloud / "Broll/list.json").write_text(json.dumps(listed))
         self.pick(plan={**test_cards.PLAN, "stretches": [{"source": rows["needed.mp4"][0], "start_s": 0, "end_s": 1, "use": "picture"}]})
+        self.sql("select cards.add_footage(%s, 'bake', 0, 1, 'a round loaf', 'top')", rows["back.mp4"][0])         # the pack keeps bakes
 
         def clean():
             with server.connect("cards_listener") as con:
@@ -280,7 +281,7 @@ else:
             return {n: Path(p).exists() for n, (_, p) in rows.items()}
         self.assertEqual(set(clean().values()), {True})              # too new
         self.sql("update sources set received_at = now() - interval '30 days' returning 1")
-        self.assertEqual(set(clean().values()), {True})              # nobody has looked at them yet, one may be physique
+        self.assertEqual(set(clean().values()), {True})              # nobody has looked at them yet
         self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
         self.assertEqual(clean(), {"bench.mp4": False, "back.mp4": True, "gone.mp4": True, "needed.mp4": True})
         self.assertIn("bench.mp4", (self.home / "logs/cleanup.log").read_text())
@@ -313,20 +314,20 @@ if said:
 
     def test_new_footage_is_labelled_once_and_the_admin_answers_what_is_unclear(self):
         self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
-        pose = self.put("Broll", "IMG_0777 208.mov", 710)
+        pose = self.put("Broll", "IMG_0777.mov", 710)
         self.fetch()
         with self.assertRaises(runner.Paused):                       # out of usage: it waits, and nobody failed
             self.label("limit")
         with self.assertRaisesRegex(ValueError, "no answer was given"):
             self.label(None)
         self.assertEqual(self.sql("select label_tries from sources where content_hash = %s", pose), [(1,)])
-        front = {"kind": "physique", "start": 0, "end": 1, "label": "relaxed front", "view": "front", "outfit": "grey sweatpants", "others": "none"}
-        press = {"kind": "lift", "start": 1, "end": 2, "label": "chest press", "outfit": "", "others": "none", "question": "Which machine is this?"}
+        front = {"kind": "bake", "start": 0, "end": 1, "label": "round loaf on a board", "view": "top", "outfit": "grey apron", "others": "none"}
+        press = {"kind": "process", "start": 1, "end": 2, "label": "kneading", "outfit": "", "others": "none", "question": "Which flour is this?"}
         self.assertEqual(self.label([front, press]), "1 labelled")
         self.assertEqual(self.label([front]), "0 labelled")
         a, b = self.rows(pose)
-        self.assertEqual(a[1:7], ("physique", 0, 1, "relaxed front", "front", {"weight": 208.0, "outfit": "grey sweatpants", "others": "none"}))
-        self.assertEqual((b[1:6], b[6]["question"]), (("lift", 1, 2, "chest press", None), "Which machine is this?"))
+        self.assertEqual(a[1:7], ("bake", 0, 1, "round loaf on a board", "top", {"outfit": "grey apron", "others": "none"}))
+        self.assertEqual((b[1:6], b[6]["question"]), (("process", 1, 2, "kneading", None), "Which flour is this?"))
         self.assertIsNone(a[7])                                      # the upload day is not the day it was filmed
         source = self.sql("select id from sources where content_hash = %s", pose)[0][0]
         calls = self.sql("select ended from inference where role = 'labeler' and source_id = %s order by id", source)
@@ -338,11 +339,11 @@ if said:
                 return [t for _, t in cli.alerts(con) if "IMG_0777" in t]
         self.assertEqual(len(told()), 2)
         with contextlib.redirect_stdout(io.StringIO()):
-            cli.cmd_label(mock.Mock(footage=b[0], label="Hoist chest press"))
+            cli.cmd_label(mock.Mock(footage=b[0], label="Kneading rye"))
             cli.cmd_filmed(mock.Mock(footage=a[0], day=date(2019, 5, 30)))
         self.assertEqual(told(), [])
         a, b = self.rows(pose)
-        self.assertEqual((a[7].date(), a[6]["filmed_on"], b[4], "question" in b[6]), (date(2019, 5, 30), "2019-05-30", "Hoist chest press", False))
+        self.assertEqual((a[7].date(), a[6]["filmed_on"], b[4], "question" in b[6]), (date(2019, 5, 30), "2019-05-30", "Kneading rye", False))
 
     def test_a_photo_comes_in_as_footage_with_the_day_it_was_taken(self):
         self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
@@ -365,10 +366,10 @@ if said:
         got = {o["photo"]: (h, p) for h, p, o in self.sql("select content_hash, path, origin from sources where origin ? 'photo'")}
         self.assertEqual({n: media.camera_date(*x) for n, x in got.items()}, {"IMG_1.JPG": "2019-05-30", "IMG_2.HEIC": None})
         self.assertEqual({round(media.shape(p)["duration"]) for _, p in got.values()}, {chores.PHOTO_SECONDS})
-        said = {"kind": "physique", "start": 0, "end": 10, "label": "relaxed front", "view": "front", "outfit": "", "others": "none"}
+        said = {"kind": "bake", "start": 0, "end": 10, "label": "round loaf on a board", "view": "top", "outfit": "", "others": "none"}
         self.assertEqual(self.label([said]), "2 labelled")
         row, = self.rows(got["IMG_1.JPG"][0])
-        self.assertEqual((row[4], row[6]["photo"], str(row[7].date())), ("PHOTO: relaxed front", True, "2019-05-30"))
+        self.assertEqual((row[4], row[6]["photo"], str(row[7].date())), ("PHOTO: round loaf on a board", True, "2019-05-30"))
         self.assertIsNone(self.rows(got["IMG_2.HEIC"][0])[0][7])
 
     def film(self, tone):
@@ -377,18 +378,13 @@ if said:
         return f
 
     def test_answers_that_cannot_be_right_are_refused(self):
-        lift = {"kind": "lift", "start": 1, "end": 5, "label": "row"}
+        lift = {"kind": "process", "start": 1, "end": 5, "label": "shaping"}
         for rows, photo, why in (([lift], False, None), ([], False, "1 to 20"), ([{**lift, "end": 11}], False, "between 0 and 10.0"), ([{**lift, "label": " "}], False, "no label"),
-                                 ([{**lift, "kind": "physique"}], False, "front, back or side"), ([lift, {**lift, "start": 4, "end": 8}], False, "overlap"),
+                                 ([{**lift, "kind": "bake"}], False, "say which view it is: top, side, cut"), ([{**lift, "view": "top"}], False, "has no view"),
+                                 ([{**lift, "kind": "dance"}], False, "the kind is one of"), ([lift, {**lift, "start": 4, "end": 8}], False, "overlap"),
                                  ([lift], True, "this is a photo")):
             got = "; ".join(label_tools.faults(rows, 10, photo))
             self.assertTrue(why in got if why else not got, (rows, got))
-
-    def test_file_names(self):
-        for name, want in {"front 185.mov": ("physique", {"view": "front", "weight": 185.0}), "IMG_0232 185.MOV": ("other", {"weight": 185.0}),
-                           "IMG_0326.MOV": ("other", {}), "chicken and rice after training.mov": ("meal", {"when": "after training"}),
-                           "C2133.MP4": ("other", {})}.items():
-            self.assertEqual(chores.from_name(name), want, name)
 
 
 class Results(Base):
@@ -501,61 +497,68 @@ class Backup(Base):
                 server.stop()
 
 
-class Baseline(Base):
-    """ADR-0012: a database made by the migrations before the baseline is marked as at it only when it is the same as a new one."""
-
+class Baseline(unittest.TestCase):
+    """ADR-0012: a database made by the migrations before the baseline is marked as at it only when its tables are the same as a new
+    one's. Each test has a server of its own: the baseline alone, recorded under the old names, is such a database."""
     AFTER = [f.name for f in sorted(server.MIGRATIONS.glob("*.sql")) if f.name != server.BASELINE]
 
-    def made_before(self):
-        """Turn the test database back into one the old migrations made: no later migration, the old names recorded."""
-        with server.connect("postgres") as con:
-            con.execute("""drop table cards.logins;
-                           alter table cards.role_models drop column provider; alter table cards.runs drop column provider;
-                           alter table cards.inference drop column provider;
-                           create function cards.set_model(p_role text, p_model text) returns void language sql as 'select'""")
-            con.execute("delete from public.migrations where name = any(%s)", [[server.BASELINE, *self.AFTER]])
-            for name in server.BEFORE_BASELINE:
-                con.execute("insert into public.migrations (name) values (%s)", [name])
-        self.addCleanup(self.back_to_now)
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(folder.cleanup)
+        patch = mock.patch.dict(os.environ, {"CARDS_HOME": folder.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+        server.create()
+        server.start()
+        self.addCleanup(server.stop)
+        server.migrate(upto=server.BASELINE)
+        self.sql("delete from public.migrations")
+        for name in server.BEFORE_BASELINE:
+            self.sql("insert into public.migrations (name) values (%s)", name)
+        self.sql("create function cards.set_model(p_role text, p_model text) returns void language sql as 'select'")
 
-    def back_to_now(self):
+    def sql(self, q, *args):
         with server.connect("postgres") as con:
-            con.execute("delete from public.migrations where name = any(%s)", [list(server.BEFORE_BASELINE)])
-            con.execute("insert into public.migrations (name) values (%s) on conflict do nothing", [server.BASELINE])
-        server.migrate()
+            cur = con.execute(q, list(args))
+            return cur.fetchall() if cur.description else None
 
-    def test_the_same_database_is_marked_and_nothing_else_changes(self):
-        before = server.schema()
-        self.made_before()
+    def recorded(self):
+        return {r[0] for r in self.sql("select name from public.migrations")}
+
+    def test_the_same_database_is_marked_and_brought_up_to_date(self):
         self.assertEqual(server.migrate(), self.AFTER)
-        self.assertIn(server.BASELINE, {r[0] for r in self.sql("select name from public.migrations")})
-        self.assertEqual(server.schema(), before)
+        self.assertIn(server.BASELINE, self.recorded())
+        mine = server.schema()
+        fresh = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(fresh.cleanup)
+        with mock.patch.dict(os.environ, {"CARDS_HOME": fresh.name}):
+            server.create()
+            server.start()
+            try:
+                server.migrate()
+                new = server.schema()
+            finally:
+                server.stop()
+        self.assertEqual(mine, new)
 
-    def test_a_different_database_is_not_marked(self):
-        self.made_before()
-        self.sql_plain("alter table cards.settings add column extra int")
-        self.addCleanup(self.sql_plain, "alter table cards.settings drop column extra")
+    def test_a_different_database_is_not_marked_and_nothing_changes(self):
+        self.sql("alter table cards.settings add column extra int")
         with self.assertRaisesRegex(SystemExit, "differs from the baseline(.|\\n)*extra integer"):
             server.migrate()
+        self.assertNotIn(server.BASELINE, self.recorded())
         self.assertEqual(self.sql("select count(*) from pg_proc where proname = 'set_model' and pronargs = 2"), [(1,)])   # untouched
-        self.assertNotIn(server.BASELINE, {r[0] for r in self.sql("select name from public.migrations")})
-
-    def test_the_functions_in_the_database_are_the_ones_in_the_files(self):
-        import re
-        files = {m.lower() for f in server.FUNCTIONS.glob("*.sql") for m in re.findall(r"^CREATE OR REPLACE FUNCTION cards\.(\w+)\(", f.read_text(), re.M)}
-        have = {r[0] for r in self.sql("""select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-                                          where n.nspname = 'cards'""")}
-        self.assertEqual(have, files)
 
     def test_a_database_older_than_the_baseline_is_refused(self):
-        self.made_before()
-        self.sql_plain("delete from public.migrations where name = '0012_telegram.sql'")
+        self.sql("delete from public.migrations where name = '0012_telegram.sql'")
         with self.assertRaisesRegex(SystemExit, "older than the baseline"):
             server.migrate()
 
-    def sql_plain(self, q):
-        with server.connect("postgres") as con:
-            con.execute(q)
+    def test_the_functions_in_the_database_are_the_ones_in_the_files(self):
+        import re
+        server.migrate()
+        files = {m.lower() for f in server.FUNCTIONS.glob("*.sql") for m in re.findall(r"^CREATE OR REPLACE FUNCTION cards\.(\w+)\(", f.read_text(), re.M)}
+        have = {r[0] for r in self.sql("""select p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'cards'""")}
+        self.assertEqual(have, files)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ COPY = {"tiktok": {"title": "Split squats", "caption": "Keep the front heel down
         "youtube": {"title": "Split squats", "caption": "Keep the front heel down", "hashtags": []}}
 COPY2 = {**COPY, "tiktok": {**COPY["tiktok"], "caption": "Front heel stays down"}}
 CHECKS = ("opens", "format", "audio_present", "lengths_match", "motion", "last_word", "hash", "captions", "copy_rules",
-          "whole_sentences", "planned_words", "set_unbroken", "physique_fade", "titles", "food",
+          "whole_sentences", "planned_words", "set_unbroken", "opener_fade", "titles", "topics",
           "live", "dates", "opening")
 DEFECT = {"at_seconds": 3, "what": "The title covers their eyes", "smallest_fix": "Move it up"}
 PLAN = {"hook": "Keep the heel down", "stay": "It fixes a common mistake"}
@@ -112,7 +112,7 @@ class Base(unittest.TestCase):
     def token(self, *args, **kw):
         return self.run_(*args, **kw)[1]
 
-    def pick(self, source=None, token=None, at=None, kind="live_lift", plan=PLAN, **kw):
+    def pick(self, source=None, token=None, at=None, kind="live_moment", plan=PLAN, **kw):
         """Every pick is another moment, unless a start is given."""
         token = token or self.token("producer", source or self.source())
         start = next(counter) % 12 * 45 + 10 if at is None else at
@@ -608,7 +608,7 @@ class Terminal(Base):
                 self.cards("add", video)
         self.addCleanup(os.environ.pop, "CARDS_TOKEN", None)
         os.environ["CARDS_TOKEN"] = self.token("producer", source)
-        pick = ["pick", "--label", "Test", "--point", "p", "--why", "w", "--type", "live_lift", "--plan", json.dumps(PLAN), "--start", "0.5", "--end"]
+        pick = ["pick", "--label", "Test", "--point", "p", "--why", "w", "--type", "live_moment", "--plan", json.dumps(PLAN), "--start", "0.5", "--end"]
         with self.assertRaisesRegex(SystemExit, "Refused .bad_proof."):
             self.cards(*pick, 9)
         card = json.loads(self.cards(*pick, 2.5))["card"]

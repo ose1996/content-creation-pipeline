@@ -62,25 +62,25 @@ class Base(unittest.TestCase):
 
     def card(self, **more):
         media.save(self.dir / "card.json", {"source": 1, "near": [0, 9], "sources": self.sources, "stretches": [], "footage": [],
-                                            "physique": [], "must_open_on_physique": False, "platforms": list(profile.PLATFORMS), "keep_clip": None, **more})
+                                            "opener": [], "must_open": False, "platforms": list(profile.PLATFORMS), "keep_clip": None, **more})
         self.m = clip.Material(self.dir)
         return self.m
 
-    def then_and_now(self):
+    def comparison(self):
         for i, n in ((4, "2024-12-06"), (5, "2026-12-21")):
             self.sources[str(i)] = {"path": str(films[n]), "sha256": media.sha256(films[n]), "origin": {}}
-        row = {"kind": "physique", "start_s": 0, "end_s": 10, "view": "front", "label": "", "times_used": 0, "filmed_on": "2026-12-24", "details": {}}
-        self.rows = [{**row, "footage": 40, "source": 4, "details": {"weight": 185}}, {**row, "footage": 50, "source": 5},
-                     {**row, "footage": 51, "source": 5, "view": "back"}, {**row, "footage": 20, "source": 2}]
-        self.card(type="then_vs_now", footage=self.rows)
+        row = {"kind": "bake", "start_s": 0, "end_s": 10, "view": "top", "label": "", "times_used": 0, "filmed_on": "2026-12-24", "details": {}}
+        self.rows = [{**row, "footage": 40, "source": 4, "details": {"rise": 9}}, {**row, "footage": 50, "source": 5},
+                     {**row, "footage": 51, "source": 5, "view": "side"}, {**row, "footage": 20, "source": 2}]
+        self.card(type="first_vs_latest", footage=self.rows)
         self.old, self.new = {"footage": 40, "source": 4, "start": 1, "end": 4}, {"footage": 50, "source": 5, "start": 1, "end": 4}
         self.both = {**self.old, "end": 5.5, "beside": {"footage": 50, "source": 5, "start": 1}}
         self.shots = [{"start": 0.8, "end": 3.4}, self.old, self.new, self.both]
         self.voice = [{"start": 0.8, "end": 7.5, "at": 0}, {"start": 0.8, "end": 3.4, "at": 6.9}, {"start": 0.8, "end": 3.4, "at": 10.5}]
 
-    def physique(self):
-        return self.card(must_open_on_physique=True, physique=[
-            {"footage": 7, "source": 2, "start_s": 1, "end_s": 9, "view": "front", "label": "", "filmed_at": "2026-12-21", "times_used": 0}])
+    def opener(self):
+        return self.card(must_open=True, opener=[
+            {"footage": 7, "source": 2, "start_s": 1, "end_s": 9, "view": "top", "label": "", "filmed_at": "2026-12-21", "times_used": 0}])
 
 
 class Cuts(Base):
@@ -151,85 +151,91 @@ class Cuts(Base):
             f.unlink()
 
 
-class Food(Base):
-    """Food may only be talked about in a voiceover or while they eat or prepare a meal."""
+class Topics(Base):
+    """A restricted topic (the example pack's nutrition) may only be talked about in a voiceover or over footage of its kinds."""
 
     def setUp(self):
         super().setUp()
         store = media.store(self.sources["1"]["sha256"]) / "words-0-12.json"
-        food = [[*w[:2], {"heel": "rice"}.get(w[2], w[2]), w[3]] for w in WORDS]
-        media.save(store, {"start": 0, "end": 12, "words": food, "sound": LOUD})
+        talk = [[*w[:2], {"heel": "sugar"}.get(w[2], w[2]), w[3]] for w in WORDS]
+        media.save(store, {"start": 0, "end": 12, "words": talk, "sound": LOUD})
         self.addCleanup(media.save, store, {"start": 0, "end": 12, "words": WORDS, "sound": LOUD})
         self.voice = [{"start": 0.8, "end": 3.4, "at": 0}]
 
     def talk(self, sound=None):
-        return [(f["at"], f["word"]) for f in clip.food_talk(self.m, sound or self.voice, 60)]
+        return [(f["at"], f["word"]) for f in clip.topic_talk(self.m, sound or self.voice, 60)]
 
-    def test_food_talk_from_a_live_is_not_a_voice(self):
-        self.assertEqual(self.talk(), [(1.2, "rice")])
+    def test_talk_about_it_from_a_live_is_not_a_voice(self):
+        self.assertEqual(self.talk(), [(1.2, "sugar")])
         self.assertEqual(self.talk([{**self.voice[0], "level": 0.1}]), [])
         media.save(self.dir / "opening.json", {})
-        with self.assertRaisesRegex(ValueError, "Leave these lines out: 1.2 s rice"):
+        with self.assertRaisesRegex(ValueError, "Leave these lines out: 1.2 s sugar \\(nutrition\\)"):
             editor_tools.Editor(self.dir).draft([{"start": 1, "end": 3.6}], self.voice, [])
         self.assertEqual(list(self.dir.glob("d1*")), [])
 
     def test_where_it_is_allowed(self):
-        meal = {"footage": 9, "source": 1, "kind": "meal", "start_s": 0, "end_s": 4}
+        tasting = {"footage": 9, "source": 1, "kind": "tasting", "start_s": 0, "end_s": 4}
         kinds = {"1": {**self.sources["1"], "kind": "voiceover"}}
-        for more in ({"footage": [meal]}, {"sources": kinds}, {"food_allowed": True}):
+        for more in ({"footage": [tasting]}, {"sources": kinds}, {"topics_allowed": ["nutrition"]}):
             self.card(**more)
             self.assertEqual(self.talk(), [], more)
-        self.card(footage=[{**meal, "start_s": 3}])
-        self.assertEqual(self.talk(), [(1.2, "rice")])
+        self.card(footage=[{**tasting, "start_s": 3}])
+        self.assertEqual(self.talk(), [(1.2, "sugar")])
+        self.card(footage=[{**tasting, "kind": "bake"}])                       # a kind the topic doesn't name
+        self.assertEqual(self.talk(), [(1.2, "sugar")])
 
-    def test_every_food_and_amount_is_listed_to_confirm(self):
-        faults = lambda facts, written="Rice after training": clip.food_faults(self.m, "I eat 200 grams of rice and two eggs", written, facts)
-        fact = {"at": 1, "fact": "200 grams of rice", "said_or_shown": "said"}
-        self.assertRegex(faults([])[0], "list every food")
-        self.assertEqual(faults([fact]), ['food_facts leaves out "egg"', 'food_facts leaves out "two"'])
-        both = [fact, {**fact, "fact": "Two eggs"}]
+    def test_every_claim_and_amount_is_listed_to_confirm(self):
+        faults = lambda facts, written="Calories in a slice": clip.facts_faults(self.m, "It has 200 calories and two grams of protein", written, facts)
+        fact = {"at": 1, "fact": "200 calories", "said_or_shown": "said"}
+        self.assertRegex(faults([])[0], "nutrition is in this clip, so list every ingredient")
+        self.assertEqual(faults([fact]), ['facts leaves out "protein"', 'facts leaves out "two"'])
+        both = [fact, {**fact, "fact": "Two grams of protein"}]
         self.assertEqual(faults(both), [])
-        self.assertEqual(faults(both, "Rice and chicken"), ['food_facts leaves out "chicken"'])      # only in the copy
-        self.assertEqual(clip.food_faults(self.m, "Three sets of rows", "Rows", []), [])
+        self.assertEqual(faults(both, "Calories and sugar"), ['facts leaves out "sugar"'])      # only in the copy
+        self.assertEqual(faults(both, "A healthy loaf"), [])                                  # a plain word of the topic
+        self.assertEqual(clip.facts_faults(self.m, "Three loaves of rye", "Rye", []), [])
 
 
-class ThenAndNow(Base):
+class Comparison(Base):
     def setUp(self):
         super().setUp()
-        self.then_and_now()
+        self.comparison()
 
-    def test_the_date_is_the_cameras_own_and_belongs_to_its_physique(self):
-        self.assertEqual(clip.then_now_faults(self.m, self.shots, self.voice), [])
+    def test_the_date_is_the_cameras_own_and_belongs_to_its_shot(self):
+        self.assertEqual(clip.comparison_faults(self.m, self.shots, self.voice), [])
         labels = clip.date_labels(self.m, self.shots)
         self.assertEqual([(d["text"], d["size"], d.get("side"), round(d["from"], 2), round(d["to"], 2)) for d in labels],      # not the day of the export
-                         [("Dec 6, 2024", "185 lb", None, 2.6, 5.6), ("Dec 21, 2026", "", None, 5.6, 8.6),
-                          ("Dec 6, 2024", "185 lb", "left", 8.6, 13.1), ("Dec 21, 2026", "", "right", 8.6, 13.1)])
+                         [("Dec 6, 2024", "9 cm", None, 2.6, 5.6), ("Dec 21, 2026", "", None, 5.6, 8.6),
+                          ("Dec 6, 2024", "9 cm", "left", 8.6, 13.1), ("Dec 21, 2026", "", "right", 8.6, 13.1)])
         self.assertEqual(clip.title_times(self.m, {"shots": self.shots, "title_seconds": 9, "duration": 13.1}), (0, 2.6))
         self.assertEqual([u["footage"] for u in clip.used(self.m, {"shots": [self.both], "sound": []})], [40, 50])
-        self.rows[1]["details"] = {"weight": 208, "height": "5′10″"}
-        self.card(type="then_vs_now", footage=self.rows)
-        self.assertEqual(clip.date_labels(self.m, self.shots)[-1]["size"], "5'10\" · 208 lb")
-        self.card(type="live_lift", footage=self.rows)
-        self.assertEqual((clip.date_labels(self.m, self.shots), len(clip.then_now_faults(self.m, self.shots, self.voice))), ([], 1))
+        self.rows[1]["details"] = {"rise": 12, "flour": 500}
+        self.card(type="first_vs_latest", footage=self.rows)
+        self.assertEqual(clip.date_labels(self.m, self.shots)[-1]["size"], "12 cm · 500 g")
+        self.rows[1]["details"] = {"flour": 500}                                 # without the one that is needed, nothing
+        self.card(type="first_vs_latest", footage=self.rows)
+        self.assertEqual(clip.date_labels(self.m, self.shots)[-1]["size"], "")
+        self.card(type="live_moment", footage=self.rows)
+        self.assertEqual((clip.date_labels(self.m, self.shots), len(clip.comparison_faults(self.m, self.shots, self.voice))), ([], 1))
 
-    def test_only_one_point_with_two_physiques_passes(self):
+    def test_only_one_point_with_two_shots_passes(self):
         talk, old, new, both = self.shots
         back = {"footage": 51, "source": 5, "start": 1, "end": 4}
         for shots, why in (([talk, old, both], "Nothing else"), ([talk, old, new], "Nothing else"), ([old, new, both], "talk to the camera"),
                            ([talk, back, old, new, both], "Nothing else"), ([talk, old, new, both, talk], "Nothing else"),
                            ([{**talk, "end": 2}, old, new, both], "talk to the camera"), ([{**talk, "join_to_next": "fade"}, old, new, both], "plain cut"),
-                           ([talk, {**old, "end": 2}, new, both], "older physique: 1.0 s"), ([talk, old, new, {**both, "end": 4}], "both: 3.0 s"),
+                           ([talk, {**old, "end": 2}, new, both], "older shot: 1.0 s"), ([talk, old, new, {**both, "end": 4}], "both: 3.0 s"),
                            ([talk, new, old, {**both, **new, "end": 5.5, "beside": {"footage": 40, "source": 4, "start": 1}}], "older one comes first"),
-                           ([talk, old, back, {**both, "beside": {"footage": 51, "source": 5, "start": 1}}], "same pose"),
+                           ([talk, old, back, {**both, "beside": {"footage": 51, "source": 5, "start": 1}}], "same kind of footage"),
                            ([talk, old, new, {**both, "beside": {"footage": 51, "source": 5, "start": 1}}], "same two again")):
-            self.assertIn(why, "; ".join(clip.then_now_faults(self.m, shots, self.voice)))
-        self.assertIn("two silent poses", "; ".join(clip.then_now_faults(self.m, self.shots, [])))
+            self.assertIn(why, "; ".join(clip.comparison_faults(self.m, shots, self.voice)))
+        self.assertIn("two silent poses", "; ".join(clip.comparison_faults(self.m, self.shots, [])))
 
     def test_the_older_one_is_from_long_ago_and_only_it_may_be_a_photo(self):
-        faults = lambda: "; ".join(clip.then_now_faults(self.m, self.shots, self.voice))
+        faults = lambda: "; ".join(clip.comparison_faults(self.m, self.shots, self.voice))
         for old, new, why in (({"filmed_on": "2026-12-06"}, {}, "15 days apart"), ({"photo": True}, {}, ""), ({}, {"photo": True}, "is a video, not a photo")):
             self.rows[0]["details"], self.rows[1]["details"] = old, new
-            self.card(type="then_vs_now", footage=self.rows)
+            self.card(type="first_vs_latest", footage=self.rows)
             (self.assertIn if why else self.assertEqual)(why, faults())
 
     def test_without_a_date_it_asks_and_the_admin_can_answer(self):
@@ -240,13 +246,13 @@ class ThenAndNow(Base):
         with self.assertRaisesRegex(ValueError, "nobody knows when footage 20 .* cards filmed 20"):
             e.draft(shots, self.voice, [])
         self.rows[3]["details"] = {"filmed_on": "2024-12-01"}
-        self.card(type="then_vs_now", footage=self.rows)
+        self.card(type="first_vs_latest", footage=self.rows)
         self.assertEqual(clip.date_labels(self.m, [unknown])[0]["text"], "Dec 1, 2024")
 
-    def test_written_dates_and_weights_match_the_shots(self):
-        said = lambda text: clip.then_now_text_faults(self.m, [self.both], text)
-        self.assertEqual(said("December 6 to Dec 21, 185 lbs"), [])
-        self.assertEqual(len(said("Dec 22 at 205 lb")), 2)
+    def test_written_dates_and_measurements_match_the_shots(self):
+        said = lambda text: clip.comparison_text_faults(self.m, [self.both], text)
+        self.assertEqual(said("December 6 to Dec 21, 9 centimetres"), [])
+        self.assertEqual(len(said("Dec 22 at 14 cm")), 2)
 
 
 class Opening(Base):
@@ -266,7 +272,7 @@ class Opening(Base):
         self.assertEqual(len(self.faults([(0.8, 3.4, 8)], [{"start": 4, "end": 8}], total=11)), 1)    # 4 s of nothing before it
 
     def test_a_silent_pose_does_not(self):
-        self.then_and_now()
+        self.comparison()
         self.assertEqual(len(self.faults([(0.8, 3.4, 0)], shots=self.shots, total=13.1)), 1)
 
     def test_no_draft_without_a_plan(self):
@@ -292,8 +298,8 @@ class Tools(Base):
         self.card(stretches=[{"source": 2, "start_s": 3, "end_s": 5, "use": "picture", "note": ""}])
         editor_tools.Editor(self.dir).allowed(2, 3, 5)
 
-    def test_a_physique_opener_has_the_right_length_and_fades(self):
-        self.physique()
+    def test_an_opener_has_the_right_length_and_fades(self):
+        self.opener()
         e = editor_tools.Editor(self.dir)
         talk = {"start": 3, "end": 6}
         good = {"footage": 7, "start": 2, "end": 5, "join_to_next": "fade"}
@@ -313,7 +319,7 @@ class Tools(Base):
         self.assertEqual(clip.title_times(e.m, {**edit, "shots": [talk]}), (0, 1))
 
     def test_library_footage_is_looked_at_without_a_draft(self):
-        self.physique()
+        self.opener()
         e = editor_tools.Editor(self.dir)
         self.assertIn("picture 270x480", e.frames([2, 4], footage=7)["text"])
         for wrong in ({"footage": 8}, {"footage": 7, "times": [0.2]}):
@@ -326,7 +332,7 @@ class Tools(Base):
 
     def test_an_incomplete_handover_is_refused_while_the_editor_can_still_fix_it(self):
         schema = next(t[2] for t in editor_tools.tools(self.e) if t[0] == "submit")
-        good = {**{k: "x" for k in schema["required"]}, "food_facts": [], "copy": COPY}
+        good = {**{k: "x" for k in schema["required"]}, "facts": [], "copy": COPY}
         self.assertIsNone(mcp.wrong(schema, good))
         less = {p: c for p, c in COPY.items() if p != "youtube"}
         self.assertEqual(mcp.wrong(schema, {**good, "copy": less}), "copy needs youtube")
@@ -336,9 +342,9 @@ class Tools(Base):
         with (mock.patch.object(profile, "load", return_value=rules), mock.patch.object(self.e, "finished", return_value=self.dir / "final-1.mp4"),
               mock.patch.object(clip, "heard", return_value={"captions": []})):
             with self.assertRaisesRegex(ValueError, "#c is not on the list"):
-                self.e.submit(food_facts=[], copy={**COPY, "tiktok": {**COPY["tiktok"], "hashtags": ["#c"]}})
+                self.e.submit(facts=[], copy={**COPY, "tiktok": {**COPY["tiktok"], "hashtags": ["#c"]}})
             self.assertFalse((self.dir / "submit.json").exists())
-            self.e.submit(food_facts=[], copy={p: c for p, c in COPY.items() if p != "facebook"})
+            self.e.submit(facts=[], copy={p: c for p, c in COPY.items() if p != "facebook"})
         self.assertEqual(json.loads((self.dir / "submit.json").read_text())["copy"]["facebook"], COPY["instagram"])
 
     def test_every_tool_of_every_role_accepts_a_right_call(self):
@@ -357,7 +363,7 @@ class Tools(Base):
         for role, module in (("critic", critic_tools), ("second_look", look_tools)):
             with mock.patch.dict(os.environ, env), mock.patch.object(module, "serve", side_effect=lambda t, who, role=role: seen.update({role: t})):
                 module.main()
-        self.then_and_now()
+        self.comparison()
         seen["then and now"] = editor_tools.tools(editor_tools.Editor(self.dir))
         self.assertIn("beside", json.dumps([t[2] for t in seen["then and now"]]))
         self.assertEqual(set(seen), {"editor", "critic", "second_look", "then and now"})
@@ -436,8 +442,8 @@ class Lives(Base):
         media.save(self.dir / "edit.json", {"title": "t", "subheader": "s", "sound": self.voice})
         with mock.patch.object(e, "finished", return_value=self.dir / "final-1.mp4"), mock.patch.object(clip, "heard", return_value={"captions": []}):
             with self.assertRaisesRegex(ValueError, "from a live"):
-                e.submit(food_facts=[], copy=COPY)
-            e.submit(food_facts=[], copy={p: {**c, "caption": "I go live and answer questions."} for p, c in COPY.items()})
+                e.submit(facts=[], copy=COPY)
+            e.submit(facts=[], copy={p: {**c, "caption": "I go live and answer questions."} for p, c in COPY.items()})
         self.assertTrue((self.dir / "submit.json").exists())
 
 
@@ -508,7 +514,7 @@ class Rendering(Base):
 
 
 class Whole(Base):
-    """One clip all the way: physique opener, fade, talk, title, captions and the checks. Speech is planted; tones have none."""
+    """One clip all the way: opener, fade, talk, title, captions and the checks. Speech is planted; tones have none."""
 
     def text(self, video, at, top, height):
         """Is there text in this band? The generated films have no black-edged white letters in it."""
@@ -522,7 +528,7 @@ class Whole(Base):
         self.sources["1"]["kind"] = "live"
         media.save(Path(temp.name) / "profile.json", {"live": Lives.TEXT})
         self.addCleanup((Path(temp.name) / "profile.json").unlink)
-        self.physique()
+        self.opener()
         e = editor_tools.Editor(self.dir)
         media.save(self.dir / "opening.json", {k: {"said": "", "shown": ""} for k in editor_tools.OPENING})
         with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS[:4]]):
@@ -565,7 +571,7 @@ class Whole(Base):
             self.assertEqual(failing({}), {"titles"})
         media.save(Path(f"{out}.words.json"), heard)
         hard = [{**edit["shots"][0], "join_to_next": "cut"}, edit["shots"][1]]
-        self.assertEqual(failing({"shots": hard}), {"physique_fade"})
+        self.assertEqual(failing({"shots": hard}), {"opener_fade"})
         self.assertEqual(failing({"sets": [{"start": 3, "end": 8}]}), {"set_unbroken"})
         self.assertEqual(failing({}, sha=sha("other")), {"hash"})
         self.assertIn("whole_sentences", failing({"sound": [{"start": 0.8, "end": 1.95, "at": 0}]}))
@@ -584,24 +590,24 @@ class Whole(Base):
     def test_dates_are_drawn_with_their_shots_and_checked(self):
         if not (media.ROOT / "render/node_modules").exists():
             self.skipTest("the renderer is not installed")
-        self.then_and_now()
+        self.comparison()
         photo = Path(temp.name) / "photo.mov"                                    # it comes in as a video that doesn't move
         subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", "2", "-i", films["pose"], "-frames:v", "1", f"{photo}.jpg"], check=True)
         subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-loop", "1", "-framerate", "30", "-i", f"{photo}.jpg", "-t", "10", "-pix_fmt", "yuv420p", "-c:v", "libx264",
                         "-movflags", "use_metadata_tags", "-metadata", "com.apple.quicktime.creationdate=2024-12-06T17:02:33-0500", photo], check=True)
         self.sources["4"] = {"path": str(photo), "sha256": media.sha256(photo), "origin": {}}
         self.rows[0]["details"]["photo"] = True
-        self.card(type="then_vs_now", footage=self.rows)
+        self.card(type="first_vs_latest", footage=self.rows)
         media.save(self.dir / "opening.json", {k: {"said": "", "shown": ""} for k in editor_tools.OPENING})
         e = editor_tools.Editor(self.dir)
         with mock.patch.object(media, "words", side_effect=lambda sound, offset=0.0: [[w[0] - 0.8, w[1] - 0.8, *w[2:]] for w in WORDS]
                                + [[w[0] + d, w[1] + d, *w[2:]] for d in (6.1, 9.7) for w in WORDS[:4]]):
-            self.assertIn("left Dec 6, 2024 185 lb from 8.6 to 13.1 s", e.draft(self.shots, self.voice, []))
-            e.finish(1, "Then and now", "Same pose", [{"from": 0, "to": 13, "what": "all", "point_lands_without_it": "no"}], 1, title_top=300)
+            self.assertIn("left Dec 6, 2024 9 cm from 8.6 to 13.1 s", e.draft(self.shots, self.voice, []))
+            e.finish(1, "First and latest", "Same loaf", [{"from": 0, "to": 13, "what": "all", "point_lands_without_it": "no"}], 1, title_top=300)
         out, edit = self.dir / "final-1.mp4", json.loads((self.dir / "edit.json").read_text())
         light = lambda t, x, y: max(subprocess.run([FFMPEG, "-loglevel", "error", "-ss", str(t), "-i", out, "-frames:v", "1", "-vf", f"crop=80:20:{x}:{y},format=gray",
                                                     "-f", "rawvideo", "-"], check=True, capture_output=True).stdout)
-        self.assertEqual([self.text(out, t, 300, 65) for t in (0.1, 2.4)], [True, True])                    # the title, until the first physique
+        self.assertEqual([self.text(out, t, 300, 65) for t in (0.1, 2.4)], [True, True])                    # the title, until the first compared shot
         self.assertTrue(light(3.5, 500, 330) > 200 and light(3.5, 500, 270) < 30 and light(3.5, 500, 700) > 30 and light(3.5, 500, 1700) < 30)
         for x in (100, 700):                                                          # both stand between black, dates above them
             self.assertEqual([light(10, x, y) > 30 for y in (500, 1000, 1412)], [False, True, False])

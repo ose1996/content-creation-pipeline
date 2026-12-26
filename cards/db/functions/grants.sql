@@ -7,9 +7,9 @@ REVOKE ALL ON ALL FUNCTIONS IN SCHEMA cards FROM PUBLIC, cards_admin, cards_agen
 
 GRANT USAGE ON SCHEMA cards TO cards_admin, cards_agent, cards_listener, cards_publisher, cards_telegram;
 GRANT SELECT ON TABLE cards.account_results, cards.arrivals, cards.briefs, cards.card_stretches, cards.card_versions,
-  cards.cards, cards.chores, cards.consumers, cards.deliveries, cards.events, cards.footage, cards.inference, cards.lines,
+  cards.cards, cards.chores, cards.consumers, cards.deliveries, cards.events, cards.footage, cards.footage_kinds, cards.inference, cards.lines, cards.logins,
   cards.listener_status, cards.pauses, cards.posts, cards.published, cards.punches, cards.questions, cards.results,
-  cards.reversals, cards.role_models, cards.roles, cards.settings, cards.shelf, cards.sources, cards.steps, cards.uses,
+  cards.reversals, cards.role_models, cards.roles, cards.settings, cards.shelf, cards.sources, cards.steps, cards.topics, cards.uses,
   cards.verdicts, cards.video_types TO cards_admin, cards_listener, cards_publisher, cards_telegram;
 GRANT SELECT (agent, brief_id, card_id, cost_usd, ended_at, event_id, exit_status, expires_at, id, log_path, model, model_used, session_id, skills, source_id, started_at, step, turns, version) ON TABLE cards.runs
   TO cards_admin, cards_listener, cards_publisher, cards_telegram;
@@ -19,7 +19,7 @@ GRANT EXECUTE ON FUNCTION cards.add_footage, cards.add_lines, cards.add_source, 
 GRANT EXECUTE ON FUNCTION cards.current_model, cards.current_provider, cards.runs_today TO cards_admin, cards_listener, cards_telegram;
 GRANT EXECUTE ON FUNCTION cards.bring_back, cards.decide, cards.produce, cards.resolve, cards.resume_now, cards.retry_post,
   cards.retry_source, cards.save_brief, cards.undo TO cards_admin, cards_telegram;
-GRANT EXECUTE ON FUNCTION cards.ask, cards.find_footage, cards.find_lines, cards.physique_for, cards.pick_moment,
+GRANT EXECUTE ON FUNCTION cards.ask, cards.find_footage, cards.find_lines, cards.opener_for, cards.pick_moment,
   cards.producer_decide, cards.producer_done, cards.second_look, cards.shelve TO cards_agent;
 GRANT EXECUTE ON FUNCTION cards.log_inference TO cards_agent, cards_listener;
 GRANT EXECUTE ON FUNCTION cards.my_job, cards.punch TO cards_agent, cards_publisher;

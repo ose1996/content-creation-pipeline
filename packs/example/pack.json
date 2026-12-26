@@ -1,0 +1,112 @@
+{
+ "kinds": {
+  "bake": {
+   "about": "a finished bake held still or turned slowly: a loaf, a tart, a tray of buns",
+   "views": [
+    "top",
+    "side",
+    "cut"
+   ],
+   "keep": true,
+   "dated": true
+  },
+  "process": {
+   "about": "hands at work: mixing, kneading, shaping, scoring, filling"
+  },
+  "tasting": {
+   "about": "they taste or eat what they made"
+  },
+  "other": {
+   "about": "anything else worth keeping, such as the kitchen or the market"
+  }
+ },
+ "opener": {
+  "kind": "bake",
+  "days": 10,
+  "seconds": [
+   2.5,
+   6.0
+  ],
+  "face_first": 2.0,
+  "film_more": "No finished bake filmed in the last 10 days that the last post did not open on. Film a new one"
+ },
+ "topics": {
+  "nutrition": {
+   "words": "\\b(calori(es?|c)|kcal|sugars?|protein|fibre|fiber|gluten|carbs?|healthy|healthier|nutrition(al)?|diet(s|ary)?)\\b",
+   "amounts": "\\b(\\d[\\d.,]*|half|one|two|three|four|five|ten)\\b",
+   "kinds": [
+    "process",
+    "tasting"
+   ],
+   "voiceover": true,
+   "facts": "every ingredient, amount and claim about nutrition",
+   "plain": [
+    "nutrition",
+    "healthy",
+    "healthier"
+   ]
+  }
+ },
+ "comparison": {
+  "type": "first_vs_latest",
+  "kind": "bake",
+  "days": 180,
+  "measurements": [
+   {
+    "name": "rise",
+    "unit": "cm",
+    "say": [
+     "cm",
+     "centimetres",
+     "centimeters"
+    ],
+    "least": 1,
+    "most": 40,
+    "needed": true
+   },
+   {
+    "name": "flour",
+    "unit": "g",
+    "say": [
+     "g",
+     "grams"
+    ],
+    "least": 50,
+    "most": 5000
+   }
+  ]
+ },
+ "types": {
+  "live_moment": {
+   "about": "A question answered or a conversation from a live: the whole exchange",
+   "opener": "may"
+  },
+  "talking_head": {
+   "about": "Their face and words lead; footage only where it shows what they mean",
+   "opener": "may"
+  },
+  "voiceover": {
+   "about": "A narration they recorded on purpose, with matching footage",
+   "opener": "may"
+  },
+  "recipe": {
+   "about": "One bake from start to finish, in order, with its reason",
+   "opener": "always",
+   "topic": "nutrition"
+  },
+  "first_vs_latest": {
+   "about": "The same bake on two real dates, months apart",
+   "opener": "subject"
+  },
+  "bake_of_the_week": {
+   "about": "The week's bake, shown throughout, with the date",
+   "opener": "subject"
+  },
+  "health_talk": {
+   "about": "The creator talking about what is healthy to eat",
+   "opener": "always",
+   "topic": "nutrition",
+   "retired": true
+  }
+ }
+}

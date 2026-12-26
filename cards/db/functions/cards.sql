@@ -131,7 +131,7 @@ begin
       perform refuse('bad_proof', 'The checked file is not the file the Editor submitted');
     end if;
     foreach v_name in array array['opens', 'format', 'audio_present', 'lengths_match', 'motion', 'last_word', 'hash', 'captions',
-                                  'copy_rules', 'whole_sentences', 'planned_words', 'set_unbroken', 'physique_fade', 'titles', 'food',
+                                  'copy_rules', 'whole_sentences', 'planned_words', 'set_unbroken', 'opener_fade', 'titles', 'topics',
                                   'live', 'dates', 'opening'] loop
       v_item := p_proof -> 'checks' -> v_name;
       if jsonb_typeof(v_item -> 'ok') is distinct from 'boolean' then
@@ -343,20 +343,22 @@ begin
   select * into t from video_types where name = p_type;
   if not found then perform refuse('bad_proof', format('There is no video type "%s"', p_type)); end if;
   if t.retired then perform refuse('retired_type', format('"%s" is no longer made', t.name)); end if;
-  if t.food and (not food_source(s.id, p_start, p_end) or exists (
+  if t.topic is not null and (not topic_source(t.topic, s.id, p_start, p_end) or exists (
       select 1 from jsonb_array_elements(case when jsonb_typeof(v_plan -> 'stretches') = 'array' then v_plan -> 'stretches' else '[]' end) x
        where x ->> 'use' in ('voice', 'both')
-         and not food_source(coalesce((x ->> 'source')::bigint, s.id), (x ->> 'start_s')::numeric, (x ->> 'end_s')::numeric))) then
-    perform refuse('food_source', 'A food clip needs footage of them eating or preparing a meal, or a voiceover they recorded. Food talk from a live is not used');
+         and not topic_source(t.topic, coalesce((x ->> 'source')::bigint, s.id), (x ->> 'start_s')::numeric, (x ->> 'end_s')::numeric))) then
+    perform refuse('topic_source', format('A %s clip needs its voice from %s. Talk about it from anywhere else is not used', t.name,
+      (select concat_ws(' or ', case when cardinality(kinds) > 0 then 'footage of ' || array_to_string(kinds, ', ') end,
+                        case when voiceover then 'a voiceover they recorded' end) from topics where name = t.topic)));
   end if;
-  if t.physique = 'opens' then
-    v_plan := v_plan || '{"physique": true, "physique_why": "This type always opens on their physique"}';
-  elsif t.physique = 'subject' then
-    v_plan := v_plan || '{"physique": false, "physique_why": "Their physique is the whole clip"}';
-  elsif coalesce((v_plan ->> 'physique')::boolean, false) then
-    perform need_text(v_plan ->> 'physique_why', 'physique_why');
+  if t.opener = 'always' then
+    v_plan := v_plan || '{"opener": true, "opener_why": "This type always opens on it"}';
+  elsif t.opener = 'subject' then
+    v_plan := v_plan || '{"opener": false, "opener_why": "It is the whole clip"}';
+  elsif t.opener = 'may' and coalesce((v_plan ->> 'opener')::boolean, false) then
+    perform need_text(v_plan ->> 'opener_why', 'opener_why');
   else
-    v_plan := v_plan || '{"physique": false}';
+    v_plan := v_plan || '{"opener": false}';
   end if;
 
   insert into cards (source_id, brief_id, label, start_s, end_s, point, step, replaces, type, plan)

@@ -43,14 +43,14 @@ def work(role: str) -> None:
     if role == "producer" and card is None:
         for i in (1, 2):
             cards("pick", "--label", f"Clip {i}", "--start", i, "--end", i + 1, "--point", "p", "--why", "w",
-                  "--type", "live_lift", "--plan", '{"hook": "h", "stay": "s"}')
+                  "--type", "live_moment", "--plan", '{"hook": "h", "stay": "s"}')
         return
     if role == "producer":
         cards("decide", card, "drop", "Not worth another try")
         return
     video = hashlib.sha256(f"{card} {version}".encode()).hexdigest()
     names = ("opens", "format", "audio_present", "lengths_match", "motion", "last_word", "hash", "captions", "copy_rules",
-             "whole_sentences", "planned_words", "set_unbroken", "physique_fade", "titles", "food",
+             "whole_sentences", "planned_words", "set_unbroken", "opener_fade", "titles", "topics",
           "live", "dates", "opening")
     proof = {"editor": {"clip_path": "/tmp/c.mp4", "video_sha256": video, "edit_sha256": video, "duration_s": 1, "summary": "s", "copy": COPY,
                         "used": [{"source": (j["source"] or {}).get("id"), "start_s": 1, "end_s": 2, "how": "voice"}]},

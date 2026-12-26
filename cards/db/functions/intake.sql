@@ -78,13 +78,13 @@ begin
      order by ts_rank(l.search, websearch_to_tsquery('english', p_words)) desc, l.id limit least(p_limit, 100)) x);
 end $$;
 
--- May food be talked about here? In a voiceover, or while the library says they are eating or preparing a meal.
-CREATE OR REPLACE FUNCTION cards.food_source(p_source bigint, p_start numeric, p_end numeric) RETURNS boolean
+-- May a restricted topic be talked about here? In a voiceover if the topic allows it, or over footage of one of its kinds (ADR-0009).
+CREATE OR REPLACE FUNCTION cards.topic_source(p_topic text, p_source bigint, p_start numeric, p_end numeric) RETURNS boolean
     LANGUAGE sql STABLE
     AS $$
-  select exists (select 1 from cards.sources where id = p_source and kind = 'voiceover')
-      or exists (select 1 from cards.footage f where f.source_id = p_source and f.kind = 'meal'
-                  and cards.same_moment(f.start_s, f.end_s, p_start, p_end))
+  select exists (select 1 from cards.sources s join cards.topics t on t.name = p_topic where s.id = p_source and s.kind = 'voiceover' and t.voiceover)
+      or exists (select 1 from cards.footage f join cards.topics t on t.name = p_topic
+                  where f.source_id = p_source and f.kind = any (t.kinds) and cards.same_moment(f.start_s, f.end_s, p_start, p_end))
 $$;
 
 CREATE OR REPLACE FUNCTION cards.label_failed(p_source bigint, p_name text, p_reason text) RETURNS void
@@ -117,35 +117,39 @@ CREATE OR REPLACE FUNCTION cards.note_arrival(p_id text, p_folder text, p_name t
     tries = arrivals.tries + 1, seen_at = clock_timestamp()
 $$;
 
--- Stretches the Editor may open on: filmed in the last 7 days, not from the video the last approved or posted clip used,
--- front before back, unused before used, newest first. If nothing fits, the admin is told once a day that a check-in is needed.
-CREATE OR REPLACE FUNCTION cards.physique_for(p_token text) RETURNS jsonb
+-- Stretches the Editor may open on: the opener's footage kind, filmed in the last opener_days, not from the video the last approved or
+-- posted clip opened on; the first of the kind's views before the rest, unused before used, newest first. If nothing fits, the admin is
+-- told once a day what to film (ADR-0009).
+CREATE OR REPLACE FUNCTION cards.opener_for(p_token text) RETURNS jsonb
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
-declare r runs; v jsonb; v_last bigint;
+declare r runs; v jsonb; v_last bigint; o settings; v_first text;
 begin
   r := run_for(p_token);
   if r.agent <> 'editor' then perform refuse('wrong_actor', 'Only the Editor chooses footage'); end if;
-  select u.source_id into v_last from uses u join footage f on f.id = u.footage_id and f.kind = 'physique'
+  select * into o from settings;
+  if o.opener_kind is null then return '[]'; end if;
+  select views[1] into v_first from footage_kinds where name = o.opener_kind;
+  select u.source_id into v_last from uses u join footage f on f.id = u.footage_id and f.kind = o.opener_kind
     join cards c on c.id = u.card_id and c.current_version = u.version
    where u.card_id <> r.card_id and (c.status = 'posted' or (c.status = 'open' and c.step = 7)) order by u.used_at desc limit 1;
   select coalesce(jsonb_agg(to_jsonb(x) order by x.back, x.times_used, x.filmed_at desc, x.footage), '[]') into v from (
     select f.id footage, f.source_id source, s.path, s.content_hash, s.origin, f.start_s, f.end_s, f.view, f.label, f.filmed_at, f.details,
-           (coalesce(f.view, '') <> 'front')::int back,
+           (coalesce(f.view, '') is distinct from coalesce(v_first, f.view, ''))::int back,
            (select count(distinct u.card_id) from uses u join cards c on c.id = u.card_id
              where u.footage_id = f.id and u.card_id <> r.card_id and c.status not in ('dropped', 'shelved')) times_used
       from footage f join sources s on s.id = f.source_id
-     where f.kind = 'physique' and f.filmed_at > clock_timestamp() - interval '7 days' and f.source_id is distinct from v_last) x;
-  if v = '[]' and not exists (select 1 from events where type = 'checkin.needed' and created_at > clock_timestamp() - interval '1 day') then
-    perform emit('checkin.needed', r.source_id, null, null, jsonb_build_object('card', r.card_id,
-      'reason', 'No physique footage from the last 7 days that the last post did not use. Film a new check-in'));
+     where f.kind = o.opener_kind and f.filmed_at > clock_timestamp() - make_interval(days => o.opener_days)
+       and f.source_id is distinct from v_last) x;
+  if v = '[]' and not exists (select 1 from events where type = 'footage.needed' and created_at > clock_timestamp() - interval '1 day') then
+    perform emit('footage.needed', r.source_id, null, null, jsonb_build_object('card', r.card_id, 'kind', o.opener_kind, 'reason', o.opener_missing));
   end if;
   return v;
 end $$;
 
--- p_rows: [{kind, start, end, label, view, details}]. They take the place of the row that intake made from the file name.
--- p_dated: did the camera write the day? If not, nobody knows how old their physique is there, so it has no date until the admin says it.
+-- p_rows: [{kind, start, end, label, view, details}]. They take the place of the unlabelled row intake made.
+-- p_dated: did the camera write the day? If not, footage of a kind whose day matters has no date until the admin gives it.
 CREATE OR REPLACE FUNCTION cards.save_labels(p_source bigint, p_rows jsonb, p_dated boolean) RETURNS integer
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
@@ -160,7 +164,9 @@ begin
   delete from footage f where f.source_id = p_source and f.details ? 'unlabelled' and not exists (select 1 from uses u where u.footage_id = f.id);
   for x in select * from jsonb_array_elements(p_rows) loop
     v_id := add_footage(p_source, x ->> 'kind', (x ->> 'start')::numeric, (x ->> 'end')::numeric, x ->> 'label', x ->> 'view', null, x -> 'details');
-    if x ->> 'kind' = 'physique' and not p_dated then update footage set filmed_at = null where id = v_id; end if;
+    if not p_dated and exists (select 1 from footage_kinds k where k.name = x ->> 'kind' and k.dated) then
+      update footage set filmed_at = null where id = v_id;
+    end if;
     n := n + 1;
   end loop;
   update sources set labeled_at = clock_timestamp() where id = p_source;

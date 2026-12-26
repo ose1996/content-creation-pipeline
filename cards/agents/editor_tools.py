@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import re
 
-from cards.creator import profile
+from cards.creator import pack, profile
 from cards.media import clip, media
 from cards.agents.mcp import NUMBER, TEXT, many, obj, one_of, serve
 from cards.media.sheet import sheet
@@ -27,8 +27,8 @@ class Editor(Look):
         """What else may be shown."""
         c = self.m.card
         some = [f for f in c.get("footage", []) if not words or words.lower() in json.dumps(f).lower()]
-        lines = [f"PHYSIQUE footage {f['footage']}: {f['start_s']}-{f['end_s']} s, {f['view'] or ''} {f['label']}, filmed {str(f['filmed_at'])[:10]}, "
-                 f"used {f['times_used']} times" for f in c.get("physique", [])]
+        lines = [f"OPENER footage {f['footage']}: {f['start_s']}-{f['end_s']} s, {f['view'] or ''} {f['label']}, filmed {str(f['filmed_at'])[:10]}, "
+                 f"used {f['times_used']} times" for f in c.get("opener", [])]
         lines += [f"footage {f['footage']} ({f['kind']}): {f['start_s']}-{f['end_s']} s, {f['label']}, filmed {f['filmed_on']}, "
                   f"used {f['times_used']} times, {json.dumps(f['details'])}" for f in some[:40]]
         return "\n".join(lines) or "Nothing in the library fits."
@@ -41,7 +41,7 @@ class Editor(Look):
         return {**look, "text": f"picture {size['width']}x{size['height']}; {look['text']}"}
 
     def _item(self, number) -> dict:
-        for f in [*self.m.card.get("physique", []), *self.m.card.get("footage", [])]:
+        for f in [*self.m.card.get("opener", []), *self.m.card.get("footage", [])]:
             if f["footage"] == int(number):
                 return f
         raise ValueError(f"there is no footage {number} for this clip")
@@ -82,12 +82,12 @@ class Editor(Look):
         for s in sound:
             self.allowed(s.get("source"), float(s["start"]), float(s["end"]))
         self._opener(shots)
-        if (faults := clip.then_now_faults(self.m, shots, sound)):
+        if (faults := clip.comparison_faults(self.m, shots, sound)):
             raise ValueError("; ".join(faults))
         length = sum(round((s["end"] - s["start"]) * clip.FPS) for s in shots) / clip.FPS
-        if (food := clip.food_talk(self.m, sound, length)):
-            raise ValueError("food talk is only used from a voiceover, or while they eat or prepare a meal. Leave these lines out: "
-                             + ", ".join(f"{f['at']} s {f['word']}" for f in food) + ". If a word isn't about food, say you are stuck and ask")
+        if (talk := clip.topic_talk(self.m, sound, length)):
+            raise ValueError("a restricted topic is only used from where the creator pack allows it. Leave these lines out: "
+                             + ", ".join(f"{f['at']} s {f['word']} ({f['topic']})" for f in talk) + ". If a word isn't about that topic, say you are stuck and ask")
         edit, out = {"shots": shots, "sound": sound, "sets": sets}, self.dir / f"d{n}.mp4"
         part = self.dir / f"d{n}.part.mp4"
         with clip.render_turn("draft", self.dir):
@@ -106,7 +106,7 @@ class Editor(Look):
             if (line := plan[key]["said"]).strip():
                 at = clip.heard_at(said, line)
                 first.append(f'{key}: "{line}" ' + ("is not heard" if at is None else f"starts at {at:.1f} s" + (f", planned before {latest} s" if at > latest else "")))
-        dates = ", ".join(f"{d.get('side', '')} {d['text']} {d['size'] or '(no weight known)'} from {d['from']:.1f} to {d['to']:.1f} s" for d in clip.date_labels(self.m, edit["shots"]))
+        dates = ", ".join(f"{d.get('side', '')} {d['text']} {d['size'] or '(no measurements known)'} from {d['from']:.1f} to {d['to']:.1f} s" for d in clip.date_labels(self.m, edit["shots"]))
         return ("the voice says: " + show(clip.planned(self.m, edit["sound"], edit["duration"])) + "\n"
                 + ("CUTS TO FIX (the automatic checks send a clip back for these): " + "; ".join(f"{f['at']} s: {f['why']}" for f in faults) if faults
                    else "No cut lands inside a word or a sentence.")
@@ -150,7 +150,7 @@ class Editor(Look):
             raise ValueError(f"the subheader is one short line: at most {clip.SUBHEADER} characters, this is {len(subheader)}")
         if subheader.strip().lower() == title.strip().lower():
             raise ValueError("the subheader adds something the title doesn't say")
-        if (faults := clip.question_faults(self.m, sound, subheader) + clip.then_now_text_faults(self.m, shots, f"{title} {subheader}")):
+        if (faults := clip.question_faults(self.m, sound, subheader) + clip.comparison_text_faults(self.m, shots, f"{title} {subheader}")):
             raise ValueError("; ".join(faults))
 
     def try_title(self, draft, title, subheader, title_top, at) -> dict:
@@ -197,9 +197,9 @@ class Editor(Look):
         edit = json.loads((final.parent / "edit.json").read_text())
         written = " ".join([edit["title"], edit.get("subheader", ""), *(f"{c['title']} {c['caption']}" for c in copy.values())])
         spoken = " ".join(w[2] for w in clip.heard(final)["captions"])
-        if (faults := clip.food_faults(self.m, spoken, written, handover["food_facts"])):
+        if (faults := clip.facts_faults(self.m, spoken, written, handover.get("facts") or [])):
             raise ValueError("; ".join(faults))
-        if (faults := clip.then_now_text_faults(clip.Material(final.parent), edit.get("shots", []), written)):
+        if (faults := clip.comparison_text_faults(clip.Material(final.parent), edit.get("shots", []), written)):
             raise ValueError("; ".join(faults))
         silent = [p for p, c in copy.items() if not re.search(r"\blives?\b", c["caption"], re.I)]
         if silent and clip.from_live(clip.Material(final.parent), edit.get("sound", [])):
@@ -238,24 +238,25 @@ class Editor(Look):
 def tools(e: Editor) -> list:
     copy = obj({"title": TEXT, "caption": TEXT, "hashtags": many(TEXT)})
     platforms = obj({p: copy for p in e.m.card["platforms"]})
-    facts = {**many(obj({"at": NUMBER, "fact": TEXT, "said_or_shown": one_of("said", "shown")})), "description": "every food, amount and claim about food "
-             "in the clip, its titles and its copy, so it can be confirmed before posting. Only what was really said or shown. Empty if there is none"}
+    listed = "; ".join(f"{t['name']}: {t['facts']}" for t in pack.topics() if t.get("facts"))
+    facts = {"facts": {**many(obj({"at": NUMBER, "fact": TEXT, "said_or_shown": one_of("said", "shown")})), "description": f"for each topic ({listed}) "
+             "what the clip, its titles and its copy say or show, so it can be confirmed before posting. Only what was really said or shown. Empty if there is none"}} if listed else {}
     view = ("view", "Frames of a draft, or of the finished clip if no draft is given, at times in the clip.",
             obj({"draft": NUMBER, "times": many(NUMBER)}, ["times"]), e.view)
     clip_words = ("clip_words", "The finished clip's saved transcript and its captions.", obj({}), e.clip_words)
     stuck = ("stuck", "Say the footage cannot do what was asked: what is missing and what you need, in at most three short sentences, for reading on a phone. Ends the job.", obj({"reason": TEXT}), e.stuck)
     if e.m.card.get("keep_clip"):
         return [view, clip_words, ("submit", "Hand over the new copy. The video stays as it is. Ends the job.",
-                                   obj({"what_changed": TEXT, "food_facts": facts, "copy": platforms}), e.submit), stuck]
+                                   obj({"what_changed": TEXT, **facts, "copy": platforms}), e.submit), stuck]
     stretch = {"start": NUMBER, "end": NUMBER}
     source = {**NUMBER, "description": "source number; left out: the clip's own video"}
     shot = obj({"footage": {**NUMBER, "description": "a number from the footage list, for a shot from the library"}, "source": source, **stretch,
                 "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER}), "join_to_next": one_of("cut", "dissolve", "fade"),
                 **({"beside": {**obj({"footage": NUMBER, "start": NUMBER, "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER})}, ["footage", "start"]),
-                               "description": "last shot only: the newer physique, on the right; the shot itself is the older one, on the left. Both play from their own "
-                               "start for as long as the shot lasts. Crop of one physique alone: height = width x "
+                               "description": "last shot only: the newer one, on the right; the shot itself is the older one, on the left. Both play from their own "
+                               "start for as long as the shot lasts. Crop of one alone: height = width x "
                                f"{clip.SINGLE[1] / clip.SINGLE[0]:.3f}; of both beside each other: height = width x {clip.HALF[1] / clip.HALF[0]:.3f}"}}
-                   if e.m.card.get("type") == clip.THEN_NOW else {})}, ["start", "end"])
+                   if clip.is_comparison(e.m) else {})}, ["start", "end"])
     return [
         ("transcript", "Stored transcript between two times (seconds). Rough: times can be several seconds off.",
          obj({**stretch, "source": source}, ["start", "end"]), e.transcript),
@@ -264,7 +265,7 @@ def tools(e: Editor) -> list:
         ("frames", "Still frames of an original video, up to 24 times, as one sheet, and its picture size. For library footage give its footage number: "
          "look here first, a draft is not needed for that.",
          obj({"times": many(NUMBER), "source": source, "footage": NUMBER}, ["times"]), e.frames),
-        ("footage", "The library: physique footage this clip may open on, and lifts, meals and other footage. Optionally only what matches some words.",
+        ("footage", "The library: OPENER footage this clip may open on, then everything else it may show. Optionally only what matches some words.",
          obj({"words": TEXT}, []), e.footage),
         ("opening", "Plan the first 15 seconds as one piece, before the first draft: 0-3 s their strongest line on the point, 3-8 s why it matters, 8-15 s "
          "the first proof or useful detail. said: their exact words, empty if the picture does it alone; shown: what is on screen. "
@@ -272,19 +273,19 @@ def tools(e: Editor) -> list:
          obj({**{k: obj({"said": TEXT, "shown": TEXT}) for k in OPENING}, "considered": TEXT}), e.opening),
         ("draft", 'Put a version together without title or captions. Shots play one after another; "at" is seconds into the clip. The picture is silent, '
          "so list every sound you want, the shots' own sound included. level 1 = the voice, about 0.1 = low under it. A join takes no extra time "
-         '(dissolve 0.27 s, fade 0.5 s). "sets": first to last rep of every set the clip shows as a set, in seconds of its video; empty if none. '
-         "A few reps of a set used as a cutaway over their words are not a set: leave them out. Tells you what the voice "
+         '(dissolve 0.27 s, fade 0.5 s). "sets": every continuous action the clip shows whole, from its start to its end, in seconds of its video; empty if none. '
+         "A moment of one used as a cutaway over their words is not shown whole: leave it out. Tells you what the voice "
          "says and any cut that lands inside a word or sentence.",
          obj({"shots": many(shot), "sound": many(obj({"source": source, **stretch, "at": NUMBER, "level": NUMBER}, ["start", "end", "at"])),
               "sets": many(obj({"source": source, **stretch}, ["start", "end"]))}), e.draft),
         view, clip_words,
         ("try_title", "One frame of a draft with title and subheader on it, in about 20 seconds. title_top is pixels from the top of the 1920 high frame, "
-         "200 to 900; captions start at 1180. On a physique shot they may cover their face but never their torso. On any other shot they stay clear of their face "
-         "and of what it shows.",
+         "200 to 900; captions start at 1180. On an opener shot they may cover their face but never what the shot is there to show. On any other shot they "
+         "stay clear of their face and of what it shows.",
          obj({"draft": NUMBER, "title": TEXT, "subheader": TEXT, "title_top": NUMBER, "at": NUMBER}), e.try_title),
         ("finish", 'Make the finished clip from a draft: 1080x1920, title, subheader and word-by-word captions. Slow, so do it once the draft is right. '
          f'subheader: one short line under the title, at most {clip.SUBHEADER} characters. It adds something and does not give away the best line. '
-         'title_seconds is how long both stay; with a physique opener they always come in with the physique and stay until its fade is done, so it is not used. '
+         'title_seconds is how long both stay; with an opener they always come in with it and stay until its fade is done, so it is not used. '
          'parts: every part of the talk, and whether the point still lands without it. Any part with "yes" has to go first. '
          'caption_fixes corrects only words the transcript misheard: "heard" is the caption word, "at" its time in the clip, "correct" what is really '
          "said, empty to drop a word that was not said.",
@@ -293,7 +294,7 @@ def tools(e: Editor) -> list:
              ["draft", "title", "subheader", "parts"]), e.finish),
         ("submit", "Hand over the finished clip and its copy. Ends the job.",
          obj({"point_in_one_sentence": TEXT, "openings_considered": TEXT, "opening_and_why": TEXT, "ending_and_why": TEXT, "footage_and_why": TEXT,
-              "left_out": TEXT, "doubts": TEXT, "food_facts": facts, "copy": platforms}), e.submit),
+              "left_out": TEXT, "doubts": TEXT, **facts, "copy": platforms}), e.submit),
         stuck]
 
 

@@ -30,6 +30,9 @@ is missing.
 
 What belongs to one creator is not in this repo. `~/.content-agents/profile.json` holds the name, which skill and rule files
 each agent reads, the allowed hashtags, the Drive folders and the Metricool brand; `cards/creator/profile.py` describes it.
+Its `pack` names the creator pack (ADR-0009): their video types, footage kinds, what clips open on, the topics that may only come
+from certain footage, what a comparison shows and measures, and notes for each agent. `cards/creator/pack.py` describes it, and
+`packs/example` (a made-up baker) is used when the profile names none.
 
 ## Use
 
@@ -44,7 +47,7 @@ each agent reads, the allowed hashtags, the Drive folders and the Metricool bran
 | `cards retry 3` | Gives source 3 back to the Producer after it failed twice |
 | `cards listener start`, `stop`, `status`, `log -f` | The background listener. `stop` lasts until you start it again |
 | `cards shelf`, `bring-back 4 "why"` | What was set aside and why; make it after all |
-| `cards footage physique`, `tag`, `lines "chest"` | The footage library; add to it; search everything that was said |
+| `cards footage bake`, `tag`, `lines "rye"` | The footage library; add to it; search everything that was said |
 | `cards filmed 9 2026-12-06` | Your word for the day some footage was filmed, if the camera didn't write it down |
 | `cards model critic claude-opus-5-6` | Shows or changes the model a role uses. Nothing else ever changes it |
 | `cards resume` | Try again now, after a pause |
@@ -128,30 +131,30 @@ whole conversation is kept. An agent's row is tied to its run by the token, so i
 
 The Editor works from saved word times and frames. Its drafts and finished clips are new files; a finished file never changes,
 and the original is read-only. The checks (`cards/media/clip.py`) are code: sound, black or frozen picture, format, captions, the hash,
-hashtags, cuts inside a sentence, whole sets, the physique opener's length and fade, that title and subheader stay on until that
-fade is done (their face may lead for 2 seconds; they then come in with the physique), and food talk.
+hashtags, cuts inside a sentence, actions shown whole, the opener's length and fade, that title and subheader stay on until that
+fade is done (their face may lead for a moment; they then come in with the opener), and restricted topics.
 
 A clip whose voice is from a live mentions the lives in its captions. When the plan holds a viewer's
 `question`, the subheader is a fixed line saying so; without one that line is refused. The text is in the profile (`live`); without it nothing changes.
 
-A `then_vs_now` clip makes one point with four pictures: they talk to the camera, then an older physique, the newer one, and both beside each
-other (`beside` on the last shot), all under their voice. They play as video on black (`cards/media/mac/page.swift`) and are filmed a year or more apart. The
-older one may be a photo: a video that doesn't move, with `photo` in its details, and it always gets a slow, slight zoom and drift
-(`ZOOM` in `cards/media/clip.py`), here and in any other clip. Above each stands
-the day it was filmed and their height and weight that day. Title and subheader leave when the first physique comes. The day is the
-camera's own, never the file's general one, which can be the day of an export. If the camera wrote none, drafts are refused and the Editor
-asks; `cards filmed 9 2026-12-06` saves the admin's answer for everything in that video. New physique footage without a camera date has no date at
-all until then, so it is never taken for a recent check-in. Weight comes from the file name ("front 185.mov") or
-`cards measured 30 185 --height "5'10"`, which covers all physique footage of that day. Without a weight for that very day only the date
-shows. Dates and weights in titles and captions must match them.
+A comparison (the pack's `comparison` type) makes one point with four pictures: they talk to the camera, then an older shot of the
+pack's kind, the newer one, and both beside each other (`beside` on the last shot), all under their voice. They play as video on black
+(`cards/media/mac/page.swift`) and are filmed at least the pack's number of days apart. The older one may be a photo: a video that
+doesn't move, with `photo` in its details, and it always gets a slow, slight zoom and drift (`ZOOM` in `cards/media/clip.py`), here and
+in any other clip. Above each stands the day it was filmed and the measurements known for that day. Title and subheader leave when the
+first compared shot comes. The day is the camera's own, never the file's general one, which can be the day of an export. If the camera
+wrote none, drafts are refused and the Editor asks; `cards filmed 9 2026-12-06` saves the admin's answer for everything in that video.
+Footage of a kind whose day matters has no date at all until then, so it is never taken for recent. `cards measured 30 rise=9` saves
+measurements, by the names in the pack, for all footage of that kind and day. Without the needed ones for that very day only the date
+shows. Days and measurements in titles and captions must match them.
 
 The first 15 seconds are planned before the first draft (`opening.json`). The check `opening` refuses more than 1 second before the first
-word, 2 seconds of silence made by a cut, or 3.5 seconds of their own pause, unless a whole set is on screen. The
+word, 2 seconds of silence made by a cut, or 3.5 seconds of their own pause, unless an action is shown whole. The
 Critic judges those seconds before it can see the rest, and `cards show` prints that as advice.
 
-Food is only talked about in a voiceover, or while the library says they are eating or preparing a meal (`footage` of kind `meal`).
-The database refuses other food clips, and drafts refuse such lines as a voice. Code knows them by a word list, so it can miss an
-unusual food. The Editor lists every food, amount and claim; `cards show` prints them for the admin to confirm.
+A restricted topic is only talked about in a voiceover or over footage of the kinds the pack names. The database refuses clips of a
+type with that topic from anywhere else, and drafts refuse such lines as a voice. Code knows a topic by its word list, so it can miss
+an unusual word. When the topic asks for it, the Editor lists every fact said or shown; `cards show` prints them for the admin to confirm.
 
 ## Telegram
 
@@ -178,10 +181,10 @@ Switched on under `chores` in `agents.json`, in seconds between runs. Three fail
 | Job | Does |
 |---|---|
 | `fetch` | Lists the Drive folders, brings in new videos once they are fully uploaded, checks their hash, transcribes and adds them. A photo in a B-roll folder (JPG, HEIC, PNG) comes in as a 10 s video that doesn't move. Never writes to Drive |
-| `label` | Looks at each new B-roll video or photo once and adds every set, pose or meal to the library, with its times (`agents/labeler.md`, Sonnet). Five per run. What it can't tell becomes a question in `cards status`; `cards label 41 "..."` answers it |
+| `label` | Looks at each new B-roll video or photo once and adds every stretch worth using to the library, with its kind (from the pack) and times (`agents/labeler.md`, Sonnet). Five per run. What it can't tell becomes a question in `cards status`; `cards label 41 "..."` answers it |
 | `results` | Reads each post's numbers from Metricool. A small Claude run makes the calls; the numbers are taken from the server's answer, not from what the model says |
 | `backup` | Database and private files, the newest 14 kept, on this Mac. The password file is left out |
-| `cleanup` | Removes local copies that Drive has with the same hash and old work files that can be made again. Never physique footage. Logged in `logs/cleanup.log`. Conversations of clips closed and labels made 14 days ago are compressed, never deleted |
+| `cleanup` | Removes local copies that Drive has with the same hash and old work files that can be made again. Never footage of a kind the pack keeps. Logged in `logs/cleanup.log`. Conversations of clips closed and labels made 14 days ago are compressed, never deleted |
 
 Restore: `CARDS_HOME=/new/empty/folder CARDS_PORT=5555 cards restore <backup folder>`, look at it, then move it into place.
 

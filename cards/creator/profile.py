@@ -1,6 +1,7 @@
 """What belongs to this creator, not to the engine: profile.json in the private folder. Every setting is optional.
 
   creator            the name agents use
+  pack               the creator pack's folder in the private home (ADR-0009); without it, packs/example
   skills             {"editor": ["skills/edit-clips/SKILL.md", ...]}: instructions added to a role, from the private folder
   hashtags           {"allowed": [...], "most": {"tiktok": 3, ...}}
   copy_from          {"facebook": "instagram"}: a platform that gets another one's copy
@@ -13,6 +14,7 @@
 import json
 import re
 
+from cards.creator import pack
 from cards.db import server
 from cards.media import media
 
@@ -26,8 +28,8 @@ def load() -> dict:
 
 
 def skills(role: str) -> list[tuple[str, str, str]]:
-    """(name, "name version hash", text) of the role's own prompt and each private skill."""
-    files = [(role, media.ROOT / "agents" / f"{role}.md")]
+    """(name, "name version hash", text) of the role's own prompt, the pack's notes for it (ADR-0009) and each private skill."""
+    files = [(role, media.ROOT / "agents" / f"{role}.md"), *filter(None, [pack.notes(role)])]
     for f in load()["skills"].get(role, []):
         path = server.home() / f
         files.append((path.parent.name if path.name == "SKILL.md" else path.stem, path))

@@ -17,7 +17,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from cards.creator import profile
+from cards.creator import pack, profile
 from cards.db import backup, server
 from cards.media import media
 from cards.runtime import chores, launcher, service
@@ -60,8 +60,8 @@ def board(con) -> list[tuple]:
           (select p.reason from punches p where p.card_id = c.id and p.result in ('drop', 'shelve') order by p.id desc limit 1) dropped,
           (select h.id from shelf h where h.card_id = c.id and h.state = 'shelved' order by h.id desc limit 1) shelf,
           (select p.reason from punches p where p.card_id = c.id and p.version = c.current_version and p.result = 'no_review' limit 1) no_review,
-          (select p.proof -> 'handover' -> 'food_facts' from punches p where p.card_id = c.id and p.version = c.current_version
-             and p.step = 3 and p.result = 'pass' order by p.id desc limit 1) food
+          (select p.proof -> 'handover' -> 'facts' from punches p where p.card_id = c.id and p.version = c.current_version
+             and p.step = 3 and p.result = 'pass' order by p.id desc limit 1) facts
         from cards c join steps s using (step)
         join card_versions v on v.card_id = c.id and v.version = c.current_version order by c.id""").fetchall()
     out = []
@@ -89,8 +89,8 @@ def board(con) -> list[tuple]:
                 note += f". Critic would send it back: {c['critic_not_satisfied']}"
             if c["no_review"]:
                 note += ". No Critic note: it failed twice"
-            if c["food"]:
-                note += f". Confirm {len(c['food'])} food fact(s) first: cards show {c['id']}"
+            if c["facts"]:
+                note += f". Confirm {len(c['facts'])} fact(s) first: cards show {c['id']}"
         elif c["step"] == 7:
             group, note = "Approved", f"Posts {when(datetime.fromisoformat(c['post_time']))}"
         out.append((group, c, note))
@@ -115,12 +115,13 @@ def alerts(con) -> list[tuple[str, str]]:
         out.append(("Needs you", f"{e['payload']['reason']} ({when(e['created_at'])})"))
     for f in con.execute("""select f.id, f.kind, f.filmed_at, f.details, coalesce(s.origin ->> 'photo', regexp_replace(s.path, '.*/', '')) as name from footage f
                               join sources s on s.id = f.source_id where not f.details ? 'unlabelled'
-                               and (f.details ? 'question' or (f.kind = 'physique' and f.filmed_at is null)) order by f.id"""):
+                               and (f.details ? 'question' or (f.filmed_at is null and f.kind in (select name from footage_kinds where dated)))
+                             order by f.id"""):
         if "question" in f["details"]:
             out.append(("Needs you", f"{f['name']}: {f['details']['question']} Answer: cards label {f['id']} \"...\""))
-        if f["kind"] == "physique" and not f["filmed_at"]:
+        if "question" not in f["details"] and not f["filmed_at"]:
             out.append(("Needs you", f"{f['name']}: when was this? The camera wrote no date. Answer: cards filmed {f['id']} 2026-12-06"))
-    e = con.execute("""select * from events where type = 'checkin.needed' and not exists (select 1 from footage f where f.kind = 'physique'
+    e = con.execute("""select * from events where type = 'footage.needed' and not exists (select 1 from footage f where f.kind = events.payload ->> 'kind'
                          and f.added_at > events.created_at) order by id desc limit 1""").fetchone()
     if e:
         out.append(("Needs you", e["payload"]["reason"]))
@@ -158,9 +159,9 @@ def cmd_show(a) -> None:
         print(f"Clip    {v['clip_path'] or 'not made yet'}\nTime    {when(v['proposed_time'])}")
         for platform, copy in (v["copy"] or {}).items():
             print(f"{platform.capitalize():<10}{copy['title']}\n          {copy['caption']} {' '.join(copy['hashtags'])}")
-        if c["food"]:
-            print("\nFood: confirm each of these before you approve")
-            for f in c["food"]:
+        if c["facts"]:
+            print("\nFacts: confirm each of these before you approve")
+            for f in c["facts"]:
                 print(f"  {clock(f['at'])}  {f['fact']} ({f['said_or_shown']})")
         first = con.execute("""select proof -> 'opening' o from punches where card_id = %s and version = %s and step = 5 and proof ? 'opening'
                                order by id desc limit 1""", [a.card, c["current_version"]]).fetchone()
@@ -300,6 +301,9 @@ def cmd_footage(a) -> None:
 
 
 def cmd_tag(a) -> None:
+    views = pack.load()["kinds"][known_kind(a.kind)].get("views")
+    if a.view and a.view not in (views or []):
+        raise SystemExit(f"{a.kind} footage has " + (f"these views: {', '.join(views)}" if views else "no views"))
     with admin() as con:
         n = con.execute("select add_footage(%s, %s, %s::numeric, %s::numeric, %s, %s) n", [a.source, a.kind, a.start, a.end, a.label, a.view]).fetchone()["n"]
     print(f"Saved as footage {n}")
@@ -324,20 +328,42 @@ def cmd_label(a) -> None:
 
 
 def cmd_measured(a) -> None:
-    """The creator's height and weight on the day some footage was filmed, for all physique footage of that day."""
-    height = re.fullmatch(r"""([4-7])\s*['′]\s*(\d|1[01])\s*["″]?""", a.height.strip()) if a.height else None
-    if not 80 <= a.weight <= 500 or (a.height and not height):
-        raise SystemExit("""Weight in pounds and height like 5'10", for example: cards measured 30 185 --height "5'10" """.strip())
+    """Measurements on the day some footage was filmed, for all footage of that kind and day, as the pack's comparison names them."""
+    wanted = {x["name"]: x for x in (pack.comparison() or {}).get("measurements", [])}
+    if not wanted:
+        raise SystemExit("The creator pack has no measurements")
+    got = {}
+    for item in a.values:
+        name, _, value = item.partition("=")
+        x = wanted.get(name)
+        if not x or not value.strip():
+            raise SystemExit(f"Give each as name=value, with a name among: {', '.join(wanted)}")
+        if x.get("unit"):
+            try:
+                got[name] = float(value)
+            except ValueError:
+                raise SystemExit(f"{name} is a number in {x['unit']}") from None
+            if not x.get("least", float("-inf")) <= got[name] <= x.get("most", float("inf")):
+                raise SystemExit(f"{name} is between {x.get('least')} and {x.get('most')} {x['unit']}")
+        else:
+            got[name] = value.strip()
     with admin() as con:
-        rows = con.execute("""select f.*, coalesce(f.details ->> 'filmed_on', f.filmed_at::date::text) on_day from footage f where kind = 'physique'""").fetchall()
-        day = next((f["on_day"] for f in rows if f["id"] == a.footage), None)
-        if not day:
-            raise SystemExit(f"There is no physique footage {a.footage} with a date")
-        same = [f for f in rows if f["on_day"] == day]
-        for f in same:
-            con.execute("select add_footage(%s, %s, %s, %s, %s, %s, null, %s)", [f["source_id"], f["kind"], f["start_s"], f["end_s"], f["label"], f["view"],
-                        Jsonb({**f["details"], "weight": a.weight, **({"height": f"{height[1]}′{height[2]}″"} if height else {})})])
-    print(f"{day}: {a.weight:g} lb{', ' + a.height if a.height else ''}, for footage {', '.join(str(f['id']) for f in same)}")
+        f = con.execute("select kind, coalesce(details ->> 'filmed_on', filmed_at::date::text) on_day from footage where id = %s", [a.footage]).fetchone()
+        if not f or not f["on_day"]:
+            raise SystemExit(f"There is no footage {a.footage} with a date")
+        same = con.execute("""select * from footage where kind = %s and coalesce(details ->> 'filmed_on', filmed_at::date::text) = %s""",
+                           [f["kind"], f["on_day"]]).fetchall()
+        for x in same:
+            con.execute("select add_footage(%s, %s, %s, %s, %s, %s, null, %s)", [x["source_id"], x["kind"], x["start_s"], x["end_s"], x["label"], x["view"],
+                        Jsonb({**x["details"], **got})])
+    said = [f"{k} {v:g} {wanted[k]['unit']}" if isinstance(v, float) else f"{k} {v}" for k, v in got.items()]
+    print(f"{f['on_day']}: {', '.join(said)}, for footage {', '.join(str(x['id']) for x in same)}")
+
+
+def known_kind(name: str) -> str:
+    if name not in pack.load()["kinds"]:
+        raise SystemExit(f"There is no footage kind {name}. The creator pack has: {', '.join(pack.load()['kinds'])}")
+    return name
 
 
 def cmd_lines(a) -> None:
@@ -647,24 +673,23 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("role", nargs="?")
     s.add_argument("model", nargs="?")
     s.add_argument("--provider", default="claude_code", help="what runs the model (default claude_code)")
-    add("footage", cmd_footage, "The footage library").add_argument("kind", nargs="?", choices=["physique", "lift", "meal", "other"])
+    add("footage", cmd_footage, "The footage library").add_argument("kind", nargs="?")
     s = add("tag", cmd_tag, "Add a stretch of a video to the footage library")
     s.add_argument("source", type=int)
-    s.add_argument("kind", choices=["physique", "lift", "meal", "other"])
+    s.add_argument("kind")
     s.add_argument("start")
     s.add_argument("end")
     s.add_argument("label")
-    s.add_argument("--view", choices=["front", "back", "side"])
+    s.add_argument("--view", help="one of the kind's views in the creator pack")
     s = add("filmed", cmd_filmed, "Say on which day some footage was filmed, if the camera didn't")
     s.add_argument("footage", type=int)
     s.add_argument("day", type=date.fromisoformat, help="like 2026-12-06")
     s = add("label", cmd_label, "Say what some footage shows, or answer the question about it")
     s.add_argument("footage", type=int)
     s.add_argument("label")
-    s = add("measured", cmd_measured, "Save height and weight on the day some physique footage was filmed")
+    s = add("measured", cmd_measured, "Save measurements on the day some footage was filmed, for a comparison")
     s.add_argument("footage", type=int)
-    s.add_argument("weight", type=float, help="in pounds")
-    s.add_argument("--height", help="like 5'10")
+    s.add_argument("values", nargs="+", help="name=value for each, as the creator pack names them")
     add("lines", cmd_lines, "Search everything that was said").add_argument("words")
     s = add("usage", cmd_usage, "Model calls, tokens and cost, by day, role, card or model")
     s.add_argument("--by", choices=list(USAGE_BY), default="day")
@@ -689,7 +714,7 @@ def parser() -> argparse.ArgumentParser:
     for f in ("label", "start", "end", "point", "why"):
         s.add_argument(f"--{f}", required=True)
     s.add_argument("--type", required=True, help="a video type, see: cards job")
-    s.add_argument("--plan", type=as_json, required=True, help="JSON: hook, stay, stretches, physique, physique_why, question (what a viewer asked, only if they answer one), notes")
+    s.add_argument("--plan", type=as_json, required=True, help="JSON: hook, stay, stretches, opener, opener_why, question (what a viewer asked, only if they answer one), notes")
     s.add_argument("--time", type=a_time)
     s.add_argument("--replaces", type=int, help="the card this one takes over from")
     s = add("shelve", cmd_shelve, "Producer: set a moment, or a card waiting for it, aside")

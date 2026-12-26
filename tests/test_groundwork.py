@@ -5,6 +5,7 @@ Run: .venv/bin/python -m unittest tests.test_groundwork
 import json
 from pathlib import Path
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -13,6 +14,8 @@ from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cards.agents import agent, editor_tools
+from cards.creator import pack, profile
+from cards.db import server
 from cards.media import clip
 from tests import test_listener
 from tests.test_cards import COPY, DEFECT, PLAN, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
@@ -116,36 +119,36 @@ class Moments(Base):
         other = self.source()
         source = self.source()
         token = self.token("producer", source)
-        self.meal(source, 5, 40)
+        self.tasting(source, 5, 40)
         plan = {**PLAN, "stretches": [{"start_s": 10, "end_s": 20, "use": "voice"}, {"source": other, "start_s": 5, "end_s": 15, "use": "picture"}]}
-        card = self.pick(token=token, at=10, kind="meal", plan=plan)
+        card = self.pick(token=token, at=10, kind="recipe", plan=plan)
         self.assertEqual(self.sql("select source_id, use from card_stretches where card_id = %s order by n", card), [(source, "voice"), (other, "picture")])
-        self.assertEqual(self.sql("select plan ->> 'physique' from cards where id = %s", card), [("true",)])   # a meal always opens on it
-        for bad in ({**PLAN, "stretches": [{"start_s": 1, "end_s": 900, "use": "voice"}]}, {**PLAN, "physique": True}, {"hook": "x"}):
+        self.assertEqual(self.sql("select plan ->> 'opener' from cards where id = %s", card), [("true",)])   # a recipe always opens on it
+        for bad in ({**PLAN, "stretches": [{"start_s": 1, "end_s": 900, "use": "voice"}]}, {**PLAN, "opener": True}, {"hook": "x"}):
             with self.refused("bad_proof"):
                 self.pick(token=token, at=200, plan=bad)
         with self.refused("bad_proof"):
             self.pick(token=token, at=200, kind="dance")
 
-    def meal(self, source, start, end):
-        self.con["cards_listener"].execute("select add_footage(%s, 'meal', %s, %s, 'rice bowl', null, now())", [source, start, end])
+    def tasting(self, source, start, end):
+        self.con["cards_listener"].execute("select add_footage(%s, 'tasting', %s, %s, 'a slice of rye', null, now())", [source, start, end])
 
-    def test_food_clips_only_from_eating_meal_prep_or_a_voiceover(self):
-        live, cooking = self.source(), self.source()
-        self.meal(cooking, 100, 150)
-        voiceover = self.call("cards_listener", "add_source", "/tmp/v.m4a", sha("a voiceover about food"), 60, None, "voiceover")
-        for source, at in ((live, 100), (cooking, 300)):          # talk in a live, and another part of the cooking video
-            with self.refused("food_source"):
-                self.pick(source, at=at, kind="meal")
-        with self.refused("food_source"):                         # the picture is right, the words come from a live
-            self.pick(cooking, at=105, kind="day_of_eating", plan={**PLAN, "stretches": [{"source": live, "start_s": 1, "end_s": 9, "use": "voice"}]})
+    def test_a_restricted_topic_comes_only_from_its_footage_or_a_voiceover(self):
+        live, baking = self.source(), self.source()
+        self.tasting(baking, 100, 150)
+        voiceover = self.call("cards_listener", "add_source", "/tmp/v.m4a", sha("a voiceover about nutrition"), 60, None, "voiceover")
+        for source, at in ((live, 100), (baking, 300)):           # talk in a live, and another part of the baking video
+            with self.refused("topic_source"):
+                self.pick(source, at=at, kind="recipe")
+        with self.refused("topic_source"):                        # the picture is right, the words come from a live
+            self.pick(baking, at=105, kind="recipe", plan={**PLAN, "stretches": [{"source": live, "start_s": 1, "end_s": 9, "use": "voice"}]})
         with self.refused("retired_type"):
-            self.pick(voiceover, at=1, kind="diet_talk")
-        self.pick(voiceover, at=1, kind="meal")
-        self.pick(cooking, at=105, kind="meal", plan={**PLAN, "stretches": [{"source": voiceover, "start_s": 1, "end_s": 9, "use": "voice"},
-                                                                           {"source": live, "start_s": 1, "end_s": 9, "use": "picture"}]})
+            self.pick(voiceover, at=1, kind="health_talk")
+        self.pick(voiceover, at=1, kind="recipe")
+        self.pick(baking, at=105, kind="recipe", plan={**PLAN, "stretches": [{"source": voiceover, "start_s": 1, "end_s": 9, "use": "voice"},
+                                                                            {"source": live, "start_s": 1, "end_s": 9, "use": "picture"}]})
         types = self.call("cards_agent", "my_job", self.token("producer", self.source()))["types"]
-        self.assertNotIn("diet_talk", [t["name"] for t in types])
+        self.assertNotIn("health_talk", [t["name"] for t in types])
 
 
 class Shelf(Base):
@@ -335,22 +338,22 @@ class Models(Base):
             self.call("cards_telegram", "save_brief", "Goal: a brief from a login that no longer decides")
 
 
-class Physique(Base):
+class Opener(Base):
     def setUp(self):
         super().setUp()
-        self.sql("update footage set filmed_at = now() - interval '1 year' where kind = 'physique' returning 1")
+        self.sql("update footage set filmed_at = now() - interval '1 year' where kind = 'bake' returning 1")
 
     def footage(self, view, days, start=1, source=None):
         source = source or self.source()
-        return source, self.con["cards_listener"].execute("select add_footage(%s, 'physique', %s, %s, 'pose', %s, now() - make_interval(days => %s))",
+        return source, self.con["cards_listener"].execute("select add_footage(%s, 'bake', %s, %s, 'a round loaf', %s, now() - make_interval(days => %s))",
                                                           [source, start, start + 9, view, days]).fetchone()[0]
 
     def options(self, card):
-        return [f["footage"] for f in self.call("cards_agent", "physique_for", self.token("editor", card=card, version=self.version(card)))]
+        return [f["footage"] for f in self.call("cards_agent", "opener_for", self.token("editor", card=card, version=self.version(card)))]
 
-    def test_newest_first_front_before_back_never_twice_in_a_row(self):
-        (_, old), (new_source, new), (_, back) = self.footage("front", 6), self.footage("front", 1), self.footage("back", 0)
-        self.footage("front", 9)                                 # too old
+    def test_newest_first_the_first_view_first_never_twice_in_a_row(self):
+        (_, old), (new_source, new), (_, back) = self.footage("top", 6), self.footage("top", 1), self.footage("side", 0)
+        self.footage("top", 12)                                  # too old
         card = self.pick()
         self.assertEqual(self.options(card), [new, old, back])
         self.edit(card, used=[{"source": new_source, "footage": new, "start_s": 1, "end_s": 5, "how": "picture"}])
@@ -360,7 +363,7 @@ class Physique(Base):
         self.assertEqual(self.options(self.pick()), [old, back])
 
     def test_a_redo_keeps_the_shot_it_had(self):
-        front, back = self.footage("front", 1), self.footage("back", 1)
+        front, back = self.footage("top", 1), self.footage("side", 1)
         cards, folder = [self.pick(), self.pick()], self.home / "clips-test"
         for card in cards:                                       # both were made at the same time, with the same shot
             self.edit(card, used=[{"source": front[0], "footage": front[1], "start_s": 1, "end_s": 5, "how": "picture"}])
@@ -370,11 +373,11 @@ class Physique(Base):
             token = self.token("editor", card=cards[0], version=1)
             a.ask = lambda f, *args: self.call("cards_agent", f, token, *args)
             a.job = {"source": {"id": 1, "path": "x", "content_hash": "x", "origin": {}}}
-            c = {"plan": {"physique": True}, "stretches": [], "type": "meal", "source_id": 1, "start_s": 1, "end_s": 2}
+            c = {"plan": {"opener": True}, "stretches": [], "type": "recipe", "source_id": 1, "start_s": 1, "end_s": 2}
             (folder / f"v{version}").mkdir(parents=True, exist_ok=True)
             with mock.patch.object(agent.profile, "load", return_value={"copy_from": {}}):
                 a.prepare_edit(c, {"version": version, "clip_path": None, "redo_scope": None}, folder / f"v{version}")
-            return [f["footage"] for f in json.loads((folder / f"v{version}/card.json").read_text())["physique"]]
+            return [f["footage"] for f in json.loads((folder / f"v{version}/card.json").read_text())["opener"]]
         self.assertEqual(offered(1), [back[1]])
         (folder / "v1/edit.json").write_text(json.dumps({"shots": [{"footage": front[1]}, {"source": 1}]}))
         self.assertEqual(offered(2), [front[1], back[1]])
@@ -382,11 +385,64 @@ class Physique(Base):
         self.assertEqual(set(offered(3)), {front[1], back[1]})   # also what an earlier version had
 
     def test_nothing_recent_tells_the_admin_once(self):
-        self.age_events("type = 'checkin.needed'", 2)
-        before = len(self.events("checkin.needed"))
+        self.age_events("type = 'footage.needed'", 2)
+        before = len(self.events("footage.needed"))
         for _ in range(3):
             self.assertEqual(self.options(self.pick()), [])
-        self.assertEqual(len(self.events("checkin.needed")), before + 1)
+        self.assertEqual(len(self.events("footage.needed")), before + 1)
+        self.assertEqual(self.events("footage.needed")[-1][0]["kind"], "bake")
+
+
+class Pack(Base):
+    """ADR-0009: the pack fills in the engine's ideas at setup; the example pack is used when the profile names none."""
+
+    def use(self, name, pack, notes=None):
+        folder = self.home / name
+        folder.mkdir(exist_ok=True)
+        (folder / "pack.json").write_text(json.dumps(pack))
+        for role, text in (notes or {}).items():
+            (folder / f"{role}.md").write_text(text)
+        profile_file = self.home / "profile.json"
+        before = profile_file.read_text() if profile_file.exists() else None
+        profile_file.write_text(json.dumps({**(json.loads(before) if before else {}), "pack": name}))
+
+        def back():
+            profile_file.write_text(before) if before is not None else profile_file.unlink()
+            server.migrate()
+        self.addCleanup(back)
+        server.migrate()
+
+    def test_setup_fills_in_kinds_types_and_the_opener(self):
+        example = json.loads((pack.EXAMPLE / "pack.json").read_text())
+        self.assertEqual({r[0] for r in self.sql("select name from footage_kinds where not retired")}, set(example["kinds"]))
+        self.assertEqual({r[0] for r in self.sql("select name from video_types where not retired")},
+                         {n for n, t in example["types"].items() if not t.get("retired")})
+        self.assertEqual(self.sql("select opener_kind, opener_days from settings"), [("bake", 10)])
+        self.assertEqual(self.sql("select kinds, voiceover from topics where name = 'nutrition'"), [(["process", "tasting"], True)])
+
+    def test_the_creators_own_pack_takes_over_and_what_is_in_use_is_kept(self):
+        card = self.pick(kind="talking_head")
+        self.use("mine", {"kinds": {"plate": {"about": "a plate of food", "dated": True}},
+                          "types": {"talking_head": {"about": "They talk", "opener": "never"}, "plated": {"about": "One plate", "opener": "never"}}},
+                 {"editor": "Plates are shot from above."})
+        self.assertEqual(self.sql("select name, retired from footage_kinds where name in ('plate', 'bake', 'other') order by name"),
+                         [("bake", True), ("other", False), ("plate", False)])
+        self.assertEqual(self.sql("select retired from video_types where name = 'recipe'"), [(True,)])
+        self.assertEqual(self.sql("select type from cards where id = %s", card), [("talking_head",)])
+        self.assertEqual(self.sql("select opener_kind from settings"), [(None,)])
+        self.assertIn("Plates are shot from above.", [x[2] for x in profile.skills("editor")])
+        self.assertNotIn("Plates are shot from above.", [x[2] for x in profile.skills("critic")])
+
+    def test_a_pack_that_names_what_is_not_there_is_refused(self):
+        for wrong, why in (({"types": {"a": {"about": "x", "topic": "nope"}}}, "no topic nope"),
+                           ({"types": {"a": {"about": "x", "opener": "always"}}}, "has no opener"),
+                           ({"opener": {"kind": "plate"}, "types": {}}, "no footage kind plate"),
+                           ({"types": {"a": {"about": "x", "opener": "sometimes"}}}, "opener is one of")):
+            folder = self.home / "wrong"
+            folder.mkdir(exist_ok=True)
+            (folder / "pack.json").write_text(json.dumps(wrong))
+            with self.assertRaisesRegex(ValueError, why):
+                pack._read(folder, time.time())
 
 
 class Redo(Base):
@@ -396,8 +452,8 @@ class Redo(Base):
             (folder / f"v{v}").mkdir(parents=True)
             (folder / f"v{v}/edit.json").write_text(json.dumps({"title": f"title {v}"}))
         (folder / "v3/edit.json").unlink()
-        (folder / "v3/card.json").write_text('{"must_open_on_physique": false}')
-        c = {"id": 1, "type": "meal", "label": "l", "point": "p", "start_s": 1, "end_s": 2, "source_id": 1, "stretches": [], "answers": [],
+        (folder / "v3/card.json").write_text('{"must_open": false}')
+        c = {"id": 1, "type": "recipe", "label": "l", "point": "p", "start_s": 1, "end_s": 2, "source_id": 1, "stretches": [], "answers": [],
              "plan": PLAN, "last_redo": {"by": "admin", "scope": "edit", "reason": "Version 1 was better"}}
         task = agent.Agent.__new__(agent.Agent).edit_task(c, {"version": 3}, folder / "v3")
         for text in ("Version 1 was better", "Version 2's edit: ", "title 2", "Version 1's edit, only if the note asks for it", "title 1"):

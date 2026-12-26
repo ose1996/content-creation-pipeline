@@ -60,16 +60,16 @@ export type ShortProps = {
   hook: {
     src: string; startFrom?: number; end: number;
     title: string; subtitle?: string; stamp?: string[];
-    stampSize?: number;     // px; default 40. The voiceover physique label is larger, to read on a phone
-    titleFrom?: number;     // seconds: title and subtitle fade in here, with the physique, when a face leads (unset or 0: from the first frame)
+    stampSize?: number;     // px; default 40. A larger stamp reads better on a phone
+    titleFrom?: number;     // seconds: title and subtitle fade in here, with the opener, when a face leads (unset or 0: from the first frame)
     persistTitle?: boolean; // keep title + subtitle on screen for the whole video
     subtitleUntil?: number; // seconds: the subtitle leaves here while the title stays (unset: as long as the title)
-    stampUntil?: number;    // seconds: the stamp (e.g. height/weight on a physique opener) leaves with that shot
-    stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (physique shots)
-    dates?: { text: string; size?: string; side?: "left" | "right"; from: number; to: number }[]; // then and now: the day a photo was filmed, and height and weight then, above it; with a side, above that half
-    fadeOut?: boolean;      // the opening (shirtless) shot cross-fades into the next shot
+    stampUntil?: number;    // seconds: the stamp (such as measurements on an opener) leaves with that shot
+    stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (the opener shots)
+    dates?: { text: string; size?: string; side?: "left" | "right"; from: number; to: number }[]; // a comparison: the day a shot was filmed, and the measurements known for that day, above it; with a side, above that half
+    fadeOut?: boolean;      // the opening shot cross-fades into the next shot
   };
-  captionsLow?: { until?: number; windows?: { from: number; to: number }[]; top: number }; // captions sit lower over close physique shots
+  captionsLow?: { until?: number; windows?: { from: number; to: number }[]; top: number }; // captions sit lower over close opener shots
   shots: Shot[];
   words: Word[]; // verbatim transcript, word timestamps in seconds
   dataCard?: { lines: string[]; from: number; to?: number; underTitle?: boolean }; // underTitle: small, just below the title
