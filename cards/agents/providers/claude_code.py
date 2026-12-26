@@ -1,8 +1,5 @@
-"""Runs one headless Claude job with only the tools it is given, and says plainly how it ended.
-
-Work outside the agent's control (usage limit, signed out, outage, model not available) is not a failure: it raises
-Paused, and the listener holds everything it affects. The model that answers must be the one that was asked for.
-"""
+"""The Claude Code provider: one headless job with only the tools it is given (ADR-0013). How Claude Code reports that work has to
+wait is turned into Paused here."""
 import json
 import os
 from pathlib import Path
@@ -11,26 +8,23 @@ import subprocess
 import threading
 import time
 
+from cards.agents.runner import Job, Paused
+
 CLAUDE = Path.home() / ".local/bin/claude"
 
 
-class Paused(Exception):
-    def __init__(self, kind: str, reason: str, retry_at: float | None = None):
-        super().__init__(reason)
-        self.kind, self.reason, self.retry_at = kind, reason, retry_at
-
-
-def command(task: str, model: str, system: Path, mcp: Path, allowed: str, budget: float, extra_env: dict, more=()) -> list:
+def command(job: Job) -> list:
     # env -i: nothing of ours leaks in. The tag must be passed on, or its helpers could not be found later.
     env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8", "USER": Path.home().name,
-           "DISABLE_AUTOUPDATER": "1", "MCP_TOOL_TIMEOUT": "3600000", **extra_env}
+           "DISABLE_AUTOUPDATER": "1", "MCP_TOOL_TIMEOUT": "3600000", **job.env}
     if "CARDS_RUN" in os.environ:
         env["CARDS_RUN"] = os.environ["CARDS_RUN"]
     program = os.environ.get("CARDS_CLAUDE") or str(CLAUDE)
-    return ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), program, "-p", task, "--model", model,
-            "--system-prompt-file", str(system), "--tools", "", "--strict-mcp-config", "--mcp-config", str(mcp),
-            "--allowedTools", allowed, "--permission-mode", "dontAsk", "--restricted", "--setting-sources", "",
-            "--disable-slash-commands", "--max-budget-usd", str(budget), "--output-format", "stream-json", "--verbose", *more]
+    more = (["--disallowedTools", ",".join(job.denied)] if job.denied else []) + ([] if job.keep_session else ["--no-session-persistence"])
+    return ["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()), program, "-p", job.task, "--model", job.model,
+            "--system-prompt-file", str(job.system), "--tools", "", "--strict-mcp-config", "--mcp-config", str(job.tools),
+            "--allowedTools", job.allowed, "--permission-mode", "dontAsk", "--restricted", "--setting-sources", "",
+            "--disable-slash-commands", "--max-budget-usd", str(job.budget), "--output-format", "stream-json", "--verbose", *more]
 
 
 def why(event: dict, limit: dict) -> Paused | None:
@@ -54,9 +48,9 @@ def why(event: dict, limit: dict) -> Paused | None:
     return None
 
 
-def run(cmd: list, model: str, folder: Path, name: str, watch=None, stall: float = 5400) -> dict:
-    """Returns {cost, session, turns, model, result, events}. The stream is kept in <name>.jsonl, errors in <name>.err.
-    watch() is called about every second; an exception from it ends the job."""
+def run(job: Job) -> dict:
+    """The stream is kept in <name>.jsonl, errors in <name>.err."""
+    cmd, model, folder, name, watch, stall = command(job), job.model, job.folder, job.name, job.watch, job.stall
     empty = folder / "empty"
     empty.mkdir(exist_ok=True)
     out, limit, held = {"model": None, "events": folder / f"{name}.jsonl"}, {}, []
@@ -114,10 +108,3 @@ def run(cmd: list, model: str, folder: Path, name: str, watch=None, stall: float
     out["code"] = p.returncode
     return out
 
-
-def record(got: dict, model: str, ended: str, **more) -> dict:
-    """One model call as the database's inference log takes it."""
-    t = got.get("tokens") or {}
-    return {"model_asked": model, "model_used": got.get("model"), "input_tokens": t.get("input"), "output_tokens": t.get("output"),
-            "cache_read_tokens": t.get("cache_read"), "cache_write_tokens": t.get("cache_write"), "cost_usd": got.get("cost"),
-            "turns": got.get("turns"), "session_id": got.get("session"), "transcript": str(got["events"]) if got.get("events") else None, "ended": ended, **more}

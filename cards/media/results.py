@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 
-from cards.agents import claude
+from cards.agents import runner
 from cards.creator import profile
 from cards.media import media
 
@@ -131,10 +131,9 @@ def snapshot(con) -> str:
         media.save(folder / "mcp.json", {"mcpServers": {"metricool": SERVER}})
         task = (f"Call the tool {READ} exactly {len(wanted)} times, once with each of these arguments, unchanged. Then reply only: done\n"
                 + "\n".join(json.dumps(a) for a in wanted.values()))
-        cmd = claude.command(task, model, folder / "system.md", folder / "mcp.json", READ, 1.5, {"MAX_MCP_OUTPUT_TOKENS": "250000"},
-                             ["--disallowedTools", ",".join(DENIED), "--no-session-persistence"])
-        got = claude.run(cmd, model, folder, "read", stall=600)
-        con.execute("select log_inference(null, %s)", [Jsonb(claude.record(got | {"events": None}, model, got.get("subtype") or "ok", role="results"))])
+        got = runner.run(runner.Job(task, model, folder / "system.md", folder / "mcp.json", 1.5, folder, "read", allowed=READ, denied=DENIED,
+                                    env={"MAX_MCP_OUTPUT_TOKENS": "250000"}, keep_session=False, stall=600))
+        con.execute("select log_inference(null, %s)", [Jsonb(runner.record(got | {"events": None}, model, got.get("subtype") or "ok", role="results"))])
         read = answers(got["events"], wanted)
     told = []
     for platform in POSTS:

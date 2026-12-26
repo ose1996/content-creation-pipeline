@@ -21,7 +21,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cards.agents import claude, label, label_tools
+from cards.agents import label, label_tools, runner
+from cards.agents.providers import claude_code
 from cards.db import backup, server
 from cards.interfaces import cli
 from cards.media import drive, media, results
@@ -132,15 +133,14 @@ class Pausing(Base):
         self.assertEqual(service.plist()["ProcessType"], "Interactive")
 
 
-class Claude(Base):
-    """The runner against a stand-in that prints what Claude Code 2.1.358 really printed, or is documented to print."""
+class Runner(Base):
+    """The runner and its Claude Code provider against a stand-in that prints what Claude Code 2.1.358 really printed, or is documented to print."""
 
     def run_(self, *events, code=0, model="claude-opus-5-6"):
         lines = "\n".join(json.dumps(e) for e in events)
         program = self.program("claude", f"import sys\nprint({lines!r})\nsys.exit({code})")
         with mock.patch.dict(os.environ, {"CARDS_CLAUDE": program}):
-            cmd = claude.command("task", model, self.tmp / "s", self.tmp / "m", "mcp__clip", 1, {})
-        return claude.run(cmd, model, self.tmp, "x")
+            return runner.run(runner.Job("task", model, self.tmp / "s", self.tmp / "m", 1, self.tmp, "x"))
 
     def said(self, text="hi", model="claude-opus-5-6", **more):
         return {"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": text}]}, **more}
@@ -154,7 +154,7 @@ class Claude(Base):
 
     def test_a_run_reports_its_tokens_for_the_log(self):
         usage = {"input_tokens": 12, "output_tokens": 2584, "cache_read_input_tokens": 92436, "cache_creation_input_tokens": 24036}
-        logged = claude.record(self.run_(self.said(), {**self.END, "usage": usage}), "claude-opus-5-6", "success")
+        logged = runner.record(self.run_(self.said(), {**self.END, "usage": usage}), "claude-opus-5-6", "success")
         self.assertEqual([logged[k] for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "model_used", "cost_usd")],
                          [12, 2584, 92436, 24036, "claude-opus-5-6", 0.2])
         self.assertTrue(logged["transcript"].endswith("x.jsonl"))
@@ -167,13 +167,13 @@ class Claude(Base):
                  "usage_limit": [reset, self.said("You've hit your limit", fake, error="rate_limit")],
                  "outage": [self.said("API Error: 529 Overloaded", fake, error="server_error")]}
         for kind, events in cases.items():
-            with self.assertRaises(claude.Paused) as e:
+            with self.assertRaises(runner.Paused) as e:
                 self.run_(*events, self.BAD, code=1)
             self.assertEqual(e.exception.kind, kind)
             self.assertEqual(e.exception.retry_at, 1798168800 if kind == "usage_limit" else None)
 
     def test_another_model_answering_is_never_accepted(self):
-        with self.assertRaises(claude.Paused) as e:
+        with self.assertRaises(runner.Paused) as e:
             self.run_(self.said(model="claude-sonnet-5-6"), self.END)
         self.assertEqual(e.exception.kind, "model")
 
@@ -181,9 +181,13 @@ class Claude(Base):
         self.run_(self.said("Overloaded", "<synthetic>", error="server_error"), self.said(), self.END)
         self.assertEqual(self.run_(self.said(), {**self.BAD, "subtype": "error_max_budget_usd", "result": ""}, code=1)["code"], 1)
 
+    def test_an_unknown_provider_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "No provider called"):
+            runner.run(runner.Job("task", "m", Path("s"), Path("c"), 1, self.tmp, "x"), provider="nobody")
+
     def test_the_agent_gets_nothing_but_its_tools(self):
         with mock.patch.dict(os.environ, {procs.TAG: "t", "SECRET": "x"}):
-            cmd = claude.command("task", "m", Path("s"), Path("c"), "mcp__clip", 1, {})
+            cmd = claude_code.command(runner.Job("task", "m", Path("s"), Path("c"), 1, Path("f"), "x"))
         self.assertEqual(cmd[cmd.index("--tools") + 1], "")
         self.assertIn("--strict-mcp-config", cmd)
         self.assertIn(f"{procs.TAG}=t", cmd)
@@ -311,7 +315,7 @@ if said:
         self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
         pose = self.put("Broll", "IMG_0777 208.mov", 710)
         self.fetch()
-        with self.assertRaises(claude.Paused):                       # out of usage: it waits, and nobody failed
+        with self.assertRaises(runner.Paused):                       # out of usage: it waits, and nobody failed
             self.label("limit")
         with self.assertRaisesRegex(ValueError, "no answer was given"):
             self.label(None)

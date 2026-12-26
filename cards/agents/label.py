@@ -9,7 +9,7 @@ import sys
 
 from psycopg.types.json import Jsonb
 
-from cards.agents import claude
+from cards.agents import runner
 from cards.creator import profile
 from cards.db import server
 from cards.media import media
@@ -27,7 +27,7 @@ def label(con) -> str:
         try:                                                     # ADR-0006
             one(con, source, path, sha, float(seconds), origin)
             done += 1
-        except claude.Paused:
+        except runner.Paused:
             raise
         except Exception as e:
             con.execute("select label_failed(%s, %s, %s)", [source, name, str(e)[:300]])
@@ -74,11 +74,10 @@ def ask(con, folder: Path, source: int, seconds: float, origin: dict) -> None:
     media.save(config, {"mcpServers": {"clip": {"command": sys.executable, "args": ["-m", "cards.agents.label_tools"], "env": env}}})
     task = (f"This is a photo, stored as a video of {seconds:g} s that doesn't move. Label it." if origin.get("photo")
             else f"A new video of {seconds:.2f} s. Label what is in it.")
-    cmd = claude.command(task, model, system, config, "mcp__clip", BUDGET, {}, ["--no-session-persistence"])
-    log = lambda got, ended: con.execute("select log_inference(null, %s)", [Jsonb(claude.record(got, model, ended, role="labeler", source=source))])
+    log = lambda got, ended: con.execute("select log_inference(null, %s)", [Jsonb(runner.record(got, model, ended, role="labeler", source=source))])
     try:
-        got = claude.run(cmd, model, folder, "labeler", stall=600)
-    except claude.Paused as p:
+        got = runner.run(runner.Job(task, model, system, config, BUDGET, folder, "labeler", keep_session=False, stall=600))
+    except runner.Paused as p:
         log(getattr(p, "spent", {}), f"paused: {p.kind}")
         raise
     log(got, got.get("subtype") or "ok")

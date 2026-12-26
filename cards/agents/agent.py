@@ -13,7 +13,7 @@ import sys
 import psycopg
 from psycopg.types.json import Jsonb
 
-from cards.agents import claude
+from cards.agents import runner
 from cards.creator import profile
 from cards.db import server
 from cards.media import clip, media
@@ -64,12 +64,11 @@ class Agent:
 
         def watch():
             if held.exists():
-                raise claude.Paused("disk", "The disk is almost full")
+                raise runner.Paused("disk", "The disk is almost full")
         model = self.job["model"]
-        cmd = claude.command(task, model, system, config, "mcp__clip", BUDGET[self.role], {})
         try:
-            got = claude.run(cmd, model, folder, name, watch)
-        except claude.Paused as p:
+            got = runner.run(runner.Job(task, model, system, config, BUDGET[self.role], folder, name, watch=watch))
+        except runner.Paused as p:
             spent = getattr(p, "spent", {})
             self.write_report(cost=spent.get("cost"), session=spent.get("session"), turns=spent.get("turns"), model=spent.get("model"))
             self.log_call(spent, model, f"paused: {p.kind}")
@@ -80,7 +79,7 @@ class Agent:
 
     def log_call(self, got: dict, model: str, ended: str) -> None:
         try:
-            self.ask("log_inference", claude.record(got, model, ended))
+            self.ask("log_inference", runner.record(got, model, ended))
         except psycopg.Error as e:                                # the run's own work matters more than its log line
             print(f"the model call was not logged: {e}", flush=True)
 
@@ -263,7 +262,7 @@ def main() -> None:
         role()
     except psycopg.errors.RaiseException as e:                    # ADR-0006
         a.refused(e)
-    except claude.Paused as p:
+    except runner.Paused as p:
         a.write_report(paused={"kind": p.kind, "reason": p.reason, "retry_at": p.retry_at})
         print(f"paused: {p.reason}", flush=True)
         sys.exit(PAUSED)
