@@ -432,7 +432,7 @@ CREATE OR REPLACE FUNCTION cards.pick_moment(p_token text, p_label text, p_start
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
-declare r runs; s sources; old cards; v_same bigint; v jsonb;
+declare r runs; s sources; old cards; v_same bigint; v_said nummultirange; v jsonb;
 begin
   r := run_for(p_token);
   if r.agent <> 'producer' or r.pass is not null and r.pass <> 'second_look' then
@@ -451,11 +451,12 @@ begin
       perform refuse('not_waiting', format('Card #%s is not waiting for the Producer', old.id));
     end if;
   end if;
+  v_said := said(p_plan -> 'stretches', s.id, p_start, p_end);
   select id into v_same from cards c where c.source_id = s.id and c.id is distinct from p_replaces
-     and same_moment(c.start_s, c.end_s, p_start, p_end) order by id limit 1;
+     and same_moment(c.start_s, c.end_s, p_start, p_end) and same_words(card_said(c), v_said) order by id limit 1;
   if found then perform refuse('same_moment', format('Card #%s already covers this moment', v_same)); end if;
   select id into v_same from shelf h where h.source_id = s.id and h.kind = 'clip' and h.state <> 'returned'
-     and same_moment(h.start_s, h.end_s, p_start, p_end) order by id limit 1;
+     and same_moment(h.start_s, h.end_s, p_start, p_end) and same_words(said(null, s.id, h.start_s, h.end_s), v_said) order by id limit 1;
   if found then perform refuse('same_moment', format('This moment is already on the shelf as %s', v_same)); end if;
 
   v := make_card(s, r.brief_id, p_label, p_start, p_end, p_point, p_why, p_type, p_plan, p_proposed_time, p_replaces,
@@ -566,6 +567,38 @@ CREATE OR REPLACE FUNCTION cards.same_moment(a1 numeric, a2 numeric, b1 numeric,
     LANGUAGE sql IMMUTABLE
     AS $$
   select least(a2, b2) - greatest(a1, b1) > 0.5 * least(a2 - a1, b2 - b1)
+$$;
+
+-- What is said in a clip (ADR-0017): its stretches with voice in its own video, or without any the whole moment. A clip made of two
+-- lines far apart doesn't cover what lies between them.
+CREATE OR REPLACE FUNCTION cards.said(p_stretches jsonb, p_source bigint, p_start numeric, p_end numeric) RETURNS nummultirange
+    LANGUAGE sql IMMUTABLE
+    AS $$
+  select coalesce(range_agg(numrange((x ->> 'start_s')::numeric, (x ->> 'end_s')::numeric)), nummultirange(numrange(p_start, p_end)))
+    from jsonb_array_elements(case when jsonb_typeof(p_stretches) = 'array' then p_stretches else '[]' end) x
+   where x ->> 'use' in ('voice', 'both') and coalesce(x ->> 'source', p_source::text) = p_source::text
+     and case when jsonb_typeof(x -> 'start_s') = 'number' and jsonb_typeof(x -> 'end_s') = 'number'
+              then (x ->> 'start_s')::numeric < (x ->> 'end_s')::numeric else false end
+$$;
+
+CREATE OR REPLACE FUNCTION cards.card_said(c cards.cards) RETURNS nummultirange
+    LANGUAGE sql STABLE
+    AS $$
+  select said((select jsonb_agg(jsonb_build_object('source', x.source_id, 'start_s', x.start_s, 'end_s', x.end_s, 'use', x.use))
+                 from card_stretches x where x.card_id = c.id), c.source_id, c.start_s, c.end_s)
+$$;
+
+-- Do two clips share more than half of what is said in the shorter one?
+CREATE OR REPLACE FUNCTION cards.same_words(a nummultirange, b nummultirange) RETURNS boolean
+    LANGUAGE sql IMMUTABLE
+    AS $$
+  select seconds(a * b) > 0.5 * least(seconds(a), seconds(b))
+$$;
+
+CREATE OR REPLACE FUNCTION cards.seconds(a nummultirange) RETURNS numeric
+    LANGUAGE sql IMMUTABLE
+    AS $$
+  select coalesce(sum(upper(x) - lower(x)), 0) from unnest(a) x
 $$;
 
 CREATE OR REPLACE FUNCTION cards.set_stuck(c cards.cards, p_step integer, p_actor text, p_via text, p_run bigint, p_owner text, p_reason text, p_proof jsonb, p_limit boolean DEFAULT false) RETURNS bigint

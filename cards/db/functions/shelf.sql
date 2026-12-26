@@ -78,7 +78,8 @@ begin
   elsif p_choice = 'make' then
     perform 1 from sources where id = h.source_id for update;      -- as pick_moment does, so two cannot slip in together
     select id into v_same from cards c where c.source_id = h.source_id and c.id is distinct from h.card_id
-       and same_moment(c.start_s, c.end_s, coalesce(p_start, h.start_s), coalesce(p_end, h.end_s)) order by id limit 1;
+       and same_moment(c.start_s, c.end_s, coalesce(p_start, h.start_s), coalesce(p_end, h.end_s))
+       and same_words(card_said(c), said(null, h.source_id, coalesce(p_start, h.start_s), coalesce(p_end, h.end_s))) order by id limit 1;
     if found then perform refuse('same_moment', format('Card #%s already covers this moment', v_same)); end if;
     update shelf set look = 'make', look_note = p_note where id = h.id;
     return from_shelf(h, r.brief_id, p_note, p_start, p_end, p_label, 'producer', 'run', r.id);

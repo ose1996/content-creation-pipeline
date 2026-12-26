@@ -21,3 +21,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0014](0014-folders-by-what-the-code-serves.md) | Code is in folders by what it serves |
 | [0015](0015-the-strategist-learns-in-a-copy.md) | The Strategist proposes one skill change at a time, tried in a copy of the system |
 | [0016](0016-the-producer-finds-in-passes.md) | The Producer finds moments in passes, and only its review makes cards |
+| [0017](0017-a-clip-covers-what-is-said-in-it.md) | A clip covers what is said in it, and the review's limit grows with its moments |

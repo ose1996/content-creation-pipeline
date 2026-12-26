@@ -73,7 +73,8 @@ begin
   if p_item ->> 'type' is not null and not exists (select 1 from video_types where name = p_item ->> 'type' and not retired) then
     perform refuse('bad_proof', format('There is no video type "%s"', p_item ->> 'type'));
   end if;
-  select id into v_id from cards c where c.source_id = s.id and same_moment(c.start_s, c.end_s, a, b) order by id limit 1;
+  select id into v_id from cards c where c.source_id = s.id and same_moment(c.start_s, c.end_s, a, b)
+     and same_words(card_said(c), said(null, s.id, a, b)) order by id limit 1;
   if found then perform refuse('same_moment', format('Card #%s already covers this moment', v_id)); end if;
   select id into v_id from shelf h where h.source_id = s.id and h.kind = 'clip' and h.state <> 'returned'
      and same_moment(h.start_s, h.end_s, a, b) order by id limit 1;
@@ -142,7 +143,7 @@ CREATE OR REPLACE FUNCTION cards.uncovered(p_source bigint) RETURNS SETOF bigint
     AS $$
   select c.id from candidates c
    where c.source_id = p_source
-     and not exists (select 1 from cards k where k.source_id = c.source_id and k.start_s < c.end_s and c.start_s < k.end_s)
+     and not exists (select 1 from cards k where k.source_id = c.source_id and card_said(k) && numrange(c.start_s, c.end_s))
      and not exists (select 1 from card_stretches x where x.source_id = c.source_id and x.start_s < c.end_s and c.start_s < x.end_s)
      and not exists (select 1 from shelf h where h.source_id = c.source_id and h.start_s < c.end_s and c.start_s < h.end_s)
    order by c.id

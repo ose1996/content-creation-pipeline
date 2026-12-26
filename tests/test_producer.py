@@ -123,6 +123,54 @@ class Order(Base):
         self.assertEqual(self.sql("select count(*) from passes_done where source_id = %s", self.live), [(0,)])
 
 
+class Covers(Base):
+    """ADR-0017: a clip covers what is said in it, not everything between its first and last line."""
+    def pick(self, job, start, end, stretches=(), label="x"):
+        return self.agent_call(job, "pick_moment", label, start, end, "p", "w", "live_moment", {**PLAN, "stretches": list(stretches)})
+
+    def far_apart(self, *more):
+        return [{"start_s": 100, "end_s": 140, "use": "both"}, {"start_s": 480, "end_s": 495, "use": "both"}, *more]
+
+    def test_a_moment_between_two_lines_of_another_clip_is_still_free(self):
+        words = self.job({"producer": 60, "producer.words": 60}, "words")
+        between = self.agent_call(words, "propose", {**MOMENT, "start_s": 200, "end_s": 330})["moment"]
+        self.agent_call(words, "pass_done", "One")
+        self.finish(words)
+        review = self.job({"producer": 60}, None)
+        self.pick(review, 100, 495, self.far_apart())
+        self.assertEqual(self.sql("select uncovered(%s)", self.live), [(between,)])
+        with self.refused("moments_left"):
+            self.agent_call(review, "producer_done", "Done")
+        self.pick(review, 200, 330)
+        self.agent_call(review, "producer_done", "Both")
+
+    def test_the_same_words_are_still_refused(self):
+        review = self.job({"producer": 60}, None)
+        self.pick(review, 100, 495, self.far_apart())
+        with self.refused("same_moment"):
+            self.pick(review, 102, 138)
+        with self.refused("same_moment"):
+            self.pick(review, 100, 495, self.far_apart())
+        self.pick(review, 300, 340)
+        with self.refused("same_moment"):                          # a picture stretch elsewhere doesn't make it another clip
+            self.pick(review, 301, 340, [{"start_s": 500, "end_s": 520, "use": "picture"}])
+
+    def test_the_review_gets_more_for_more_moments(self):
+        words = self.job({"producer": 60, "producer.words": 60}, "words")
+        for n in range(30):
+            self.agent_call(words, "propose", {**MOMENT, "start_s": 10 * n, "end_s": 10 * n + 8})
+        self.agent_call(words, "pass_done", "Thirty")
+        self.finish(words)
+        review = self.job({"producer": 60}, None)
+        limits = []
+        with mock.patch.dict(os.environ, {"CARDS_TOKEN": review["token"]}), \
+                mock.patch.object(agent.Agent, "claude", lambda _s, *a, **k: limits.append(k.get("budget"))):
+            a = agent.Agent()
+            self.addCleanup(a.con.close)
+            a.producer()
+        self.assertEqual(limits, [3.05])
+
+
 class Tools(Base):
     def test_the_review_passes_a_moments_footage_on_and_the_editor_sees_what_was_seen(self):
         folder = self.home / "producer/test"
