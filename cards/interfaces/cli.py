@@ -596,6 +596,8 @@ def checks():
                 failed = con.execute("select count(*) n from messages where sent_at is null and answered_at is null and failures >= 3").fetchone()["n"]
             bot = service.loaded("telegram")
             yield "Telegram", (bot and not failed) if o else None, (
+                ("waiting for /start <code> in Telegram" if bot else "waiting for /start <code>, but the bot is stopped. Run: cards telegram start")
+                if not o and server.passwords().get("telegram_claim") else
                 "not set up. Run: cards telegram setup" if not o else "Stopped. Run: cards telegram start" if not bot
                 else f"{failed} message(s) could not be sent. Run: cards telegram log" if failed else "running and connected")
     mode = (server.home() / "secrets.json").stat().st_mode & 0o777 if (server.home() / "secrets.json").exists() else None

@@ -14,7 +14,7 @@ import psycopg
 from psycopg.rows import dict_row
 
 from cards.db import server
-from cards.interfaces import telegram
+from cards.interfaces import cli, telegram
 from cards.media import share
 from tests import test_cards
 from tests.test_cards import setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
@@ -162,6 +162,10 @@ class Connecting(Base):
             self.assertEqual(telegram.setup(TOKEN), ("test_clips_bot", "c0de"))
         self.assertEqual(server.passwords()["telegram_token"], TOKEN)
         self.assertEqual((server.home() / "secrets.json").stat().st_mode & 0o777, 0o600)
+        said = lambda: next(d for name, _, d in cli.checks() if name == "Telegram")
+        for running, what in ((False, "the bot is stopped. Run: cards telegram start"), (True, "waiting for /start <code> in Telegram")):
+            with mock.patch.object(cli.service, "loaded", return_value=running):
+                self.assertIn(what, said())                                              # set up, not connected yet
         self.update(text="/start wrong", who=STRANGER)
         self.update(text="/start", who=STRANGER)
         self.assertIsNone(self.chat.owner())
