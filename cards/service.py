@@ -1,4 +1,4 @@
-"""Runs the listener as a launchd LaunchAgent: it starts at login and comes back if it dies."""
+"""Runs the listener, and the Telegram bot, as launchd LaunchAgents: they start at login and come back if they die."""
 import os
 from pathlib import Path
 import plistlib
@@ -10,23 +10,24 @@ from . import media, server
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def label() -> str:
-    return os.environ.get("CARDS_LABEL") or "com.contentagents.listener"
+def label(name: str = "listener") -> str:
+    base = os.environ.get("CARDS_LABEL") or "com.contentagents.listener"
+    return base if name == "listener" else f"{base}.{name}"
 
 
 def _launchctl(*args) -> subprocess.CompletedProcess:
     return subprocess.run(["/bin/launchctl", *args], capture_output=True, text=True)
 
 
-def _target() -> str:
-    return f"gui/{os.getuid()}/{label()}"
+def _target(name: str = "listener") -> str:
+    return f"gui/{os.getuid()}/{label(name)}"
 
 
-def plist() -> dict:
-    out = str(server.home() / "logs/launchd.log")
+def plist(name: str = "listener") -> dict:
+    out = str(server.home() / ("logs/launchd.log" if name == "listener" else f"logs/{name}-launchd.log"))
     return {
-        "Label": label(),
-        "ProgramArguments": [str(ROOT / ".venv/bin/python"), "-m", "cards.listener"],
+        "Label": label(name),
+        "ProgramArguments": [str(ROOT / ".venv/bin/python"), "-m", f"cards.{name}"],
         "WorkingDirectory": str(ROOT),
         "EnvironmentVariables": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(Path.home()), "LANG": "en_US.UTF-8",
                                  "PYTHONPATH": str(ROOT), "CARDS_HOME": str(server.home()), "CARDS_PORT": str(server.port()), "CARDS_STUDIO": str(media.STUDIO)},
@@ -36,26 +37,26 @@ def plist() -> dict:
     }
 
 
-def loaded() -> bool:
-    return _launchctl("print", _target()).returncode == 0
+def loaded(name: str = "listener") -> bool:
+    return _launchctl("print", _target(name)).returncode == 0
 
 
-def start() -> None:
-    if loaded():
+def start(name: str = "listener") -> None:
+    if loaded(name):
         return
-    path = Path.home() / "Library/LaunchAgents" / f"{label()}.plist"
-    path.write_bytes(plistlib.dumps(plist()))
+    path = Path.home() / "Library/LaunchAgents" / f"{label(name)}.plist"
+    path.write_bytes(plistlib.dumps(plist(name)))
     done = _launchctl("bootstrap", f"gui/{os.getuid()}", str(path))
     if done.returncode:
-        raise SystemExit(f"launchd would not start the listener: {done.stderr.strip()}")
+        raise SystemExit(f"launchd would not start the {name}: {done.stderr.strip()}")
 
 
-def stop() -> None:
+def stop(name: str = "listener") -> None:
     """Stops it now and at the next login. Running agents are ended and their work goes back in the queue."""
-    _launchctl("bootout", _target())
+    _launchctl("bootout", _target(name))
     until = time.monotonic() + 35
-    while loaded() and time.monotonic() < until:
+    while loaded(name) and time.monotonic() < until:
         time.sleep(0.2)
-    if loaded():
-        raise SystemExit("The listener did not stop")
-    (Path.home() / "Library/LaunchAgents" / f"{label()}.plist").unlink(missing_ok=True)
+    if loaded(name):
+        raise SystemExit(f"The {name} did not stop")
+    (Path.home() / "Library/LaunchAgents" / f"{label(name)}.plist").unlink(missing_ok=True)

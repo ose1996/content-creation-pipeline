@@ -1,0 +1,284 @@
+"""The Telegram bot: python -m cards.telegram, kept running by launchd (cards telegram start). Plain code, no AI (ADR-0003).
+
+It sends each clip that is ready as a Drive link with Approve, Redo and Drop, and anything waiting for the admin as soon as it
+happens. Only the account that connected with the setup code is obeyed. What the admin types back goes on exactly as typed.
+The token is in secrets.json, never in the database or a log.
+"""
+from datetime import datetime
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import signal
+import sys
+import time
+import urllib.error
+import urllib.request
+
+import psycopg
+from psycopg.rows import dict_row
+
+from . import server, share
+
+API = os.environ.get("CARDS_TELEGRAM_API") or "https://api.telegram.org"
+POLL = 10                                  # seconds Telegram may hold a request open while nothing happens; new work waits at most this
+SCOPES = {"edit": "The video", "copy": "Only the words", "both": "Both"}
+log = logging.getLogger("telegram")
+
+
+class Refused(Exception):
+    """Telegram said no: the reason is its own description, never the address, which holds the token."""
+
+
+class Bot:
+    def __init__(self, token: str):
+        self.token = token
+
+    def __call__(self, method: str, **params):
+        req = urllib.request.Request(f"{API}/bot{self.token}/{method}", data=json.dumps(params).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=POLL + 15) as r:
+                got = json.load(r)
+        except urllib.error.HTTPError as e:
+            got = json.load(e) if e.headers.get_content_type() == "application/json" else {"description": f"HTTP {e.code}"}
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise Refused(f"Telegram could not be reached: {getattr(e, 'reason', e)}") from None
+        if not got.get("ok"):
+            raise Refused(got.get("description") or "Telegram refused")
+        return got["result"]
+
+
+# ---------------------------------------------------------------- setup, from the terminal
+
+def setup(token: str) -> str:
+    """Check the token, keep it, and make the code that connects the admin's account. Returns the bot's name and the code."""
+    me = Bot(token)("getMe")
+    code = secrets.token_hex(4)
+    server.save_secrets({"telegram_token": token, "telegram_claim": hashlib.sha256(code.encode()).hexdigest()})
+    with server.connect("cards_admin") as con:
+        con.execute("select telegram_reset()")
+    return me["username"], code
+
+
+# ---------------------------------------------------------------- messages
+
+def buttons(rows) -> dict:
+    return {"inline_keyboard": [[{"text": text, "callback_data": data} for text, data in row] for row in rows]}
+
+
+def clip_text(con, m: dict) -> str | None:
+    """None when the clip is no longer waiting for this decision."""
+    c = con.execute("""select c.label, c.status, c.step, c.current_version, v.copy, v.proposed_time, v.critic_not_satisfied, v.duration_s
+                         from cards c join card_versions v on v.card_id = c.id and v.version = %s where c.id = %s""",
+                    [m["version"], m["card_id"]]).fetchone()
+    if not c or c["status"] != "open" or c["step"] != 6 or c["current_version"] != m["version"]:
+        return None
+    lines = [f"#{m['card_id']} v{m['version']}: {c['label']}", m["link"], ""]
+    for platform, copy in sorted((c["copy"] or {}).items()):
+        lines.append(f"{platform.capitalize()}: {copy['title']}\n{copy['caption']} {' '.join(copy.get('hashtags') or [])}".strip())
+    when = c["proposed_time"]
+    lines += ["", f"Post time: {when.astimezone():%a %d %b %H:%M}" if when else "Post time: none planned yet"]
+    if c["critic_not_satisfied"]:
+        lines.append(f"The Critic would send it back: {c['critic_not_satisfied']}")
+    return "\n".join(lines)
+
+
+def alert_text(con, m: dict) -> tuple[str, dict | None]:
+    head = f"#{m['card_id']}: " if m["card_id"] else ""
+    text = head + (m["reason"] or "Something needs you")
+    if not m["card_id"]:
+        return text, None
+    c = con.execute("select status, stuck_owner from cards where id = %s", [m["card_id"]]).fetchone()
+    q = con.execute("select question from questions where card_id = %s and answer is null order by id desc limit 1", [m["card_id"]]).fetchone()
+    if q and q["question"] not in text:
+        text += f"\n\nQuestion: {q['question']}"
+    if c["status"] != "stuck" or c["stuck_owner"] != "admin":
+        return text, None
+    return text + "\n\nAnswer it, or drop the card.", buttons([[("Answer", f"m{m['id']}:answer"), ("Drop", f"m{m['id']}:drop")]])
+
+
+def send_due(con, bot: Bot, chat: int) -> None:
+    for m in con.execute("""select * from messages where sent_at is null and answered_at is null and failures < 3
+                             order by id""").fetchall():
+        try:
+            if m["kind"] == "clip":
+                if not m["link"]:
+                    v = con.execute("select clip_path, video_sha256 from card_versions where card_id = %s and version = %s",
+                                    [m["card_id"], m["version"]]).fetchone()
+                    if clip_text(con, m | {"link": ""}) is None:
+                        con.execute("select telegram_skip(%s, 'it moved on before it was sent')", [m["id"]])
+                        continue
+                    m["link"] = share.upload(m["card_id"], m["version"], Path(v["clip_path"]), v["video_sha256"])
+                    con.execute("select telegram_linked(%s, %s)", [m["id"], m["link"]])
+                text, keys = clip_text(con, m), buttons([[("Approve", f"m{m['id']}:pass"), ("Redo", f"m{m['id']}:redo"),
+                                                          ("Drop", f"m{m['id']}:drop")]])
+                if text is None:
+                    con.execute("select telegram_skip(%s, 'it moved on before it was sent')", [m["id"]])
+                    continue
+            else:
+                text, keys = alert_text(con, m)
+            sent = bot("sendMessage", chat_id=chat, text=text[:4000], **({"reply_markup": keys} if keys else {}))
+            con.execute("select telegram_sent(%s, %s)", [m["id"], sent["message_id"]])
+        except (Refused, ValueError, OSError) as e:
+            n = con.execute("select telegram_failed(%s, %s) n", [m["id"], str(e)]).fetchone()["n"]
+            log.warning("message %s not sent (%s of 3): %s", m["id"], n, e)
+
+
+# ---------------------------------------------------------------- what the admin does
+
+class Chat:
+    def __init__(self, con, bot: Bot):
+        self.con, self.bot = con, bot
+
+    def owner(self):
+        return self.con.execute("select * from telegram_owner").fetchone()
+
+    def say(self, chat: int, text: str, **more):
+        return self.bot("sendMessage", chat_id=chat, text=text, **more)
+
+    def handle(self, u: dict) -> None:
+        o = self.owner()
+        if "callback_query" in u:
+            q = u["callback_query"]
+            if not o or q["from"]["id"] != o["user_id"]:
+                return
+            try:
+                self.press(o["chat_id"], q)
+            finally:
+                self.bot("answerCallbackQuery", callback_query_id=q["id"])
+        elif "message" in u and "text" in u["message"]:
+            msg = u["message"]
+            if not o:
+                self.claim(msg)
+            elif msg["from"]["id"] == o["user_id"] and msg["chat"]["id"] == o["chat_id"]:
+                self.words(o["chat_id"], msg)
+
+    def claim(self, msg: dict) -> None:
+        want = server.passwords().get("telegram_claim")
+        parts = msg["text"].split()
+        if not want or len(parts) != 2 or parts[0] != "/start" or msg["chat"]["type"] != "private":
+            return
+        if hashlib.sha256(parts[1].encode()).hexdigest() != want:
+            return
+        self.con.execute("select telegram_claim(%s, %s)", [msg["from"]["id"], msg["chat"]["id"]])
+        server.save_secrets({"telegram_claim": None})
+        self.say(msg["chat"]["id"], "Connected. Only this account is obeyed here. Clips that are ready and anything that waits for you "
+                                    "will come to this chat.")
+
+    def message(self, mid: int):
+        return self.con.execute("select * from messages where id = %s", [mid]).fetchone()
+
+    def answer(self, chat: int, m, result: str, **kw) -> None:
+        try:
+            r = self.con.execute("select telegram_answer(%s, %s, %s, %s, %s) r",
+                                 [m["id"], result, kw.get("scope"), kw.get("words"), kw.get("time")]).fetchone()["r"]
+        except psycopg.errors.RaiseException as e:
+            if e.diag.message_detail == "bad_proof" and result == "pass" and "post time" in (e.diag.message_primary or ""):
+                self.ask(chat, m, {"for": "time"}, "No post time is planned. Send one, like 2026-12-27 19:00")
+                return
+            self.say(chat, f"#{m['card_id']}: {e.diag.message_primary}")
+            return
+        if m["chat_message_id"]:
+            try:
+                self.bot("editMessageReplyMarkup", chat_id=chat, message_id=m["chat_message_id"], reply_markup={"inline_keyboard": []})
+            except Refused:
+                pass
+        done = {"pass": "Approved. Posting is off, so nothing is posted",
+                "redo": "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on"}[result]
+        self.say(chat, f"#{m['card_id']} v{r.get('version', m['version'])}: {done}.")
+
+    def ask(self, chat: int, m, waiting: dict, text: str, keys: dict | None = None) -> None:
+        prompt = self.say(chat, text, reply_markup=keys or {"force_reply": True, "input_field_placeholder": "Your words"})
+        self.con.execute("select telegram_wait(%s, %s)", [m["id"], json.dumps(waiting | {"prompt": prompt["message_id"]})])
+
+    def press(self, chat: int, q: dict) -> None:
+        mid, _, action = q.get("data", "").partition(":")
+        m = self.message(int(mid[1:])) if mid[1:].isdigit() else None
+        if not m:
+            return
+        if m["answered_at"]:
+            self.say(chat, f"#{m['card_id']}: this was already answered.")
+            return
+        if action == "pass":
+            self.answer(chat, m, "pass")
+        elif action == "redo":
+            self.bot("editMessageReplyMarkup", chat_id=chat, message_id=m["chat_message_id"],
+                     reply_markup=buttons([[(text, f"m{m['id']}:{key}") for key, text in SCOPES.items()]]))
+        elif action in SCOPES:
+            self.ask(chat, m, {"for": "redo", "scope": action}, f"#{m['card_id']}: what is wrong? Your words go to the Editor exactly as "
+                                                                 "you write them.")
+        elif action == "drop":
+            self.ask(chat, m, {"for": "drop"}, f"#{m['card_id']}: why drop it? Your words are kept with the card.")
+        elif action == "answer":
+            self.ask(chat, m, {"for": "answer"}, f"#{m['card_id']}: your answer:")
+
+    def words(self, chat: int, msg: dict) -> None:
+        text, to = msg["text"], (msg.get("reply_to_message") or {}).get("message_id")
+        if text.startswith("/"):
+            self.say(chat, "Use the buttons under a clip or a question. Talking to the Strategist comes later.")
+            return
+        m = None
+        if to:
+            m = self.con.execute("""select * from messages where answered_at is null and (chat_message_id = %s
+                                     or (waiting ->> 'prompt')::bigint = %s) order by id desc limit 1""", [to, to]).fetchone()
+        m = m or self.con.execute("select * from messages where waiting is not null and answered_at is null").fetchone()
+        if not m:
+            self.say(chat, "Reply to a clip or a question to answer it. Talking to the Strategist comes later.")
+            return
+        waiting = m["waiting"] or ({"for": "answer"} if m["kind"] == "alert" else {})
+        kind = waiting.get("for")
+        if kind == "redo":
+            self.answer(chat, m, "redo", scope=waiting["scope"], words=text)
+        elif kind == "drop":
+            self.answer(chat, m, "drop", words=text)
+        elif kind == "answer":
+            self.answer(chat, m, "answer", words=text)
+        elif kind == "time":
+            try:
+                when = datetime.fromisoformat(text.strip()).astimezone()
+            except ValueError:
+                self.say(chat, "That is not a time. Send one like 2026-12-27 19:00")
+                return
+            self.answer(chat, m, "pass", time=when)
+        else:
+            self.say(chat, f"#{m['card_id']}: use the buttons under it: Approve, Redo or Drop.")
+
+
+# ---------------------------------------------------------------- running
+
+def main() -> int:
+    logging.basicConfig(filename=server.home() / "logs/telegram.log", level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    token = server.passwords().get("telegram_token")
+    if not token:
+        log.error("no token: run cards telegram setup")
+        return 1
+    bot, offset, wait = Bot(token), None, 1
+    log.info("listening")
+    while True:
+        try:
+            with server.connect("cards_telegram", row_factory=dict_row) as con:
+                chat = Chat(con, bot)
+                while True:
+                    con.execute("select telegram_take()")
+                    if (o := chat.owner()):
+                        send_due(con, bot, o["chat_id"])
+                    for u in bot("getUpdates", timeout=POLL, allowed_updates=["message", "callback_query"],
+                                 **({"offset": offset} if offset else {})):
+                        offset = u["update_id"] + 1
+                        try:
+                            chat.handle(u)
+                        except (Refused, psycopg.errors.RaiseException) as e:
+                            log.warning("update %s: %s", u["update_id"], e)
+                    wait = 1
+        except (Refused, psycopg.OperationalError) as e:
+            log.warning("%s; trying again in %s s", e, wait)
+            time.sleep(wait)
+            wait = min(wait * 2, 300)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

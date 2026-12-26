@@ -156,7 +156,7 @@ class Agents(Base):
         self.assertEqual([c[1:] for c in cards], [("open", 6)] * 2)
         for c in cards:
             self.assertEqual(self.runs(c[0]), [("editor", "ok"), ("checks", "ok"), ("critic", "ok")])
-        self.assertEqual(self.sql("select count(*) from deliveries where state <> 'done'"), [(0,)])
+        self.assertEqual(self.sql("select count(*) from deliveries where consumer = 'agents' and state <> 'done'"), [(0,)])
 
     def test_picking_nothing_is_a_valid_answer(self):
         self.roles()

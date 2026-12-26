@@ -8,6 +8,7 @@
   live               {"question": "Answering a viewer's question"}: the subheader when a viewer asked. With this set, the
                      captions of a clip with a live's voice also say that they go live
   metricool          {"brand": 123, "timezone": "America/New_York", "since": "2026-01-01"}
+  telegram           {"clips_folder": "Clips for review"}: the Drive folder, on the drive remote, that finished clips are linked from
 """
 import json
 import re

@@ -115,16 +115,21 @@ def earlier_admin(names) -> str | None:
     return extra[0] if extra else None
 
 
-def rename_secrets() -> None:
-    """Save the admin's password under cards_admin, once its login has that name."""
-    pw = passwords()
-    if "cards_admin" in pw or not (old := earlier_admin(pw)):
-        return
+def save_secrets(changes: dict) -> None:
+    """Change secrets.json in one step, readable by this user only. A value of None takes the key away."""
+    pw = {k: v for k, v in (passwords() | changes).items() if v is not None}
     part = home() / "secrets.json.part"
     fd = os.open(part, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w") as f:
-        json.dump({"cards_admin" if k == old else k: v for k, v in pw.items()}, f, indent=1)
+        json.dump(pw, f, indent=1)
     part.replace(home() / "secrets.json")
+
+
+def rename_secrets() -> None:
+    """Save the admin's password under cards_admin, once its login has that name."""
+    pw = passwords()
+    if "cards_admin" not in pw and (old := earlier_admin(pw)):
+        save_secrets({"cards_admin": pw[old], old: None})
 
 
 def roles(admin_as: str | None = None) -> None:

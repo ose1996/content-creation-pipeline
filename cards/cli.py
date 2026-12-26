@@ -502,8 +502,47 @@ def cmd_listener(a) -> None:
     print("Listener running" if service.loaded() else "Listener stopped")
 
 
+def cmd_telegram(a) -> None:
+    from . import share, telegram
+    if a.action == "setup":
+        import getpass
+        share.folder()                                          # refuse now if the profile has no folder for clips
+        token = getpass.getpass("Bot token from @BotFather (it is not shown): ").strip()
+        if not token:
+            raise SystemExit("No token given; nothing was changed")
+        try:
+            name, code = telegram.setup(token)
+        except telegram.Refused as e:
+            raise SystemExit(f"Telegram did not accept the token: {e}")
+        print(f"Saved. Open @{name} in Telegram and send it this message:\n\n  /start {code}\n\n"
+              "That account is then the only one it obeys. Start the bot with: cards telegram start")
+        return
+    if a.action == "send":
+        if a.card is None:
+            raise SystemExit("Which card? cards telegram send 9")
+        with admin() as con:
+            con.execute("select telegram_send(%s)", [a.card])
+        print(f"Card #{a.card} goes out with the next message the bot sends" + ("" if service.loaded("telegram") else
+              ". The bot is stopped: cards telegram start"))
+        return
+    if a.action == "log":
+        path = server.home() / "logs/telegram.log"
+        if not path.exists():
+            raise SystemExit("The bot has not written a log yet")
+        os.execv("/usr/bin/tail", ["tail", "-n", "40", *(["-f"] if a.follow else []), str(path)])
+    if a.action == "start" and not server.passwords().get("telegram_token"):
+        raise SystemExit("Telegram is not set up yet. Run: cards telegram setup")
+    if a.action != "status":
+        getattr(service, a.action)("telegram")
+    with admin() as con:
+        o = con.execute("select claimed_at from telegram_owner").fetchone()
+        waiting = con.execute("select count(*) n from messages where sent_at is null and answered_at is null and failures < 3").fetchone()["n"]
+    print(("Bot running" if service.loaded("telegram") else "Bot stopped") + (f", connected since {when(o['claimed_at'])}" if o else
+          ", not connected to an account yet") + (f", {waiting} message(s) waiting to be sent" if waiting else ""))
+
+
 def checks():
-    """(name, True | False | None for not built yet, detail)"""
+    """(name, True | False | None for not built or set up yet, detail)"""
     up = server.running()
     yield "Database", up, "PostgreSQL 18, private socket only" if up else "Stopped. Run: cards db start"
     if up:
@@ -521,6 +560,14 @@ def checks():
         good = on and age is not None and age < 90
         yield "Listener", good, (f"heard from {age:.0f} s ago; roles on: {', '.join(launcher.load()['roles']) or 'none'}" if good
                                  else "running, but not reporting. Run: cards listener log" if on else "Stopped. Run: cards listener start")
+        if not left:
+            with admin() as con:
+                o = con.execute("select 1 from telegram_owner").fetchone()
+                failed = con.execute("select count(*) n from messages where sent_at is null and answered_at is null and failures >= 3").fetchone()["n"]
+            bot = service.loaded("telegram")
+            yield "Telegram", (bot and not failed) if o else None, (
+                "not set up. Run: cards telegram setup" if not o else "Stopped. Run: cards telegram start" if not bot
+                else f"{failed} message(s) could not be sent. Run: cards telegram log" if failed else "running and connected")
     mode = (server.home() / "secrets.json").stat().st_mode & 0o777 if (server.home() / "secrets.json").exists() else None
     yield "Secrets", mode == 0o600, "owner-only" if mode == 0o600 else "secrets.json is missing or readable by others"
     free = shutil.disk_usage(Path.home()).free / 1e9
@@ -539,7 +586,7 @@ def checks():
     except (OSError, ValueError):
         off = False
     yield "Claude updates", off, "automatic updates are off" if off else 'DISABLE_AUTOUPDATER is not "1" in ~/.claude/settings.json'
-    for name, phase in (("Producer", 5), ("Telegram", 6), ("Publisher", 7)):
+    for name, phase in (("Producer", 5), ("Publisher", 7)):
         yield name, None, f"not built yet (step {phase})"
 
 
@@ -619,6 +666,10 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--days", type=int, default=7, help="how far back (default 7)")
     s = add("listener", cmd_listener, "Start, stop or check the listener, or read its log")
     s.add_argument("action", choices=["start", "stop", "status", "log"])
+    s.add_argument("-f", "--follow", action="store_true", help="keep showing new log lines")
+    s = add("telegram", cmd_telegram, "Set up, start, stop or check the Telegram bot, read its log, or send it a clip")
+    s.add_argument("action", choices=["setup", "start", "stop", "status", "log", "send"])
+    s.add_argument("card", type=int, nargs="?", help="for send: a card waiting for your decision")
     s.add_argument("-f", "--follow", action="store_true", help="keep showing new log lines")
     add("doctor", cmd_doctor, "Check that everything is in order")
     add("setup", cmd_setup, "Create the database or bring it up to date")

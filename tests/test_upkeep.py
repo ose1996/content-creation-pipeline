@@ -526,7 +526,7 @@ class EarlierAdmin(Base):
                     boss.execute("select cards.set_model('editor', 'claude-opus-5-6')")
                 with server.connect("cards_listener") as con:
                     con.execute("select tell_boss('the disk is full')")
-                self.assertEqual(server.migrate(), ["0009_admin_role.sql", "0010_inference_log.sql", "0011_neutral_words.sql"])
+                self.assertEqual(server.migrate(), [f.name for f in sorted(server.MIGRATIONS.glob("*.sql")) if f.name >= "0009"])
                 self.assertIn("cards_admin", server.passwords())
                 with server.connect("cards_admin") as con:
                     self.assertEqual(con.execute("select set_by from role_models where role = 'editor' order by id desc limit 1").fetchone()[0], "admin, cli")

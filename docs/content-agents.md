@@ -152,6 +152,24 @@ Food is only talked about in a voiceover, or while the library says they are eat
 The database refuses other food clips, and drafts refuse such lines as a voice. Code knows them by a word list, so it can miss an
 unusual food. The Editor lists every food, amount and claim; `cards show` prints them for the admin to confirm.
 
+## Telegram
+
+A bot (`cards/telegram.py`, plain code) sends each clip that is ready, and anything that waits for the admin, as soon as it happens.
+
+- Setup: make a bot with @BotFather, then `cards telegram setup` asks for its token without showing it and keeps it in
+  `secrets.json`. It prints a code; sending `/start <code>` to the bot connects that account, the only one it obeys. Running setup
+  again disconnects it. Then `cards telegram start` (also `stop`, `status`, `log`).
+- A clip is uploaded through rclone to the Drive folder in `profile.json` (`"telegram": {"clips_folder": "..."}`), checked by size and
+  hash, and sent as a link anyone who has it can open, with Approve, Redo and Drop. Each version is its own file; nothing there is
+  changed or deleted. A clip that can't be uploaded or sent is tried three times, then becomes an alert.
+- Approve records the approval only; posting is a separate switch. Without a planned post time the bot asks for one. Redo asks what to
+  change (the video, only the words or both) and what is wrong; drop asks why. The words go on exactly as typed, as the admin's.
+- A question or a stuck card can be answered by replying to it, which sends the card on, or dropped. Work that stopped for everyone
+  (signed out, the daily limit) is one message.
+- Each button works once: the database records the answer together with the decision. Messages wait in the database (`messages`)
+  until they are sent, so nothing is lost while the Mac is off. It only hears of what happens after it was connected;
+  `cards telegram send 9` sends a clip that was already waiting.
+
 ## Jobs without an agent
 
 Switched on under `chores` in `agents.json`, in seconds between runs. Three failures in a row and the admin is told.
