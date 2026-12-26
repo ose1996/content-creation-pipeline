@@ -29,7 +29,7 @@ LOUD = [[1.0, 3.0], [5.0, 7.1]]
 def setUpModule():
     global temp, films
     if not FFMPEG.exists():
-        raise unittest.SkipTest("the old pipeline's ffmpeg is not here")
+        raise unittest.SkipTest("no ffmpeg: set CARDS_FFMPEG")
     temp = tempfile.TemporaryDirectory()
     os.environ["CARDS_HOME"] = temp.name
     (Path(temp.name) / "logs").mkdir()

@@ -176,22 +176,24 @@ def _still(m: Material, shot: dict) -> bool:
 
 def _page(m: Material, shot: dict, count: int, encode: list, width: int, height: int, out: Path) -> None:
     """One compared shot running on black, or two beside each other, for this many pictures. In any other clip: one photo that fills the picture."""
-    folder = Path(f"{out}.page")
-    folder.mkdir()
-    both, places = [shot, shot["beside"]] if shot.get("beside") else [shot], []
+    both = [shot, shot["beside"]] if shot.get("beside") else [shot]
     shape, spots = (HALF, HALVES_AT) if len(both) == 2 else (SINGLE, (SINGLE_AT,)) if _framed(m, shot) else ((1080, 1920), ((0, 0),))
+    inputs, graph, last = ["-f", "lavfi", "-i", f"color=c=black:s=1080x1920:r={FPS}"], [], "0:v"
     for i, (s, at) in enumerate(zip(both, spots)):
         v = m.video(s.get("source"))
-        x, y, w, h = _region(s, media.meta(v["sha256"], v["path"]), shape)
-        media.ffmpeg("-ss", s["start"], "-i", v["path"], "-vf", f"crop={w}:{h}:{x}:{y},scale={shape[0]}:{shape[1]}", "-an", "-r", FPS, "-frames:v", count,
-                     "-q:v", 2, folder / f"s{i}-%04d.jpg")
-        if len(list(folder.glob(f"s{i}-*.jpg"))) < count - 2 and not _still(m, s):
+        size = media.meta(v["sha256"], v["path"])
+        if float(s["start"]) + (count - 2) / FPS > size["duration"] and not _still(m, s):
             raise ValueError("a compared video ends before its shot does. Choose an earlier start")
-        places += [folder / f"s{i}-", *at, *((ZOOM, 0.25 if len(both) == 2 else 0.75) if _still(m, s) else (1, 0))]
-    subprocess.run([str(server.home() / "bin/page"), str(folder / "p"), str(count), *map(str, places)], check=True)
-    media.ffmpeg("-framerate", FPS, "-i", folder / "p%04d.jpg", "-vf", f"scale={width}:{height}:in_range=pc:out_range=tv,format=yuv420p",
-                 "-color_range", "tv", *encode, out)
-    shutil.rmtree(folder)
+        x, y, w, h = _region(s, size, shape)
+        # A photo grows to ZOOM inside its own frame, drifting to one side; most of what is lost is at the bottom, so the head stays.
+        grow = (f",zoompan=z='1+{ZOOM - 1}*on/{max(count - 1, 1)}':x='(iw-iw/zoom)*{0.25 if len(both) == 2 else 0.75}':y='(ih-ih/zoom)*0.15'"
+                f":d=1:s={shape[0]}x{shape[1]}:fps={FPS}") if _still(m, s) else ""
+        inputs += ["-ss", s["start"], "-i", v["path"]]
+        graph.append(f"[{i + 1}:v]crop={w}:{h}:{x}:{y},scale={shape[0]}:{shape[1]},fps={FPS}{grow},tpad=stop_mode=clone:stop=-1,"   # one that ends early keeps its last picture
+                     f"setpts=N/{FPS}/TB[s{i}];[{last}][s{i}]overlay={at[0]}:{at[1]}[p{i}]")
+        last = f"p{i}"
+    media.ffmpeg(*inputs, "-filter_complex", ";".join(graph) + f";[{last}]scale={width}:{height},format=yuv420p[out]", "-map", "[out]",
+                 "-frames:v", count, *encode, out)
 
 
 def draft(m: Material, shots: list, sound: list, out: Path) -> float:
@@ -205,7 +207,7 @@ def draft(m: Material, shots: list, sound: list, out: Path) -> float:
         size = media.meta(v["sha256"], v["path"])
         if b > size["duration"] + 0.05:
             raise ValueError(f"shot {i + 1} runs past the end of its video ({size['duration']:.1f} s)")
-        plan.append({"path": v["path"], "at": a, "seconds": b - a, "region": None if _framed(m, s) else _region(s, size), "shot": s,
+        plan.append({"path": v["path"], "at": a, "seconds": b - a, "duration": size["duration"], "region": None if _framed(m, s) else _region(s, size), "shot": s,
                      "join": JOINS[s.get("join_to_next", "cut")] if i < len(shots) - 1 else 0})
     width, height = (1080, 1920) if any(p["region"] is None or p["region"][2] >= 1000 for p in plan) else (720, 1280)
     for p in plan:
@@ -223,7 +225,7 @@ def draft(m: Material, shots: list, sound: list, out: Path) -> float:
         for i, p in enumerate(plan):                             # a photo is made to move first, with some to spare for a join
             if p["region"] is not None and _still(m, p["shot"]):
                 _page(m, p["shot"], round(p["seconds"] * FPS) + max(JOINS.values()) + 1, encode, width, height, work / f"photo{i}.mp4")
-                p.update(path=work / f"photo{i}.mp4", at=0, filter="null")
+                p.update(path=work / f"photo{i}.mp4", at=0, filter="null", duration=p["seconds"] + (max(JOINS.values()) + 1) / FPS)
         for i, p in enumerate(plan):
             lead = plan[i - 1]["join"] if i else 0               # the join before it already showed these pictures
             count = round(p["seconds"] * FPS) - lead
@@ -235,20 +237,14 @@ def draft(m: Material, shots: list, sound: list, out: Path) -> float:
                 continue
             media.ffmpeg("-ss", p["at"] + lead / FPS, "-i", p["path"], "-vf", p["filter"], "-frames:v", count, *encode, work / f"{i}.mp4")
             parts.append(work / f"{i}.mp4")
-            if p["join"]:
-                after = plan[i + 1]                              # the outgoing shot runs on underneath
-                for name, shot, at in (("x", p, p["at"] + p["seconds"]), ("y", after, after["at"])):
-                    media.ffmpeg("-ss", at, "-i", shot["path"], "-vf", shot["filter"], "-an", "-r", FPS, "-frames:v", p["join"], "-q:v", 2,
-                                 work / f"{name}{i}_%03d.jpg")
-                    have = sorted(work.glob(f"{name}{i}_*.jpg"))
-                    if not have:
-                        raise ValueError(f"shot {i + 1} ends where its video ends, so there is nothing to join with. End it earlier")
-                    for k in range(len(have), p["join"]):
-                        shutil.copy(have[-1], work / f"{name}{i}_{k + 1:03d}.jpg")
-                subprocess.run([str(server.home() / "bin/blend"), str(work / f"x{i}_"), str(work / f"y{i}_"), str(work / f"z{i}_"),
-                                str(p["join"])], check=True)
-                media.ffmpeg("-framerate", FPS, "-i", work / f"z{i}_%03d.jpg", "-vf", "scale=in_range=pc:out_range=tv,format=yuv420p",
-                             "-color_range", "tv", *encode, work / f"j{i}.mp4")
+            if n := p["join"]:
+                after = plan[i + 1]                              # the outgoing shot runs on underneath, the next one shows through it
+                if p["at"] + p["seconds"] > p["duration"] - 1 / FPS:
+                    raise ValueError(f"shot {i + 1} ends where its video ends, so there is nothing to join with. End it earlier")
+                each = f"fps={FPS},format=yuv420p,tpad=stop_mode=clone:stop={n},trim=end_frame={n},setpts=N/{FPS}/TB"
+                media.ffmpeg("-ss", p["at"] + p["seconds"], "-i", p["path"], "-ss", after["at"], "-i", after["path"], "-filter_complex",
+                             f"[0:v]{p['filter']},{each}[a];[1:v]{after['filter']},{each}[b];[a][b]blend=all_expr='A+(B-A)*(T*{FPS}+1)/{n + 1}'[out]",
+                             "-map", "[out]", "-frames:v", n, *encode, work / f"j{i}.mp4")
                 parts.append(work / f"j{i}.mp4")
         (work / "list").write_text("".join(f"file '{p}'\n" for p in parts))
         _mix(m, sound, total, work, Path(f"{out}.wav"))
@@ -709,13 +705,7 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
     def check(name, ok, detail=""):
         results[name] = {"ok": bool(ok), "detail": detail}
 
-    try:
-        played = json.loads(subprocess.run([str(server.home() / "bin/play"), str(out)], capture_output=True, text=True).stdout)
-    except ValueError:
-        played = {}
-    tracks = played.get("tracks", [])
-    check("opens", played.get("playable") and {t["type"] for t in tracks} >= {"vide", "soun"} and all(t["complete"] and t["samples"] for t in tracks),
-          "the Mac's own player reads it to the end")
+    check("opens", *media.plays(out))
     video = (re.search(r"Video: (.*)", about) or ["", ""])[1]
     check("format", "h264" in video and "yuv420p" in video and "(pc" not in video and "1080x1920" in video and "Audio: aac" in about, video[:90])
     check("audio_present", any(b - a > 0.2 for a, b in j["sound"]))

@@ -25,8 +25,9 @@ on a private socket there, not on the network. The listener starts at login and 
 After pulling a new version: `cards backup`, `cards listener stop`, `cards setup`, `cards listener start`.
 
 Editing also needs the renderer (`npm ci` in `render/`), whisper.cpp with its `small.en` model (`CARDS_STUDIO` points at the
-folder that has `tools/`), Xcode's command line tools for two small Swift helpers, and rclone for Drive. `doctor` says what
-is missing.
+folder that has `tools/`), a full ffmpeg (`CARDS_FFMPEG`, `bin/ffmpeg` in the data folder, or on the path), and rclone for Drive.
+On a Mac with Xcode's command line tools, `cards setup` also builds a small extra check that asks the Mac's own player whether a clip
+plays; nothing needs it (ADR-0011). `doctor` says what is missing.
 
 What belongs to one creator is not in this repo. `~/.content-agents/profile.json` holds the name, which skill and rule files
 each agent reads, the allowed hashtags, the Drive folders and the Metricool brand; `cards/creator/profile.py` describes it.
@@ -140,7 +141,7 @@ A clip whose voice is from a live mentions the lives in its captions. When the p
 
 A comparison (the pack's `comparison` type) makes one point with four pictures: they talk to the camera, then an older shot of the
 pack's kind, the newer one, and both beside each other (`beside` on the last shot), all under their voice. They play as video on black
-(`cards/media/mac/page.swift`) and are filmed at least the pack's number of days apart. The older one may be a photo: a video that
+(`_page` in `cards/media/clip.py`) and are filmed at least the pack's number of days apart. The older one may be a photo: a video that
 doesn't move, with `photo` in its details, and it always gets a slow, slight zoom and drift (`ZOOM` in `cards/media/clip.py`), here and
 in any other clip. Above each stands the day it was filmed and the measurements known for that day. Title and subheader leave when the
 first compared shot comes. The day is the camera's own, never the file's general one, which can be the day of an export. If the camera
@@ -198,5 +199,5 @@ for t in cards listener groundwork upkeep clip; do .venv/bin/python -m unittest 
 Each creates and deletes its own server in a temporary folder. Claude, Drive and Metricool are replaced by stand-ins.
 
 GitHub runs the same tests on every pull request that touches the system (`.github/workflows/content-agents-tests.yml`), on a Mac
-with Homebrew's PostgreSQL 18 (`CARDS_PG_BIN` says where it is). The tests that need the old pipeline's ffmpeg and renderer skip
-themselves there, so run those on the Mac.
+with Homebrew's PostgreSQL 18 (`CARDS_PG_BIN` says where it is). The tests that need ffmpeg (`CARDS_FFMPEG`) and the renderer
+skip themselves there, so run those locally.

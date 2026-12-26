@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 
 import psycopg
@@ -144,9 +145,11 @@ def roles() -> None:
 
 
 def helpers() -> None:
-    """Build the two small Mac programs that clips need, again whenever their source changed."""
+    """On a Mac, build the optional check that asks the Mac's own player, again whenever its source changed. Nothing needs it (ADR-0011)."""
     folder = home() / "bin"
     folder.mkdir(mode=0o700, exist_ok=True)
+    if sys.platform != "darwin" or not Path("/usr/bin/swiftc").exists():
+        return
     for source in (Path(__file__).parents[1] / "media" / "mac").glob("*.swift"):
         text, mark = source.read_text(), folder / f"{source.stem}.source"
         if (folder / source.stem).exists() and mark.exists() and mark.read_text() == text:

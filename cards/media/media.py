@@ -11,7 +11,9 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 
 from cards.db import server
 
@@ -19,13 +21,12 @@ ROOT = Path(__file__).resolve().parents[2]
 STUDIO = Path(os.environ.get("CARDS_STUDIO") or ROOT.parent / "content-studio")  # the older pipeline: its tools are used, nothing is written (ADR-0002)
 
 
-def _codec() -> Path:
-    ours = ROOT / "render/node_modules/@remotion/compositor-darwin-x64"
-    return ours if ours.exists() else STUDIO / "render/node_modules/@remotion/compositor-darwin-x64"
-
-
-def _env() -> dict:
-    return {**os.environ, "DYLD_LIBRARY_PATH": str(_codec())}
+def tool() -> str:
+    """A full ffmpeg, this system's own (ADR-0011): CARDS_FFMPEG, else bin/ffmpeg in the data folder, else the one on the path."""
+    for c in (os.environ.get("CARDS_FFMPEG"), server.home() / "bin/ffmpeg", shutil.which("ffmpeg")):
+        if c and Path(c).is_file():
+            return str(c)
+    raise ValueError("no ffmpeg: set CARDS_FFMPEG, link one at bin/ffmpeg in the data folder, or put it on the path")
 
 
 def store(sha: str) -> Path:
@@ -48,16 +49,34 @@ def sha256(path) -> str:
 
 
 def ffmpeg(*args) -> None:
-    p = subprocess.run([str(_codec() / "ffmpeg"), "-v", "error", "-y", "-threads", "2", *map(str, args)], env=_env(),
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    p = subprocess.run([tool(), "-v", "error", "-y", "-threads", "2", *map(str, args)], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
     if p.returncode:
         raise ValueError(f"the media tool failed: {p.stderr[-300:]}")
 
 
 def about(path) -> str:
     """What the media tool says about a file."""
-    return subprocess.run([str(_codec() / "ffmpeg"), "-hide_banner", "-i", str(path)], env=_env(), stdin=subprocess.DEVNULL,
+    return subprocess.run([tool(), "-hide_banner", "-i", str(path)], stdin=subprocess.DEVNULL,
                           capture_output=True, text=True, errors="replace").stderr
+
+
+def plays(path) -> tuple[bool, str]:
+    """Does it play: ffmpeg decodes every picture and all the sound to the end. On a Mac its own player is asked too, if the small
+    helper for that was built (ADR-0011)."""
+    p = subprocess.run([tool(), "-v", "error", "-xerror", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+    if p.returncode or p.stderr.strip():
+        return False, f"ffmpeg could not read it to the end: {p.stderr.strip()[-200:]}"
+    player = server.home() / "bin/play"
+    if sys.platform != "darwin" or not player.exists():
+        return True, "ffmpeg reads every track to the end; no Mac player check here"
+    try:
+        got = json.loads(subprocess.run([str(player), str(path)], capture_output=True, text=True).stdout)
+    except ValueError:
+        got = {}
+    tracks = got.get("tracks", [])
+    ok = got.get("playable") and {t["type"] for t in tracks} >= {"vide", "soun"} and all(t["complete"] and t["samples"] for t in tracks)
+    return bool(ok), "ffmpeg and the Mac's own player read it to the end" if ok else "the Mac's own player can't read it to the end"
 
 
 def shape(path) -> dict:

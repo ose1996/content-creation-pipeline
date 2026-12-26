@@ -14,4 +14,6 @@ a Mac, and it borrowed the older pipeline's ffmpeg.
 - "Does it play": ffmpeg decodes every frame. On a Mac the system player is also asked; elsewhere that check is skipped and says so.
 - A full ffmpeg is this system's own dependency, found through `CARDS_FFMPEG` or on the path.
 
-**Consequences.** Nothing has to be compiled at setup. The renderer (Remotion) is unchanged.
+**Consequences.** Nothing has to be compiled at setup: the one Swift file left, `cards/media/mac/play.swift`, is the optional Mac
+player check, built by `cards setup` only on a Mac with Xcode's command line tools. A dissolve mixes by each picture's time, not by
+ffmpeg's frame counter, which counts differently between versions. The renderer (Remotion) is unchanged and keeps its own ffmpeg.

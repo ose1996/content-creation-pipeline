@@ -606,8 +606,12 @@ def checks():
     yield "Render lock", True, "a render is running, here or in another copy; a new one waits its turn" if lock.exists() else "free"
     render = ROOT / "render/node_modules/@remotion/compositor-darwin-x64/ffmpeg"
     yield "Renderer", render.exists(), "installed" if render.exists() else "render/node_modules is missing. See docs/content-agents.md"
-    helpers = all((server.home() / "bin" / n).exists() for n in ("blend", "play"))
-    yield "Mac helpers", helpers, "built" if helpers else "Run: cards setup"
+    try:
+        yield "ffmpeg", True, media.tool()
+    except ValueError as e:
+        yield "ffmpeg", False, str(e)
+    player = (server.home() / "bin/play").exists()
+    yield "Mac player", True, "built" if player else "not built: ffmpeg's own check is enough. On a Mac, cards setup builds it"
     node = Path.home() / f".nvm/versions/node/v{NODE}/bin/node"
     got = subprocess.run([node, "--version"], capture_output=True, text=True).stdout.strip() if node.exists() else ""
     yield "Node", got == f"v{NODE}", got or f"v{NODE} is not installed"

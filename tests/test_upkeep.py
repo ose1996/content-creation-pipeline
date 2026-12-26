@@ -20,6 +20,9 @@ import time
 import unittest
 from unittest import mock
 
+from PIL import ExifTags, Image
+import pillow_heif
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from cards.agents import label, label_tools, runner
 from cards.agents.providers import claude_code
@@ -28,8 +31,11 @@ from cards.interfaces import cli
 from cards.media import drive, media, results
 from cards.runtime import chores, launcher, listener, procs, service
 from tests import test_cards, test_listener
+
 from tests.test_cards import FFMPEG, film, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
 from tests.test_listener import alive
+
+pillow_heif.register_heif_opener()
 
 
 class Base(test_listener.Base):
@@ -221,7 +227,7 @@ else:
         patch.start()
         self.addCleanup(patch.stop)
         if not FFMPEG.exists():
-            self.skipTest("the old pipeline's ffmpeg is not here")
+            self.skipTest("no ffmpeg: set CARDS_FFMPEG")
         self.speech = mock.patch.object(media, "transcribe", return_value=[[0, 1, "Keep the heel down"]])
         self.heard = self.speech.start()
         self.addCleanup(self.speech.stop)
@@ -345,9 +351,19 @@ if said:
         a, b = self.rows(pose)
         self.assertEqual((a[7].date(), a[6]["filmed_on"], b[4], "question" in b[6]), (date(2019, 5, 30), "2019-05-30", "Kneading rye", False))
 
+    def test_a_photo_is_turned_the_right_way_up(self):
+        f, out, exif = self.home / "turned.jpg", self.home / "upright.jpg", Image.Exif()
+        exif[ExifTags.Base.Orientation] = 6                       # as a phone held upright writes it
+        Image.new("RGB", (321, 240), "red").save(f, exif=exif)
+        self.assertEqual(chores._upright(f, out), "")
+        with Image.open(out) as im:
+            self.assertEqual(im.size, (240, 320))                 # and even sides
+        f.write_bytes(b"not a photo")
+        with self.assertRaisesRegex(ValueError, "not a photo that can be read"):
+            chores._upright(f, out)
+
     def test_a_photo_comes_in_as_footage_with_the_day_it_was_taken(self):
         self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
-        server.helpers()
         for name, when in (("IMG_1.JPG", "2019:05:30 10:23:49"), ("IMG_2.HEIC", None)):
             f = self.cloud / "Broll" / name
             subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", "0.5", "-i", self.film(when), "-frames:v", "1", f"{f}.jpg"], check=True)
@@ -357,7 +373,8 @@ if said:
                 raw = Path(f"{f}.jpg").read_bytes()
                 f.write_bytes(raw[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 8) + b"Exif\0\0" + exif + raw[2:])
             else:
-                subprocess.run(["/usr/bin/sips", "-s", "format", "heic", f"{f}.jpg", "--out", str(f)], check=True, capture_output=True)
+                with Image.open(f"{f}.jpg") as im:
+                    im.save(f, format="HEIF")
             listed = json.loads((self.cloud / "Broll/list.json").read_text())
             listed.append({"ID": f"id-{name}", "Name": name, "Path": name, "Size": f.stat().st_size, "ModTime": "2026-12-25T21:09:10Z", "Hashes": {"sha256": media.sha256(f)}})
             (self.cloud / "Broll/list.json").write_text(json.dumps(listed))

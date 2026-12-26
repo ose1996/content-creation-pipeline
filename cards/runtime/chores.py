@@ -14,7 +14,6 @@ import json
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import sys
 
 from cards.creator import profile
@@ -78,15 +77,29 @@ def fetch(con) -> str:
     return f"{added} new"
 
 
+def _upright(photo: Path, out: Path) -> str:
+    """The photo as it is seen, the right way up, at most 2400 pixels long, with even sides (ADR-0011). Returns the day and time the
+    camera wrote in it, or ""."""
+    from PIL import ExifTags, Image, ImageOps
+    import pillow_heif
+    pillow_heif.register_heif_opener()
+    try:
+        with Image.open(photo) as im:
+            taken = im.getexif().get_ifd(ExifTags.IFD.Exif).get(ExifTags.Base.DateTimeOriginal) or ""
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            im.thumbnail((2400, 2400), Image.Resampling.LANCZOS)
+            im.crop((0, 0, im.width // 2 * 2, im.height // 2 * 2)).save(out, "JPEG", quality=95)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise ValueError(f"{photo.name} is not a photo that can be read") from None
+    return str(taken).strip()
+
+
 def still(photo: Path, sha: str) -> tuple[Path, str, dict]:
     """A photo comes in as a video that doesn't move, so everything that works with footage works with it. The original stays beside it."""
     out, upright = photo.with_name(f"{photo.name}.mov"), photo.with_name(f".{photo.name}.upright.jpg")
     out.unlink(missing_ok=True)
     try:
-        p = subprocess.run([str(server.home() / "bin/photo"), str(photo), str(upright)], capture_output=True, text=True)
-        if p.returncode:
-            raise ValueError(f"{photo.name} is not a photo that can be read")
-        taken = re.fullmatch(r"(\d{4}):(\d\d):(\d\d) (\S+)", p.stdout.strip())
+        taken = re.fullmatch(r"(\d{4}):(\d\d):(\d\d) (\S+)", _upright(photo, upright))
         date = ("-metadata", "com.apple.quicktime.creationdate={}-{}-{}T{}".format(*taken.groups())) if taken else ()
         media.ffmpeg("-loop", 1, "-framerate", 30, "-i", upright, "-t", PHOTO_SECONDS, "-vf", "scale=in_range=pc:out_range=tv,format=yuv420p", "-c:v", "libx264",
                      "-preset", "medium", "-crf", 16, "-movflags", "use_metadata_tags", *date, out)

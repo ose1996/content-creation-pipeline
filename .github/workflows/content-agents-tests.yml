@@ -1,6 +1,6 @@
 # Unit tests for the content agents system (cards/, agents/). Runs on every pull request that touches it.
 # Each test run makes its own temporary database; nothing here reaches Claude, Drive, Metricool or any real footage.
-# The video tests need the old pipeline's ffmpeg and renderer and skip themselves here; run them on the Mac.
+# The video tests need a full ffmpeg (CARDS_FFMPEG) and the renderer and skip themselves here; run them locally.
 name: content-agents tests
 
 on:

@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,7 @@ def tearDownModule():
     del os.environ["CARDS_HOME"]
 
 
-FFMPEG = media.STUDIO / "tools/bin/ffmpeg"          # the full one: the renderer's own cannot make test pictures
+FFMPEG = Path(os.environ.get("CARDS_FFMPEG") or shutil.which("ffmpeg") or "no-ffmpeg")   # a full one (ADR-0011)
 
 
 def film(path, seconds, size="320x240", tone=440) -> None:
@@ -596,7 +597,7 @@ class Terminal(Base):
 
     def test_a_real_file_goes_from_add_to_a_question(self):
         if not FFMPEG.exists():
-            self.skipTest("the old pipeline's ffmpeg is not here")
+            self.skipTest("no ffmpeg: set CARDS_FFMPEG")
         with tempfile.TemporaryDirectory() as d:
             video = Path(d) / "a.mp4"
             film(video, 3)
