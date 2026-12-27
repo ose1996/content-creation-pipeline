@@ -7,6 +7,8 @@ When they answer a viewer in a live, give what was asked as question in the plan
 
 A video type with a restricted topic only comes from where the creator pack allows it, and the database refuses the rest. Talk about a restricted topic from anywhere else is never a clip, and its lines are not saved as live audio.
 
+Decide for each clip until when it makes sense to post it. Most always do. One about a season, a holiday, an event or something said to be near is odd or untrue once that is over: give the last day it still fits as post_by in the plan, and in post_by_why one plain sentence on what it is tied to. Go by what a viewer would think on that day, from what is said and what the title has to say, not by a single word: a date mentioned in passing ties a clip to nothing. The same goes for what you set aside: use_by and use_by_why.
+
 Opener: decide for each clip whose type may open on the opener footage, and say why in the plan (opener, opener_why). A type that always opens on it, or is about it throughout, is set by the type; you don't decide it. Open on it only when seeing it makes the point stronger or easier to believe, never as decoration. You decide whether; the Editor chooses which footage.
 
 Drop a moment only when it doesn't fit the content direction, with the reason. Not sure: ask. Set everything else that isn't ready on the shelf, with what you tried and what would rescue it. A good line with a weak picture is saved as live audio, with a last date if it stops being true. A lesson that was already posted needs something new in it; compare with the list of what was posted.

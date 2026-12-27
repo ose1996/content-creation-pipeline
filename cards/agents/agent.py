@@ -4,7 +4,7 @@ It holds a run token, does the job, punches the card, and writes a short report 
 work is saved in the version's folder first, so a run that is cut off is carried on (ADR-0004).
 """
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
 import os
@@ -296,7 +296,7 @@ class Agent:
             sources = self.sources()
             media.save(folder / "card.json", {"source": h["source_id"], "sources": sources,
                                               "near": [max(0, float(h["start_s"]) - NEAR), float(h["end_s"]) + NEAR]})
-            self.claude(f"Second look. Look again at this moment: {h['start_s']} to {h['end_s']} seconds.\nTitle idea: {h['label']}\nPoint: {h['point']}\nType: {h['type']}\n"
+            self.claude(f"Second look. Today is {datetime.now():%A %Y-%m-%d}. Look again at this moment: {h['start_s']} to {h['end_s']} seconds.\nTitle idea: {h['label']}\nPoint: {h['point']}\nType: {h['type']}\n"
                         f"Why it was set aside: {h['reason']}\nWhat was tried: {h['tried']}\nWhat would rescue it: {h['rescue']}"
                         + (f"\nThe admin was asked: {h['question']}\nThe admin said: {h['answer']}" if h.get("answer") else ""),
                         folder, "look_tools", {"VDIR": str(folder)})
@@ -304,7 +304,8 @@ class Agent:
             sys.exit("the second look ended without an answer")
         a = json.loads(answer.read_text())
         try:
-            self.ask("second_look", a["choice"], a["note"], a["start"], a["end"], a["title"])
+            self.ask("second_look", a["choice"], a["note"], a["start"], a["end"], a["title"],
+                     date.fromisoformat(a["post_by"]) if a.get("post_by") else None, a.get("post_by_why"))
         except psycopg.errors.RaiseException as e:                # a clip already, or a restricted topic from where it may not come
             if e.diag.message_detail not in ("same_moment", "topic_source", "retired_type"):
                 raise
@@ -332,10 +333,12 @@ class Agent:
         kinds = "\n".join(f"- {k}: {v.get('about', '')}" + (f" Views: {', '.join(v['views'])}." if v.get("views") else "")
                           for k, v in p["kinds"].items())
         types = "\n".join(f"- {t['name']} (opener: {t['opener']}): {t['about']}" for t in self.job["types"])
+        today = f"Today is {datetime.now():%A %Y-%m-%d}."          # to judge until when something makes sense
         done = "\n".join(f"The {k} pass: {v}" for k, v in self.job.get("passes", {}).items())
         task = "\n\n".join(x for x in [
             TASKS[kind],
             f"Video {s['id']}: {float(s['duration_s']):.0f} s, filmed {day or 'on a day not known'}.",
+            today if step == "review" else "",
             f"Footage kinds:\n{kinds}" if step == "picture" else "",
             f"Video types:\n{types}" if step in ("words", "review") else "",
             f"What the passes before said:\n{done}" if done else "",

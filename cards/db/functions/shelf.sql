@@ -26,7 +26,9 @@ begin
     select * into s from sources where id = h.source_id;
     v := make_card(s, p_brief, coalesce(p_label, h.label), coalesce(p_start, h.start_s), coalesce(p_end, h.end_s),
                    coalesce(nullif(h.point, ''), h.label), p_note, h.type,
-                   jsonb_build_object('hook', '', 'notes', p_note, 'from_shelf', h.id, 'opener', false), null, null, p_actor, p_via, p_run);
+                   jsonb_build_object('hook', '', 'notes', p_note, 'from_shelf', h.id, 'opener', false)
+                   || case when h.use_by >= current_date then jsonb_build_object('post_by', h.use_by, 'post_by_why',
+                        coalesce(nullif(h.use_by_why, ''), 'What is said there stops being true after that day')) else '{}' end, null, null, p_actor, p_via, p_run);
   else
     c := lock_card(h.card_id);
     if c.status <> 'shelved' then perform refuse('not_waiting', format('Card #%s is not on the shelf', c.id)); end if;
@@ -61,7 +63,7 @@ begin
 end $$;
 
 -- The one second look. "make" puts it back to work, with a better start, end or title if one was found.
-CREATE OR REPLACE FUNCTION cards.second_look(p_token text, p_choice text, p_note text, p_start numeric DEFAULT NULL::numeric, p_end numeric DEFAULT NULL::numeric, p_label text DEFAULT NULL::text) RETURNS jsonb
+CREATE OR REPLACE FUNCTION cards.second_look(p_token text, p_choice text, p_note text, p_start numeric DEFAULT NULL::numeric, p_end numeric DEFAULT NULL::numeric, p_label text DEFAULT NULL::text, p_post_by date DEFAULT NULL::date, p_post_by_why text DEFAULT NULL::text) RETURNS jsonb
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
@@ -81,7 +83,11 @@ begin
        and same_moment(c.start_s, c.end_s, coalesce(p_start, h.start_s), coalesce(p_end, h.end_s))
        and same_words(card_said(c), said(null, h.source_id, coalesce(p_start, h.start_s), coalesce(p_end, h.end_s))) order by id limit 1;
     if found then perform refuse('same_moment', format('Card #%s already covers this moment', v_same)); end if;
-    update shelf set look = 'make', look_note = p_note where id = h.id;
+    if p_post_by is not null then
+      perform need_text(p_post_by_why, 'post_by_why');
+      h.use_by := p_post_by; h.use_by_why := p_post_by_why;
+    end if;
+    update shelf set look = 'make', look_note = p_note, use_by = h.use_by, use_by_why = h.use_by_why where id = h.id;
     return from_shelf(h, r.brief_id, p_note, p_start, p_end, p_label, 'producer', 'run', r.id);
   end if;
   perform refuse('bad_result', 'Choose agree or make');
@@ -122,10 +128,10 @@ begin
   select id into v_id from shelf h where h.source_id = s.id and h.kind = v_kind
      and same_moment(h.start_s, h.end_s, (p_item ->> 'start_s')::numeric, (p_item ->> 'end_s')::numeric) limit 1;
   if found then perform refuse('same_moment', format('This is already on the shelf as %s', v_id)); end if;
-  insert into shelf (source_id, kind, label, start_s, end_s, point, type, reason, tried, rescue, use_by, state, look, added_by, run_id)
+  insert into shelf (source_id, kind, label, start_s, end_s, point, type, reason, tried, rescue, use_by, use_by_why, state, look, added_by, run_id)
   values (s.id, v_kind, p_item ->> 'label', (p_item ->> 'start_s')::numeric, (p_item ->> 'end_s')::numeric,
           coalesce(p_item ->> 'point', ''), coalesce(p_item ->> 'type', 'live_moment'), p_item ->> 'reason',
-          coalesce(p_item ->> 'tried', ''), coalesce(p_item ->> 'rescue', ''), (p_item ->> 'use_by')::date,
+          coalesce(p_item ->> 'tried', ''), coalesce(p_item ->> 'rescue', ''), (p_item ->> 'use_by')::date, p_item ->> 'use_by_why',
           case when v_drop then 'dropped' else 'shelved' end, case when v_kind = 'clip' and not v_drop then 'waiting' end,
           'producer', r.id) returning id into v_id;
   if v_kind = 'clip' and not v_drop then
@@ -201,6 +207,41 @@ begin
   perform emit('clip.shelved', c.source_id, c.id, c.current_version, jsonb_build_object('shelf', v_id, 'reason', p_reason));
   if p_look = 'waiting' then perform emit('shelf.second_look', c.source_id, null, null, jsonb_build_object('shelf', v_id)); end if;
   return v_id;
+end $$;
+
+-- The admin says until when a clip makes sense, or takes that back with no date.
+CREATE OR REPLACE FUNCTION cards.set_post_by(p_card bigint, p_date date, p_why text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare c cards;
+begin
+  perform owner_via();
+  c := lock_card(p_card);
+  if p_date is not null then perform need_text(p_why, 'why'); end if;
+  update cards set post_by = p_date, post_by_why = case when p_date is not null then p_why end, post_by_told = false where id = c.id;
+end $$;
+
+-- Once for each clip: it still waits for an answer and its last day is near. A clip that only just came says its date itself.
+CREATE OR REPLACE FUNCTION cards.remind_post_by() RETURNS integer
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare c cards; n int := 0;
+begin
+  for c in select * from cards where status = 'open' and step = 6 and not post_by_told and post_by between current_date and current_date + 2
+           order by id for update skip locked loop
+    if (select max(created_at) from events where card_id = c.id and type = 'clip.ready') < clock_timestamp() - interval '12 hours' then
+      insert into messages (kind, card_id, version, reason, link)
+      select 'alert', c.id, c.current_version, format('It still waits for your answer, and it should be posted by %s: %s. Its buttons are in the message it came with.',
+             to_char(c.post_by, 'FMDy FMDD Mon'), rtrim(c.post_by_why, '.')),
+             (select link from messages where card_id = c.id and kind = 'clip' order by id desc limit 1)
+       where exists (select 1 from telegram_owner);
+      update cards set post_by_told = true where id = c.id;
+      n := n + 1;
+    end if;
+  end loop;
+  return n;
 end $$;
 
 -- The admin had shelve_after to answer. A clip they put on hold themselves stays where it is.

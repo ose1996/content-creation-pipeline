@@ -2,6 +2,7 @@
 
 Run: .venv/bin/python -m unittest tests.test_told
 """
+from datetime import datetime, time, timedelta
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import unittest
 from unittest import mock
 
 from cards.agents import agent, card_tools
+from cards.creator import slots
 from cards.interfaces import telegram
 from cards.media import clip, drive
 from tests import test_telegram
@@ -135,6 +137,52 @@ class Told(test_telegram.Base):
         self.update(data=f"m{m}:no")
         self.assertIn("It stays set aside", self.api.said()[-1]["text"])
         self.assertEqual(self.sql("select state, kind, look, answer from shelf where id = %s", shelf), [("shelved", "live_audio", None, "no")])
+
+    def test_a_last_day_goes_from_the_shelf_to_the_clip_and_its_time(self):
+        today = self.sql("select current_date")[0][0]
+        by = today + timedelta(days=3)
+        token = self.token("producer", self.source())
+        J = test_telegram.test_cards.Jsonb
+        shelf = self.call("cards_agent", "shelve", token, J({"label": "Holiday", "start_s": 400, "end_s": 430, "kind": "live_audio", "reason": "Personal",
+                                                             "use_by": str(by), "use_by_why": "It is about the holidays"}))["shelf"]
+        self.call("cards_agent", "ask_shelf", token, shelf, "Do you want this?")
+        self.sql("update runs set ended_at = now() where ended_at is null returning 1")
+        self.call("cards_admin", "answer_shelf", shelf, "Yes")
+        card = self.call("cards_agent", "second_look", self.job()["token"], "make", "Good")["card"]
+        self.assertEqual(self.sql("select post_by, post_by_why from cards where id = %s", card), [(by, "It is about the holidays")])
+        self.sql("update cards set step = 6 where id = %s returning 1", card)
+        self.sql("update card_versions set copy = '{}' where card_id = %s returning 1", card)
+        f = self.home / "profile.json"
+        self.addCleanup(f.write_text, f.read_text())
+        f.write_text(json.dumps({**json.loads(f.read_text()), "metricool": {"timezone": "America/New_York"}}))
+        slots.path().write_text(json.dumps({"times": ["09:00", "18:00"], "most_per_day": 1}))
+        self.addCleanup(slots.path().unlink)
+        full = [(datetime.combine(today + timedelta(days=n), time(9), slots.zone()), 0, "x", False) for n in range(8)]
+        m = {"card_id": card, "version": 1, "link": "L"}
+        with mock.patch.object(slots, "planned", return_value=[x for x in full if x[0].date() != today + timedelta(days=2)]):
+            text = telegram.clip_text(self.tg, m)
+            self.assertIn(f"Post time if you approve now: {today + timedelta(days=2):%a %d %b}", text)
+            self.assertIn(f"Post by {by:%a %d %b}: It is about the holidays", text)
+            self.assertNotIn("nothing is free", text)
+        with mock.patch.object(slots, "planned", return_value=full):
+            self.assertIn("nothing is free before it", telegram.clip_text(self.tg, m))
+
+    def test_a_clip_near_its_last_day_is_reminded_of_once(self):
+        self.connect()
+        card = self.ready()
+        self.call("cards_admin", "set_post_by", card, self.sql("select current_date + 1")[0][0], "It is about New Year")
+        remind = lambda: self.call("cards_listener", "remind_post_by")
+        self.assertEqual(remind(), 0)                                                       # it only just came
+        self.age_events("card_id = %s", 1, card)
+        self.assertEqual((remind(), remind()), (1, 0))
+        self.round()
+        self.assertIn("It is about New Year", self.api.said()[-1]["text"])
+
+    def test_a_date_that_passed_or_has_no_reason_is_refused(self):
+        plan = test_telegram.test_cards.PLAN
+        for extra in ({"post_by": "2020-01-01", "post_by_why": "old"}, {"post_by": "2099-01-01"}, {"post_by": "soon", "post_by_why": "x"}):
+            with self.refused("bad_proof"):
+                self.pick(plan={**plan, **extra})
 
     def test_an_upload_that_takes_too_long_is_a_failed_try(self):
         with mock.patch.object(drive.subprocess, "run", side_effect=subprocess.TimeoutExpired("rclone", 1800)):

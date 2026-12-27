@@ -140,6 +140,7 @@ class Listener:
                 break
             self.launch(job)
         if self.every("sweep", SWEEP):
+            self.con.execute("select remind_post_by()")          # ADR-0025
             n = self.con.execute("select shelve_unanswered()").fetchone()[0]
             if n:
                 log.info("put %s clip(s) on the shelf after no answer", n)

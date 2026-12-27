@@ -336,7 +336,7 @@ $$;
 CREATE OR REPLACE FUNCTION cards.make_card(s cards.sources, p_brief bigint, p_label text, p_start numeric, p_end numeric, p_point text, p_why text, p_type text, p_plan jsonb, p_time timestamp with time zone, p_replaces bigint, p_actor text, p_via text, p_run bigint) RETURNS jsonb
     LANGUAGE plpgsql
     AS $$
-declare v_card bigint; v_id bigint; t video_types; v_plan jsonb := coalesce(p_plan, '{}');
+declare v_card bigint; v_id bigint; t video_types; v_plan jsonb := coalesce(p_plan, '{}'); v_by date;
 begin
   if p_start is null or p_end is null or p_start < 0 or p_end <= p_start or p_end > s.duration_s then
     perform refuse('bad_proof', format('Start and end must be in order and inside the video (0 to %s s)', s.duration_s));
@@ -344,6 +344,15 @@ begin
   perform need_text(p_label, 'label');
   perform need_text(p_point, 'point');
   perform need_text(p_why, 'why it fits the brief');
+  if nullif(v_plan ->> 'post_by', '') is not null then           -- ADR-0025
+    begin
+      v_by := (v_plan ->> 'post_by')::date;
+    exception when invalid_datetime_format or datetime_field_overflow then
+      perform refuse('bad_proof', '"post_by" is a date, like 2027-01-03');
+    end;
+    perform need_text(v_plan ->> 'post_by_why', 'post_by_why');
+    if v_by < current_date then perform refuse('bad_proof', format('%s has passed, so it can no longer be posted in time', v_by)); end if;
+  end if;
   select * into t from video_types where name = p_type;
   if not found then perform refuse('bad_proof', format('There is no video type "%s"', p_type)); end if;
   if t.retired then perform refuse('retired_type', format('"%s" is no longer made', t.name)); end if;
@@ -365,8 +374,9 @@ begin
     v_plan := v_plan || '{"opener": false}';
   end if;
 
-  insert into cards (source_id, brief_id, label, start_s, end_s, point, step, replaces, type, plan)
-  values (s.id, p_brief, p_label, p_start, p_end, p_point, 3, p_replaces, t.name, v_plan - 'stretches') returning id into v_card;
+  insert into cards (source_id, brief_id, label, start_s, end_s, point, step, replaces, type, plan, post_by, post_by_why)
+  values (s.id, p_brief, p_label, p_start, p_end, p_point, 3, p_replaces, t.name, v_plan - 'stretches' - 'post_by' - 'post_by_why', v_by,
+          case when v_by is not null then v_plan ->> 'post_by_why' end) returning id into v_card;
   insert into card_versions (card_id, version, proposed_time) values (v_card, 1, p_time);
   perform add_stretches(v_card, s.id, coalesce(v_plan -> 'stretches', '[]'));
   insert into punches (card_id, version, step, actor, via, result, proof, created_at)

@@ -73,7 +73,7 @@ def buttons(rows) -> dict:
 
 def clip_text(con, m: dict) -> str | None:
     """None when the clip is no longer waiting for this decision."""
-    c = con.execute("""select c.label, c.plan, c.status, c.step, c.current_version, v.copy, v.proposed_time, v.critic_not_satisfied, v.duration_s
+    c = con.execute("""select c.label, c.plan, c.post_by, c.post_by_why, c.status, c.step, c.current_version, v.copy, v.proposed_time, v.critic_not_satisfied, v.duration_s
                          from cards c join card_versions v on v.card_id = c.id and v.version = %s where c.id = %s""",
                     [m["version"], m["card_id"]]).fetchone()
     if not c or c["status"] != "open" or c["step"] != 6 or c["current_version"] != m["version"]:
@@ -85,6 +85,10 @@ def clip_text(con, m: dict) -> str | None:
         lines.append(f"{platform.capitalize()}: {copy['title']}\n{copy['caption']} {' '.join(copy.get('hashtags') or [])}".strip())
     when = slots.for_card(con, m["card_id"], m["version"])
     lines += ["", f"Post time if you approve now: {when.astimezone(slots.zone()):%a %d %b %H:%M}" if when else "Post time: none planned yet"]
+    if c["post_by"]:
+        lines.append(f"Post by {c['post_by']:%a %d %b}: {c['post_by_why']}")
+    if (late := slots.too_late(con, m["card_id"], when)):
+        lines.append(f"{late}, and nothing is free before it. Another time lets you choose a time yourself.")
     if (near := slots.held(con, m["card_id"], m["version"])):
         lines.append(f"It waits until then: the same lesson was in \"{near['about'][:120]}\" ({near['on'][:10]}). Another time sends it sooner.")
     if c["critic_not_satisfied"]:
@@ -317,7 +321,7 @@ class Chat:
     def approved(self, m) -> str:
         at = next((t for t, card, *_ in slots.planned(self.con) if card == m["card_id"]), None)
         off = not self.con.execute("select posting_enabled p from settings").fetchone()["p"]
-        around = slots.around(self.con, m["card_id"])
+        around = "\n".join(x for x in (slots.too_late(self.con, m["card_id"], at), slots.around(self.con, m["card_id"])) if x)
         return (f"Approved for {at.astimezone(slots.zone()):%a %d %b %H:%M}" if at else "Approved") + (
             ". Posting is off, so nothing is posted" if off else "") + (f".\n{around}" if around else "")
 

@@ -13,7 +13,7 @@ Within a day the time used least so far comes first, so every time gets tried an
 change to this file like a change to a skill; only the admin's yes writes it.
 """
 from collections import Counter
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -80,9 +80,10 @@ def planned(con) -> list[tuple[datetime, int, str, bool]]:
     return sorted(r for r in _tuples(rows) if r[0])
 
 
-def next_free(taken: list[tuple[datetime, bool]], now: datetime, kind: str | None = None, shows: bool = False) -> datetime | None:
+def next_free(taken: list[tuple[datetime, bool]], now: datetime, kind: str | None = None, shows: bool = False,
+              by: date | None = None) -> datetime | None:
     """The next free time for a clip of this video type. taken: the times in use, each with whether its clip shows the daily kind, as shows
-    says for this one. None when no times are set."""
+    says for this one. by: the last day it may be; the place kept for the daily kind may then be used too. None when nothing is free."""
     cfg, tz = load(), zone()
     own = {**cfg, **cfg.get("for", {}).get(kind, {})}
     times = [time.fromisoformat(t) for t in sorted(own.get("times", []))]
@@ -91,9 +92,11 @@ def next_free(taken: list[tuple[datetime, bool]], now: datetime, kind: str | Non
     used = Counter(t.time() for t, _ in taken)
     for n in range(AHEAD if times else 0):
         day = start.date() + timedelta(days=n)
+        if by and day > by:
+            return None
         there = [t for t, _ in taken if t.date() == day]
         has = any(s for t, s in taken if t.date() == day)
-        most = cfg.get("most_per_day", len(times)) - ("daily" in cfg and not has and not shows)          # the place kept for the daily kind
+        most = cfg.get("most_per_day", len(times)) - ("daily" in cfg and not has and not shows and not by)          # the place kept for the daily kind
         if DAYS[day.weekday()] not in own.get("days", DAYS) or len(there) >= most or (shows and has):
             continue
         free = [t for t in (datetime.combine(day, x, tz) for x in times) if t >= start and all(t != o and abs(t - o) >= apart for o in there)]
@@ -114,16 +117,27 @@ def held(con, card: int, version: int) -> dict | None:
 
 
 def for_card(con, card: int, version: int) -> datetime | None:
-    """The clip's own planned time if that is still to come and nothing holds it, else the next free one."""
-    row = con.execute(f"""select v.proposed_time, c.type, {SHOWS} as shows from cards c join card_versions v on v.card_id = c.id and v.version = %s
+    """The clip's own planned time if that is still to come and nothing holds it, else the next free one. A clip with a last day (ADR-0025)
+    gets a time before it is over if there is one: a normal place first, then one kept for the daily kind."""
+    row = con.execute(f"""select v.proposed_time, c.type, {SHOWS} as shows, c.post_by from cards c join card_versions v on v.card_id = c.id and v.version = %s
                            where c.id = %s""", [load().get("daily"), version, card]).fetchone()
     if row is None:
         return None
-    own, kind, shows = _tuples([row])[0]
+    own, kind, shows, by = _tuples([row])[0]
     start = datetime.now().astimezone()
     if (near := held(con, card, version)):
         start = near["until"]
-    return own if own and own > start else next_free([(t, s) for t, _, _, s in planned(con)], start, kind, shows)
+    if own and own > start and not (by and own.astimezone(zone()).date() > by):
+        return own
+    taken = [(t, s) for t, _, _, s in planned(con)]
+    at = next_free(taken, start, kind, shows)
+    return next_free(taken, start, kind, shows, by) or at if by and at and at.date() > by else at
+
+
+def too_late(con, card: int, at: datetime | None) -> str | None:
+    """What to tell the admin when a clip with a last day would be posted after it."""
+    by = _tuples([con.execute("select post_by from cards where id = %s", [card]).fetchone()])[0][0]
+    return f"That is after {by:%a %d %b}, the last day it makes sense" if by and at and at.astimezone(zone()).date() > by else None
 
 
 def around(con, card: int) -> str:

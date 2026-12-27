@@ -90,6 +90,14 @@ class Times(Base):
         with self.assertRaises(ValueError):
             slots.read(json.dumps({**TIMES, "daily": "dancing"}))
 
+    def test_a_clip_with_a_last_day_may_use_the_kept_place_but_not_a_later_day(self):
+        self.times({**TIMES, "daily": "bake"})
+        taken = [(t, False) for t in self.fill(6, at(4, "00:01"))]                                # two a day on 4, 5 and 6
+        self.assertEqual(slots.next_free(taken, at(4, "00:01")).day, 7)
+        self.assertEqual(slots.next_free(taken, at(4, "00:01"), by=at(5, "00:00").date()).day, 4)
+        full = taken + [(slots.next_free(taken, at(d, "00:01"), by=at(d, "00:00").date()), False) for d in (4, 5)]
+        self.assertIsNone(slots.next_free(full, at(4, "00:01"), by=at(5, "00:00").date()))
+
     def test_wrong_settings_are_refused(self):
         for bad in ({}, {"times": ["7:30"]}, {"times": ["07:30"], "days": ["monday"]}, {"times": ["07:30"], "most_per_day": 0},
                     {"times": ["07:30"], "for": {"meal": {"most_per_day": 2}}}, {"times": ["07:30"], "posting": True}):

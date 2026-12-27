@@ -104,12 +104,13 @@ def main() -> None:
         tools = [*look, seen, moments, library,
                  ("posted", "What was already posted. Optionally only what matches some words.", obj({"words": TEXT}, []), p.posted),
                  ("shelf", "What from this video is already on the shelf.", obj({}), p.shelf),
-                 ("pick", "Make a moment a card for the Editor. plan: hook, stay, and as needed question, opener, opener_why, stretches, footage. "
+                 ("pick", "Make a moment a card for the Editor. plan: hook, stay, and as needed question, opener, opener_why, stretches, footage, "
+                          "post_by and post_by_why. "
                           "moment: its number, if it came from the words pass.",
                   obj({"label": TEXT, "start": NUMBER, "end": NUMBER, "point": TEXT, "why": TEXT, "type": TEXT, "plan": ANY, "moment": NUMBER},
                       ["label", "start", "end", "point", "why", "type", "plan"]), pick),
                  ("shelve", "Set a moment aside, or drop it (off_direction: true). Keys: label, start_s, end_s, reason, and for the shelf also tried, "
-                            "rescue, point, type; kind: clip, live_audio or footage; use_by for live audio that stops being true.",
+                            "rescue, point, type; kind: clip, live_audio or footage; use_by and use_by_why for what only makes sense until a day.",
                   obj({"item": ANY}), lambda item: json.dumps(p.ask("shelve", item))),
                  ("ask", "Ask the creator about something on the shelf that only they can settle. shelf: its number. question: one question that "
                          "can be understood without having seen the shelf, with what they said in the video and why you ask.",

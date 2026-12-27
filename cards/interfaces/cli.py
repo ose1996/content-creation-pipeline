@@ -306,6 +306,12 @@ def cmd_bring_back(a) -> None:
     print(f"Card #{r['card']} is moving again at step {r['step'] if r['step'] != 2 else 3}")
 
 
+def cmd_post_by(a) -> None:
+    with admin() as con:
+        con.execute("select set_post_by(%s, %s, %s)", [a.card, a.date, a.why])
+    print(f"Card #{a.card} is posted by {a.date:%a %d %b}" if a.date else f"Card #{a.card} has no last day any more")
+
+
 def cmd_retry_post(a) -> None:
     raise SystemExit("The Publisher can't look a post up yet, so it sends nothing twice. Look in Metricool, and schedule it there by hand (ADR-0020)")
 
@@ -736,6 +742,9 @@ def parser() -> argparse.ArgumentParser:
     s = add("bring-back", cmd_bring_back, "Take something off the shelf and make it")
     s.add_argument("shelf", type=int)
     s.add_argument("note")
+    s = add("post-by", cmd_post_by, "Say until when a clip makes sense. Without a date: always", card=True)
+    s.add_argument("date", type=date.fromisoformat, nargs="?", help="like 2027-01-03")
+    s.add_argument("why", nargs="?")
     add("send", cmd_send, "Schedule a clip that was approved while posting was off", card=True)
     s = add("retry-post", cmd_retry_post, "Send one failed platform again, after checking nothing is there", card=True)
     s.add_argument("platform", choices=list(profile.PLATFORMS))

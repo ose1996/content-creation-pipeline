@@ -17,7 +17,7 @@ GRANT SELECT ON TABLE cards.messages, cards.telegram_owner TO cards_admin, cards
 GRANT EXECUTE ON FUNCTION cards.send_approved, cards.set_filmed, cards.set_model, cards.telegram_reset, cards.telegram_send, cards.telegram_send_review, cards.telegram_ask TO cards_admin;
 GRANT EXECUTE ON FUNCTION cards.add_footage, cards.add_lines, cards.add_source, cards.set_transcript TO cards_admin, cards_listener;
 GRANT EXECUTE ON FUNCTION cards.current_model, cards.current_provider, cards.runs_today TO cards_admin, cards_listener, cards_publisher, cards_telegram;
-GRANT EXECUTE ON FUNCTION cards.answer_shelf, cards.bring_back, cards.decide, cards.produce, cards.resolve, cards.resume_now, cards.retry_post,
+GRANT EXECUTE ON FUNCTION cards.set_post_by, cards.answer_shelf, cards.bring_back, cards.decide, cards.produce, cards.resolve, cards.resume_now, cards.retry_post,
   cards.retry_source, cards.save_brief, cards.undo, cards.decide_proposal, cards.note_rule, cards.reply_to_proposal, cards.roll_back TO cards_admin, cards_telegram;
 GRANT EXECUTE ON FUNCTION cards.ask, cards.find_footage, cards.find_lines, cards.opener_for, cards.pick_moment,
   cards.producer_decide, cards.producer_done, cards.second_look, cards.shelve, cards.ask_shelf, cards.see, cards.propose, cards.match_footage, cards.pass_done, cards.strategist_answer, cards.choose_platform, cards.trial_context,
@@ -26,7 +26,7 @@ GRANT EXECUTE ON FUNCTION cards.log_inference TO cards_agent, cards_listener;
 GRANT EXECUTE ON FUNCTION cards.my_job, cards.punch TO cards_agent, cards_publisher;
 GRANT EXECUTE ON FUNCTION cards.beat, cards.chore_ended, cards.chore_started, cards.end_run, cards.finish_job,
   cards.label_failed, cards.note_arrival, cards.note_skills, cards.pause_work, cards.recover, cards.resume_work,
-  cards.runs_to_stop, cards.save_labels, cards.save_results, cards.confirm_posts, cards.shelve_unanswered, cards.start_next_job, cards.start_run,
+  cards.runs_to_stop, cards.save_labels, cards.save_results, cards.confirm_posts, cards.shelve_unanswered, cards.remind_post_by, cards.start_next_job, cards.start_run,
   cards.tell_admin, cards.offer_rollbacks, cards.review_timing, cards.skill_written TO cards_listener;
 GRANT EXECUTE ON FUNCTION cards.clip_uploaded, cards.dry_run, cards.post_told, cards.post_held, cards.post_absent, cards.post_begin, cards.post_update TO cards_publisher;
 GRANT EXECUTE ON FUNCTION cards.telegram_answer, cards.telegram_claim, cards.telegram_failed, cards.telegram_linked,
