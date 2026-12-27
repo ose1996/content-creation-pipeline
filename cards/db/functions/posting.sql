@@ -112,13 +112,31 @@ begin
 end $$;
 
 -- Something is wrong with the post itself, so nothing was sent: the card waits for the admin.
-CREATE OR REPLACE FUNCTION cards.post_held(p_token text, p_card bigint, p_version integer, p_text text) RETURNS void
+CREATE OR REPLACE FUNCTION cards.post_held(p_token text, p_card bigint, p_version integer, p_text text, p_fits jsonb) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
 begin
   perform post_told(p_token, p_card, p_version, p_text);
+  if jsonb_array_length(p_fits) > 0 and not exists (select 1 from posts where card_id = p_card) then
+    update messages set fits = p_fits where id = (select max(id) from messages where card_id = p_card and kind = 'alert');
+  end if;
   update cards set status = 'stuck', stuck_owner = 'admin', stuck_reason = p_text where id = p_card;
+end $$;
+
+-- The admin posts a held clip to the platforms that take it: the same version, words and time, approved again without the rest (ADR-0024).
+CREATE OR REPLACE FUNCTION cards.post_others(p_card bigint, p_version integer, p_platforms jsonb) RETURNS jsonb
+    LANGUAGE plpgsql
+    AS $$
+declare c cards; v_time text;
+begin
+  c := lock_card(p_card);
+  if c.status <> 'stuck' or c.step <> 7 or c.current_version is distinct from p_version then
+    perform refuse('not_waiting', format('Card #%s is not waiting for this any more', c.id));
+  end if;
+  select proof ->> 'post_time' into v_time from punches where card_id = c.id and version = p_version and step = 6 and result = 'pass' order by id desc limit 1;
+  perform undo(c.id, 'Posted only where it fits');
+  return decide(c.id, p_version, 'pass', null, jsonb_build_object('post_time', v_time, 'platforms', p_platforms));
 end $$;
 
 -- The admin sends a clip that was approved while posting was off. Approvals made then are never sent by themselves.

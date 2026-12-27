@@ -260,6 +260,39 @@ class Sending(Approved):
         self.assertEqual((self.calls, self.states(card)), ([], {}))
         self.assertEqual(self.sql("select status, stuck_owner from cards where id = %s", card), [("stuck", "admin")])
 
+    def test_a_clip_one_platform_does_not_take_goes_to_the_others_with_one_tap(self):
+        self.posting(True)
+        card, _ = self.approve()
+        time = self.sql("select proof ->> 'post_time' from punches where card_id = %s and step = 6 and result = 'pass'", card)
+        with mock.patch.dict(publisher.LIMITS["tiktok"], {"seconds": (3, 20)}):
+            self.publish(self.job("publisher"))
+            self.assertEqual(self.states(card), {})
+            self.round()
+            said = self.api.said()[-1]
+            self.assertIn("Post to the others: it goes to YouTube at the time you approved", said["text"])
+            self.assertEqual([[b["text"] for b in row] for row in said["reply_markup"]["inline_keyboard"]], [["Post to the others"], ["Try again", "Drop"]])
+            m = self.sql("select id from messages where card_id = %s and kind = 'alert'", card)[0][0]
+            self.update(data=f"m{m}:others")
+            self.assertIn("Only on YouTube", self.api.said()[-1]["text"])
+            self.publish(self.job("publisher"))
+        self.assertEqual(self.states(card), {"youtube": "scheduled"})
+        self.assertEqual(self.sql("select proof ->> 'post_time' from punches where card_id = %s and step = 6 and result = 'pass' order by id desc limit 1", card), time)
+        self.update(data=f"m{m}:others")                                                        # a button works once
+        self.assertIn("already answered", self.api.said()[-1]["text"])
+
+    def test_a_fault_everywhere_offers_no_others(self):
+        self.posting(True)
+        card, clip = self.approve()
+        clip.write_bytes(b"other")
+        self.publish(self.job("publisher"))
+        self.round()
+        self.assertNotIn("Post to the others", self.api.said()[-1]["text"])
+        m = self.sql("select id from messages where card_id = %s and kind = 'alert'", card)[0][0]
+        clip.write_bytes(b"video")
+        self.update(data=f"m{m}:again")
+        self.publish(self.job("publisher"))
+        self.assertEqual(set(self.states(card).values()), {"scheduled"})
+
     def test_an_approval_still_waiting_for_its_dry_run_is_not_released_either(self):
         card, _ = self.approve()
         self.posting(True)

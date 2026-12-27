@@ -109,10 +109,15 @@ def plain(reason: str) -> str:
     return "The automatic check says " + " and ".join(known) if known and parts[0] in CHECKS else reason
 
 
+def _names(platforms: list[str]) -> str:
+    names = [{"tiktok": "TikTok", "youtube": "YouTube"}.get(p, p.capitalize()) for p in sorted(platforms)]
+    return " and ".join([", ".join(names[:-1]), names[-1]] if len(names) > 1 else names)
+
+
 def alert_text(con, m: dict) -> tuple[str, dict | None]:
     if not m["card_id"]:
         return m["reason"] or "Something needs you", None
-    c = con.execute("""select c.label, c.status, c.stuck_owner, c.redo_limit_hit, (select reason from punches where card_id = c.id and version = c.current_version and result = 'stuck'
+    c = con.execute("""select c.label, c.status, c.step, c.stuck_owner, c.redo_limit_hit, (select reason from punches where card_id = c.id and version = c.current_version and result = 'stuck'
                          and proof ? 'wanted_scope' order by id desc limit 1) held from cards c where id = %s""", [m["card_id"]]).fetchone()
     text = f"#{m['card_id']} needs you: {c['label']}\n\n{plain(m['reason'] or 'It is waiting for an answer')}"
     if c["redo_limit_hit"] and c["held"] and plain(c["held"]) not in text:
@@ -124,6 +129,12 @@ def alert_text(con, m: dict) -> tuple[str, dict | None]:
         text += f"\n\nQuestion: {q['question']}"
     if c["status"] != "stuck" or c["stuck_owner"] != "admin":
         return text, None
+    if c["step"] == 7:                                            # approved, but it could not be posted (ADR-0024)
+        others, rows = _names(m["fits"] or []), [[("Try again", f"m{m['id']}:again"), ("Drop", f"m{m['id']}:drop")]]
+        if others:
+            text += f"\n\nPost to the others: it goes to {others} at the time you approved, with the same video and captions."
+            rows.insert(0, [("Post to the others", f"m{m['id']}:others")])
+        return text + "\n\nTry again: only helps once the problem above is solved. Drop: it is not posted anywhere.", buttons(rows)
     return text + "\n\nAnswer: say if it is good or what is wrong, and it goes on with your words. Drop: it is not made.", buttons([[("Answer", f"m{m['id']}:answer"), ("Drop", f"m{m['id']}:drop")]])
 
 
@@ -297,7 +308,7 @@ class Chat:
             except Refused:
                 pass
         done = {"pass": self.approved(m) if result == "pass" else "",
-                "redo": "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on",
+                "redo": "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on", "others": f"{self.approved(m)}\nOnly on {_names(m['fits'] or [])}" if result == "others" else "",
                 "yes": "Accepted. It is written into the skill in a minute", "no": "It stays set aside" if m["kind"] == "question" else "Turned down", "keep": "Kept",
                 "rollback": "The old version goes back in a minute"}[result]
         head = f"Skill change #{m['proposal_id']}" if m["kind"] == "proposal" else "Your answer" if m["kind"] == "question" else f"#{m['card_id']} v{r.get('version', m['version'])}"
@@ -326,6 +337,10 @@ class Chat:
             self.answer(chat, m, action)
         elif action == "pass":
             self.answer(chat, m, "pass")
+        elif action == "others" and m["fits"]:
+            self.answer(chat, m, "others")
+        elif action == "again" and m["kind"] == "alert":
+            self.answer(chat, m, "answer", words="Try again")
         elif action == "time" and m["kind"] == "clip":
             self.ask(chat, m, {"for": "time"}, f"#{m['card_id']}: when should it be posted? Like 2026-12-27 19:00. That approves it.")
         elif action == "redo":

@@ -406,7 +406,8 @@ class Agent:
             if not cfg.get("brand"):
                 faults.append("profile.json has no Metricool brand")
             if faults:                                            # nothing goes out while something is wrong anywhere
-                con.execute("select post_held(%s, %s, %s, %s)", [token, c["id"], v["version"], "Not posted:\n" + "\n".join(faults)])
+                fits = [p for p, x in posts.items() if not x["faults"]] if cfg.get("brand") else []
+                con.execute("select post_held(%s, %s, %s, %s, %s)", [token, c["id"], v["version"], "Not posted:\n" + "\n".join(faults), Jsonb(fits)])
                 return
             model, provider = con.execute("select current_model('results'), current_provider('results')").fetchone()
             told = publisher.send(

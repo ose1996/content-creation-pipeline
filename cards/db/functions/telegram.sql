@@ -23,6 +23,8 @@ begin
     r := answer_shelf(m.shelf_id, p_words);
   elsif m.kind = 'question' and p_result = 'no' then
     r := answer_shelf(m.shelf_id, 'no');
+  elsif m.fits is not null and p_result = 'others' then
+    r := post_others(m.card_id, m.version, m.fits);
   elsif m.card_id is not null and p_result = 'drop' then
     r := decide(m.card_id, m.version, 'drop', null, '{}', p_words);
   elsif m.card_id is not null and p_result = 'answer' then
