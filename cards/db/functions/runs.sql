@@ -88,6 +88,19 @@ begin
     return 'next';
   end if;
 
+  -- The platform is chosen, so the same event goes to the Editor. If it couldn't be chosen in two tries the clip is made without: a choice
+  -- that makes a clip better must never be what stops it (ADR-0021).
+  if r.agent = 'strategist' and r.pass = 'platform' and p_status <> 'paused' then
+    if c.plan ? 'made_for' or not platform_open(c) then
+      update deliveries set state = 'pending', attempts = 0, lease_expires_at = null, last_error = null
+       where event_id = r.event_id and consumer = 'agents';
+      return 'next';
+    end if;
+    update deliveries set state = 'pending', lease_expires_at = null, last_error = coalesce(p_detail, 'no platform was chosen')
+     where event_id = r.event_id and consumer = 'agents';
+    return 'retry';
+  end if;
+
   -- A Producer that picked something and exited cleanly has finished with the source, unless a moment it was given is left.
   if r.agent = 'producer' and r.pass is null and r.card_id is null and p_status = 'ok'
      and (exists (select 1 from punches where run_id = r.id) or exists (select 1 from shelf where run_id = r.id))
@@ -157,9 +170,17 @@ begin
   if r.agent = 'trial' then
     return trial_context(p_token) || jsonb_build_object('agent', r.agent);
   end if;
+  if r.pass = 'platform' then                                   -- ADR-0021: one clip, and how earlier ones were divided and did
+    return (select jsonb_build_object('agent', r.agent, 'pass', r.pass, 'model', r.model, 'provider', r.provider, 'brief', to_jsonb(b) - 'created_at',
+        'source', to_jsonb(s), 'cards', jsonb_build_array(to_jsonb(c) || jsonb_build_object('version', r.version)),
+        'timing', posts_a_week_on(),
+        'made_for', (select coalesce(jsonb_agg(x.plan ->> 'made_for' order by x.id desc), '[]') from (
+           select k.id, k.plan from cards k where k.plan ? 'made_for' and k.status <> 'dropped' and k.id <> c.id order by k.id desc limit 28) x))
+      from cards c, sources s, briefs b where c.id = r.card_id and s.id = c.source_id and b.id = r.brief_id);
+  end if;
   if r.agent = 'strategist' then                                -- ADR-0015: the waiting feedback, its clips and the latest proposals
     return jsonb_build_object('agent', r.agent, 'model', r.model, 'provider', r.provider,
-      'timing', (select coalesce(jsonb_agg(to_jsonb(w) order by w.posted_at), '[]') from week_old_posts() w),
+      'timing', posts_a_week_on(),
       'feedback', (select coalesce(jsonb_agg(jsonb_build_object('id', f.id, 'kind', f.kind, 'words', f.words, 'card', f.card_id,
                      'version', f.version, 'proposal', f.proposal_id, 'at', f.created_at) order by f.id), '[]') from feedback f where f.run_id is null),
       'cards', (select coalesce(jsonb_agg(jsonb_build_object('card', c.id, 'label', c.label, 'type', c.type, 'status', c.status,
@@ -291,6 +312,8 @@ begin
         select max(q.id) from punches q where q.card_id = c.id and q.version = c.current_version and q.step = 6 and q.result = 'pass')
         and not exists (select 1 from posts o where o.card_id = c.id and o.platform = x)) then
     return;                                                  -- ADR-0020: every platform was tried; what is left is seeing them live
+  elsif p_agents ? 'strategist.platform' and platform_open(c) then
+    return query select 'strategist', 3, 'platform'::text;    -- ADR-0021: before the Editor starts
   elsif c.status = 'open' and c.step in (3, 4, 5, 7) then
     return query select s.actor, s.step, null::text from steps s where s.step = c.step;
   end if;

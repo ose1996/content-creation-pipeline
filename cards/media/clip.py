@@ -32,7 +32,7 @@ RATE = 48000
 VOICE = 0.6                                # sound at this level or above is meant to be heard as speech
 REAL_PAUSE = 1.5                           # seconds of quiet that end a thought even without a full stop
 JOINS = {"cut": 0, "dissolve": 8, "fade": 15}  # pictures
-SUBHEADER = 42                             # characters that fit on one line
+SUBHEADER = 38                             # characters that fit on one line
 ALONE, PAIR = (3.0, 6.0), (4.5, 8.0)       # comparison: seconds each shot stays, and both beside each other
 ZOOM = 1.06                                # how much a photo grows while it is shown, so that it never stands still
 TALK = 2.0                                 # comparison: seconds they talk to the camera at least before the first shot
@@ -310,7 +310,9 @@ def planned(m: Material, sound: list, total: float) -> list:
     return out
 
 
-TITLE_TOP, TITLE_AREA = 330, (200, 900)         # pixels from the top of a 1920 frame: clear of the app's buttons and the captions
+# Pixels from the top of a 1920 frame. The apps draw over the top 288 (the phone's clock, tabs, search) and, lower down, over the right side: there
+# Short.tsx keeps the words 160 from the edge. Google's safe area for vertical video, read 2026-12-26. Below the title come the captions.
+TITLE_TOP, TITLE_AREA = 330, (290, 900)
 PAUSE = 0.25                                    # seconds of quiet that let a finished thought end before "but", "and" or "so"
 TURNS, HANGING = {"but", "and", "so"}, set("a an and are as at because but by for from i if in into is like my of on or so than that the then this to was "
                                            "were when where which while who with you your".split())

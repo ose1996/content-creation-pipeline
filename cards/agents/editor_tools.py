@@ -281,7 +281,7 @@ def tools(e: Editor) -> list:
               "sets": many(obj({"source": source, **stretch}, ["start", "end"]))}), e.draft),
         view, clip_words,
         ("try_title", "One frame of a draft with title and subheader on it, in about 20 seconds. title_top is pixels from the top of the 1920 high frame, "
-         "200 to 900; captions start at 1180. On an opener shot they may cover their face but never what the shot is there to show. On any other shot they "
+         f"{clip.TITLE_AREA[0]} to {clip.TITLE_AREA[1]}; captions start at 1180. On an opener shot they may cover their face but never what the shot is there to show. On any other shot they "
          "stay clear of their face and of what it shows.",
          obj({"draft": NUMBER, "title": TEXT, "subheader": TEXT, "title_top": NUMBER, "at": NUMBER}), e.try_title),
         ("finish", 'Make the finished clip from a draft: 1080x1920, title, subheader and word-by-word captions. Slow, so do it once the draft is right. '

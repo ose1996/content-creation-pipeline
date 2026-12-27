@@ -6,7 +6,7 @@ Before the first draft, plan the first 15 seconds with the opening tool: 0 to 3 
 Make drafts first and check them: read what is said in it, look at frames, and fix any cut the tool says lands inside a word or sentence. Place title and subheader with try_title. On an opener shot they may cover their face, but never what the shot is there to show. On any other shot they stay clear of their face and of what it shows. Then finish once, which draws the title and captions and transcribes the clip, and compare that with what you planned. Words are already timed and saved, so don't ask for the same stretch twice. If the footage cannot do what was asked, say you are stuck and why.
 
 Every clip has a subheader: one short line under the title, written after the edit. It adds something the title doesn't say and doesn't give away the best line.
-On a clip with a live's voice: if a viewer asked, the subheader is the fixed line about answering a viewer. The caption says in one short line, in their own way of talking, that they go live. Don't name days or times.
+On a clip with a live's voice: if a viewer asked, the subheader is the fixed line about answering a viewer.
 Before the first draft, go through the talk part by part and ask: does the point still land without this? If yes, leave it out. Explaining a side detail isn't a reason to keep it. Their personality, turning points and the steps of the story stay: cut the aside, not the topic around it. Also on a redo: check what an earlier version kept.
 A restricted topic is only used from where the creator pack allows it: the tools name the topic and refuse lines from anywhere else. When submit asks for facts, list them, only what was really said or shown.
 

@@ -39,6 +39,43 @@ CREATE OR REPLACE FUNCTION cards.week_old_posts() RETURNS TABLE(clip text, platf
    order by p.id, r.day
 $$;
 
+-- The same posts as the agents get them, with the platform their clip was made for (ADR-0021). Not granted to anyone.
+CREATE OR REPLACE FUNCTION cards.posts_a_week_on() RETURNS jsonb
+    LANGUAGE sql STABLE
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+  select coalesce(jsonb_agg(to_jsonb(w) || jsonb_build_object('made_for', (select c.plan ->> 'made_for' from cards c where 'card ' || c.id = w.clip))
+                            order by w.posted_at), '[]') from week_old_posts() w
+$$;
+
+-- Whether a clip still waits for its platform: new, not edited yet, and not tried twice already. Not granted to anyone.
+CREATE OR REPLACE FUNCTION cards.platform_open(c cards.cards) RETURNS boolean
+    LANGUAGE sql STABLE
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+  select c.status = 'open' and c.step = 3 and c.current_version = 1 and not c.plan ? 'made_for'
+     and (select count(*) from runs where card_id = c.id and pass = 'platform' and exit_status in ('ok', 'crashed', 'timeout', 'interrupted')) < 2
+$$;
+
+-- The one platform a clip is made for, and how the edit should suit it. It is posted on every platform all the same (ADR-0021).
+CREATE OR REPLACE FUNCTION cards.choose_platform(p_token text, p_platform text, p_why text, p_how text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare r runs; c cards;
+begin
+  r := run_for(p_token);
+  if r.agent <> 'strategist' or r.pass is distinct from 'platform' then perform refuse('wrong_actor', 'Only the Strategist chooses the platform'); end if;
+  c := lock_card(r.card_id);
+  if p_platform is null or p_platform not in ('tiktok', 'youtube', 'instagram', 'facebook') then
+    perform refuse('bad_proof', format('Unknown platform "%s"', p_platform));
+  end if;
+  perform need_text(p_why, 'why');
+  perform need_text(p_how, 'how');
+  if not platform_open(c) then perform refuse('step_closed', format('Card #%s no longer waits for its platform', c.id)); end if;
+  update cards set plan = plan || jsonb_build_object('made_for', p_platform, 'made_for_why', p_why, 'made_for_how', p_how) where id = c.id;
+end $$;
+
 -- Asks the Strategist to look at the post times once enough new clips are a week old. One question at a time.
 CREATE OR REPLACE FUNCTION cards.review_timing(p_clips integer DEFAULT 40) RETURNS bigint
     LANGUAGE plpgsql SECURITY DEFINER
@@ -50,7 +87,7 @@ begin
   select max(created_at)::date into v_last from feedback where kind = 'timing';
   select count(distinct clip) into n from week_old_posts() where v_last is null or read_on > v_last;
   if n < p_clips then return null; end if;
-  return add_feedback('timing', format('%s more clips have been up for a week. Which times and days did what kind of clip do well at?', n), 'system');
+  return add_feedback('timing', format('%s more clips have been up for a week. Which times and days did what kind of clip do well at, and did clips do better on the platform they were made for?', n), 'system');
 end $$;
 
 -- The Strategist's answer, once per run: a proposal or no change. Either way it has read all the feedback that was waiting.

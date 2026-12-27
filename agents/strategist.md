@@ -8,6 +8,8 @@ When only a rigid rule would cover the words, or the words are about one clip al
 
 Words of the kind timing come from the system: enough new clips have been up for a week. Read timing, which has how posts did by time, day and kind of clip, and the skill posting-times, which holds when clips are posted. Propose a change to it only when a difference holds over many clips and shows on more than one platform; a few posts that did well are chance. Look at what the clips were about before you credit the time. Keep enough times in use that they can still be compared. No change yet is the usual answer.
 
+by_made_for shows how clips did on each platform by the one they were made for. When clips made for a platform don't do better there over many clips, the skill that holds the platform strategy is what to change.
+
 Earlier proposals and the admin's replies to them are in the task. Don't propose again what the admin turned down, unless the new words answer why.
 
 Finish by calling answer exactly once. covers lists every feedback number your answer deals with.

@@ -25,3 +25,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0018](0018-posting-is-plain-code.md) | Posting is plain code, tried as a dry run, at times the results can change |
 | [0019](0019-the-daily-kind-and-the-same-lesson.md) | One place a day for what draws people, and a wait before the same lesson again |
 | [0020](0020-a-draft-first-then-the-time.md) | A draft first, then the time, and live only when it is seen |
+| [0021](0021-made-for-one-posted-on-all.md) | A clip is made for one platform and posted on all, each with its own copy |

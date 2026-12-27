@@ -3,6 +3,7 @@
 It holds a run token, does the job, punches the card, and writes a short report for the listener ($CARDS_REPORT). Finished
 work is saved in the version's folder first, so a run that is cut off is carried on (ADR-0004).
 """
+from collections import Counter
 from datetime import datetime, timedelta
 from decimal import Decimal
 import json
@@ -15,13 +16,13 @@ from zoneinfo import ZoneInfo
 import psycopg
 from psycopg.types.json import Jsonb
 
-from cards.agents import publisher, runner, trial
+from cards.agents import publisher, runner, timing, trial
 from cards.creator import pack, profile, slots
 from cards.db import server
 from cards.media import clip, media, share
 
 NEAR = 300                                                       # seconds around the moment the Editor may use
-BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2, "strategist": 4,     # dollars for one run, a stop for a run that went wrong
+BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2, "strategist": 4, "strategist.platform": 0.5,     # dollars for one run, a stop for a run that went wrong
           "producer": 5, "producer.picture": 1.5, "producer.words": 1.25, "producer.match": 0.5}
 REVIEW, MOMENT = 1.25, 0.06                                        # the Producer's review after the passes: a start, and more for each moment to decide (ADR-0017)
 TASKS = {
@@ -202,6 +203,8 @@ class Agent:
              f"Title idea: {c['label']}", f"Moment: {c['start_s']} to {c['end_s']} seconds in source {c['source_id']}. This is where the material is, not the cut.",
              f"Point: {c['point']}"]
         t += [f"{name}: {plan[key]}" for name, key in (("Hook line", "hook"), ("Why someone stays", "stay"), ("Notes", "notes")) if plan.get(key)]
+        if plan.get("made_for"):
+            t.append(f"Made for {plan['made_for']}: {plan['made_for_how']} It is posted on the other platforms too, each with its own copy, so it still has to work there.")
         if plan.get("question"):
             t.append(f"A viewer asked: {plan['question']}. The subheader says that this answers a viewer; the caption may use the question.")
         if (compare := pack.comparison()) and c["type"] == compare["type"]:
@@ -381,6 +384,28 @@ class Agent:
             when = datetime.fromisoformat(approved["post_time"]).astimezone(ZoneInfo(zone))
             con.execute("select post_told(%s, %s, %s, %s)", [token, c["id"], v["version"], f"{c['label']}, {when:%a %d %b %H:%M}\n" + "\n".join(told)])
 
+    def platform(self) -> None:
+        """ADR-0021: which platform this clip is made for, before the Editor starts."""
+        c = self.card()
+        folder = self.folder(c["id"], c["version"])
+        answer = folder / "platform.json"
+        if not answer.exists():
+            plan, f = c["plan"], media.store(self.job["source"]["content_hash"]) / "transcript.json"
+            said = "\n".join(x[2] for x in (json.loads(f.read_text()) if f.exists() else []) if x[1] > float(c["start_s"]) and x[0] < float(c["end_s"]))
+            before = Counter(self.job["made_for"])
+            found = timing.summary(self.job["timing"], str(slots.zone()))
+            t = [f"The clip: {c['label']}. Type: {c['type']}.", f"Its point: {c['point']}",
+                 *(f"{name}: {plan[key]}" for name, key in (("Hook line", "hook"), ("Why someone stays", "stay"), ("A viewer asked", "question")) if plan.get(key)),
+                 f"The moment, {float(c['end_s']) - float(c['start_s']):.0f} s before the cut:\n{said or 'nothing is said'}",
+                 "Made for each platform lately: " + ", ".join(f"{p} {before[p]}" for p in profile.PLATFORMS),
+                 "How clips did a week after posting, against the usual post of each platform: "
+                 + json.dumps({k: found[k] for k in ("by_platform_and_type", "by_made_for")}, ensure_ascii=False)]
+            self.claude("\n".join(t), folder, "platform_tools", {"ANSWER": str(answer)}, prompt="platform")
+        if not answer.exists():
+            sys.exit("no platform was chosen")
+        a = json.loads(answer.read_text())
+        self.ask("choose_platform", a["platform"], a["why"], a["how"])
+
     def strategist(self) -> None:
         """ADR-0015: the admin's waiting words, the clips behind them and the skills. One answer: a proposal or no change."""
         folder = server.home() / "strategist" / f"run{self.job['job']['run']}"
@@ -408,7 +433,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))         # so everything open is closed properly
     a = Agent()
     print(a.role, "run", a.job.get("job", {}).get("run"), flush=True)
-    role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "producer.second_look": a.second_look, "strategist": a.strategist, "publisher": a.publisher,
+    role = {"editor": a.editor, "checks": a.checks, "critic": a.critic, "producer.second_look": a.second_look, "strategist": a.strategist, "strategist.platform": a.platform, "publisher": a.publisher,
             **{f"producer{p}": a.producer for p in ("", ".picture", ".words", ".match")},
             "trial": lambda: trial.run(a)}.get(a.work)
     if role is None:

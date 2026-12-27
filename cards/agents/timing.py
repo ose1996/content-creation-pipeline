@@ -21,7 +21,7 @@ def rows(posts: list[dict], zone: str) -> list[dict]:
         if p["platform"] in usual:
             at = datetime.fromisoformat(p["posted_at"]).astimezone(ZoneInfo(zone))
             out.append({"clip": p["clip"], "platform": p["platform"], "day": f"{at:%a}".lower(), "time": f"{at:%H}:00", "type": p["type"],
-                        "about": p["about"], "views": p["views"], "against_usual": round(p["views"] / usual[p["platform"]], 2)})
+                        "about": p["about"], "made_for": p.get("made_for"), "views": p["views"], "against_usual": round(p["views"] / usual[p["platform"]], 2)})
     return out
 
 
@@ -39,4 +39,5 @@ def summary(posts: list[dict], zone: str) -> dict:
     return {"how": f"Views a week after posting, against the middle post of the same platform. Times are the hour in {zone}. type is null for posts "
                    "that were not made here; about says what they are.",
             "by_time": groups(found, "time"), "by_day": groups(found, "day"), "by_type_and_time": groups(found, "type", "time"),
-            "by_type_and_day": groups(found, "type", "day"), "posts": found}
+            "by_type_and_day": groups(found, "type", "day"), "by_platform_and_type": groups(found, "platform", "type"),
+            "by_made_for": groups([r for r in found if r["made_for"]], "made_for", "platform"), "posts": found}

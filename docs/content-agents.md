@@ -209,6 +209,13 @@ get the same words again, and a few approved clips are edited again, up to `sett
 it; the old version stays under `versions/` beside the skill, and a rise in redos offers a rollback. Switch it on with the roles
 `strategist` and `trial` in `agents.json` (the trial needs hours: `"trial": {"seconds": 30000}`).
 
+## Which platform a clip is made for (ADR-0021)
+
+Every clip is posted on every platform, each with its own copy. Before the Editor starts, the Strategist's `platform` pass (`agents/platform.md`)
+chooses the one platform the clip is made for and how the edit should suit it. The platform strategy is a private skill: list it in
+`profile.json` under `skills` for `platform` and for `editor`. Switch it on by itself with `"strategist": {"seconds": 600, "passes": ["platform"]}`;
+`"skills"` is the pass that learns from the admin's words. Without it, or after two failed tries, a clip is made as before.
+
 ## Jobs without an agent
 
 Switched on under `chores` in `agents.json`, in seconds between runs. Three failures in a row and the admin is told.

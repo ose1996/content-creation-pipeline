@@ -20,7 +20,7 @@ GRANT EXECUTE ON FUNCTION cards.current_model, cards.current_provider, cards.run
 GRANT EXECUTE ON FUNCTION cards.bring_back, cards.decide, cards.produce, cards.resolve, cards.resume_now, cards.retry_post,
   cards.retry_source, cards.save_brief, cards.undo, cards.decide_proposal, cards.note_rule, cards.reply_to_proposal, cards.roll_back TO cards_admin, cards_telegram;
 GRANT EXECUTE ON FUNCTION cards.ask, cards.find_footage, cards.find_lines, cards.opener_for, cards.pick_moment,
-  cards.producer_decide, cards.producer_done, cards.second_look, cards.shelve, cards.see, cards.propose, cards.match_footage, cards.pass_done, cards.strategist_answer, cards.trial_context,
+  cards.producer_decide, cards.producer_done, cards.second_look, cards.shelve, cards.see, cards.propose, cards.match_footage, cards.pass_done, cards.strategist_answer, cards.choose_platform, cards.trial_context,
   cards.trial_done TO cards_agent;
 GRANT EXECUTE ON FUNCTION cards.log_inference TO cards_agent, cards_listener;
 GRANT EXECUTE ON FUNCTION cards.my_job, cards.punch TO cards_agent, cards_publisher;

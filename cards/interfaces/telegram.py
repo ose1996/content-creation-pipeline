@@ -73,12 +73,14 @@ def buttons(rows) -> dict:
 
 def clip_text(con, m: dict) -> str | None:
     """None when the clip is no longer waiting for this decision."""
-    c = con.execute("""select c.label, c.status, c.step, c.current_version, v.copy, v.proposed_time, v.critic_not_satisfied, v.duration_s
+    c = con.execute("""select c.label, c.plan, c.status, c.step, c.current_version, v.copy, v.proposed_time, v.critic_not_satisfied, v.duration_s
                          from cards c join card_versions v on v.card_id = c.id and v.version = %s where c.id = %s""",
                     [m["version"], m["card_id"]]).fetchone()
     if not c or c["status"] != "open" or c["step"] != 6 or c["current_version"] != m["version"]:
         return None
     lines = [f"#{m['card_id']} v{m['version']}: {c['label']}", m["link"], ""]
+    if c["plan"].get("made_for"):
+        lines += [f"Made for {c['plan']['made_for'].capitalize()}: {c['plan']['made_for_why']}", ""]
     for platform, copy in sorted((c["copy"] or {}).items()):
         lines.append(f"{platform.capitalize()}: {copy['title']}\n{copy['caption']} {' '.join(copy.get('hashtags') or [])}".strip())
     when = slots.for_card(con, m["card_id"], m["version"])

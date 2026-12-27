@@ -23,8 +23,9 @@ from cards.runtime import chores, procs
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLES = ("producer", "editor", "checks", "critic", "publisher", "strategist", "trial")
-PASSES = {"producer": ("picture", "words", "match", "review", "second_look")}   # review is the Producer's main run (ADR-0016)
-MAIN = "review"
+PASSES = {"producer": ("picture", "words", "match", "review", "second_look"),   # review is the Producer's main run (ADR-0016)
+          "strategist": ("platform", "skills")}                                 # skills: what the admin's words change (ADR-0015); platform: ADR-0021
+MAIN = ("review", "skills")
 DEFAULT = {"producer": ("second_look",)}                        # on when no passes are named: the passes that find are switched on by name
 
 
@@ -55,7 +56,7 @@ def switches(roles: dict) -> dict:
     on = {}
     for name, role in roles.items():
         for p in role["passes"] if "passes" in role else [None, *DEFAULT.get(name, ())]:
-            on[f"{name}.{p}" if p and p != MAIN else name] = role["seconds"]
+            on[f"{name}.{p}" if p and p not in MAIN else name] = role["seconds"]
     return on
 
 

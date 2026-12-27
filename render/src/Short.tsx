@@ -16,6 +16,9 @@ loadBarlow("italic", { weights: ["600", "700", "800"], subsets: ["latin"] });
 const BUNDLED: Record<string, string> = { Montserrat: montserrat, Barlow: barlow };
 
 export const FPS = 30;
+const SIDE = 160; // px kept free of words left and right: the apps' buttons cover the right side
+const whole = (s: string) => s.replace(/-/g, "-\u2060"); // a title never breaks inside a word like single-leg
+const TWO_LINES = 38; // letters of a caption that fit on two lines, so a third never reaches down into the apps' own text
 
 export type Theme = {
   font?: string;       // "Barlow" or "Montserrat" (bundled) or any font installed on the rendering machine
@@ -101,7 +104,8 @@ export function groupWords(words: Word[]): Group[] {
     const prev = words[i - 1];
     // At the 5-word cap, keep going (up to 7) rather than strand 1–2 words before a clause end ("9 to 5,").
     const full = cur.length >= 7 || (cur.length >= 5 && toClauseEnd(i) > 2);
-    if (cur.length && (full || w.start - prev.end > 0.5 || /[.?!]$/.test(prev.w) || (/,$/.test(prev.w) && cur.length >= 2))) flush();
+    const long = cur.reduce((n, x) => n + x.w.length + 1, w.w.length) > TWO_LINES;
+    if (cur.length && (full || long || w.start - prev.end > 0.5 || /[.?!]$/.test(prev.w) || (/,$/.test(prev.w) && cur.length >= 2))) flush();
     cur.push(w);
   });
   flush();
@@ -129,7 +133,7 @@ const Captions: React.FC<{ words: Word[]; low?: { until?: number; windows?: { fr
   const pop = spring({ frame: frame - Math.round(g.start * FPS), fps: FPS, config: { damping: 14, stiffness: 220 }, durationInFrames: 6 });
   return (
     <div style={{
-      position: "absolute", top: low && inLow(t, low) ? low.top : th.captionTop, left: 130, right: 130, textAlign: "center",
+      position: "absolute", top: low && inLow(t, low) ? low.top : th.captionTop, left: SIDE, right: SIDE, textAlign: "center",
       fontFamily: th.family, fontWeight: 800, fontSize: 62, lineHeight: 1.25, color: th.text,
       textTransform: th.uppercase ? "uppercase" : "none", ...edge(th), letterSpacing: 0.5,
       fontStyle: th.italic ? "italic" : "normal",
@@ -227,8 +231,8 @@ export const Short: React.FC<ShortProps> = (p) => {
 
       <Sequence from={titleFrom} durationInFrames={titleFrames - titleFrom}>
         <FadeOut len={titleFrames - titleFrom} fade={0} fadeIn={titleFrom ? FADE : 0}>
-        <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text, ...edge(th, 0.8) }}>
-          <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
+        <div style={{ position: "absolute", top: th.titleTop, left: SIDE, right: SIDE, textAlign: "center", fontFamily, color: th.text, ...edge(th, 0.8) }}>
+          <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{whole(p.hook.title)}</div>
           {p.hook.subtitle && p.hook.subtitleUntil === undefined && <div style={SUBTITLE}>{p.hook.subtitle}</div>}
         </div>
         </FadeOut>
@@ -236,8 +240,8 @@ export const Short: React.FC<ShortProps> = (p) => {
       {p.hook.subtitle && p.hook.subtitleUntil !== undefined && Math.round(p.hook.subtitleUntil * FPS) > 0 && (
         <Sequence durationInFrames={Math.min(titleFrames, Math.round(p.hook.subtitleUntil * FPS))}>
           {/* under an invisible copy of the title, so it sits exactly where a full-length subtitle would */}
-          <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text }}>
-            <div style={{ visibility: "hidden", fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
+          <div style={{ position: "absolute", top: th.titleTop, left: SIDE, right: SIDE, textAlign: "center", fontFamily, color: th.text }}>
+            <div style={{ visibility: "hidden", fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{whole(p.hook.title)}</div>
             <div style={{ ...SUBTITLE, ...edge(th, 0.8) }}>
               <FadeOut len={Math.min(titleFrames, Math.round(p.hook.subtitleUntil * FPS))} fade={FADE}>{p.hook.subtitle}</FadeOut>
             </div>
@@ -250,9 +254,9 @@ export const Short: React.FC<ShortProps> = (p) => {
       ).filter((w) => w.len > 0).map((w, i) => (
         <Sequence key={`stamp${i}`} from={w.from} durationInFrames={w.len}>
           {/* laid out under an invisible copy of the title block, so the stamp always sits below however many lines the title wraps to */}
-          <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text }}>
+          <div style={{ position: "absolute", top: th.titleTop, left: SIDE, right: SIDE, textAlign: "center", fontFamily, color: th.text }}>
             <div style={{ visibility: "hidden" }}>
-              <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
+              <div style={{ fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{whole(p.hook.title)}</div>
               {p.hook.subtitle && <div style={{ fontWeight: 600, fontSize: 42, marginTop: 12 }}>{p.hook.subtitle}</div>}
             </div>
             <div style={{ marginTop: 14, marginLeft: 20, marginRight: 20, fontWeight: p.hook.stampSize ? 800 : 700, fontSize: p.hook.stampSize ?? 40, lineHeight: 1.25, ...edge(th, 0.7) }}>
@@ -281,8 +285,8 @@ export const Short: React.FC<ShortProps> = (p) => {
         const { step, rise } = resultReveal(dc.lines.length, len);
         return (
           <Sequence from={from} durationInFrames={len}>
-            <div style={{ position: "absolute", top: th.titleTop, left: 110, right: 110, textAlign: "center", fontFamily, color: th.text }}>
-              <div style={{ visibility: "hidden", fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{p.hook.title}</div>
+            <div style={{ position: "absolute", top: th.titleTop, left: SIDE, right: SIDE, textAlign: "center", fontFamily, color: th.text }}>
+              <div style={{ visibility: "hidden", fontWeight: 800, fontSize: 56, lineHeight: 1.15, textWrap: "balance" } as React.CSSProperties}>{whole(p.hook.title)}</div>
               {underSubtitle && <div style={{ visibility: "hidden", ...SUBTITLE }}>{p.hook.subtitle}</div>}
               <div style={{ marginTop: 26, fontWeight: 700, fontSize: 38, lineHeight: 1.3, textWrap: "balance", ...edge(th, 0.7) } as React.CSSProperties}>
                 {/* keyed by position: two identical approved lines are both shown */}
