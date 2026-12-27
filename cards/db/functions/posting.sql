@@ -82,6 +82,20 @@ begin
   return a || jsonb_build_object('platform', p_platform);
 end $$;
 
+-- The Publisher put the finished clip in Drive, so its Mac copy may go (ADR-0022).
+CREATE OR REPLACE FUNCTION cards.clip_uploaded(p_token text, p_card bigint, p_version integer) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare r runs; c cards;
+begin
+  r := run_for(p_token);
+  c := lock_card(p_card);
+  perform check_cover(r, c, p_version);
+  if r.agent <> 'publisher' then perform refuse('wrong_actor', 'Only the Publisher says this'); end if;
+  perform emit('clip.uploaded', c.source_id, c.id, p_version);
+end $$;
+
 -- What the Publisher tells the admin after sending.
 CREATE OR REPLACE FUNCTION cards.post_told(p_token text, p_card bigint, p_version integer, p_text text) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER

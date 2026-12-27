@@ -54,7 +54,7 @@ class Material:
         if s is None:
             raise ValueError(f"source {source} is not available for this clip")
         if not Path(s["path"]).exists():
-            drive.bring_back(s)                                  # cleanup removed the Mac copy; the original is in Drive
+            drive.bring_back(s)                                  # the Mac copy was removed (tidy.py); the original is in Drive
         return {**s, "speech": self.speech}
 
     @property

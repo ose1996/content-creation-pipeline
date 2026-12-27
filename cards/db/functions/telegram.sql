@@ -57,11 +57,16 @@ begin
 end $$;
 
 CREATE OR REPLACE FUNCTION cards.telegram_linked(p_msg bigint, p_link text) RETURNS void
-    LANGUAGE sql SECURITY DEFINER
+    LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
-  update messages set link = p_link where id = p_msg and link is null;
-$$;
+declare m messages;
+begin
+  update messages set link = p_link where id = p_msg and link is null returning * into m;
+  if found and m.card_id is not null then
+    perform emit('clip.uploaded', (select source_id from cards where id = m.card_id), m.card_id, m.version);      -- ADR-0022
+  end if;
+end $$;
 
 CREATE OR REPLACE FUNCTION cards.telegram_reset() RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER

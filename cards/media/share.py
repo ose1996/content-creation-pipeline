@@ -10,7 +10,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from cards.creator import profile
-from cards.media import drive
+from cards.media import drive, media
 
 
 def folder() -> str:
@@ -37,6 +37,62 @@ def upload(card: int, version: int, path: Path, sha256: str, name: str = "") -> 
         if not same(target, path.stat().st_size, sha256, md5):
             raise ValueError("The copy on Drive is not complete")
     return drive._rclone("link", target).strip()
+
+
+def listed() -> list[dict]:
+    """Every clip in the folder. None yet when nothing was ever uploaded."""
+    try:
+        return json.loads(drive._rclone("lsjson", "--files-only", "--hash", folder()))
+    except ValueError as e:
+        if "directory not found" in str(e):
+            return []
+        raise
+
+
+def _find(card: int, sha256: str, files: list[dict]) -> dict | None:
+    """The finished clip among them, whichever version it was uploaded for."""
+    for f in files:
+        hashes = {k.lower(): v for k, v in (f.get("Hashes") or {}).items()}
+        if f["Name"].startswith(f"card{card}-v") and f["Name"].endswith(f"-{sha256[:12]}.mp4") and hashes.get("sha256", sha256) == sha256:
+            return {"target": f"{folder()}/{f['Name']}", "size": f["Size"], "md5": hashes.get("md5"), "sure": "sha256" in hashes}
+    return None
+
+
+def has(card: int, path: Path, sha256: str, files: list[dict]) -> bool:
+    """Does Drive have exactly this file? The file itself is read, not only what was written down about it."""
+    f = _find(card, sha256, files)
+    if not f or path.stat().st_size != f["size"] or media.sha256(path) != sha256:
+        return False
+    if f["sure"]:
+        return True
+    with open(path, "rb") as g:
+        return hashlib.file_digest(g, "md5").hexdigest() == f["md5"]
+
+
+def there(card: int, sha256: str) -> tuple[str, int]:
+    """(link, size) of a clip that is only in Drive now."""
+    f = _find(card, sha256, listed())
+    if not f:
+        raise ValueError("the clip is neither on this Mac nor in Drive")
+    return drive._rclone("link", f["target"]).strip(), f["size"]
+
+
+def bring_back(card: int, path: Path) -> None:
+    """Fetch a finished clip whose Mac copy is gone, to the place where it was."""
+    if path.exists():
+        return
+    sha256 = json.loads((path.parent / "edit.json").read_text())["sha256"]
+    f = _find(card, sha256, listed())
+    if not f:
+        raise ValueError(f"{path.name} of card {card} is neither on this Mac nor in Drive")
+    part = path.with_name(f".{path.name}.part")
+    try:
+        drive._rclone("copyto", f["target"], str(part), timeout=1800)
+        if media.sha256(part) != sha256:
+            raise ValueError(f"{path.name} did not arrive complete")
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def opens(link: str) -> bool:

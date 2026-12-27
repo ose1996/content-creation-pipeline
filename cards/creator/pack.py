@@ -3,7 +3,7 @@ each agent that wants one, chosen by "pack" in profile.json (a folder in the pri
 
 pack.json
   kinds        {"name": {"about": "what the Labeler looks for", "views": ["front", ...], "keep": true, "dated": true}}: footage
-               kinds. "other" is always there. views: the Labeler says which one each stretch is. keep: cleanup never removes it.
+               kinds. "other" is always there. views: the Labeler says which one each stretch is. keep: its Mac copy is never removed.
                dated: its day matters, so without the camera's date it has none until the admin gives it.
   opener       {"kind", "days", "seconds": [least, most], "face_first", "film_more"}: footage a type opens on, filmed in the last
                days; film_more is what the admin is told when there is none

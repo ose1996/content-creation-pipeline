@@ -32,17 +32,21 @@ with open(os.path.join(cloud, "calls"), "a") as f:
 if cmd == "copyto":
     if os.environ.get("FAKE_FAIL"):
         sys.exit("ERROR : quota exceeded")
-    os.makedirs(os.path.dirname(where(rest[1])), exist_ok=True)
-    shutil.copyfile(rest[0], where(rest[1]))
+    if ":" in rest[1]:
+        os.makedirs(os.path.dirname(where(rest[1])), exist_ok=True)
+    shutil.copyfile(*[where(x) if ":" in x else x for x in rest[:2]])
     if os.environ.get("FAKE_SHORT"):
         open(where(rest[1]), "ab").truncate(10)
 elif cmd == "lsjson":
     path = where(rest[-1])
     if not os.path.exists(path):
         sys.exit("ERROR : directory not found")
-    data = open(path, "rb").read()
-    print(json.dumps([{{"Name": os.path.basename(path), "Size": len(data),
-                       "Hashes": {{"sha256": hashlib.sha256(data).hexdigest(), "md5": hashlib.md5(data).hexdigest()}}}}]))
+    listed = []
+    for f in [os.path.join(path, n) for n in sorted(os.listdir(path))] if os.path.isdir(path) else [path]:
+        data = open(f, "rb").read()
+        listed.append({{"Name": os.path.basename(f), "Size": len(data),
+                        "Hashes": {{"sha256": hashlib.sha256(data).hexdigest(), "md5": hashlib.md5(data).hexdigest()}}}})
+    print(json.dumps(listed))
 elif cmd == "link":
     print("https://drive.example/" + rest[0].split(":", 1)[1])
 '''

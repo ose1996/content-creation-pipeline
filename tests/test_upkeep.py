@@ -1,4 +1,4 @@
-"""What the listener does around the agents: leftover processes, pauses, chores, Drive, results, backup and cleanup.
+"""What the listener does around the agents: leftover processes, pauses, chores, Drive, results, backup and tidying.
 Claude, Drive and Metricool are replaced by stand-ins; nothing leaves the Mac.
 
 Run: .venv/bin/python -m unittest tests.test_upkeep
@@ -29,7 +29,7 @@ from cards.agents.providers import claude_code
 from cards.db import backup, server
 from cards.interfaces import cli
 from cards.media import drive, media, results
-from cards.runtime import chores, launcher, listener, procs, service
+from cards.runtime import chores, launcher, listener, procs, service, tidy
 from tests import test_cards, test_listener
 
 from tests.test_cards import FFMPEG, film, setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
@@ -272,7 +272,7 @@ else:
         self.assertEqual(self.sql("select state from arrivals where name = 'good.mp4'"), [("done",)])
         self.assertIn("bad.mp4", self.sql("select payload ->> 'reason' from events where type = 'needs.admin' order by id desc limit 1")[0][0])
 
-    def test_cleanup_removes_only_what_drive_has_and_never_a_kind_it_keeps(self):
+    def test_tidying_removes_only_what_drive_has_and_never_a_kind_it_keeps(self):
         shas = {n: self.put("Broll", n, tone) for n, tone in (("bench.mp4", 610), ("back.mp4", 620), ("gone.mp4", 630), ("needed.mp4", 640))}
         self.fetch()
         rows = {n: self.sql("select id, path from sources where content_hash = %s", h)[0] for n, h in shas.items()}
@@ -283,14 +283,14 @@ else:
 
         def clean():
             with server.connect("cards_listener") as con:
-                chores.cleanup(con)
+                tidy.tidy(con)
             return {n: Path(p).exists() for n, (_, p) in rows.items()}
         self.assertEqual(set(clean().values()), {True})              # too new
         self.sql("update sources set received_at = now() - interval '30 days' returning 1")
         self.assertEqual(set(clean().values()), {True})              # nobody has looked at them yet
         self.sql("update sources set labeled_at = now() where kind = 'broll' returning 1")
         self.assertEqual(clean(), {"bench.mp4": False, "back.mp4": True, "gone.mp4": True, "needed.mp4": True})
-        self.assertIn("bench.mp4", (self.home / "logs/cleanup.log").read_text())
+        self.assertIn("bench.mp4", (self.home / "logs/tidy.log").read_text())
         path, origin = self.sql("select path, origin from sources where id = %s", rows["bench.mp4"][0])[0]
         drive.bring_back({"path": path, "sha256": shas["bench.mp4"], "origin": origin})
         self.assertEqual(media.sha256(path), shas["bench.mp4"])
@@ -462,7 +462,7 @@ class Chores(Base):
             logs.append(self.home / "labels" / str(s) / "labeler.jsonl")
             logs[-1].write_text('{"type": "result"}\n' * 500)
         with server.connect("cards_listener") as con:
-            chores.cleanup(con)
+            tidy.tidy(con)
         self.assertFalse(logs[0].exists())
         with gzip.open(f"{logs[0]}.gz", "rt") as f:
             self.assertEqual(f.read(), '{"type": "result"}\n' * 500)
@@ -481,7 +481,7 @@ class Chores(Base):
         self.assertEqual(rows, [["labeler", "2", "32", "200", "0.75"], ["results", "1", "16", "100", "1.00"], ["all", "3", "48", "300", "1.75"]])
 
     def test_broken_settings_are_refused(self):
-        for bad in ({"chores": {"dance": 600}}, {"chores": {"fetch": 5}}, {"roles": {"editor": {}}},
+        for bad in ({"chores": {"dance": 600}}, {"chores": {"cleanup": 86400}}, {"tidy": 600}, {"chores": {"fetch": 5}}, {"roles": {"editor": {}}},
                     {"roles": {"second_look": {"seconds": 900}}}, {"roles": {"producer": {"seconds": 900, "passes": ["dance"]}}},
                     {"roles": {"editor": {"seconds": 900, "passes": ["second_look"]}}}, {"roles": {"producer": {"seconds": 900, "passes": []}}}):
             (self.home / "agents.json").write_text(json.dumps(bad))

@@ -4,12 +4,11 @@
   label     what is in each new B-roll video or photo: each stretch worth using, its kind and times (label.py)
   results   a snapshot of every post's numbers, once a day
   backup    the database and the private rules, skills and settings
-  cleanup   Mac copies that Drive also has, and working files that can be made again
+  tidy      what Drive has now and the Mac no longer needs (tidy.py). Not on a schedule: an upload or a decision starts it (ADR-0022)
 
 agents.json switches them on: {"chores": {"fetch": 600, "results": 86400}} is name and seconds between runs.
 """
 from datetime import datetime, timedelta
-import gzip
 import json
 from pathlib import Path
 import re
@@ -20,13 +19,11 @@ from cards.creator import profile
 from cards.db import server
 from cards.media import drive, media
 
-NAMES = ("fetch", "label", "results", "backup", "cleanup")
+NAMES = ("fetch", "label", "results", "backup")      # on a schedule
 VIDEO = (".mov", ".mp4", ".m4v")
 PHOTO = (".jpg", ".jpeg", ".heic", ".png")   # in a B-roll folder
 PHOTO_SECONDS = 10
 SOUND = (".m4a", ".mp3", ".wav", ".aac")
-KEEP_DAYS = 14
-LOG_DAYS = 14                                # a model call's conversation is compressed this long after its card closed
 
 
 def filmed_at(path: Path) -> str | None:
@@ -144,62 +141,12 @@ def receive(con, folder: dict, f: dict) -> int:
     return source
 
 
-def cleanup(con) -> str:
-    """Only this system's own folders. Footage of a kind the pack keeps always stays, and so does anything an open clip needs."""
-    home, freed = server.home(), 0
-
-    def gone(path: Path, reason: str) -> int:
-        size = path.stat().st_size
-        path.unlink()
-        with open(home / "logs/cleanup.log", "a") as log:
-            log.write(f"{datetime.now():%Y-%m-%d %H:%M} {path} ({size / 1e6:.1f} MB): {reason}\n")
-        return size
-
-    for path, sha, origin in con.execute("""
-            select s.path, s.content_hash, s.origin from sources s
-             where s.received_at < now() - make_interval(days => %s)
-               and case when s.kind = 'broll' then s.labeled_at else s.producer_done_at end is not null
-               and not exists (select 1 from footage f join footage_kinds k on k.name = f.kind where f.source_id = s.id and k.keep)
-               and not exists (select 1 from uses u where u.source_id = s.id and u.used_at > now() - make_interval(days => %s))
-               and not exists (select 1 from cards c where c.status not in ('dropped', 'shelved', 'posted') and (c.source_id = s.id
-                 or exists (select 1 from card_stretches x where x.card_id = c.id and x.source_id = s.id)))""", [KEEP_DAYS, KEEP_DAYS]).fetchall():
-        path = Path(path)
-        if path.is_relative_to(home / "media") and path.exists() and media.sha256(path) == sha and drive.still_there(origin, sha):
-            freed += gone(path, "Drive has the identical file")
-    closed = con.execute("""select c.id, v.version from cards c join card_versions v on v.card_id = c.id
-        where (c.status in ('dropped', 'shelved', 'posted') or v.version < c.current_version)
-          and coalesce((select max(created_at) from events e where e.card_id = c.id), c.created_at) < now() - interval '7 days'""").fetchall()
-    for card, version in closed:
-        folder = home / "clips" / f"card{card}" / f"v{version}"
-        for path in [*folder.glob("d*.mp4"), *folder.glob("d*.mp4.wav")]:   # finished clips and every edit stay
-            freed += gone(path, "a draft of a closed clip; its edit is saved")
-    old = con.execute("""select c.id, v.version from cards c join card_versions v on v.card_id = c.id
-        where (c.status in ('dropped', 'shelved', 'posted') or v.version < c.current_version)
-          and coalesce((select max(created_at) from events e where e.card_id = c.id), c.created_at) < now() - make_interval(days => %s)""",
-                      [LOG_DAYS]).fetchall()
-    labelled = con.execute("select id from sources where labeled_at < now() - make_interval(days => %s)", [LOG_DAYS]).fetchall()
-    folders = [home / "clips" / f"card{c}" / f"v{v}" for c, v in old] + [home / "labels" / str(s) for (s,) in labelled]
-    for log in (log for folder in folders for log in folder.glob("*.jsonl")):
-        freed += squeeze(log)
-    return f"{freed / 1e9:.2f} GB freed"
-
-
-def squeeze(log: Path) -> int:
-    """A model call's whole conversation, compressed. Nothing of it is lost, and the inference log still names it."""
-    packed = log.with_name(log.name + ".gz")
-    with open(log, "rb") as f, gzip.open(packed.with_name(packed.name + ".part"), "wb") as g:
-        shutil.copyfileobj(f, g)
-    packed.with_name(packed.name + ".part").replace(packed)
-    before = log.stat().st_size
-    log.unlink()
-    return before - packed.stat().st_size
-
-
 def run(name: str) -> int:
     from cards.agents import label
     from cards.db import backup
     from cards.media import results
-    work = {"fetch": fetch, "label": label.label, "results": results.snapshot, "backup": lambda con: backup.make(), "cleanup": cleanup}[name]
+    from cards.runtime import tidy
+    work = {"fetch": fetch, "label": label.label, "results": results.snapshot, "backup": lambda con: backup.make(), "tidy": tidy.tidy}[name]
     with server.connect("cards_listener") as con:
         con.execute("select chore_started(%s)", [name])
         try:

@@ -28,6 +28,6 @@ GRANT EXECUTE ON FUNCTION cards.beat, cards.chore_ended, cards.chore_started, ca
   cards.label_failed, cards.note_arrival, cards.note_skills, cards.pause_work, cards.recover, cards.resume_work,
   cards.runs_to_stop, cards.save_labels, cards.save_results, cards.confirm_posts, cards.shelve_unanswered, cards.start_next_job, cards.start_run,
   cards.tell_admin, cards.offer_rollbacks, cards.review_timing, cards.skill_written TO cards_listener;
-GRANT EXECUTE ON FUNCTION cards.dry_run, cards.post_told, cards.post_held, cards.post_absent, cards.post_begin, cards.post_update TO cards_publisher;
+GRANT EXECUTE ON FUNCTION cards.clip_uploaded, cards.dry_run, cards.post_told, cards.post_held, cards.post_absent, cards.post_begin, cards.post_update TO cards_publisher;
 GRANT EXECUTE ON FUNCTION cards.telegram_answer, cards.telegram_claim, cards.telegram_failed, cards.telegram_linked,
   cards.telegram_sent, cards.telegram_skip, cards.telegram_take, cards.telegram_wait TO cards_telegram;

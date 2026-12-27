@@ -5,7 +5,8 @@ agents.json in the private folder switches things on. A role that is not in it s
   {"max_runs": 3,
    "roles": {"editor": {"seconds": 7200}, "critic": {"seconds": 1800, "command": ["/abs/path", "arg"]},
              "producer": {"seconds": 900, "passes": ["second_look"]}},
-   "chores": {"fetch": 600, "results": 86400}}
+   "chores": {"fetch": 600, "results": 86400},
+   "tidy": true}
 
 passes: switch on only these of a role's passes (ADR-0010). Without it, all of the role's work is on.
 
@@ -48,7 +49,9 @@ def load() -> dict:
     for name, every in chore.items():
         if name not in chores.NAMES or not isinstance(every, int) or every < 60:
             raise ValueError(f"agents.json: chores are {', '.join(chores.NAMES)}, each with 60 seconds or more between runs")
-    return {"max_runs": limit, "roles": roles, "chores": chore}
+    if not isinstance(cfg.get("tidy", False), bool):
+        raise ValueError("agents.json: tidy is true or false")
+    return {"max_runs": limit, "roles": roles, "chores": chore, "tidy": cfg.get("tidy", False)}
 
 
 def switches(roles: dict) -> dict:

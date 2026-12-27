@@ -24,7 +24,7 @@ from psycopg.types.json import Jsonb
 
 from cards.creator import skillbook, slots
 from cards.db import server
-from cards.runtime import launcher, procs
+from cards.runtime import launcher, procs, tidy
 
 SWEEP = 30          # seconds between looks at the queue when nothing wakes us
 LOOK = 2            # seconds between looks at what the runs have started
@@ -280,7 +280,8 @@ class Listener:
         if self.chore or self.stopping:
             return
         was = {r[0]: r[1:] for r in self.con.execute("select name, started_at, ok_at, failures from chores").fetchall()}
-        for name, seconds in self.cfg["chores"].items():
+        after = {"tidy": 300} if self.cfg["tidy"] and (was.get("tidy", (None, None, 0))[2] or tidy.due(self.con)) else {}    # ADR-0022: an event starts it, at most every 5 minutes
+        for name, seconds in {**self.cfg["chores"], **after}.items():
             started, ok, failures = was.get(name, (None, None, 0))
             wait = min(seconds, 300 * 2 ** min(failures - 1, 6)) if failures else seconds
             cut_off = started and not failures and (ok is None or ok < started)     # the last one never got to say how it went

@@ -771,7 +771,7 @@ def parser() -> argparse.ArgumentParser:
 
     add("backup", cmd_backup, "Back up the database and the private files now")
     add("restore", cmd_restore, "Restore a backup into an empty CARDS_HOME").add_argument("folder")
-    add("chore", cmd_chore, "Run one of the listener's jobs now").add_argument("name", choices=chores.NAMES)
+    add("chore", cmd_chore, "Run one of the listener's jobs now").add_argument("name", choices=[*chores.NAMES, "tidy"])
 
     add("job", cmd_job, "Agent: what this run is for")
     s = add("pick", cmd_pick, "Producer: create a card from a moment")

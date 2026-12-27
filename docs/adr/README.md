@@ -26,3 +26,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0019](0019-the-daily-kind-and-the-same-lesson.md) | One place a day for what draws people, and a wait before the same lesson again |
 | [0020](0020-a-draft-first-then-the-time.md) | A draft first, then the time, and live only when it is seen |
 | [0021](0021-made-for-one-posted-on-all.md) | A clip is made for one platform and posted on all, each with its own copy |
+| [0022](0022-tidy-after-the-upload.md) | The Mac is freed after the upload to Drive, not once a day |

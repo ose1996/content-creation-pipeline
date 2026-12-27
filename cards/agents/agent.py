@@ -163,6 +163,8 @@ class Agent:
     def prepare_edit(self, c: dict, v: dict, folder: Path) -> None:
         """Writes card.json: exactly what this version may use."""
         plan, keep = c["plan"], v["clip_path"] if v["redo_scope"] == "copy" else None
+        if keep:
+            share.bring_back(c["id"], Path(keep))
         p, compare = pack.load(), pack.comparison()
         opening = (p.get("opener") or {}).get("kind")
         opener = self.ask("opener_for") if plan.get("opener") and not keep else []
@@ -240,6 +242,7 @@ class Agent:
         c = self.card()
         v = c["version"]
         final = Path(v["clip_path"])
+        share.bring_back(c["id"], final)
         edit = json.loads((final.parent / "edit.json").read_text())
         result = clip.checks(clip.Material(final.parent), final, edit, v["copy"], v["video_sha256"])
         media.save(self.folder(c["id"], v["version"]) / "checks.json", result)
@@ -253,6 +256,7 @@ class Agent:
         folder = self.folder(c["card"], c["version"])
         answer = folder / "verdict.json"
         if not answer.exists():
+            share.bring_back(c["card"], Path(c["clip_path"]))
             task = "Review this finished clip.\nCopy that goes with it: " + json.dumps(c["copy"], ensure_ascii=False)
             self.claude(task, folder, "critic_tools", {"CLIP": c["clip_path"], "VERDICT": str(answer)})
         if not answer.exists():
@@ -350,19 +354,23 @@ class Agent:
             on = con.execute("select posting_enabled from settings").fetchone()[0]
             approved = con.execute("""select proof from punches where card_id = %s and version = %s and step = 6 and result = 'pass'
                                        order by id desc limit 1""", [c["id"], v["version"]]).fetchone()[0]
-            path, link, wrong = Path(approved["clip_path"]), "", []
-            if not path.exists() or media.sha256(path) != approved["video_sha256"]:
+            path, sha, link, size, wrong = Path(approved["clip_path"]), approved["video_sha256"], "", 0, []
+            if path.exists() and media.sha256(path) != sha:
                 wrong.append("the video file is not the one that was approved")
             else:
-                try:
-                    link = share.upload(c["id"], v["version"], path, approved["video_sha256"])
+                try:                                              # the Mac copy goes once Drive has it (ADR-0022)
+                    if path.exists():
+                        size, link = path.stat().st_size, share.upload(c["id"], v["version"], path, sha)
+                        con.execute("select clip_uploaded(%s, %s, %s)", [token, c["id"], v["version"]])
+                    else:
+                        link, size = share.there(c["id"], sha)
                     if not share.opens(link):
                         wrong.append("the Drive link doesn't open for everyone")
                 except ValueError as e:
                     wrong.append(f"the video has no link: {e}")
             cfg = profile.load()["metricool"]
             zone = cfg.get("timezone", "UTC")
-            posts = publisher.build(approved, link, float(v["duration_s"]), path.stat().st_size if path.exists() else 0, zone,
+            posts = publisher.build(approved, link, float(v["duration_s"]), size, zone,
                                     datetime.now().astimezone(), wrong)
             if not on:
                 con.execute("select dry_run(%s, %s, %s, %s, %s)", [token, c["id"], v["version"], Jsonb(posts), publisher.told(posts, zone)])

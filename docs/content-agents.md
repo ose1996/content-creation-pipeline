@@ -4,7 +4,7 @@ A second system beside the older pipeline. Agents pick, edit and review clips; t
 database decides what may happen next. It only reads from Drive and Metricool and never touches the older pipeline's data or Notion.
 
 Built so far: the punch card, the listener, and **the groundwork**: the Editor, the automatic checks, the Critic, the second
-look, the footage library, the library of lines, the shelf, pauses, daily results, backup and cleanup. **Not built:** the
+look, the footage library, the library of lines, the shelf, pauses, daily results, backup and tidying after an upload. **Not built:** the
 Producer (its prompt is a draft), Telegram and the Publisher. Posting is off in the database itself.
 
 ## Set up
@@ -219,6 +219,7 @@ chooses the one platform the clip is made for and how the edit should suit it. T
 ## Jobs without an agent
 
 Switched on under `chores` in `agents.json`, in seconds between runs. Three failures in a row and the admin is told.
+`tidy` has no schedule: switch it on with `"tidy": true`, and an upload to Drive or a decision about a clip starts it (ADR-0022).
 
 | Job | Does |
 |---|---|
@@ -226,7 +227,7 @@ Switched on under `chores` in `agents.json`, in seconds between runs. Three fail
 | `label` | Looks at each new B-roll video or photo once and adds every stretch worth using to the library, with its kind (from the pack) and times (`agents/labeler.md`, Sonnet). Five per run. What it can't tell becomes a question in `cards status`; `cards label 41 "..."` answers it |
 | `results` | Reads each post's numbers from Metricool. A small Claude run makes the calls; the numbers are taken from the server's answer, not from what the model says |
 | `backup` | Database and private files, the newest 14 kept, on this Mac. The password file is left out |
-| `cleanup` | Removes local copies that Drive has with the same hash and old work files that can be made again. Never footage of a kind the pack keeps. Logged in `logs/cleanup.log`. Conversations of clips closed and labels made 14 days ago are compressed, never deleted |
+| `tidy` | Deletes a finished clip and its rough cuts from this Mac once Drive has the identical file, and a live once every clip from it is decided. Never footage of a kind the pack keeps, and nothing in Drive. Logged in `logs/tidy.log`. Conversations of clips closed and labels made 14 days ago are compressed, never deleted |
 
 Restore: `CARDS_HOME=/new/empty/folder CARDS_PORT=5555 cards restore <backup folder>`, look at it, then move it into place.
 

@@ -164,10 +164,11 @@ def run(a) -> None:
             g["old"] = side(con, g["card"], old) if con.execute("select 1 from card_versions where card_id = %s and version = %s",
                                                                  [g["card"], old]).fetchone() else None
             for name, s in (("old", g["old"]), ("new", g["new"])):
-                if s and s["clip_path"] and Path(s["clip_path"]).exists() and s["sha256"]:
+                if s and s["clip_path"] and s["sha256"] and (name == "old" or Path(s["clip_path"]).exists()):
                     try:
-                        s["link"] = share.upload(g["card"], s["version"], Path(s["clip_path"]), media.sha256(s["clip_path"]),
-                                                 f"trial{p['id']}-" if name == "new" else "")
+                        s["link"] = (share.upload(g["card"], s["version"], Path(s["clip_path"]), media.sha256(s["clip_path"]),
+                                                  f"trial{p['id']}-" if name == "new" else "") if Path(s["clip_path"]).exists()
+                                     else share.there(g["card"], s["sha256"])[0])
                     except (ValueError, OSError) as e:
                         s["link"] = None
                         s["link_error"] = str(e)[:200]
