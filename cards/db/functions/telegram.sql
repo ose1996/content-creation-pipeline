@@ -19,6 +19,10 @@ begin
   elsif m.kind = 'clip' and p_result in ('pass', 'redo', 'drop') then
     r := decide(m.card_id, m.version, p_result, p_scope,
                 case when p_time is null then '{}'::jsonb else jsonb_build_object('post_time', p_time) end, p_words);
+  elsif m.kind = 'question' and p_result = 'answer' then
+    r := answer_shelf(m.shelf_id, p_words);
+  elsif m.kind = 'question' and p_result = 'no' then
+    r := answer_shelf(m.shelf_id, 'no');
   elsif m.card_id is not null and p_result = 'drop' then
     r := decide(m.card_id, m.version, 'drop', null, '{}', p_words);
   elsif m.card_id is not null and p_result = 'answer' then
@@ -63,7 +67,7 @@ CREATE OR REPLACE FUNCTION cards.telegram_linked(p_msg bigint, p_link text) RETU
 declare m messages;
 begin
   update messages set link = p_link where id = p_msg and link is null returning * into m;
-  if found and m.card_id is not null then
+  if found and m.kind = 'clip' then
     perform emit('clip.uploaded', (select source_id from cards where id = m.card_id), m.card_id, m.version);      -- ADR-0022
   end if;
 end $$;
@@ -90,6 +94,27 @@ begin
   insert into messages (kind, card_id, version) values ('clip', c.id, c.current_version) on conflict do nothing returning id into v_id;
   if v_id is null then perform refuse('already_sent', format('Card #%s v%s was already sent', c.id, c.current_version)); end if;
   return v_id;
+end $$;
+
+-- The admin asks for a video's summary again, for example one that was reviewed before there were summaries.
+CREATE OR REPLACE FUNCTION cards.telegram_send_review(p_source bigint) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+begin
+  if not exists (select 1 from sources where id = p_source and producer_done_at is not null) then
+    perform refuse('not_waiting', format('Video %s has not been reviewed', p_source));
+  end if;
+  perform emit('source.reviewed', p_source, null, null);
+end $$;
+
+CREATE OR REPLACE FUNCTION cards.telegram_ask(p_shelf bigint, p_question text) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+begin
+  perform owner_via();
+  perform question_shelf(p_shelf, p_question);
 end $$;
 
 CREATE OR REPLACE FUNCTION cards.telegram_sent(p_msg bigint, p_chat_message bigint) RETURNS void
@@ -123,11 +148,14 @@ begin
       if e.type = 'clip.ready' then
         insert into messages (kind, event_id, card_id, version) values ('clip', e.id, e.card_id, e.version)
         on conflict do nothing returning id into v_id;
-      elsif e.type in ('needs.admin', 'redo.limit_reached', 'work.paused', 'cap.reached') then
+      elsif e.type = 'source.reviewed' then
+        insert into messages (kind, event_id, source_id) values ('review', e.id, e.source_id) returning id into v_id;
+      elsif e.type = 'shelf.question' then
+        insert into messages (kind, event_id, source_id, shelf_id) values ('question', e.id, e.source_id, (e.payload ->> 'shelf')::bigint) returning id into v_id;
+      elsif e.type in ('needs.admin', 'footage.needed', 'work.paused', 'cap.reached') then      -- a used up redo is the Producer's to decide first
         insert into messages (kind, event_id, card_id, version, reason)
         values ('alert', e.id, e.card_id, e.version, case e.type
           when 'cap.reached' then format('The daily limit of %s AI runs is reached. Work goes on tomorrow', e.payload ->> 'runs')
-          when 'redo.limit_reached' then 'This card used up its redos: ' || coalesce(e.payload ->> 'reason', '')
           else coalesce(e.payload ->> 'reason', e.type) end)
         returning id into v_id;
       end if;

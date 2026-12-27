@@ -702,6 +702,17 @@ def facts_faults(m: Material, spoken: str, written: str, facts: list) -> list[st
 
 # ---------------------------------------------------------------- the automatic checks
 
+def really_heard(plan: list, words: list) -> list:
+    """The finished file's words without what the speech model makes up where nobody speaks: over gym noise it says one phrase again and
+    again. Only words away from all planned speech go, and only as part of a phrase that comes back there at least three times."""
+    away = [i for i, w in enumerate(words) if not any(p[0] - 0.5 <= w[0] <= p[1] + 0.1 for p in plan)]
+    said, size, where = [_plain(words[i][2]) for i in away], 5, {}
+    for k in range(len(said) - size + 1):
+        where.setdefault(tuple(said[k:k + size]), []).append(k)
+    made_up = {away[k + j] for starts in where.values() if len(starts) >= 3 for k in starts for j in range(size)}
+    return [w for i, w in enumerate(words) if i not in made_up]
+
+
 def plan_sha(edit: dict) -> str:
     """What the edit plan says beyond its frames: shots, sound and the sets it shows whole. The checks read the sets, so a set listed
     by mistake can be fixed without changing the video, and that still counts as a change."""
@@ -726,12 +737,13 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
     check("hash", j["sha256"] == sha)
 
     plan = corrected(planned(m, edit["sound"], total), j["caption_fixes"])
-    want, got = [_plain(x) for w in plan for x in w[2].split()], [_plain(w[2]) for w in j["words"]]
+    heard_words = really_heard(plan, j["words"])
+    want, got = [_plain(x) for w in plan for x in w[2].split()], [_plain(w[2]) for w in heard_words]
     if plan:
         same = difflib.SequenceMatcher(None, want, got, False).ratio()
         check("planned_words", same >= 0.75, f"{same:.0%} of the planned words heard again in the finished file")
         check("last_word", want[-1] in got[-3:] and total - plan[-1][0] >= 0.6,
-              f'planned "{plan[-1][2]}", heard "{_text(j["words"][-3:])}", the clip ends {total - plan[-1][0]:.1f} s after it starts')
+              f'planned "{plan[-1][2]}", heard "{_text(heard_words[-3:])}", the clip ends {total - plan[-1][0]:.1f} s after it starts')
     else:
         check("planned_words", True, "no speech planned")
         check("last_word", True, "no speech planned")

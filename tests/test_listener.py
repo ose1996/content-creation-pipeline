@@ -179,7 +179,7 @@ class Failures(Base):
         self.assertEqual(self.state(card), ("open", 4, 1))
 
     def test_two_failures_end_with_the_admin_and_the_reason(self):
-        for mode, why in (("crash", "it crashed (exit code 3)"), ("nothing", "it finished without punching")):
+        for mode, why in (("crash", "it crashed (exit code 3)"), ("nothing", "it ended without recording an answer")):
             self.roles(only=["editor"])
             self.plan(editor=[mode])
             card = self.pick()

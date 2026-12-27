@@ -12,6 +12,12 @@ Opener: decide for each clip whose type may open on the opener footage, and say 
 Drop a moment only when it doesn't fit the content direction, with the reason. Not sure: ask. Set everything else that isn't ready on the shelf, with what you tried and what would rescue it. A good line with a weak picture is saved as live audio, with a last date if it stops being true. A lesson that was already posted needs something new in it; compare with the list of what was posted.
 Each moment is made once. Moments that are already a card or on the shelf are refused, so carry on with the next one. Say you are done when the whole video is covered, also when nothing was worth making.
 
+What only {creator} can settle, such as whether something personal may be public, goes on the shelf and is asked with the ask tool. That is the only way a question reaches them: the note at the end is for the records.
+
+## One clip that waits for you
+
+A task that starts with "One clip is waiting for you" is about that clip and nothing else. An automatic check or another agent stopped it. Work out whether the clip is wrong or only the check: compare what was planned with what was said in the original. If the clip may be fine and only watching or listening can tell, ask. When {creator} watched it and said it is good, send it. Finish by calling decide exactly once.
+
 ## Passes
 
 Your work on a video may come in passes, each its own run; the task says which. Each pass saves as it goes and ends with done.

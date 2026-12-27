@@ -120,7 +120,7 @@ begin
     return p_status;
   end if;
 
-  v_reason := coalesce(p_detail, case p_status when 'ok' then 'it finished without punching'
+  v_reason := coalesce(p_detail, case p_status when 'ok' then 'it ended without recording an answer'
     when 'timeout' then 'it ran out of time' when 'interrupted' then 'it was interrupted too many times' else 'it crashed' end);
   perform emit('run.failed', r.source_id, r.card_id, r.version,
                jsonb_build_object('agent', r.agent, 'run', r.id, 'attempt', d.attempts, 'reason', v_reason));
@@ -221,6 +221,10 @@ begin
       select 'planned', (select (k.proof ->> 'post_time')::timestamptz from punches k where k.card_id = c.id and k.version = c.current_version and k.step = 6
                           and k.result = 'pass' order by k.id desc limit 1), concat_ws(': ', c.label, c.point)
         from cards c where c.status in ('open', 'stuck') and c.step = 7 and c.id <> r.card_id) x where x."on" is not null));
+  end if;
+  if r.agent = 'producer' and r.card_id is not null then        -- ADR-0023: what the admin said after watching this version
+    v := v || jsonb_build_object('admin_said', (select e.payload ->> 'note' from events e where e.card_id = r.card_id and e.type = 'card.resolved'
+      and e.version = r.version and e.payload ->> 'by' = 'admin' order by e.id desc limit 1));
   end if;
   if r.agent = 'producer' then
     v := v || jsonb_build_object('types', (select jsonb_agg(to_jsonb(t)) from video_types t where not t.retired),

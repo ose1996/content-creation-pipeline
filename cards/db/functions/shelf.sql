@@ -134,6 +134,53 @@ begin
   return jsonb_build_object('result', case when v_drop then 'dropped' else 'shelved' end, 'shelf', v_id);
 end $$;
 
+-- The Producer asks the admin about something it set aside (ADR-0023).
+CREATE OR REPLACE FUNCTION cards.ask_shelf(p_token text, p_shelf bigint, p_question text) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare r runs;
+begin
+  r := run_for(p_token);
+  if r.agent <> 'producer' or r.pass is not null then perform refuse('wrong_actor', 'Only the Producer''s review asks about the shelf'); end if;
+  if not exists (select 1 from shelf where id = p_shelf and source_id = r.source_id) then
+    perform refuse('out_of_scope', format('Shelf %s is not from this video', p_shelf));
+  end if;
+  perform question_shelf(p_shelf, p_question);
+  return jsonb_build_object('result', 'asked', 'shelf', p_shelf);
+end $$;
+
+CREATE OR REPLACE FUNCTION cards.question_shelf(p_shelf bigint, p_question text) RETURNS void
+    LANGUAGE plpgsql
+    AS $$
+declare h shelf;
+begin
+  perform need_text(p_question, 'question');
+  select * into h from shelf where id = p_shelf for update;
+  if h.id is null or h.state = 'returned' then perform refuse('not_waiting', format('Shelf %s is not waiting for anything', p_shelf)); end if;
+  if h.question is not null then perform refuse('answered', format('Shelf %s was already asked about', p_shelf)); end if;
+  update shelf set question = p_question where id = h.id;
+  perform emit('shelf.question', h.source_id, null, null, jsonb_build_object('shelf', h.id));
+end $$;
+
+-- The admin's answer. No leaves it where it is; anything else goes to a second look with their words, also for saved audio.
+CREATE OR REPLACE FUNCTION cards.answer_shelf(p_shelf bigint, p_words text) RETURNS jsonb
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare h shelf; v_no boolean := lower(btrim(p_words, ' .!')) = 'no';
+begin
+  perform owner_via();
+  perform need_text(p_words, 'answer');
+  select * into h from shelf where id = p_shelf for update;
+  if h.id is null or h.question is null or h.state = 'returned' then perform refuse('not_waiting', format('Shelf %s has no open question', p_shelf)); end if;
+  if h.answer is not null then perform refuse('answered', 'This was already answered'); end if;
+  update shelf set answer = p_words, state = case when v_no then state else 'shelved' end, kind = case when v_no then kind else 'clip' end,
+         look = case when v_no then look else 'waiting' end where id = h.id;
+  if not v_no then perform emit('shelf.second_look', h.source_id, null, null, jsonb_build_object('shelf', h.id)); end if;
+  return jsonb_build_object('result', case when v_no then 'left' else 'second_look' end, 'shelf', h.id);
+end $$;
+
 -- Puts a card on the shelf as it is now. Returns the shelf number.
 CREATE OR REPLACE FUNCTION cards.shelve_card(c cards.cards, p_actor text, p_via text, p_run bigint, p_reason text, p_tried text, p_rescue text, p_look text) RETURNS bigint
     LANGUAGE plpgsql

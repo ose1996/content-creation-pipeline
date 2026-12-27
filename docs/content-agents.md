@@ -178,7 +178,10 @@ A bot (`cards/interfaces/telegram.py`, plain code) sends each clip that is ready
   changed or deleted. A clip that can't be uploaded or sent is tried three times, then becomes an alert.
 - Approve records the approval only; posting is a separate switch. Without `posting.json` or a planned post time the bot asks for one. Redo asks what to
   change (the video, only the words or both) and what is wrong; drop asks why. The words go on exactly as typed, as the admin's.
-- A question or a stuck card can be answered by replying to it, which sends the card on, or dropped. Work that stopped for everyone
+- When a video has been reviewed, a summary comes: the clips being made, what was set aside and what would rescue it, and the footage kept.
+  What the Producer wants to know about something on the shelf comes as its own message: Answer gives it a second look with your words,
+  No leaves it (ADR-0023). `cards telegram review 39` sends a summary again.
+- A question or a stuck card comes with a link to the clip and what is wrong in plain words. It can be answered by replying to it, which sends the card on, or dropped. Work that stopped for everyone
   (signed out, the daily limit) is one message.
 - Each button works once: the database records the answer together with the decision. Messages wait in the database (`messages`)
   until they are sent, so nothing is lost while the Mac is off. It only hears of what happens after it was connected;

@@ -297,7 +297,8 @@ class Agent:
             media.save(folder / "card.json", {"source": h["source_id"], "sources": sources,
                                               "near": [max(0, float(h["start_s"]) - NEAR), float(h["end_s"]) + NEAR]})
             self.claude(f"Second look. Look again at this moment: {h['start_s']} to {h['end_s']} seconds.\nTitle idea: {h['label']}\nPoint: {h['point']}\nType: {h['type']}\n"
-                        f"Why it was set aside: {h['reason']}\nWhat was tried: {h['tried']}\nWhat would rescue it: {h['rescue']}",
+                        f"Why it was set aside: {h['reason']}\nWhat was tried: {h['tried']}\nWhat would rescue it: {h['rescue']}"
+                        + (f"\nThe admin was asked: {h['question']}\nThe admin said: {h['answer']}" if h.get("answer") else ""),
                         folder, "look_tools", {"VDIR": str(folder)})
         if not answer.exists():
             sys.exit("the second look ended without an answer")
@@ -312,6 +313,8 @@ class Agent:
 
     def producer(self) -> None:
         """The Producer's main work on one video, in passes or alone (ADR-0016). Each pass's work is in the database as it goes."""
+        if self.job["job"].get("card"):
+            return self.decide_card()
         s, step = self.job["source"], self.job.get("pass") or "review"
         folder = server.home() / "producer" / f"source{s['id']}" / step
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -344,6 +347,28 @@ class Agent:
         ] if x)
         self.claude(task, folder, "producer_tools", {"PDIR": str(folder), "PASS": step, "CARDS_TOKEN": os.environ["CARDS_TOKEN"]},
                     budget=min(BUDGET["producer"], round(REVIEW + MOMENT * len(left), 2)) if kind == "review" else None)
+
+    def decide_card(self) -> None:
+        """One clip that waits for the Producer: its redos are used up, or another agent could not go on (ADR-0023)."""
+        c = next(x for x in self.job["cards"] if x["id"] == self.job["job"]["card"])
+        v = c["version"]
+        folder = self.folder(c["id"], v["version"]) / "producer"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        media.save(folder / "card.json", {"source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR],
+                                          "sources": self.sources()})
+        handed = folder.parent / "submit.json"
+        doubts = json.loads(handed.read_text()).get("doubts") if handed.exists() else None
+        said = self.job.get("admin_said")
+        self.claude("\n".join(x for x in [
+            f"One clip is waiting for you: card {c['id']}, version {v['version']}. Decide about this clip only.",
+            f"Title idea: {c['label']}\nPoint: {c['point']}\nMoment: {c['start_s']} to {c['end_s']} seconds. Type: {c['type']}.",
+            f"Hook line: {c['plan'].get('hook')}\nWhy someone stays: {c['plan'].get('stay')}",
+            f"Why it waits: {c['stuck_reason']}" + (" Its redos are used up." if c["redo_limit_hit"] else ""),
+            f"What the Editor said about it: {doubts}" if doubts else "",
+            *(f"The admin was asked: {a['question']}\nThe admin said: {a['answer']}" for a in c["answers"] or []),
+            f"The admin watched this version and said: {said}" if said else ""] if x),
+            folder, "card_tools", {"PDIR": str(folder), "CARD": str(c["id"]), "VERSION": str(v["version"]), "CARDS_TOKEN": os.environ["CARDS_TOKEN"]},
+            budget=BUDGET["producer.second_look"])
 
     def publisher(self) -> None:
         """What was approved, as posts: a dry run while posting is off (ADR-0018), else scheduled in Metricool (ADR-0020). Plain code, with the

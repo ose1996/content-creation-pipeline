@@ -92,18 +92,63 @@ def clip_text(con, m: dict) -> str | None:
     return "\n".join(lines)
 
 
+CHECKS = {                                 # what a failed automatic check means, for someone who only sees the clip
+    "opens": "the video file does not play to the end", "format": "the video file has the wrong format", "audio_present": "the video has no sound",
+    "lengths_match": "the video is longer or shorter than planned", "motion": "the picture seems to stand still", "hash": "the video file changed after it was made",
+    "planned_words": "not all of your words were heard in the finished video", "last_word": "your last words were not heard at the end",
+    "whole_sentences": "it starts or ends in the middle of a sentence", "captions": "the subtitles don't match your words",
+    "set_unbroken": "a set is cut in the middle", "opener_fade": "the opening footage is not right", "titles": "the title is missing or leaves too early",
+    "live": "it doesn't say that you are answering a viewer", "dates": "the days or measurements on screen may be wrong",
+    "opening": "the opening is not right", "topics": "it talks about something you keep out of clips", "copy_rules": "a title or caption breaks a rule"}
+
+
+def plain(reason: str) -> str:
+    """A failed check's reason in plain words. Anything else is already a sentence."""
+    parts = [p.partition(":")[0].strip() for p in reason.split("; ")]
+    known = [CHECKS[p] for p in parts if p in CHECKS]
+    return "The automatic check says " + " and ".join(known) if known and parts[0] in CHECKS else reason
+
+
 def alert_text(con, m: dict) -> tuple[str, dict | None]:
-    head = f"#{m['card_id']}: " if m["card_id"] else ""
-    text = head + (m["reason"] or "Something needs you")
     if not m["card_id"]:
-        return text, None
-    c = con.execute("select status, stuck_owner from cards where id = %s", [m["card_id"]]).fetchone()
+        return m["reason"] or "Something needs you", None
+    c = con.execute("""select c.label, c.status, c.stuck_owner, c.redo_limit_hit, (select reason from punches where card_id = c.id and version = c.current_version and result = 'stuck'
+                         and proof ? 'wanted_scope' order by id desc limit 1) held from cards c where id = %s""", [m["card_id"]]).fetchone()
+    text = f"#{m['card_id']} needs you: {c['label']}\n\n{plain(m['reason'] or 'It is waiting for an answer')}"
+    if c["redo_limit_hit"] and c["held"] and plain(c["held"]) not in text:
+        text += f"\n\nWhy it was held: {plain(c['held'])}. The Editor tried again and it still says so. The clip itself may be fine."
+    if m["link"]:
+        text += f"\n\nWatch it: {m['link']}"
     q = con.execute("select question from questions where card_id = %s and answer is null order by id desc limit 1", [m["card_id"]]).fetchone()
     if q and q["question"] not in text:
         text += f"\n\nQuestion: {q['question']}"
     if c["status"] != "stuck" or c["stuck_owner"] != "admin":
         return text, None
-    return text + "\n\nAnswer it, or drop the card.", buttons([[("Answer", f"m{m['id']}:answer"), ("Drop", f"m{m['id']}:drop")]])
+    return text + "\n\nAnswer: say if it is good or what is wrong, and it goes on with your words. Drop: it is not made.", buttons([[("Answer", f"m{m['id']}:answer"), ("Drop", f"m{m['id']}:drop")]])
+
+
+def review_text(con, m: dict) -> str:
+    """What became of one video: the clips being made, what was set aside and why, and the footage kept."""
+    s = con.execute("select kind, filmed_at, duration_s from sources where id = %s", [m["source_id"]]).fetchone()
+    cards = con.execute("select label from cards where source_id = %s order by id", [m["source_id"]]).fetchall()
+    shelf = con.execute("select * from shelf where source_id = %s and card_id is null order by id", [m["source_id"]]).fetchall()
+    day = f" from {s['filmed_at'].astimezone(slots.zone()):%a %d %b}" if s["filmed_at"] else ""
+    lines = [f"Your {s['kind']}{day} ({float(s['duration_s']) / 60:.0f} min) has been reviewed.", "",
+             "Clips being made:" if cards else "No clips from this one.", *(f"- {c['label']}" for c in cards)]
+    aside = [h for h in shelf if h["state"] == "shelved" and h["kind"] != "footage"]
+    for title, some, key in (("Set aside, and what would make it work:", aside, "rescue"), ("Left out:", [h for h in shelf if h["state"] == "dropped"], "reason")):
+        if some:
+            lines += ["", title, *(f"- {h['label']}: {(h[key] or h['reason'])[:220]}" for h in some)]
+    if (footage := [h["label"] for h in shelf if h["state"] == "shelved" and h["kind"] == "footage"]):
+        lines += ["", "Footage kept for later: " + ", ".join(footage)]
+    return "\n".join(lines)
+
+
+def question_text(con, m: dict) -> tuple[str, dict]:
+    h = con.execute("select question, use_by from shelf where id = %s", [m["shelf_id"]]).fetchone()
+    return (f"A question about your video:\n\n{h['question']}" + (f"\n\nIt is kept until {h['use_by']:%a %d %b}." if h["use_by"] else "")
+            + "\n\nAnswer: your words go to the Producer, who looks at it again. No: it stays set aside.",
+            buttons([[("Answer", f"m{m['id']}:answer"), ("No", f"m{m['id']}:no")]]))
 
 
 def _quote(text: str, most: int = 700) -> str:
@@ -141,6 +186,21 @@ def proposal_text(con, m: dict) -> tuple[str, dict]:
     return "\n".join(lines), buttons([[("Yes", f"m{m['id']}:yes"), ("No", f"m{m['id']}:no")]])
 
 
+def watch(con, m: dict) -> str | None:
+    """A link to the clip an alert is about. The alert goes out without one when there is no clip, or it can't be uploaded."""
+    v = con.execute("""select v.clip_path, v.video_sha256 from cards c join card_versions v on v.card_id = c.id and v.version = c.current_version
+                        where c.id = %s and c.status = 'stuck' and c.stuck_owner = 'admin' and v.video_sha256 is not null""", [m["card_id"]]).fetchone()
+    try:
+        if not v or not Path(v["clip_path"]).exists():
+            return None
+        link = share.upload(m["card_id"], m["version"], Path(v["clip_path"]), v["video_sha256"])
+        con.execute("select telegram_linked(%s, %s)", [m["id"], link])
+        return link
+    except (ValueError, OSError) as e:
+        log.warning("message %s goes without its clip: %s", m["id"], e)
+        return None
+
+
 def send_due(con, bot: Bot, chat: int) -> None:
     for m in con.execute("""select * from messages where sent_at is null and answered_at is null and failures < 3
                              order by id""").fetchall():
@@ -161,7 +221,12 @@ def send_due(con, bot: Bot, chat: int) -> None:
                     continue
             elif m["kind"] == "proposal":
                 text, keys = proposal_text(con, m)
+            elif m["kind"] == "review":
+                text, keys = review_text(con, m), None
+            elif m["kind"] == "question":
+                text, keys = question_text(con, m)
             else:
+                m["link"] = m["link"] or watch(con, m)
                 text, keys = alert_text(con, m)
             sent = bot("sendMessage", chat_id=chat, text=text[:4000], **({"reply_markup": keys} if keys else {}))
             con.execute("select telegram_sent(%s, %s)", [m["id"], sent["message_id"]])
@@ -233,9 +298,9 @@ class Chat:
                 pass
         done = {"pass": self.approved(m) if result == "pass" else "",
                 "redo": "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on",
-                "yes": "Accepted. It is written into the skill in a minute", "no": "Turned down", "keep": "Kept",
+                "yes": "Accepted. It is written into the skill in a minute", "no": "It stays set aside" if m["kind"] == "question" else "Turned down", "keep": "Kept",
                 "rollback": "The old version goes back in a minute"}[result]
-        head = f"Skill change #{m['proposal_id']}" if m["kind"] == "proposal" else f"#{m['card_id']} v{r.get('version', m['version'])}"
+        head = f"Skill change #{m['proposal_id']}" if m["kind"] == "proposal" else "Your answer" if m["kind"] == "question" else f"#{m['card_id']} v{r.get('version', m['version'])}"
         self.say(chat, f"{head}: {done}.")
 
     def approved(self, m) -> str:
@@ -257,7 +322,7 @@ class Chat:
         if m["answered_at"]:
             self.say(chat, f"#{m['card_id']}: this was already answered.")
             return
-        if action in ("yes", "no", "rollback", "keep") and m["kind"] == "proposal":
+        if action in ("yes", "no", "rollback", "keep") and m["kind"] == "proposal" or action == "no" and m["kind"] == "question":
             self.answer(chat, m, action)
         elif action == "pass":
             self.answer(chat, m, "pass")
@@ -272,7 +337,7 @@ class Chat:
         elif action == "drop":
             self.ask(chat, m, {"for": "drop"}, f"#{m['card_id']}: why drop it? Your words are kept with the card.")
         elif action == "answer":
-            self.ask(chat, m, {"for": "answer"}, f"#{m['card_id']}: your answer:")
+            self.ask(chat, m, {"for": "answer"}, "Your answer:" if m["kind"] == "question" else f"#{m['card_id']}: your answer:")
 
     def words(self, chat: int, msg: dict) -> None:
         text, to = msg["text"], (msg.get("reply_to_message") or {}).get("message_id")
@@ -292,7 +357,7 @@ class Chat:
             self.con.execute("select note_rule(%s)", [text])
             self.say(chat, "Kept for the Strategist, exactly as you wrote it. It looks at it with the next clips.")
             return
-        waiting = m["waiting"] or ({"for": "answer"} if m["kind"] == "alert" else {})
+        waiting = m["waiting"] or ({"for": "answer"} if m["kind"] in ("alert", "question") else {})
         kind = waiting.get("for")
         if kind == "redo":
             self.answer(chat, m, "redo", scope=waiting["scope"], words=text)

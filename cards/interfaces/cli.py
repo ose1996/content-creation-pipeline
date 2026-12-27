@@ -602,6 +602,14 @@ def cmd_telegram(a) -> None:
         print(f"Card #{a.card} goes out with the next message the bot sends" + ("" if service.loaded("telegram") else
               ". The bot is stopped: cards telegram start"))
         return
+    if a.action in ("review", "ask"):
+        if a.card is None or a.action == "ask" and not a.words:
+            raise SystemExit("Which one? cards telegram review <video>, or cards telegram ask <shelf> \"question\"")
+        with admin() as con:
+            con.execute("select telegram_send_review(%s)" if a.action == "review" else "select telegram_ask(%s, %s)",
+                        [a.card, *([a.words] if a.action == "ask" else [])])
+        print("It goes out with the next message the bot sends")
+        return
     if a.action == "log":
         path = server.home() / "logs/telegram.log"
         if not path.exists():
@@ -762,8 +770,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=["start", "stop", "status", "log"])
     s.add_argument("-f", "--follow", action="store_true", help="keep showing new log lines")
     s = add("telegram", cmd_telegram, "Set up, start, stop or check the Telegram bot, read its log, or send it a clip")
-    s.add_argument("action", choices=["setup", "start", "stop", "status", "log", "send"])
-    s.add_argument("card", type=int, nargs="?", help="for send: a card waiting for your decision")
+    s.add_argument("action", choices=["setup", "start", "stop", "status", "log", "send", "review", "ask"])
+    s.add_argument("card", type=int, nargs="?", help="for send: a card waiting for your decision; for review: a video; for ask: something on the shelf")
+    s.add_argument("words", nargs="?", help="for ask: the question")
     s.add_argument("-f", "--follow", action="store_true", help="keep showing new log lines")
     add("doctor", cmd_doctor, "Check that everything is in order")
     add("setup", cmd_setup, "Create the database or bring it up to date")

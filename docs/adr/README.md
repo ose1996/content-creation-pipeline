@@ -27,3 +27,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0020](0020-a-draft-first-then-the-time.md) | A draft first, then the time, and live only when it is seen |
 | [0021](0021-made-for-one-posted-on-all.md) | A clip is made for one platform and posted on all, each with its own copy |
 | [0022](0022-tidy-after-the-upload.md) | The Mac is freed after the upload to Drive, not once a day |
+| [0023](0023-what-the-admin-is-told.md) | A summary of each video, questions that are acted on, and alerts in plain words |

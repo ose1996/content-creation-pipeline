@@ -14,13 +14,13 @@ GRANT SELECT ON TABLE cards.account_results, cards.arrivals, cards.briefs, cards
 GRANT SELECT (agent, brief_id, card_id, cost_usd, ended_at, event_id, exit_status, expires_at, id, log_path, model, model_used, session_id, skills, source_id, started_at, step, turns, version) ON TABLE cards.runs
   TO cards_admin, cards_listener, cards_publisher, cards_telegram;
 GRANT SELECT ON TABLE cards.messages, cards.telegram_owner TO cards_admin, cards_listener, cards_telegram;
-GRANT EXECUTE ON FUNCTION cards.send_approved, cards.set_filmed, cards.set_model, cards.telegram_reset, cards.telegram_send TO cards_admin;
+GRANT EXECUTE ON FUNCTION cards.send_approved, cards.set_filmed, cards.set_model, cards.telegram_reset, cards.telegram_send, cards.telegram_send_review, cards.telegram_ask TO cards_admin;
 GRANT EXECUTE ON FUNCTION cards.add_footage, cards.add_lines, cards.add_source, cards.set_transcript TO cards_admin, cards_listener;
 GRANT EXECUTE ON FUNCTION cards.current_model, cards.current_provider, cards.runs_today TO cards_admin, cards_listener, cards_publisher, cards_telegram;
-GRANT EXECUTE ON FUNCTION cards.bring_back, cards.decide, cards.produce, cards.resolve, cards.resume_now, cards.retry_post,
+GRANT EXECUTE ON FUNCTION cards.answer_shelf, cards.bring_back, cards.decide, cards.produce, cards.resolve, cards.resume_now, cards.retry_post,
   cards.retry_source, cards.save_brief, cards.undo, cards.decide_proposal, cards.note_rule, cards.reply_to_proposal, cards.roll_back TO cards_admin, cards_telegram;
 GRANT EXECUTE ON FUNCTION cards.ask, cards.find_footage, cards.find_lines, cards.opener_for, cards.pick_moment,
-  cards.producer_decide, cards.producer_done, cards.second_look, cards.shelve, cards.see, cards.propose, cards.match_footage, cards.pass_done, cards.strategist_answer, cards.choose_platform, cards.trial_context,
+  cards.producer_decide, cards.producer_done, cards.second_look, cards.shelve, cards.ask_shelf, cards.see, cards.propose, cards.match_footage, cards.pass_done, cards.strategist_answer, cards.choose_platform, cards.trial_context,
   cards.trial_done TO cards_agent;
 GRANT EXECUTE ON FUNCTION cards.log_inference TO cards_agent, cards_listener;
 GRANT EXECUTE ON FUNCTION cards.my_job, cards.punch TO cards_agent, cards_publisher;

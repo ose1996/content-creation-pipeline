@@ -33,7 +33,9 @@ begin
   if p_version is distinct from c.current_version then
     perform refuse('old_version', format('Card #%s is on v%s, not v%s', c.id, c.current_version, p_version));
   end if;
-  if c.status = 'stuck' then perform refuse('card_stuck', format('Card #%s is already stuck: %s', c.id, c.stuck_reason)); end if;
+  if c.status = 'stuck' and not (r.agent = 'producer' and c.stuck_owner = 'producer') then
+    perform refuse('card_stuck', format('Card #%s is already stuck: %s', c.id, c.stuck_reason));
+  end if;
   select actor into v_actor from steps where step = c.step;
   if r.agent <> 'producer' and r.agent <> v_actor then
     perform refuse('wrong_actor', format('Card #%s is waiting for %s, not %s', c.id, v_actor, r.agent));
@@ -41,6 +43,7 @@ begin
   perform need_text(p_question, 'question');
   insert into questions (card_id, question, at_s, asked_by) values (c.id, p_question, p_at_s, r.agent) returning id into v_q;
   perform set_stuck(c, c.step, r.agent, 'run', r.id, 'admin', p_question, jsonb_build_object('question_id', v_q));
+  update cards set redo_limit_hit = c.redo_limit_hit where id = c.id;      -- used up redos stay used up, so the answer goes back to the Producer
   return jsonb_build_object('result', 'stuck', 'question', v_q, 'card', c.id, 'version', c.current_version);
 end $$;
 
@@ -488,7 +491,7 @@ CREATE OR REPLACE FUNCTION cards.producer_decide(p_token text, p_card bigint, p_
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
-declare r runs; c cards; v_id bigint;
+declare r runs; c cards; v_id bigint; v_seen boolean;
 begin
   r := run_for(p_token);
   c := lock_card(p_card);
@@ -505,13 +508,15 @@ begin
     if not c.redo_limit_hit then
       perform refuse('not_waiting', 'Only a card that used up its redos can be sent past the Critic');
     end if;
-    if c.step <> 5 or not is_passed(c.id, c.current_version, 4) then
-      perform refuse('checks_failed', 'This version failed the automatic checks, so it cannot be sent to the admin');
+    -- ADR-0023: a failed check only counts as settled once the admin has watched this version and answered.
+    v_seen := c.step = 4 and exists (select 1 from events where card_id = c.id and version = c.current_version and type = 'card.resolved' and payload ->> 'by' = 'admin');
+    if not v_seen and (c.step <> 5 or not is_passed(c.id, c.current_version, 4)) then
+      perform refuse('checks_failed', 'This version failed the automatic checks. Ask the admin to watch it first, or drop, shelve or replace it');
     end if;
     insert into punches (card_id, version, step, actor, via, result, proof, reason, run_id)
     values (c.id, c.current_version, 5, 'producer', 'run', 'sent_anyway',
             jsonb_build_object('critic_reason', c.stuck_reason), p_reason, r.id) returning id into v_id;
-    update card_versions set critic_not_satisfied = c.stuck_reason where card_id = c.id and version = c.current_version;
+    update card_versions set critic_not_satisfied = case when not v_seen then c.stuck_reason end where card_id = c.id and version = c.current_version;
     update cards set status = 'open', step = 6, stuck_owner = null, stuck_reason = null, redo_limit_hit = false where id = c.id;
     perform emit('clip.ready', c.source_id, c.id, c.current_version, jsonb_build_object('critic_not_satisfied', c.stuck_reason));
   elsif p_choice = 'resolve' then
@@ -544,6 +549,7 @@ begin
                                           (select string_agg(u::text, ', ') from uncovered(r.source_id) u)));
   end if;
   update sources set producer_done_at = clock_timestamp(), producer_note = p_note where id = r.source_id;
+  perform emit('source.reviewed', r.source_id, null, null);      -- ADR-0023: the admin gets a summary
   select count(*) into n from cards where source_id = r.source_id;
   return jsonb_build_object('result', 'done', 'source', r.source_id, 'cards', n);
 end $$;

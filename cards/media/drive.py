@@ -16,7 +16,10 @@ def _rclone(*args, timeout=600) -> str:
     program = os.environ.get("CARDS_RCLONE") or shutil.which("rclone", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
     if not program:
         raise ValueError("rclone is not installed")
-    p = subprocess.run([program, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    try:
+        p = subprocess.run([program, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:                             # counted as a failed try, like any other
+        raise ValueError(f"Drive took longer than {timeout / 60:.0f} minutes") from None
     if p.returncode:
         raise ValueError(f"Drive could not be read: {(p.stderr.strip().splitlines() or ['no reason given'])[-1][:200]}")
     return p.stdout

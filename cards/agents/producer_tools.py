@@ -111,6 +111,9 @@ def main() -> None:
                  ("shelve", "Set a moment aside, or drop it (off_direction: true). Keys: label, start_s, end_s, reason, and for the shelf also tried, "
                             "rescue, point, type; kind: clip, live_audio or footage; use_by for live audio that stops being true.",
                   obj({"item": ANY}), lambda item: json.dumps(p.ask("shelve", item))),
+                 ("ask", "Ask the creator about something on the shelf that only they can settle. shelf: its number. question: one question that "
+                         "can be understood without having seen the shelf, with what they said in the video and why you ask.",
+                  obj({"shelf": NUMBER, "question": TEXT}), lambda shelf, question: json.dumps(p.ask("ask_shelf", float(shelf), question))),
                  ("done", "You have finished with the whole video. Ends the job.", obj({"note": TEXT}),
                   lambda note: json.dumps(p.ask("producer_done", note)) + " You are done.")]
     serve(tools, os.environ["WHO"])
