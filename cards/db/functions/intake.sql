@@ -133,7 +133,8 @@ $$;
 -- Stretches the Editor may open on: the opener's footage kind, filmed in the last opener_days, not from the video the last approved or
 -- posted clip opened on; the first of the kind's views before the rest, unused before used, newest first. If nothing fits, the admin is
 -- told once a day what to film (ADR-0009).
-CREATE OR REPLACE FUNCTION cards.opener_for(p_token text) RETURNS jsonb
+-- p_latest: only what was filmed on the last day there is, also when the last post opened on it (ADR-0032).
+CREATE OR REPLACE FUNCTION cards.opener_for(p_token text, p_latest boolean DEFAULT false) RETURNS jsonb
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
@@ -154,7 +155,8 @@ begin
              where u.footage_id = f.id and u.card_id <> r.card_id and c.status not in ('dropped', 'shelved')) times_used
       from footage f join sources s on s.id = f.source_id
      where f.kind = o.opener_kind and f.filmed_at > clock_timestamp() - make_interval(days => o.opener_days)
-       and f.source_id is distinct from v_last) x;
+       and (p_latest or f.source_id is distinct from v_last)
+       and (not p_latest or f.filmed_at::date = (select max(l.filmed_at::date) from footage l where l.kind = o.opener_kind))) x;
   if v = '[]' and not exists (select 1 from events where type = 'footage.needed' and created_at > clock_timestamp() - interval '1 day') then
     perform emit('footage.needed', r.source_id, null, null, jsonb_build_object('card', r.card_id, 'kind', o.opener_kind, 'reason', o.opener_missing));
   end if;

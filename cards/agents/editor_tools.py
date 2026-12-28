@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 
 from cards.creator import pack, profile
 from cards.media import clip, media
@@ -12,6 +13,7 @@ from cards.media.sheet import sheet
 from cards.agents.source_tools import Look, show
 
 MAX_DRAFTS, MAX_FINISHED = 6, 4
+TAKEN = 3 * 3600      # seconds a shot stays with the clip that picked it; longer than one edit can run
 OPENING = {"strongest_line": 3, "why_it_matters": 8, "first_proof": 15}    # by when, in seconds of the clip, each has begun
 
 
@@ -69,6 +71,22 @@ class Editor(Look):
         if (faults := clip.opener_faults(self.m, shots)):
             raise ValueError("; ".join(faults))
 
+    def _varied(self, shots: list) -> None:
+        """Of a kind that varies, a clip shows one that was used least and that no other clip is being made with (ADR-0032)."""
+        c, chosen = self.m.card, {s["footage"] for s in shots if s.get("footage") is not None}
+        others = {n for f in self.dir.parent.parent.glob("card*/v*/picked.json") if f.parent.parent != self.dir.parent and time.time() - f.stat().st_mtime < TAKEN
+                  for n in json.loads(f.read_text())}
+        note = set(re.findall(r"[a-z]{5,}", (c.get("note") or "").lower()))
+        for kind in {k for x in clip.wanted(self.m) for k in x["kinds"]} & pack.kinds_that_are("varied"):
+            named = lambda f: any(w in note and not w.startswith(kind) for w in re.findall(r"[a-z]{5,}", f["label"].lower()))     # asked for in the redo
+            ours = [f for f in c.get("footage", []) if f["kind"] == kind and not f.get("for_this") and f["footage"] not in (c.get("had") or []) and not named(f)]
+            free = [f for f in ours if f["footage"] not in others] or ours
+            best = [f for f in free if f["times_used"] == min(x["times_used"] for x in free)]
+            if wrong := sorted(chosen & {f["footage"] for f in ours} - {f["footage"] for f in best}):
+                raise ValueError(f"footage {', '.join(map(str, wrong))}: other clips show it already. Take a {kind} shot that was used least: "
+                                 + "; ".join(f"{f['footage']} {f['label'][:60]}" for f in best[:12]))
+        media.save(self.dir / "picked.json", sorted(chosen))
+
     def opening(self, **plan) -> str:
         judged = {x["plan"]: x for x in self.m.card.get("judge") or []}
         about = {k: plan.pop(k, "") for k in judged}
@@ -88,6 +106,7 @@ class Editor(Look):
         self._opener(shots)
         if (faults := clip.comparison_faults(self.m, shots, sound) + clip.show_faults(self.m, shots, sound)):
             raise ValueError("; ".join(faults))
+        self._varied(shots)
         length = sum(round((s["end"] - s["start"]) * clip.FPS) for s in shots) / clip.FPS
         if (talk := clip.topic_talk(self.m, sound, length)):
             raise ValueError("a restricted topic is only used from where the creator pack allows it. Leave these lines out: "

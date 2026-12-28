@@ -385,6 +385,18 @@ class Opener(Base):
         self.decide(card, "pass")
         self.assertEqual(self.options(self.pick()), [old, back])
 
+    def test_a_kind_that_shows_the_latest_may_repeat_it(self):
+        self.footage("top", 6)
+        (source, new), (_, back) = self.footage("top", 1), self.footage("side", 1)
+        latest = lambda card: [f["footage"] for f in self.call("cards_agent", "opener_for", self.token("editor", card=card, version=self.version(card)), True)]
+        card = self.pick()
+        self.assertEqual(latest(card), [new, back])
+        self.edit(card, used=[{"source": source, "footage": new, "start_s": 1, "end_s": 5, "how": "picture"}])
+        self.check(card)
+        self.review(card)
+        self.decide(card, "pass")
+        self.assertEqual(sorted(latest(self.pick())), sorted([new, back]))
+
     def test_a_redo_keeps_the_shot_it_had(self):
         front, back = self.footage("top", 1), self.footage("side", 1)
         cards, folder = [self.pick(), self.pick()], self.home / "clips-test"

@@ -174,8 +174,11 @@ class Agent:
             share.bring_back(c["id"], Path(keep))
         p, compare = pack.load(), pack.comparison()
         opening = (p.get("opener") or {}).get("kind")
-        opener = self.ask("opener_for") if plan.get("opener") and not keep else []
-        if v["version"] == 1:
+        latest = pack.kinds_that_are("latest")                    # ADR-0032
+        opener = self.ask("opener_for", opening in latest) if plan.get("opener") and not keep else []
+        if opening in latest:
+            pass                                                  # the same one may open every clip
+        elif v["version"] == 1:
             opener = [f for f in opener if not f["times_used"]] or opener
         else:                                                     # a redo keeps the shots it had, and its note may ask for any of them
             had = {y.get("footage") for e in folder.parent.glob("v*/edit.json") for x in json.loads(e.read_text())["shots"] for y in (x, x.get("beside") or {})}
@@ -201,6 +204,10 @@ class Agent:
         for kind in dict.fromkeys(k for x in judge for k in x["kinds"]):         # there in case the Editor finds it is needed, or the note asks for it
             if not any(f["kind"] == kind for f in library):
                 library += [f for f in self.ask("find_footage", kind) if not (f.get("details") or {}).get("photo")]
+        for kind in latest - ({compare["kind"]} if compare and (inset or c["type"] == compare["type"]) else set()):     # a comparison needs an older one too
+            days = [f["filmed_on"] for f in library if f["kind"] == kind and f["filmed_on"] and not (f.get("details") or {}).get("photo")]
+            library = [f for f in library if f["kind"] != kind or not days or f["filmed_on"] == max(days) or f["source"] == c["source_id"]]
+        had = sorted({x.get("footage") for e in folder.parent.glob("v*/edit.json") if e.parent != folder for x in json.loads(e.read_text())["shots"]} - {None})
         matched = {f["footage"]: f["use"] for f in plan.get("footage") or [] if f.get("footage") is not None}     # what the Producer's match pass chose (ADR-0016)
         for f in library:
             if f["footage"] in matched:
@@ -217,7 +224,7 @@ class Agent:
             "speech": json.loads(old.read_text()).get("speech", media.SMALL) if same else media.speech_model(),
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
-            "opener": opener, "must_open": bool(opener), "inset": inset, "show": show, "judge": judge, "topics_free": self.job.get("topics_free") or [], "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
+            "opener": opener, "must_open": bool(opener), "inset": inset, "show": show, "judge": judge, "had": had, "note": note, "topics_free": self.job.get("topics_free") or [], "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
             "question": plan.get("question"),
             "topics_allowed": [t["name"] for t in pack.topics() if any(t["found"].search(a["question"]) for a in c.get("answers") or [])],
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})

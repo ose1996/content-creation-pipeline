@@ -36,3 +36,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0029](0029-the-lead-asks-on-telegram.md) | Withdrawn: the lead asks on Telegram |
 | [0030](0030-plain-code-talks-to-metricool.md) | Plain code talks to Metricool, without a model in between |
 | [0031](0031-the-editor-judges-every-clip.md) | The Editor judges every clip for what it should show, also on a redo |
+| [0032](0032-latest-and-varied-footage.md) | Physique-like footage is always the latest, lifting-like footage varies |

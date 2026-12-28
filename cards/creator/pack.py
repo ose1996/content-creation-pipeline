@@ -14,6 +14,8 @@ pack.json
   comparison   {"type", "kind", "days", "measurements": [{"name", "unit", "say": [...], "least", "most", "needed"}],
                "inset": {"words": regex, "about"}}: two shots of one kind at least days apart, labelled with their day and the
                measurements known for it. inset: any other clip shows the two side by side when these words are said (ADR-0026)
+  kinds        {"name": {"about", "views", "keep", "dated", "latest", "varied"}}: footage. latest: clips always show what was filmed last, and may
+               repeat it. varied: a clip shows one that was used least, and never one another clip is being made with (ADR-0032)
   show         [{"kinds": [...], "about", "words": regex, "plan": name, "asked": regex, "judge"}]: a clip in which these words are said also shows
                footage of each kind (ADR-0026). With plan instead, one whose plan has that field, because it takes judgment to see it;
                asked: words in the admin's note on a redo that say the same (ADR-0027). judge: what the Editor is asked
@@ -139,3 +141,8 @@ def sync(con) -> None:
         o = p.get("opener") or {}
         con.execute("update cards.settings set opener_kind = %s, opener_days = %s, opener_missing = %s",
                     [o.get("kind"), o.get("days", 7), o.get("film_more", "There is no recent footage to open on")])
+
+
+def kinds_that_are(what: str) -> set[str]:
+    """The footage kinds marked latest or varied."""
+    return {name for name, k in load()["kinds"].items() if k.get(what)}

@@ -577,6 +577,9 @@ def _apart(m: Material, old: dict, new: dict) -> list[str]:
                        f"the day; the admin saves it with: cards filmed {s['footage']} YYYY-MM-DD")
     if all(days.values()) and not days[old["footage"]] < days[new["footage"]]:
         out.append("the older one comes first")
+    elif b["kind"] in pack.kinds_that_are("latest") and (b.get("filmed_on") or "") < (last := max(
+            f.get("filmed_on") or "" for f in m.card["footage"] if (f["kind"], f.get("view")) == (b["kind"], b.get("view")) and not (f.get("details") or {}).get("photo"))):
+        out.append(f"the newer one is their latest from that side, filmed {last}")
     elif all(days.values()) and (days[new["footage"]] - days[old["footage"]]).days < least_days:
         out.append(f"they are {(days[new['footage']] - days[old['footage']]).days} days apart, and the older one is from {least_days} days or more before. "
                    "If the library has none, say you are stuck and ask the admin for an older one")
@@ -598,8 +601,10 @@ def _fades(shots: list, i: int) -> bool:
 
 
 def how_to_show(want: dict) -> str:
-    return (f"Show {' and '.join(want['kinds'])} footage from the library with it, each for {SHOWN:g} s or more in one shot, over the words it goes with, one that was "
-            "used least. It fades in and fades out (join_to_next fade, also on the shot before it), and never feels rushed. The voice carries on, and their face still leads.")
+    latest, varied = (" and ".join(k for k in want["kinds"] if k in pack.kinds_that_are(x)) for x in ("latest", "varied"))
+    return (f"Show {' and '.join(want['kinds'])} footage from the library with it, each for {SHOWN:g} s or more in one shot, over the words it goes with. "
+            + (f"The {latest} is always their latest. " if latest else "") + (f"For {varied}, take one that was used least, so each clip shows another one. " if varied else "")
+            + "It fades in and fades out (join_to_next fade, also on the shot before it), and never feels rushed. The voice carries on, and their face still leads.")
 
 
 def wanted(m: Material) -> list[dict]:

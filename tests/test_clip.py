@@ -357,6 +357,54 @@ class Show(Base):
         self.card(type="live_moment", footage=[], show=[{"kinds": ["process"], "about": "a comparison"}])
         self.assertEqual(faults({"start": 0.8, "end": 7.5}), "")                  # the library has none, so nothing holds the clip
 
+    def test_the_newer_side_is_the_latest(self):
+        self.comparison()
+        old, new = self.shots[-1], self.shots[-1]["beside"]
+        rows = [{**r, "filmed_on": "2026-12-20"} for r in self.rows]
+        later = {**next(r for r in rows if r["footage"] == new["footage"]), "footage": 99, "filmed_on": "2026-12-27"}
+        def said(extra):
+            self.card(footage=[*rows, *extra])
+            return "; ".join(clip._apart(self.m, old, new))
+        with mock.patch.object(clip.pack, "kinds_that_are", return_value={"bake"}):
+            self.assertIn("their latest from that side, filmed 2026-12-27", said([later]))
+            self.assertNotIn("latest", said([]))
+            self.assertNotIn("latest", said([{**later, "view": "another side"}]))
+
+    def test_a_kind_that_varies(self):
+        """process varies in the example pack."""
+        self.comparison()
+        row = lambda n, used, label="kneading by hand": {**self.rows[3], "footage": n, "kind": "process", "times_used": used, "label": label}
+        rows = [row(60, 1), row(61, 0), row(62, 0, "scoring a baguette"), row(63, 2, "shaping a boule"), {**row(64, 3), "for_this": "it is what they talk about"}]
+        want = {"type": "live_moment", "footage": rows, "show": [{"kinds": ["process"], "about": "a comparison"}]}
+        clips = self.dir / "clips"
+        mine, other = clips / "card1/v2", clips / "card2/v1"
+        for d in (mine, other):
+            d.mkdir(parents=True)
+        self.card(**want)
+        e = editor_tools.Editor(self.dir)
+        e.dir = mine
+        use = lambda n: e._varied([{"start": 0, "end": 4}, {"footage": n, "start": 1, "end": 5}])
+        with self.assertRaisesRegex(ValueError, "footage 60: .*used least: 61 .*; 62 "):
+            use(60)
+        use(61)
+        use(64)                                                                  # the Producer chose it for this clip
+        (other / "picked.json").write_text("[61]")                               # another clip is being made with it
+        with self.assertRaisesRegex(ValueError, "footage 61"):
+            use(61)
+        use(62)
+        self.assertEqual(json.loads((mine / "picked.json").read_text()), [62])
+        os.utime(other / "picked.json", (1, 1))                                  # that edit ended long ago
+        use(61)
+        self.card(**want, had=[60], note="Show me shaping there")                # a redo keeps its shot, or takes the one asked for
+        e = editor_tools.Editor(self.dir)
+        e.dir = mine
+        use(60)
+        use(63)
+        self.card(type="live_moment", footage=rows)                              # no rule asked for it, so the words decide
+        e = editor_tools.Editor(self.dir)
+        e.dir = mine
+        use(60)
+
 
 class Opening(Base):
     def faults(self, sound, sets=(), shots=None, total=12):
