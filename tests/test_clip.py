@@ -278,8 +278,8 @@ class Inset(Base):
         super().setUp()
         self.comparison()
         self.card(type="live_moment", footage=self.rows, inset=True)
-        self.pair = {**self.old, "end": 4.5, "beside": {"footage": 50, "source": 5, "start": 1}}
-        self.talk, self.after = {"start": 0.8, "end": 1.8}, {"start": 5, "end": 7.5}
+        self.pair = {**self.old, "end": 5, "beside": {"footage": 50, "source": 5, "start": 1}, "join_to_next": "fade"}
+        self.talk, self.after = {"start": 0.8, "end": 1.8, "join_to_next": "fade"}, {"start": 5, "end": 7.5}
         self.voice = [{"start": 0.8, "end": 7.5, "at": 0}]
 
     def faults(self, *shots, sound=None):
@@ -288,21 +288,31 @@ class Inset(Base):
     def test_it_stands_there_once_while_the_words_are_said(self):
         self.assertEqual(self.faults(self.talk, self.pair, self.after), "")
         self.assertEqual(self.faults(self.pair, self.after), "")
-        later = {"start": 0.8, "end": 6}
+        later = {"start": 0.8, "end": 6, "join_to_next": "fade"}
         for shots, why in (((self.talk, self.after), "side by side there, once"), ((self.pair, self.pair), "side by side there, once"),
                            ((later, self.pair), "on screen when they say"), ((self.talk, {**self.pair, "end": 2}, self.after), "side by side for 1.0 s"),
-                           (({**self.talk, "join_to_next": "fade"}, self.pair, self.after), "plain cut"),
-                           ((self.talk, {**self.pair, "join_to_next": "dissolve"}, self.after), "plain cut"),
+                           (({**self.talk, "join_to_next": "cut"}, self.pair, self.after), "come and go softly"),
+                           ((self.talk, {**self.pair, "join_to_next": "dissolve"}, self.after), "come and go softly"),
                            ((self.talk, self.pair, self.new), "only for the two side by side"),
                            ((self.talk, {**self.new, "end": 4.5, "beside": {"footage": 40, "source": 4, "start": 1}}, self.after), "older one comes first"),
                            ((self.talk, {**self.pair, "beside": {"footage": 51, "source": 5, "start": 1}}, self.after), "same kind of footage")):
             self.assertIn(why, self.faults(*shots))
         self.assertIn("doesn't have", self.faults(self.talk, self.pair, sound=[{"start": 4.8, "end": 7.5, "at": 0}]))
 
+    def test_it_fades_in_and_out_of_the_talk(self):
+        out = self.dir / "soft.mp4"
+        self.assertAlmostEqual(clip.draft(self.m, [self.talk, self.pair, self.after], [{"start": 0.8, "end": 7.5, "at": 0}], out), 7.5, places=1)
+        self.assertAlmostEqual(media.shape(out)["duration"], 7.5, delta=0.1)
+        edge = lambda at: subprocess.run([FFMPEG, "-loglevel", "error", "-ss", str(at), "-i", str(out),
+                                          "-frames:v", "1", "-vf", "crop=iw:ih/8:0:0,scale=1:1,format=gray", "-f", "rawvideo", "-"], capture_output=True, check=True).stdout[0]
+        before, between, during = edge(0.8), edge(1.23), edge(3)                  # the page above the two is black
+        self.assertTrue(during < between < before, (before, between, during))
+        self.assertTrue(during < edge(5.23), "it goes softly too")
+
     def test_days_stand_above_it_and_the_title_keeps_its_own_time(self):
         shots = [self.talk, self.pair, self.after]
         self.assertEqual([(d["text"], d["side"], round(d["from"], 2), round(d["to"], 2)) for d in clip.date_labels(self.m, shots)],
-                         [("Dec 6, 2024", "left", 1, 4.5), ("Dec 21, 2026", "right", 1, 4.5)])
+                         [("Dec 6, 2024", "left", 1, 5), ("Dec 21, 2026", "right", 1, 5)])
         self.assertEqual(clip.title_times(self.m, {"shots": shots, "title_seconds": 5, "duration": 7}), (0, 5))
         self.assertIn("side by side", json.dumps([t[2] for t in editor_tools.tools(editor_tools.Editor(self.dir))]))
 
@@ -311,11 +321,12 @@ class Show(Base):
     def test_footage_the_words_ask_for_is_in_the_clip(self):
         """"push up" asks for a bake in the example pack."""
         self.comparison()
-        voice, talk, cutaway = [{"start": 0.8, "end": 7.5, "at": 0}], {"start": 0.8, "end": 4.8}, {**self.new, "end": 3.7}
+        voice, talk, cutaway = [{"start": 0.8, "end": 7.5, "at": 0}], {"start": 0.8, "end": 4.8, "join_to_next": "fade"}, {**self.new, "end": 5}
         faults = lambda *shots: "; ".join(clip.show_faults(self.m, list(shots), voice))
         self.card(type="live_moment", footage=self.rows, show=[{"words": r"\bpush\s+up\b", "kinds": ["bake"], "about": "how a loaf rises"}])
         self.assertIn('they say "push up": also show bake', faults({"start": 0.8, "end": 7.5}))
-        self.assertIn("also show", faults(talk, {**cutaway, "end": 2}, {"start": 5.8, "end": 7.5}))
+        self.assertRegex(faults(talk, {**cutaway, "end": 2}, {"start": 5.8, "end": 7.5}), "shot 2 is rushed: .*; .*shot 2 comes and goes softly")
+        self.assertIn("softly", faults({**talk, "join_to_next": "cut"}, cutaway))
         self.assertEqual(faults(talk, cutaway), "")
         self.assertEqual(faults(talk), "")                                       # those words are not in this edit
         self.card(type="live_moment", footage=self.rows)
@@ -324,13 +335,13 @@ class Show(Base):
     def test_an_analogy_shows_each_kind(self):
         self.comparison()
         voice = [{"start": 0.8, "end": 7.5, "at": 0}]
-        hands = {"footage": 60, "source": 2, "start": 1, "end": 3}
+        hands = {"footage": 60, "source": 2, "start": 1, "end": 5, "join_to_next": "fade"}
         self.card(type="live_moment", footage=[*self.rows, {**self.rows[3], "footage": 60, "kind": "process"}],
                   show=[{"kinds": ["process", "bake"], "about": "a comparison"}])
         faults = lambda *shots: "; ".join(clip.show_faults(self.m, list(shots), voice))
         self.assertRegex(faults({"start": 0.8, "end": 7.5}), "about a comparison: also show process .*about a comparison: also show bake")
         self.assertRegex(faults(hands, {"start": 0.8, "end": 5}), "^this clip is about a comparison: also show bake[^;]*$")
-        self.assertEqual(faults(hands, self.new, {"start": 0.8, "end": 3}), "")
+        self.assertEqual(faults(hands, {**self.new, "end": 5, "join_to_next": "fade"}, {"start": 0.8, "end": 3}), "")
         self.card(type="live_moment", footage=[], show=[{"kinds": ["process"], "about": "a comparison"}])
         self.assertEqual(faults({"start": 0.8, "end": 7.5}), "")                  # the library has none, so nothing holds the clip
 

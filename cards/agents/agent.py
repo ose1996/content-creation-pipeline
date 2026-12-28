@@ -234,10 +234,10 @@ class Agent:
         inset = card.get("inset")
         for x in card.get("show") or []:
             t.append(f"This clip is about {x['about']}{': ' + plan['analogy'] if plan.get('analogy') and not x.get('words') else ''}. Show {' and '.join(x['kinds'])} footage from the "
-                     f"library with it, each for {clip.SHOWN:g} s or more, over the words it goes with, one that was used least. The voice carries on, and their face still leads.")
+                     f"library with it, each for {clip.SHOWN:g} s or more in one shot, over the words it goes with, one that was used least. It fades in and fades out (join_to_next fade, also on the shot before it), and never feels rushed. The voice carries on, and their face still leads.")
         if inset:
             t.append(f"They talk about {pack.inset()['about']} here. If you keep those words, show an older and a recent {compare['kind']} shot side by side while they "
-                     "are said: one shot with beside. The days are written above them for you, and the voice carries on.")
+                     f"are said: one shot with beside, {clip.INSET[0]:g} to {clip.INSET[1]:g} s, that fades in and out. The days are written above them for you, and the voice carries on.")
         for s in c["stretches"]:
             t.append(f"Also use source {s['source_id']}, {s['start_s']} to {s['end_s']} s, for its {s['use']}. {s['note']}")
         kind = (pack.opener() or {}).get("kind", "opener")

@@ -69,7 +69,7 @@ export type ShortProps = {
     subtitleUntil?: number; // seconds: the subtitle leaves here while the title stays (unset: as long as the title)
     stampUntil?: number;    // seconds: the stamp (such as measurements on an opener) leaves with that shot
     stampWindows?: { from: number; to: number }[]; // or: show the stamp only in these windows (the opener shots)
-    dates?: { text: string; size?: string; side?: "left" | "right"; from: number; to: number }[]; // a comparison: the day a shot was filmed, and the measurements known for that day, above it; with a side, above that half
+    dates?: { text: string; size?: string; side?: "left" | "right"; from: number; to: number; fade?: number }[]; // fade: seconds it fades in (not from the first frame) and, after `to`, out with its picture. A comparison: the day a shot was filmed, and the measurements known for that day, above it; with a side, above that half
     fadeOut?: boolean;      // the opening shot cross-fades into the next shot
   };
   captionsLow?: { until?: number; windows?: { from: number; to: number }[]; top: number }; // captions sit lower over close opener shots
@@ -151,6 +151,14 @@ const Captions: React.FC<{ words: Word[]; low?: { until?: number; windows?: { fr
   );
 };
 
+// How visible a date is while the picture it belongs to fades in and out.
+export function softly(frame: number, d: { from: number; to: number; fade?: number }): number {
+  if (!d.fade) return 1;
+  const t = frame / FPS;
+  const into = d.from > 0 ? (t - d.from) / d.fade : 1;
+  return Math.max(0, Math.min(1, into, 1 - (t - d.to) / d.fade));
+}
+
 // Fade + slight rise, used for title, subtitle, stamp and each data-card line.
 const Reveal: React.FC<{ delay?: number; rise?: number; children: React.ReactNode }> = ({ delay = 0, rise = 9, children }) => {
   const frame = useCurrentFrame();
@@ -188,6 +196,7 @@ const Fill: React.FC<{ src: string; startFrom?: number }> = ({ src, startFrom = 
 
 export const Short: React.FC<ShortProps> = (p) => {
   const { durationInFrames } = useVideoConfig();
+  const frame = useCurrentFrame();
   const t = { ...DEFAULTS, ...(p.theme || {}) };
   const brandLoaded = useFontFile(t.fontFile);
   const family = brandLoaded ? "BrandFont" : BUNDLED[t.font] ?? `"${t.font}", ${barlow}`;
@@ -267,8 +276,8 @@ export const Short: React.FC<ShortProps> = (p) => {
       ))}
 
       {dates.map((d) => (
-        <Sequence key={`date${d.from}${d.side ?? ""}`} from={Math.round(d.from * FPS)} durationInFrames={Math.max(1, Math.round((d.to - d.from) * FPS))}>
-          <div style={{ position: "absolute", top: d.side ? PHOTO.half : PHOTO.single, [d.side ?? "left"]: 0, width: d.side ? PHOTO.halfWidth : "100%",
+        <Sequence key={`date${d.from}${d.side ?? ""}`} from={Math.round(d.from * FPS)} durationInFrames={Math.max(1, Math.round((d.to - d.from + (d.fade ?? 0)) * FPS))}>
+          <div style={{ position: "absolute", opacity: softly(frame, d), top: d.side ? PHOTO.half : PHOTO.single, [d.side ?? "left"]: 0, width: d.side ? PHOTO.halfWidth : "100%",
             textAlign: "center", fontFamily, color: "#fff", fontWeight: 700, fontSize: d.side ? 44 : 54, lineHeight: 1.15 }}>
             <div>{d.text}</div>{d.size && <div>{d.size}</div>}
           </div>

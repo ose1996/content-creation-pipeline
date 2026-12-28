@@ -34,8 +34,8 @@ REAL_PAUSE = 1.5                           # seconds of quiet that end a thought
 JOINS = {"cut": 0, "dissolve": 8, "fade": 15}  # pictures
 SUBHEADER = 38                             # characters that fit on one line
 ALONE, PAIR = (3.0, 6.0), (4.5, 8.0)       # comparison: seconds each shot stays, and both beside each other
-INSET, NEAR_WORDS = (2.5, 6.0), 2.0        # the two side by side inside another clip: seconds they stay, and how long after the words they may come
-SHOWN = 2.0                                # seconds that footage a pack's words ask for is seen at least
+INSET, NEAR_WORDS = (4.0, 7.0), 2.0        # the two side by side inside another clip: seconds they stay, and how long after the words they may come
+SHOWN = 4.0                                # seconds that footage a pack asks for stays at least, in one shot, so it can come and go calmly (ADR-0028)
 ZOOM = 1.06                                # how much a photo grows while it is shown, so that it never stands still
 TALK = 2.0                                 # comparison: seconds they talk to the camera at least before the first shot
 SINGLE, HALF = (1080, 1200), (534, 760)    # comparison: pixels of one shot alone, and of each beside the other
@@ -237,6 +237,10 @@ def draft(m: Material, shots: list, sound: list, out: Path) -> float:
             if p["region"] is not None and _still(m, p["shot"]):
                 _page(m, p["shot"], round(p["seconds"] * FPS) + max(JOINS.values()) + 1, encode, width, height, work / f"photo{i}.mp4")
                 p.update(path=work / f"photo{i}.mp4", at=0, filter="null", duration=p["seconds"] + (max(JOINS.values()) + 1) / FPS)
+            elif p["region"] is None and (p["join"] or i and plan[i - 1]["join"]):          # so is a black page that fades
+                spare = p["join"] + 2 if p["join"] else 0
+                _page(m, p["shot"], round(p["seconds"] * FPS) + spare, encode, width, height, work / f"page{i}.mp4")
+                p.update(path=work / f"page{i}.mp4", at=0, filter="null", duration=p["seconds"] + spare / FPS, region=(0, 0, width, height))
         for i, p in enumerate(plan):
             lead = plan[i - 1]["join"] if i else 0               # the join before it already showed these pictures
             count = round(p["seconds"] * FPS) - lead
@@ -553,7 +557,8 @@ def date_labels(m: Material, shots: list) -> list[dict]:
             continue
         for side, x in (("left", s), ("right", s["beside"])) if s.get("beside") else (("", s),):
             if (day := filmed_on(m, x)):
-                out.append({"text": f"{day:%b} {day.day}, {day.year}", "size": size(_library(m, x)), **({"side": side} if side else {}), "from": a / FPS, "to": b / FPS})
+                out.append({"text": f"{day:%b} {day.day}, {day.year}", "size": size(_library(m, x)), **({"side": side} if side else {}), "from": a / FPS, "to": b / FPS,
+                            **({"fade": JOINS["fade"] / FPS} if not is_comparison(m) else {})})
     return out
 
 
@@ -587,6 +592,11 @@ def _when_said(m: Material, sound: list, total: float, found: re.Pattern) -> lis
     return [(said[max(i for i, x in enumerate(starts) if x <= f.start())][0], f[0]) for f in found.finditer(text)]
 
 
+def _fades(shots: list, i: int) -> bool:
+    """Does this shot fade in and out? Where the clip itself starts or ends there is nothing to fade with."""
+    return all(s.get("join_to_next") == "fade" for s in shots[max(0, i - 1):i + 1] if s is not shots[-1])
+
+
 def show_faults(m: Material, shots: list, sound: list) -> list[str]:
     """A clip that says or does what the pack names also shows the footage that goes with it (ADR-0026, ADR-0027)."""
     out, total = [], timeline(shots)[-1][1] / FPS
@@ -600,10 +610,15 @@ def show_faults(m: Material, shots: list, sound: list) -> list[str]:
             ours = {f["footage"] for f in m.card.get("footage", []) if f["kind"] == kind}
             if (pack.opener() or {}).get("kind") == kind:
                 ours |= {f["footage"] for f in m.card.get("opener", [])}
-            shown = sum(s["end"] - s["start"] for s in shots if {s.get("footage"), (s.get("beside") or {}).get("footage")} & ours)
-            if ours and shown < SHOWN - 0.05:
+            shown = [i for i, s in enumerate(shots) if {s.get("footage"), (s.get("beside") or {}).get("footage")} & ours]
+            if ours and not shown:
                 out.append(f"{why}: also show {kind} footage from the library, for {SHOWN:g} s or more")
-    return out
+            for i in shown:
+                if shots[i]["end"] - shots[i]["start"] < SHOWN - 0.05:
+                    out.append(f"the {kind} footage in shot {i + 1} is rushed: let it stay {SHOWN:g} s or more")
+                if not _fades(shots, i):
+                    out.append(f"the {kind} footage in shot {i + 1} comes and goes softly: join_to_next is fade on it and on the shot before it")
+    return list(dict.fromkeys(out))
 
 
 def inset_faults(m: Material, shots: list, sound: list) -> list[str]:
@@ -626,8 +641,8 @@ def inset_faults(m: Material, shots: list, sound: list) -> list[str]:
         out.append(f'the two side by side are on screen when they say "{words_said}", at {at:.1f} s')
     if not INSET[0] - 0.05 <= s["end"] - s["start"] <= INSET[1] + 0.05:
         out.append(f"side by side for {s['end'] - s['start']:.1f} s, it is {INSET[0]:g} to {INSET[1]:g} s")
-    if any(x.get("join_to_next", "cut") != "cut" for x in shots[max(0, i - 1):i + 1]):
-        out.append("the two side by side come and go with a plain cut")
+    if not _fades(shots, i):
+        out.append("the two side by side come and go softly: join_to_next is fade on them and on the shot before them")
     return out + _apart(m, s, s["beside"])
 
 
