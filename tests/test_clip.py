@@ -487,6 +487,15 @@ class Tools(Base):
         self.card(keep_clip="/x/final-1.mp4")
         self.assertEqual([t[0] for t in editor_tools.tools(editor_tools.Editor(self.dir))], ["view", "clip_words", "submit", "stuck"])
 
+    def test_only_a_redo_against_the_rules_may_change_nothing(self):
+        names = lambda: {t[0]: t[2] for t in editor_tools.tools(editor_tools.Editor(self.dir))}
+        self.assertNotIn("already_right", names())
+        self.card(redo=True)
+        self.assertNotIn("already_right", names())
+        self.assertIn("what_changed", names()["submit"]["required"])
+        self.card(redo=True, rules=True)
+        self.assertIn("already_right", names())
+
     def test_an_incomplete_handover_is_refused_while_the_editor_can_still_fix_it(self):
         schema = next(t[2] for t in editor_tools.tools(self.e) if t[0] == "submit")
         good = {**{k: "x" for k in schema["required"]}, "facts": [], "copy": COPY}

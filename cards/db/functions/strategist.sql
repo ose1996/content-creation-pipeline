@@ -224,10 +224,10 @@ declare p proposals; v_after numeric; v_before numeric; n int := 0; v_count int;
 begin
   for p in select * from proposals where state = 'applied' and rollback_offered_at is null and skill <> 'posting-times' for update loop
     select count(*), avg((result = 'redo')::int) into v_count, v_after from (
-      select result from punches where step = 6 and actor = 'admin' and result in ('pass', 'redo') and created_at > p.applied_at
+      select result from punches where step = 6 and actor = 'admin' and result in ('pass', 'redo') and not proof ? 'rules' and created_at > p.applied_at
        order by id limit 5) x;
     select avg((result = 'redo')::int) into v_before from (
-      select result from punches where step = 6 and actor = 'admin' and result in ('pass', 'redo') and created_at <= p.applied_at
+      select result from punches where step = 6 and actor = 'admin' and result in ('pass', 'redo') and not proof ? 'rules' and created_at <= p.applied_at
        order by id desc limit 10) x;
     if v_count = 5 and v_after >= 0.6 and v_after > coalesce(v_before, 0) then
       update proposals set rollback_offered_at = clock_timestamp() where id = p.id;

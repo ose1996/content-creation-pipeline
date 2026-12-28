@@ -16,6 +16,8 @@ begin
     r := roll_back(m.proposal_id);
   elsif m.kind = 'proposal' and p_result = 'keep' then
     r := jsonb_build_object('result', 'keep');
+  elsif m.kind = 'clip' and p_result = 'redo' and p_scope = 'rules' then      -- not the admin's words, so nothing to learn from (ADR-0034)
+    r := decide(m.card_id, m.version, 'redo', 'edit', '{"rules": true}', 'Hold it against the rules as they are now');
   elsif m.kind = 'clip' and p_result in ('pass', 'redo', 'drop') then
     r := decide(m.card_id, m.version, p_result, p_scope,
                 case when p_time is null then '{}'::jsonb else jsonb_build_object('post_time', p_time) end, p_words);

@@ -247,7 +247,7 @@ class Clips(Base):
         self.round()
         m = self.message(card)
         self.update(data=f"m{m['id']}:redo")
-        scopes = self.api.said("editMessageReplyMarkup")[-1]["reply_markup"]["inline_keyboard"][0]
+        scopes = self.api.said("editMessageReplyMarkup")[-1]["reply_markup"]["inline_keyboard"][1]
         self.assertEqual([k["text"] for k in scopes], ["The video", "Only the words", "Both"])
         self.update(data=f"m{m['id']}:copy")
         prompt = self.api.next_id
@@ -257,6 +257,20 @@ class Clips(Base):
                          [("admin", "telegram", "redo", "copy", words)])
         self.assertEqual(self.state(card)[:2], ("open", 3))
         self.assertEqual(self.message(card)["answer"]["words"], words)
+
+    def test_a_redo_against_the_rules_needs_no_words(self):
+        self.connect()
+        card = self.clip()
+        self.round()
+        m = self.message(card)
+        self.update(data=f"m{m['id']}:redo")
+        [[key], _] = self.api.said("editMessageReplyMarkup")[-1]["reply_markup"]["inline_keyboard"]
+        self.assertEqual(key["text"], "Update to my rules")
+        self.update(data=key["callback_data"])
+        self.assertIn("rules as they are now", self.api.said()[-1]["text"])
+        self.assertEqual(self.state(card)[:2], ("open", 3))
+        self.assertEqual(self.sql("select proof ? 'rules' from punches where card_id = %s and result = 'redo'", card), [(True,)])
+        self.assertEqual(self.sql("select count(*) from feedback where card_id = %s", card), [(0,)])      # nobody said anything to learn from
 
     def test_drop_needs_a_reason_and_keeps_it(self):
         self.connect()

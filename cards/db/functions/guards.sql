@@ -7,7 +7,8 @@ declare v int;
 begin
   select version into v from card_versions
    where card_id = p_card and version <> p_version and video_sha256 = p_sha and copy_hash = p_copy_hash and edit_sha256 = p_edit limit 1;
-  if found then
+  -- Held against the rules and found right: then nothing changes, and that is the answer (ADR-0034).
+  if found and not exists (select 1 from punches where card_id = p_card and version = p_version - 1 and result = 'redo' and proof ? 'rules') then
     perform refuse('unchanged', format('The video, copy and edit plan are all the same as v%s of this card', v));
   end if;
 end $$;

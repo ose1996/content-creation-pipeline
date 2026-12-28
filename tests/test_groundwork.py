@@ -500,8 +500,41 @@ class Redo(Base):
         c = {"id": 1, "type": "recipe", "label": "l", "point": "p", "start_s": 1, "end_s": 2, "source_id": 1, "stretches": [], "answers": [],
              "plan": PLAN, "last_redo": {"by": "admin", "scope": "edit", "reason": "Version 1 was better"}}
         task = agent.Agent.__new__(agent.Agent).edit_task(c, {"version": 3}, folder / "v3")
-        for text in ("Version 1 was better", "Version 2's edit: ", "title 2", "Version 1's edit, only if the note asks for it", "title 1"):
+        for text in ("Version 1 was better", "Version 2's edit: ", "title 2", "Version 1's edit, only if the note asks for it", "title 1",
+                     "First change what was asked. Then hold the rest against your skill"):
             self.assertIn(text, task)
+        told = lambda **redo: agent.Agent.__new__(agent.Agent).edit_task({**c, "last_redo": {**c["last_redo"], **redo}}, {"version": 3}, folder / "v3")
+        self.assertIn("use already_right", told(rules=True))
+        self.assertNotIn("as they are now", told(by="checks"))                       # an automatic check asks for one thing
+
+    def test_a_clip_that_keeps_to_the_rules_goes_on_as_it_is(self):
+        card = self.pick()
+        source = self.source_of(card)
+        edit = {"shots": [{"start": 10, "end": 38}], "sound": [{"start": 10, "end": 38, "at": 0, "level": 1}], "sets": [],
+                "sha256": sha("video"), "duration": 28, "file": "final-1.mp4"}
+        folder = self.home / "clips" / f"card{card}"
+        for v in ("v1", "v2"):
+            (folder / v).mkdir(parents=True)
+            (folder / v / "card.json").write_text(json.dumps({"source": source}))
+        (folder / "v1/edit.json").write_text(json.dumps(edit))
+        (folder / "v1/final-1.mp4").write_text("video")
+        self.punch("editor", card, 3, "pass", proof={"clip_path": str(folder / "v1/final-1.mp4"), "video_sha256": sha("video"), "edit_sha256": clip.plan_sha(edit),
+                                                     "duration_s": 28, "summary": "s", "copy": COPY,
+                                                     "used": [{"source": source, "start_s": 10, "end_s": 38, "how": "picture"}]})
+        self.check(card)
+        self.review(card)
+        self.con["cards_admin"].execute("select decide(%s, 1, 'redo', 'edit', '{\"rules\": true}', 'Hold it against the rules')", [card])
+        job = self.next({"editor": 60})
+        (folder / "v2/submit.json").write_text(json.dumps({"unchanged": "Every shot adds to the point."}))
+        with mock.patch.dict("os.environ", {"CARDS_TOKEN": job["token"]}), mock.patch.object(agent.profile, "complete", lambda c: c):
+            a = agent.Agent()
+            self.addCleanup(a.con.close)
+            self.assertTrue(a.card()["last_redo"]["rules"])
+            a.editor()
+        self.assertEqual(self.sql("select step, current_version from cards where id = %s", card), [(4, 2)])
+        [(path, said)] = self.sql("""select v.clip_path, p.proof -> 'handover' ->> 'what_changed' from card_versions v join punches p using (card_id, version)
+                                      where card_id = %s and version = 2 and p.step = 3 and p.result = 'pass'""", card)
+        self.assertEqual((path, said), (str(folder / "v1/final-1.mp4"), "nothing, it already keeps to your rules. Every shot adds to the point."))
 
 
     def test_a_refused_hand_in_stops_the_card_with_its_reason_instead_of_crashing(self):

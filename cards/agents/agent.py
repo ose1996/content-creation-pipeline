@@ -157,13 +157,20 @@ class Agent:
             done.rename(folder / "stuck.json")
             self.ask("ask", c["id"], v["version"], answer["stuck"])
             return
+        if "unchanged" in answer:                                 # it already keeps to the rules: the last version's clip and copy go on (ADR-0034)
+            last = folder.parent / f"v{v['version'] - 1}"
+            card, before = json.loads((folder / "card.json").read_text()), json.loads((last / "card.json").read_text())
+            card["keep_clip"] = before.get("keep_clip") or str(last / json.loads((last / "edit.json").read_text())["file"])
+            share.bring_back(c["id"], Path(card["keep_clip"]))
+            media.save(folder / "card.json", card)
+            answer = {"what_changed": f"nothing, it already keeps to your rules. {answer['unchanged']}", "copy": v["copy"]}
         material = clip.Material(folder)
         final = Path(material.card["keep_clip"]) if material.card.get("keep_clip") else None
         edit = json.loads(((final.parent if final else folder) / "edit.json").read_text())
         final = final or folder / edit["file"]
         self.ask("punch", c["id"], v["version"], 3, "pass", None, {
             "clip_path": str(final), "video_sha256": edit["sha256"], "edit_sha256": clip.plan_sha(edit), "duration_s": edit["duration"],
-            "summary": answer.get("point_in_one_sentence") or answer.get("what_changed") or "Copy changed",
+            "summary": answer.get("what_changed") or answer.get("point_in_one_sentence") or "Copy changed",
             "copy": profile.complete(answer["copy"]),
             "used": clip.used(clip.Material(final.parent), edit), "handover": {k: x for k, x in answer.items() if k != "copy"}}, None)
 
@@ -223,7 +230,7 @@ class Agent:
             "speech": json.loads(old.read_text()).get("speech", media.SMALL) if same else media.speech_model(),
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
-            "opener": opener, "must_open": bool(opener), "inset": inset, "show": show, "judge": judge, "had": had, "note": note, "topics_free": self.job.get("topics_free") or [], "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
+            "opener": opener, "must_open": bool(opener), "inset": inset, "show": show, "judge": judge, "had": had, "note": note, "redo": v["version"] > 1, "rules": bool(v["version"] > 1 and (c.get("last_redo") or {}).get("rules")), "topics_free": self.job.get("topics_free") or [], "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
             "question": plan.get("question"),
             "topics_allowed": [t["name"] for t in pack.topics() if any(t["found"].search(a["question"]) for a in c.get("answers") or [])],
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})
@@ -262,7 +269,16 @@ class Agent:
             t.append(f"A question was asked: {a['question']}\nThe answer: {a['answer']}")
         redo, before = c["last_redo"], folder.parent / f"v{n - 1}"
         if n > 1 and redo:
-            t.append(f"This is a redo. {redo['by'].capitalize()} sent version {n - 1} back ({redo['scope']}): {redo['reason']}\nChange only what was asked and keep the rest.")
+            t.append(f"This is a redo. {redo['by'].capitalize()} sent version {n - 1} back ({redo['scope']}): {redo['reason']}")
+            held = (f"your skill and these notes as they are now: they may be newer than version {n - 1}. Look at its opening, ending, cuts, every shot from the library, "
+                    "titles and copy. Change what no longer keeps to them, and keep everything else as it was.")
+            if redo.get("rules"):
+                t.append(f"Hold it against {held} If all of it is still right, use already_right.")
+            elif redo["by"] == "admin":
+                t.append(f"First change what was asked. Then hold the rest against {held} What they asked for goes before a rule."
+                         + (" Only the copy can change here: the video stays." if redo["scope"] == "copy" else ""))
+            else:
+                t.append("Change only what was asked and keep the rest.")
             for name, what in (("edit.json", "edit"), ("submit.json", "handover and copy")):
                 if (before / name).exists():
                     old = {k: x for k, x in json.loads((before / name).read_text()).items() if k not in ("sha256", "file")}

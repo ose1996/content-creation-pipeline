@@ -254,12 +254,17 @@ class Editor(Look):
                 return int(d.name[1:])
         return None
 
+    def already_right(self, why) -> str:
+        media.save(self.dir / "submit.json", {"unchanged": why})
+        return "recorded. The last version goes on as it is. You are done."
+
     def stuck(self, reason) -> str:
         media.save(self.dir / "submit.json", {"stuck": reason})
         return "recorded. You are done."
 
 
 def tools(e: Editor) -> list:
+    changed = {"what_changed": {**TEXT, "description": "what is different from the last version and why, in one or two short plain sentences for the admin"}} if e.m.card.get("redo") else {}
     copy = obj({"title": TEXT, "caption": TEXT, "hashtags": many(TEXT)})
     platforms = obj({p: copy for p in e.m.card["platforms"]})
     listed = "; ".join(f"{t['name']}: {t['facts']}" for t in pack.topics() if t.get("facts"))
@@ -323,8 +328,10 @@ def tools(e: Editor) -> list:
               "parts": many(obj({"from": NUMBER, "to": NUMBER, "what": TEXT, "point_lands_without_it": one_of("yes", "no")})), "caption_fixes": many(obj({"at": NUMBER, "heard": TEXT, "correct": TEXT}))},
              ["draft", "title", "subheader", "parts"]), e.finish),
         ("submit", "Hand over the finished clip and its copy. Ends the job.",
-         obj({"point_in_one_sentence": TEXT, "openings_considered": TEXT, "opening_and_why": TEXT, "ending_and_why": TEXT, "footage_and_why": TEXT,
+         obj({**changed, "point_in_one_sentence": TEXT, "openings_considered": TEXT, "opening_and_why": TEXT, "ending_and_why": TEXT, "footage_and_why": TEXT,
               "left_out": TEXT, "doubts": TEXT, **facts, "copy": platforms}), e.submit),
+        *([("already_right", "Everything in the last version keeps to the rules, so it goes on as it is. why: one short plain sentence for the admin. Ends the job.",
+            obj({"why": TEXT}), e.already_right)] if e.m.card.get("rules") else []),
         stuck]
 
 

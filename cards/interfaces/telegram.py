@@ -73,12 +73,16 @@ def buttons(rows) -> dict:
 
 def clip_text(con, m: dict) -> str | None:
     """None when the clip is no longer waiting for this decision."""
-    c = con.execute("""select c.label, c.plan, c.post_by, c.post_by_why, c.status, c.step, c.current_version, v.copy, v.proposed_time, v.critic_not_satisfied, v.duration_s
+    c = con.execute("""select c.label, c.plan, c.post_by, c.post_by_why, c.status, c.step, c.current_version, v.copy, v.proposed_time, v.critic_not_satisfied, v.duration_s,
+                                (select proof -> 'handover' ->> 'what_changed' from punches where card_id = c.id and version = v.version and step = 3 and result = 'pass'
+                                  order by id desc limit 1) what_changed
                          from cards c join card_versions v on v.card_id = c.id and v.version = %s where c.id = %s""",
                     [m["version"], m["card_id"]]).fetchone()
     if not c or c["status"] != "open" or c["step"] != 6 or c["current_version"] != m["version"]:
         return None
     lines = [f"#{m['card_id']} v{m['version']}: {c['label']}", m["link"], ""]
+    if c["what_changed"]:
+        lines += [f"What changed: {c['what_changed']}", ""]
     if c["plan"].get("made_for"):
         lines += [f"Made for {c['plan']['made_for'].capitalize()}: {c['plan']['made_for_why']}", ""]
     for platform, copy in sorted((c["copy"] or {}).items()):
@@ -312,7 +316,7 @@ class Chat:
             except Refused:
                 pass
         done = {"pass": self.approved(m) if result == "pass" else "",
-                "redo": "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on", "others": f"{self.approved(m)}\nOnly on {_names(m['fits'] or [])}" if result == "others" else "",
+                "redo": "Back to the Editor, which holds it against your rules as they are now" if kw.get("scope") == "rules" else "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on", "others": f"{self.approved(m)}\nOnly on {_names(m['fits'] or [])}" if result == "others" else "",
                 "yes": "Accepted. It is written into the skill in a minute", "no": "It stays set aside" if m["kind"] == "question" else "Turned down", "keep": "Kept",
                 "rollback": "The old version goes back in a minute"}[result]
         head = f"Skill change #{m['proposal_id']}" if m["kind"] == "proposal" else "Your answer" if m["kind"] == "question" else f"#{m['card_id']} v{r.get('version', m['version'])}"
@@ -349,7 +353,9 @@ class Chat:
             self.ask(chat, m, {"for": "time"}, f"#{m['card_id']}: when should it be posted? Like 2026-12-27 19:00. That approves it.")
         elif action == "redo":
             self.bot("editMessageReplyMarkup", chat_id=chat, message_id=m["chat_message_id"],
-                     reply_markup=buttons([[(text, f"m{m['id']}:{key}") for key, text in SCOPES.items()]]))
+                     reply_markup=buttons([[("Update to my rules", f"m{m['id']}:rules")], [(text, f"m{m['id']}:{key}") for key, text in SCOPES.items()]]))
+        elif action == "rules" and m["kind"] == "clip":
+            self.answer(chat, m, "redo", scope="rules")
         elif action in SCOPES:
             self.ask(chat, m, {"for": "redo", "scope": action}, f"#{m['card_id']}: what is wrong? Your words go to the Editor exactly as "
                                                                  "you write them.")

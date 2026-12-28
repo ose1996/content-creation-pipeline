@@ -201,7 +201,7 @@ begin
                 jsonb_build_object('card', c.id, 'version', cv.version, 'clip_path', cv.clip_path, 'copy', cv.copy, 'label', c.label, 'point', c.point)
               else
                 to_jsonb(c) || jsonb_build_object('version', to_jsonb(cv), 'last_redo', (
-                  select jsonb_build_object('by', p.actor, 'scope', p.scope, 'reason', p.reason) from punches p
+                  select jsonb_build_object('by', p.actor, 'scope', p.scope, 'reason', p.reason, 'rules', p.proof ? 'rules') from punches p
                    where p.card_id = c.id and p.result = 'redo' order by p.id desc limit 1),
                   'stretches', (select coalesce(jsonb_agg(to_jsonb(x) || jsonb_build_object('path', xs.path, 'content_hash', xs.content_hash, 'origin', xs.origin, 'source_kind', xs.kind,
                       'filmed_at', xs.filmed_at) order by x.n), '[]')

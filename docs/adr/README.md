@@ -38,3 +38,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0031](0031-the-editor-judges-every-clip.md) | The Editor judges every clip for what it should show, also on a redo |
 | [0032](0032-latest-and-varied-footage.md) | Physique-like footage is always the latest, lifting-like footage varies |
 | [0033](0033-shown-only-if-it-adds.md) | Lifting and physique go with an analogy only if they add to the point |
+| [0034](0034-a-redo-follows-the-rules-of-today.md) | A redo follows the rules of today, with or without a note |

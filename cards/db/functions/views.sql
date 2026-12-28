@@ -15,7 +15,7 @@ CREATE OR REPLACE VIEW cards.verdicts AS
             x.reason,
             x.created_at
            FROM cards.punches x
-          WHERE ((x.card_id = p.card_id) AND (x.version = p.version) AND (x.step = 6) AND (x.actor = 'admin'::text) AND (x.result = ANY (ARRAY['pass'::text, 'redo'::text, 'drop'::text])) AND (NOT (EXISTS ( SELECT 1
+          WHERE ((x.card_id = p.card_id) AND (x.version = p.version) AND (x.step = 6) AND (x.actor = 'admin'::text) AND (NOT (x.proof ? 'rules'::text)) AND (x.result = ANY (ARRAY['pass'::text, 'redo'::text, 'drop'::text])) AND (NOT (EXISTS ( SELECT 1
                    FROM cards.reversals v
                   WHERE (v.punch_id = x.id)))))
           ORDER BY x.id DESC

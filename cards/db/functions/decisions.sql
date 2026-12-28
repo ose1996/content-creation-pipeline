@@ -12,7 +12,7 @@ begin
   if p_result is distinct from 'drop' then
     if p_result = 'stuck' then perform refuse('bad_result', 'Use hold to keep a clip waiting'); end if;
     r := do_punch(c, p_version, 6, 'admin', v_via, null, p_result, p_scope, p_proof, p_reason);
-    if p_result = 'redo' then                                    -- the admin's words, kept for the Strategist (ADR-0015)
+    if p_result = 'redo' and not coalesce(p_proof, '{}') ? 'rules' then                                    -- the admin's words, kept for the Strategist (ADR-0015)
       perform add_feedback('redo', p_reason, v_via, c.id, p_version, (r ->> 'punch')::bigint);
     end if;
     return r;
