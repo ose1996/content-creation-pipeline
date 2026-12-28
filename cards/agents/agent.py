@@ -190,9 +190,8 @@ class Agent:
         inset = bool(plain and pack.inset() and pack.inset()["found"].search(said))
         note = (c.get("last_redo") or {}).get("reason") or ""
         show = [{k: x[k] for k in ("kinds", "about", "words") if x.get(k)} for x in pack.show() if plain and not keep and (
-            x["found"] and x["found"].search(said) or plan.get(x.get("plan")) or x["in_note"] and x["in_note"].search(note))]
-        judge = [{k: x[k] for k in ("kinds", "about", "plan", "judge")} for x in pack.show() if plain and not keep and x.get("plan")      # ADR-0031
-                 and not any(x["about"] == y["about"] for y in show)]
+            x["found"] and x["found"].search(said))]
+        judge = [{k: x[k] for k in ("kinds", "about", "plan", "judge")} for x in pack.show() if plain and not keep and x.get("plan")]     # ADR-0031, ADR-0033
         opener = [] if inset else opener[:6]                      # the two side by side already show it
         subject = p["types"].get(c["type"], {}).get("opener") == "subject"
         library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != opening or subject]
@@ -245,7 +244,10 @@ class Agent:
         card = json.loads((folder / "card.json").read_text())
         inset = card.get("inset")
         for x in card.get("show") or []:
-            t.append(f"This clip is about {x['about']}{': ' + plan['analogy'] if plan.get('analogy') and not x.get('words') else ''}. {clip.how_to_show(x)}")
+            t.append(f"This clip is about {x['about']}. {clip.how_to_show(x)}")
+        for x in card.get("judge") or []:
+            if plan.get(x["plan"]):
+                t.append(f"The Producer found {x['about']} in it: {plan[x['plan']]} Decide in the opening tool whether {' or '.join(x['kinds'])} footage adds to the point.")
         if inset:
             t.append(f"They talk about {pack.inset()['about']} here. If you keep those words, show an older and a recent {compare['kind']} shot side by side while they "
                      f"are said: one shot with beside, {clip.INSET[0]:g} to {clip.INSET[1]:g} s, that fades in and out. The days are written above them for you, and the voice carries on.")

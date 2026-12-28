@@ -16,10 +16,9 @@ pack.json
                measurements known for it. inset: any other clip shows the two side by side when these words are said (ADR-0026)
   kinds        {"name": {"about", "views", "keep", "dated", "latest", "varied"}}: footage. latest: clips always show what was filmed last, and may
                repeat it. varied: a clip shows one that was used least, and never one another clip is being made with (ADR-0032)
-  show         [{"kinds": [...], "about", "words": regex, "plan": name, "asked": regex, "judge"}]: a clip in which these words are said also shows
-               footage of each kind (ADR-0026). With plan instead, one whose plan has that field, because it takes judgment to see it;
-               asked: words in the admin's note on a redo that say the same (ADR-0027). judge: what the Editor is asked
-               when nobody said so before, for every edit (ADR-0031)
+  show         [{"kinds": [...], "about", "words": regex}]: a clip in which these words are said also shows footage of each kind (ADR-0026).
+               [{"kinds": [...], "about", "plan": name, "judge"}]: judge is what the Editor is asked in every edit, to see if the clip has it. If so the
+               Editor decides which of the kinds add to the point, or none (ADR-0033). The Producer may have written it in the plan under that name
   types        {"name": {"about", "opener": "always" | "may" | "subject" | "never", "topic", "retired"}}: video types
 """
 from functools import cache
@@ -61,7 +60,7 @@ def _read(path: Path, stamp: float) -> dict:
     for x in p.setdefault("show", []):
         if not set(x["kinds"]) <= set(p["kinds"]) or not (x.get("words") or x.get("plan") and x.get("judge")):
             raise ValueError("pack: show: kinds must be footage kinds, with words, or plan and judge, to say when")
-        x["found"], x["in_note"] = (re.compile(x[k], re.I) if x.get(k) else None for k in ("words", "asked"))
+        x["found"] = re.compile(x["words"], re.I) if x.get("words") else None
     if (p.get("comparison") or {}).get("inset"):
         p["comparison"]["inset"]["found"] = re.compile(p["comparison"]["inset"]["words"], re.I)
     for name, t in p["topics"].items():

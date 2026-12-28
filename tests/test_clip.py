@@ -348,9 +348,15 @@ class Show(Base):
         tool = next(t for t in editor_tools.tools(e) if t[0] == "opening")
         self.assertIn("analogy", tool[2]["required"])
         plan = dict(strongest_line=line, why_it_matters=line, first_proof=line, considered="x")
-        self.assertNotIn("process", e.opening(**plan, analogy=" "))
+        self.assertNotIn("process", e.opening(**plan, analogy={"what": " ", "adds": ["process"], "why": ""}))
         self.assertEqual(faults({"start": 0.8, "end": 7.5}), "")
-        self.assertIn("Show process and bake footage", e.opening(**plan, analogy="Dough is compared with a muscle"))
+        found = {"what": "Dough is compared with a muscle", "why": "the hands show the work"}
+        with self.assertRaisesRegex(ValueError, "why"):
+            e.opening(**plan, analogy={**found, "adds": [], "why": ""})
+        self.assertNotIn("Show", e.opening(**plan, analogy={**found, "adds": []}))                # it adds nothing, so nothing is asked
+        self.assertEqual(faults({"start": 0.8, "end": 7.5}), "")
+        self.assertIn("Show process footage", e.opening(**plan, analogy={**found, "adds": ["process"]}))      # one of the two is enough
+        self.assertEqual(faults(hands, {"start": 0.8, "end": 5}), "")
         self.assertIn("also show process", faults({"start": 0.8, "end": 7.5}))
         with self.assertRaisesRegex(ValueError, "also show process"):
             e.draft([{"start": 0.8, "end": 7.5}], voice, [])

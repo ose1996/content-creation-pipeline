@@ -608,10 +608,10 @@ def how_to_show(want: dict) -> str:
 
 
 def wanted(m: Material) -> list[dict]:
-    """What the clip has to show: known before the edit, or found by the Editor in its plan (ADR-0031)."""
+    """What the clip has to show: what its words ask for, and what the Editor decided in its plan adds to the point (ADR-0031, ADR-0033)."""
     f = m.folder / "opening.json"
     found = json.loads(f.read_text()).get("about") or {} if f.exists() else {}
-    return [*(m.card.get("show") or []), *(x for x in m.card.get("judge") or [] if (found.get(x["plan"]) or "").strip())]
+    return [*(m.card.get("show") or []), *({**x, "kinds": adds} for x in m.card.get("judge") or [] if (adds := (found.get(x["plan"]) or {}).get("adds")))]
 
 
 def show_faults(m: Material, shots: list, sound: list) -> list[str]:

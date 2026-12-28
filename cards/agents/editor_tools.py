@@ -89,9 +89,13 @@ class Editor(Look):
 
     def opening(self, **plan) -> str:
         judged = {x["plan"]: x for x in self.m.card.get("judge") or []}
-        about = {k: plan.pop(k, "") for k in judged}
+        about = {k: plan.pop(k, None) or {"what": "", "adds": [], "why": ""} for k in judged}
+        for k, x in about.items():
+            if x["what"].strip() and not x["why"].strip():
+                raise ValueError(f"{k}: why does that footage add to the point, or why is it better without")
+            x["adds"] = list(dict.fromkeys(x["adds"])) if x["what"].strip() else []
         media.save(self.dir / "opening.json", {**plan, "about": about})
-        return " ".join(["saved.", *(f"So it is about {judged[k]['about']}. {clip.how_to_show(judged[k])}" for k, said in about.items() if said.strip()),
+        return " ".join(["saved.", *(f"So it is about {judged[k]['about']}. {clip.how_to_show({**judged[k], 'kinds': x['adds']})}" for k, x in about.items() if x["adds"]),
                          "Now make the draft; it tells you when each line is heard."])
 
     def draft(self, shots, sound, sets) -> str:
@@ -293,8 +297,10 @@ def tools(e: Editor) -> list:
         ("opening", "Plan the first 15 seconds as one piece, before the first draft: 0-3 s their strongest line on the point, 3-8 s why it matters, 8-15 s "
          "the first proof or useful detail. said: their exact words, empty if the picture does it alone; shown: what is on screen. "
          "considered: the other openings you weighed and why this one wins. Call it again if the plan changes."
-         + "".join(f" {x['plan']}: {x['judge']}" for x in e.m.card.get("judge") or []),
-         obj({**{k: obj({"said": TEXT, "shown": TEXT}) for k in OPENING}, "considered": TEXT, **{x["plan"]: TEXT for x in e.m.card.get("judge") or []}}), e.opening),
+         + "".join(f" {x['plan']}: what: {x['judge']} adds: which of {', '.join(x['kinds'])} footage makes that point clearer or stronger for a stranger: one, more, or none. "
+                   "Take one only if the viewer understands or believes the point better by seeing it; none is a good answer, their face can carry it. why: what it adds, "
+                   "or why it is better without." for x in e.m.card.get("judge") or []),
+         obj({**{k: obj({"said": TEXT, "shown": TEXT}) for k in OPENING}, "considered": TEXT, **{x["plan"]: obj({"what": TEXT, "adds": many(one_of(*x["kinds"])), "why": TEXT}) for x in e.m.card.get("judge") or []}}), e.opening),
         ("draft", 'Put a version together without title or captions. Shots play one after another; "at" is seconds into the clip. The picture is silent, '
          "so list every sound you want, the shots' own sound included. level 1 = the voice, about 0.1 = low under it. A join takes no extra time "
          '(dissolve 0.27 s, fade 0.5 s). "sets": every continuous action the clip shows whole, from its start to its end, in seconds of its video; empty if none. '

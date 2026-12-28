@@ -94,7 +94,6 @@
   },
   {
    "plan": "analogy",
-   "asked": "\\banalog",
    "judge": "the comparison the talk makes its point through, as one plain sentence: what is compared with what. Empty if there is none; a passing figure of speech is not one.",
    "kinds": [
     "process",
