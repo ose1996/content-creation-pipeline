@@ -188,6 +188,8 @@ class Agent:
         note = (c.get("last_redo") or {}).get("reason") or ""
         show = [{k: x[k] for k in ("kinds", "about", "words") if x.get(k)} for x in pack.show() if plain and not keep and (
             x["found"] and x["found"].search(said) or plan.get(x.get("plan")) or x["in_note"] and x["in_note"].search(note))]
+        judge = [{k: x[k] for k in ("kinds", "about", "plan", "judge")} for x in pack.show() if plain and not keep and x.get("plan")      # ADR-0031
+                 and not any(x["about"] == y["about"] for y in show)]
         opener = [] if inset else opener[:6]                      # the two side by side already show it
         subject = p["types"].get(c["type"], {}).get("opener") == "subject"
         library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != opening or subject]
@@ -196,6 +198,9 @@ class Agent:
         for kind in dict.fromkeys(k for x in show for k in x["kinds"]):          # how it is now, so no old photos unless they are compared
             library = [f for f in self.ask("find_footage", kind) if inset or not (f.get("details") or {}).get("photo")] + [
                 f for f in library if f["kind"] != kind]
+        for kind in dict.fromkeys(k for x in judge for k in x["kinds"]):         # there in case the Editor finds it is needed, or the note asks for it
+            if not any(f["kind"] == kind for f in library):
+                library += [f for f in self.ask("find_footage", kind) if not (f.get("details") or {}).get("photo")]
         matched = {f["footage"]: f["use"] for f in plan.get("footage") or [] if f.get("footage") is not None}     # what the Producer's match pass chose (ADR-0016)
         for f in library:
             if f["footage"] in matched:
@@ -212,7 +217,7 @@ class Agent:
             "speech": json.loads(old.read_text()).get("speech", media.SMALL) if same else media.speech_model(),
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
-            "opener": opener, "must_open": bool(opener), "inset": inset, "show": show, "topics_free": self.job.get("topics_free") or [], "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
+            "opener": opener, "must_open": bool(opener), "inset": inset, "show": show, "judge": judge, "topics_free": self.job.get("topics_free") or [], "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
             "question": plan.get("question"),
             "topics_allowed": [t["name"] for t in pack.topics() if any(t["found"].search(a["question"]) for a in c.get("answers") or [])],
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})
@@ -233,8 +238,7 @@ class Agent:
         card = json.loads((folder / "card.json").read_text())
         inset = card.get("inset")
         for x in card.get("show") or []:
-            t.append(f"This clip is about {x['about']}{': ' + plan['analogy'] if plan.get('analogy') and not x.get('words') else ''}. Show {' and '.join(x['kinds'])} footage from the "
-                     f"library with it, each for {clip.SHOWN:g} s or more in one shot, over the words it goes with, one that was used least. It fades in and fades out (join_to_next fade, also on the shot before it), and never feels rushed. The voice carries on, and their face still leads.")
+            t.append(f"This clip is about {x['about']}{': ' + plan['analogy'] if plan.get('analogy') and not x.get('words') else ''}. {clip.how_to_show(x)}")
         if inset:
             t.append(f"They talk about {pack.inset()['about']} here. If you keep those words, show an older and a recent {compare['kind']} shot side by side while they "
                      f"are said: one shot with beside, {clip.INSET[0]:g} to {clip.INSET[1]:g} s, that fades in and out. The days are written above them for you, and the voice carries on.")

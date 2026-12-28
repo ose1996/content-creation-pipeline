@@ -14,9 +14,10 @@ pack.json
   comparison   {"type", "kind", "days", "measurements": [{"name", "unit", "say": [...], "least", "most", "needed"}],
                "inset": {"words": regex, "about"}}: two shots of one kind at least days apart, labelled with their day and the
                measurements known for it. inset: any other clip shows the two side by side when these words are said (ADR-0026)
-  show         [{"kinds": [...], "about", "words": regex, "plan": name, "asked": regex}]: a clip in which these words are said also shows
+  show         [{"kinds": [...], "about", "words": regex, "plan": name, "asked": regex, "judge"}]: a clip in which these words are said also shows
                footage of each kind (ADR-0026). With plan instead, one whose plan has that field, because it takes judgment to see it;
-               asked: words in the admin's note on a redo that say the same (ADR-0027)
+               asked: words in the admin's note on a redo that say the same (ADR-0027). judge: what the Editor is asked
+               when nobody said so before, for every edit (ADR-0031)
   types        {"name": {"about", "opener": "always" | "may" | "subject" | "never", "topic", "retired"}}: video types
 """
 from functools import cache
@@ -56,8 +57,8 @@ def _read(path: Path, stamp: float) -> dict:
     if p.get("comparison") and p["comparison"]["type"] not in p["types"]:
         raise ValueError(f"pack: comparison: there is no type {p['comparison']['type']}")
     for x in p.setdefault("show", []):
-        if not set(x["kinds"]) <= set(p["kinds"]) or not (x.get("words") or x.get("plan")):
-            raise ValueError("pack: show: kinds must be footage kinds, with words or plan to say when")
+        if not set(x["kinds"]) <= set(p["kinds"]) or not (x.get("words") or x.get("plan") and x.get("judge")):
+            raise ValueError("pack: show: kinds must be footage kinds, with words, or plan and judge, to say when")
         x["found"], x["in_note"] = (re.compile(x[k], re.I) if x.get(k) else None for k in ("words", "asked"))
     if (p.get("comparison") or {}).get("inset"):
         p["comparison"]["inset"]["found"] = re.compile(p["comparison"]["inset"]["words"], re.I)

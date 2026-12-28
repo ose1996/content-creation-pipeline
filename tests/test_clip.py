@@ -342,6 +342,18 @@ class Show(Base):
         self.assertRegex(faults({"start": 0.8, "end": 7.5}), "about a comparison: also show process .*about a comparison: also show bake")
         self.assertRegex(faults(hands, {"start": 0.8, "end": 5}), "^this clip is about a comparison: also show bake[^;]*$")
         self.assertEqual(faults(hands, {**self.new, "end": 5, "join_to_next": "fade"}, {"start": 0.8, "end": 3}), "")
+        self.card(type="live_moment", footage=[*self.rows, {**self.rows[3], "footage": 60, "kind": "process"}],     # nobody said so before: the Editor is asked
+                  judge=[{"kinds": ["process", "bake"], "about": "a comparison", "plan": "analogy", "judge": "what is compared with what"}])
+        e, line = editor_tools.Editor(self.dir), {"said": "", "shown": "x"}
+        tool = next(t for t in editor_tools.tools(e) if t[0] == "opening")
+        self.assertIn("analogy", tool[2]["required"])
+        plan = dict(strongest_line=line, why_it_matters=line, first_proof=line, considered="x")
+        self.assertNotIn("process", e.opening(**plan, analogy=" "))
+        self.assertEqual(faults({"start": 0.8, "end": 7.5}), "")
+        self.assertIn("Show process and bake footage", e.opening(**plan, analogy="Dough is compared with a muscle"))
+        self.assertIn("also show process", faults({"start": 0.8, "end": 7.5}))
+        with self.assertRaisesRegex(ValueError, "also show process"):
+            e.draft([{"start": 0.8, "end": 7.5}], voice, [])
         self.card(type="live_moment", footage=[], show=[{"kinds": ["process"], "about": "a comparison"}])
         self.assertEqual(faults({"start": 0.8, "end": 7.5}), "")                  # the library has none, so nothing holds the clip
 

@@ -597,10 +597,22 @@ def _fades(shots: list, i: int) -> bool:
     return all(s.get("join_to_next") == "fade" for s in shots[max(0, i - 1):i + 1] if s is not shots[-1])
 
 
+def how_to_show(want: dict) -> str:
+    return (f"Show {' and '.join(want['kinds'])} footage from the library with it, each for {SHOWN:g} s or more in one shot, over the words it goes with, one that was "
+            "used least. It fades in and fades out (join_to_next fade, also on the shot before it), and never feels rushed. The voice carries on, and their face still leads.")
+
+
+def wanted(m: Material) -> list[dict]:
+    """What the clip has to show: known before the edit, or found by the Editor in its plan (ADR-0031)."""
+    f = m.folder / "opening.json"
+    found = json.loads(f.read_text()).get("about") or {} if f.exists() else {}
+    return [*(m.card.get("show") or []), *(x for x in m.card.get("judge") or [] if (found.get(x["plan"]) or "").strip())]
+
+
 def show_faults(m: Material, shots: list, sound: list) -> list[str]:
     """A clip that says or does what the pack names also shows the footage that goes with it (ADR-0026, ADR-0027)."""
     out, total = [], timeline(shots)[-1][1] / FPS
-    for want in m.card.get("show") or []:
+    for want in wanted(m):
         why = f"this clip is about {want['about']}"
         if want.get("words"):
             if not (named := _when_said(m, sound, total, re.compile(want["words"], re.I))):
@@ -627,7 +639,7 @@ def inset_faults(m: Material, shots: list, sound: list) -> list[str]:
     times = timeline(shots)
     named = _when_said(m, sound, times[-1][1] / FPS, pack.inset()["found"])
     chosen = {f["footage"] for f in m.card.get("footage", []) if f["kind"] == kind and not f.get("for_this")}
-    out = [f"the {kind} footage is only for the two side by side"] if not any(kind in x["kinds"] for x in m.card.get("show") or []) and any(s.get("footage") in chosen and not s.get("beside") for s in shots) else []
+    out = [f"the {kind} footage is only for the two side by side"] if not any(kind in x["kinds"] for x in wanted(m)) and any(s.get("footage") in chosen and not s.get("beside") for s in shots) else []
     if not named:
         return out + (["the two side by side belong to words this edit doesn't have"] if pairs else [])
     at, words_said = named[0]
