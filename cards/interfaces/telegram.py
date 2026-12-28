@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import signal
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -272,10 +273,12 @@ class Chat:
             q = u["callback_query"]
             if not o or q["from"]["id"] != o["user_id"]:
                 return
+            log.info("pressed %s", q.get("data"))
             try:
-                self.press(o["chat_id"], q)
-            finally:
-                self.bot("answerCallbackQuery", callback_query_id=q["id"])
+                self.bot("answerCallbackQuery", callback_query_id=q["id"])       # first, so the button never seems to hang
+            except Refused as e:                                  # pressed too long ago to answer; it still counts
+                log.warning("%s", e)
+            self.press(o["chat_id"], q)
         elif "message" in u and "text" in u["message"]:
             msg = u["message"]
             if not o:
@@ -404,6 +407,24 @@ class Chat:
 
 # ---------------------------------------------------------------- running
 
+def sending(bot: Bot, stop: threading.Event) -> None:
+    """Uploads and sends what is due, beside the listening: an upload takes minutes, and a press has to be answered at once (ADR-0035)."""
+    wait = 1
+    while not stop.is_set():
+        try:
+            with server.connect("cards_telegram", row_factory=dict_row) as con:
+                while not stop.is_set():
+                    con.execute("select telegram_take()")
+                    if (o := con.execute("select chat_id from telegram_owner").fetchone()):
+                        send_due(con, bot, o["chat_id"])
+                    wait = 1
+                    stop.wait(POLL)
+        except Exception as e:                                    # whatever it is, sending goes on; the bot must not go quiet
+            log.warning("sending: %s; trying again in %s s", e, wait)
+            stop.wait(wait)
+            wait = min(wait * 2, 300)
+
+
 def main() -> int:
     logging.basicConfig(filename=server.home() / "logs/telegram.log", level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
@@ -412,15 +433,13 @@ def main() -> int:
         log.error("no token: run cards telegram setup")
         return 1
     bot, offset, wait = Bot(token), None, 1
+    threading.Thread(target=sending, args=(bot, threading.Event()), daemon=True).start()
     log.info("listening")
     while True:
         try:
             with server.connect("cards_telegram", row_factory=dict_row) as con:
                 chat = Chat(con, bot)
                 while True:
-                    con.execute("select telegram_take()")
-                    if (o := chat.owner()):
-                        send_due(con, bot, o["chat_id"])
                     for u in bot("getUpdates", timeout=POLL, allowed_updates=["message", "callback_query"],
                                  **({"offset": offset} if offset else {})):
                         offset = u["update_id"] + 1

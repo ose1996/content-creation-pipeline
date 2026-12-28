@@ -39,3 +39,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0032](0032-latest-and-varied-footage.md) | Physique-like footage is always the latest, lifting-like footage varies |
 | [0033](0033-shown-only-if-it-adds.md) | Lifting and physique go with an analogy only if they add to the point |
 | [0034](0034-a-redo-follows-the-rules-of-today.md) | A redo follows the rules of today, with or without a note |
+| [0035](0035-the-bot-listens-while-it-sends.md) | The Telegram bot listens while it sends |

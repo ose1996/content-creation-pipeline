@@ -272,6 +272,45 @@ class Clips(Base):
         self.assertEqual(self.sql("select proof ? 'rules' from punches where card_id = %s and result = 'redo'", card), [(True,)])
         self.assertEqual(self.sql("select count(*) from feedback where card_id = %s", card), [(0,)])      # nobody said anything to learn from
 
+    def test_a_press_is_answered_while_a_clip_uploads(self):
+        self.connect()
+        first = self.clip()
+        self.round()
+        self.clip("another")
+        busy, go, stop = threading.Event(), threading.Event(), threading.Event()
+
+        def slow(*_):
+            busy.set()
+            go.wait(20)
+            return "https://drive.example/late"
+        with mock.patch.object(telegram.share, "upload", slow):
+            t = threading.Thread(target=telegram.sending, args=(self.bot, stop))
+            t.start()
+            try:
+                self.assertTrue(busy.wait(10))
+                self.update(data=f"m{self.message(first)['id']}:pass")
+                self.assertEqual(self.sql("select result from punches where card_id = %s and step = 6", first), [("pass",)])
+                self.assertFalse(go.is_set())
+            finally:
+                stop.set()
+                go.set()
+                t.join(20)
+        self.assertIn("https://drive.example/late", self.api.said()[-1]["text"])
+
+    def test_a_press_counts_even_when_it_is_too_old_to_answer(self):
+        self.connect()
+        card = self.clip()
+        self.round()
+        real = self.chat.bot
+
+        def bot(method, **params):
+            if method == "answerCallbackQuery":
+                raise telegram.Refused("query is too old")
+            return real(method, **params)
+        with mock.patch.object(self.chat, "bot", bot), self.assertLogs("telegram", "WARNING"):
+            self.update(data=f"m{self.message(card)['id']}:pass")
+        self.assertEqual(self.sql("select result from punches where card_id = %s and step = 6", card), [("pass",)])
+
     def test_drop_needs_a_reason_and_keeps_it(self):
         self.connect()
         card = self.clip()
