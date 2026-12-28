@@ -588,15 +588,22 @@ def _when_said(m: Material, sound: list, total: float, found: re.Pattern) -> lis
 
 
 def show_faults(m: Material, shots: list, sound: list) -> list[str]:
-    """A clip in which the pack's words are said also shows the footage that goes with them (ADR-0026)."""
-    want = pack.show()
-    if not (want and m.card.get("show")) or not (named := _when_said(m, sound, timeline(shots)[-1][1] / FPS, want["found"])):
-        return []
-    ours = {f["footage"] for f in m.card.get("footage", []) if f["kind"] == want["kind"]}
-    if (pack.opener() or {}).get("kind") == want["kind"]:
-        ours |= {f["footage"] for f in m.card.get("opener", [])}
-    shown = sum(s["end"] - s["start"] for s in shots if {s.get("footage"), (s.get("beside") or {}).get("footage")} & ours)
-    return [] if shown >= SHOWN - 0.05 else [f'at {named[0][0]:.1f} s they say "{named[0][1]}": also show recent {want["kind"]} footage in this clip, for {SHOWN:g} s or more']
+    """A clip that says or does what the pack names also shows the footage that goes with it (ADR-0026, ADR-0027)."""
+    out, total = [], timeline(shots)[-1][1] / FPS
+    for want in m.card.get("show") or []:
+        why = f"this clip is about {want['about']}"
+        if want.get("words"):
+            if not (named := _when_said(m, sound, total, re.compile(want["words"], re.I))):
+                continue                                          # those words were cut
+            why = f'at {named[0][0]:.1f} s they say "{named[0][1]}"'
+        for kind in want["kinds"]:
+            ours = {f["footage"] for f in m.card.get("footage", []) if f["kind"] == kind}
+            if (pack.opener() or {}).get("kind") == kind:
+                ours |= {f["footage"] for f in m.card.get("opener", [])}
+            shown = sum(s["end"] - s["start"] for s in shots if {s.get("footage"), (s.get("beside") or {}).get("footage")} & ours)
+            if ours and shown < SHOWN - 0.05:
+                out.append(f"{why}: also show {kind} footage from the library, for {SHOWN:g} s or more")
+    return out
 
 
 def inset_faults(m: Material, shots: list, sound: list) -> list[str]:
@@ -605,7 +612,7 @@ def inset_faults(m: Material, shots: list, sound: list) -> list[str]:
     times = timeline(shots)
     named = _when_said(m, sound, times[-1][1] / FPS, pack.inset()["found"])
     chosen = {f["footage"] for f in m.card.get("footage", []) if f["kind"] == kind and not f.get("for_this")}
-    out = [f"the {kind} footage is only for the two side by side"] if not m.card.get("show") and any(s.get("footage") in chosen and not s.get("beside") for s in shots) else []
+    out = [f"the {kind} footage is only for the two side by side"] if not any(kind in x["kinds"] for x in m.card.get("show") or []) and any(s.get("footage") in chosen and not s.get("beside") for s in shots) else []
     if not named:
         return out + (["the two side by side belong to words this edit doesn't have"] if pairs else [])
     at, words_said = named[0]

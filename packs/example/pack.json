@@ -83,11 +83,24 @@
    }
   ]
  },
- "show": {
-  "words": "\\bpush\\s+up\\b",
-  "kind": "bake",
-  "about": "how a loaf rises"
- },
+ "show": [
+  {
+   "words": "\\bpush\\s+up\\b",
+   "kinds": [
+    "bake"
+   ],
+   "about": "how a loaf rises"
+  },
+  {
+   "plan": "analogy",
+   "asked": "\\banalog",
+   "kinds": [
+    "process",
+    "bake"
+   ],
+   "about": "a comparison"
+  }
+ ],
  "types": {
   "live_moment": {
    "about": "A question answered or a conversation from a live: the whole exchange",

@@ -16,7 +16,7 @@ def main() -> None:
         media.save(out, {"platform": platform, "why": why, "how": how})
         return "recorded. You are done."
     serve([("answer", "platform: the one this clip is made for. why: one plain sentence, for the admin. how: at most four short sentences for the "
-            "Editor on the opening, length, pace and title.", obj({"platform": one_of(*profile.PLATFORMS), "why": TEXT, "how": TEXT}), answer)],
+            "Editor on the opening, pace and title. How long it runs and which parts stay is up to the Editor.", obj({"platform": one_of(*profile.PLATFORMS), "why": TEXT, "how": TEXT}), answer)],
           os.environ["WHO"])
 
 

@@ -313,13 +313,26 @@ class Show(Base):
         self.comparison()
         voice, talk, cutaway = [{"start": 0.8, "end": 7.5, "at": 0}], {"start": 0.8, "end": 4.8}, {**self.new, "end": 3.7}
         faults = lambda *shots: "; ".join(clip.show_faults(self.m, list(shots), voice))
-        self.card(type="live_moment", footage=self.rows, show=True)
-        self.assertIn('they say "push up": also show recent bake', faults({"start": 0.8, "end": 7.5}))
+        self.card(type="live_moment", footage=self.rows, show=[{"words": r"\bpush\s+up\b", "kinds": ["bake"], "about": "how a loaf rises"}])
+        self.assertIn('they say "push up": also show bake', faults({"start": 0.8, "end": 7.5}))
         self.assertIn("also show", faults(talk, {**cutaway, "end": 2}, {"start": 5.8, "end": 7.5}))
         self.assertEqual(faults(talk, cutaway), "")
         self.assertEqual(faults(talk), "")                                       # those words are not in this edit
         self.card(type="live_moment", footage=self.rows)
         self.assertEqual(faults({"start": 0.8, "end": 7.5}), "")
+
+    def test_an_analogy_shows_each_kind(self):
+        self.comparison()
+        voice = [{"start": 0.8, "end": 7.5, "at": 0}]
+        hands = {"footage": 60, "source": 2, "start": 1, "end": 3}
+        self.card(type="live_moment", footage=[*self.rows, {**self.rows[3], "footage": 60, "kind": "process"}],
+                  show=[{"kinds": ["process", "bake"], "about": "a comparison"}])
+        faults = lambda *shots: "; ".join(clip.show_faults(self.m, list(shots), voice))
+        self.assertRegex(faults({"start": 0.8, "end": 7.5}), "about a comparison: also show process .*about a comparison: also show bake")
+        self.assertRegex(faults(hands, {"start": 0.8, "end": 5}), "^this clip is about a comparison: also show bake[^;]*$")
+        self.assertEqual(faults(hands, self.new, {"start": 0.8, "end": 3}), "")
+        self.card(type="live_moment", footage=[], show=[{"kinds": ["process"], "about": "a comparison"}])
+        self.assertEqual(faults({"start": 0.8, "end": 7.5}), "")                  # the library has none, so nothing holds the clip
 
 
 class Opening(Base):

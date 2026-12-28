@@ -184,15 +184,18 @@ class Agent:
         said = " ".join([c.get("label") or "", c.get("point") or "", plan.get("hook") or "", *(x[2] for s in [c, *(s for s in c["stretches"] if s["use"] != "picture")] for x in self.transcript_of(s)
                         if x[1] > float(s["start_s"]) - 5 and x[0] < float(s["end_s"]) + 5)]) if not keep else ""
         plain = not (compare and c["type"] == compare["type"])     # ADR-0026: what the words in it ask to be shown
-        inset, show = (bool(plain and x and x["found"].search(said)) for x in (pack.inset(), pack.show()))
+        inset = bool(plain and pack.inset() and pack.inset()["found"].search(said))
+        note = (c.get("last_redo") or {}).get("reason") or ""
+        show = [{k: x[k] for k in ("kinds", "about", "words") if x.get(k)} for x in pack.show() if plain and not keep and (
+            x["found"] and x["found"].search(said) or plan.get(x.get("plan")) or x["in_note"] and x["in_note"].search(note))]
         opener = [] if inset else opener[:6]                      # the two side by side already show it
         subject = p["types"].get(c["type"], {}).get("opener") == "subject"
         library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != opening or subject]
         if compare and (inset or c["type"] == compare["type"]) and not keep:  # asked for by itself, or the oldest would fall off the end of the list
             library = self.ask("find_footage", compare["kind"]) + [f for f in library if f["kind"] != compare["kind"]]
-        if show and not inset:                                    # how it is now, so no old photos
-            library = [f for f in self.ask("find_footage", pack.show()["kind"]) if not (f.get("details") or {}).get("photo")] + [
-                f for f in library if f["kind"] != pack.show()["kind"]]
+        for kind in dict.fromkeys(k for x in show for k in x["kinds"]):          # how it is now, so no old photos unless they are compared
+            library = [f for f in self.ask("find_footage", kind) if inset or not (f.get("details") or {}).get("photo")] + [
+                f for f in library if f["kind"] != kind]
         matched = {f["footage"]: f["use"] for f in plan.get("footage") or [] if f.get("footage") is not None}     # what the Producer's match pass chose (ADR-0016)
         for f in library:
             if f["footage"] in matched:
@@ -229,9 +232,9 @@ class Agent:
                      "beside each other, while they keep talking. The day and measurements are written above for you, and the title leaves when the first one comes.")
         card = json.loads((folder / "card.json").read_text())
         inset = card.get("inset")
-        if card.get("show"):
-            t.append(f"They talk about {pack.show()['about']} here. Show it too: the newest {pack.show()['kind']} footage for {clip.SHOWN:g} s or more, near those words, "
-                     "and keep the rest of the picture on what the talk itself shows.")
+        for x in card.get("show") or []:
+            t.append(f"This clip is about {x['about']}{': ' + plan['analogy'] if plan.get('analogy') and not x.get('words') else ''}. Show {' and '.join(x['kinds'])} footage from the "
+                     f"library with it, each for {clip.SHOWN:g} s or more, over the words it goes with, one that was used least. The voice carries on, and their face still leads.")
         if inset:
             t.append(f"They talk about {pack.inset()['about']} here. If you keep those words, show an older and a recent {compare['kind']} shot side by side while they "
                      "are said: one shot with beside. The days are written above them for you, and the voice carries on.")

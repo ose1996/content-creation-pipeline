@@ -105,7 +105,7 @@ def main() -> None:
                  ("posted", "What was already posted. Optionally only what matches some words.", obj({"words": TEXT}, []), p.posted),
                  ("shelf", "What from this video is already on the shelf.", obj({}), p.shelf),
                  ("pick", "Make a moment a card for the Editor. plan: hook, stay, and as needed question, opener, opener_why, stretches, footage, "
-                          "post_by and post_by_why. "
+                          "post_by and post_by_why, and what the creator's notes ask for. "
                           "moment: its number, if it came from the words pass.",
                   obj({"label": TEXT, "start": NUMBER, "end": NUMBER, "point": TEXT, "why": TEXT, "type": TEXT, "plan": ANY, "moment": NUMBER},
                       ["label", "start", "end", "point", "why", "type", "plan"]), pick),

@@ -14,8 +14,9 @@ pack.json
   comparison   {"type", "kind", "days", "measurements": [{"name", "unit", "say": [...], "least", "most", "needed"}],
                "inset": {"words": regex, "about"}}: two shots of one kind at least days apart, labelled with their day and the
                measurements known for it. inset: any other clip shows the two side by side when these words are said (ADR-0026)
-  show         {"words": regex, "kind", "about"}: a clip in which these words are said also shows footage of this kind, once or more
-               (ADR-0026)
+  show         [{"kinds": [...], "about", "words": regex, "plan": name, "asked": regex}]: a clip in which these words are said also shows
+               footage of each kind (ADR-0026). With plan instead, one whose plan has that field, because it takes judgment to see it;
+               asked: words in the admin's note on a redo that say the same (ADR-0027)
   types        {"name": {"about", "opener": "always" | "may" | "subject" | "never", "topic", "retired"}}: video types
 """
 from functools import cache
@@ -49,13 +50,15 @@ def _read(path: Path, stamp: float) -> dict:
             raise ValueError(f"pack: type {name}: there is no topic {t['topic']}")
         if t["opener"] in ("always", "may", "subject") and not p.get("opener"):
             raise ValueError(f"pack: type {name} opens on footage, but the pack has no opener")
-    for what in ("opener", "comparison", "show"):
+    for what in ("opener", "comparison"):
         if p.get(what) and p[what]["kind"] not in p["kinds"]:
             raise ValueError(f"pack: {what}: there is no footage kind {p[what]['kind']}")
     if p.get("comparison") and p["comparison"]["type"] not in p["types"]:
         raise ValueError(f"pack: comparison: there is no type {p['comparison']['type']}")
-    if p.get("show"):
-        p["show"]["found"] = re.compile(p["show"]["words"], re.I)
+    for x in p.setdefault("show", []):
+        if not set(x["kinds"]) <= set(p["kinds"]) or not (x.get("words") or x.get("plan")):
+            raise ValueError("pack: show: kinds must be footage kinds, with words or plan to say when")
+        x["found"], x["in_note"] = (re.compile(x[k], re.I) if x.get(k) else None for k in ("words", "asked"))
     if (p.get("comparison") or {}).get("inset"):
         p["comparison"]["inset"]["found"] = re.compile(p["comparison"]["inset"]["words"], re.I)
     for name, t in p["topics"].items():
@@ -88,8 +91,8 @@ def inset() -> dict | None:
     return (comparison() or {}).get("inset")
 
 
-def show() -> dict | None:
-    return load().get("show")
+def show() -> list[dict]:
+    return load()["show"]
 
 
 def topic_of(type_name: str) -> dict | None:
