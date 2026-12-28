@@ -632,6 +632,17 @@ def cmd_telegram(a) -> None:
           ", not connected to an account yet") + (f", {waiting} message(s) waiting to be sent" if waiting else ""))
 
 
+def cmd_question(a) -> None:
+    with admin() as con:
+        if a.words:
+            n = con.execute("select lead_ask(%s) id", [a.words]).fetchone()["id"]
+            print(f"Question {n} goes out with the next message the bot sends")
+            return
+        for m in con.execute("select id, reason, sent_at, answer from messages where kind = 'lead' order by id desc limit 10").fetchall():
+            said = m["answer"] and (m["answer"].get("words") or m["answer"].get("result"))
+            print(f"{m['id']}: {m['reason'].splitlines()[0]}\n    {said or ('no answer yet' if m['sent_at'] else 'not sent yet')}")
+
+
 def checks():
     """(name, True | False | None for not built or set up yet, detail)"""
     up = server.running()
@@ -785,6 +796,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("-f", "--follow", action="store_true", help="keep showing new log lines")
     add("doctor", cmd_doctor, "Check that everything is in order")
     add("setup", cmd_setup, "Create the database or bring it up to date")
+    add("question", cmd_question, "Ask the admin something on Telegram, or without words: the last questions and answers").add_argument("words", nargs="?")
     add("db", cmd_db, "Start, stop or check the database").add_argument("action", choices=["start", "stop", "status"])
 
     add("backup", cmd_backup, "Back up the database and the private files now")

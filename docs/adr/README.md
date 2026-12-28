@@ -33,3 +33,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0026](0026-words-that-ask-for-a-picture.md) | Words that need a picture (side by side, or footage of one kind), and a topic that is free away from one place |
 | [0027](0027-pictures-that-take-judgment.md) | A clip built on an analogy shows the footage it is about |
 | [0028](0028-shots-that-come-and-go-calmly.md) | Footage shown with the talk stays 4 seconds or more and fades in and out |
+| [0029](0029-the-lead-asks-on-telegram.md) | The lead asks on Telegram, and the answer is only saved |
