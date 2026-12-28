@@ -314,7 +314,9 @@ begin
   elsif c.status = 'open' and c.step = 7 and (select posting_enabled from settings) and e.type = 'clip.approved'
         and not e.payload ? 'sent_by' and not coalesce((e.payload ->> 'posting')::boolean, false) then
     return;                                                  -- ADR-0020: approved while posting was off, so the admin sends it by hand
-  elsif c.status = 'open' and c.step = 7 and (select posting_enabled from settings) and not exists (
+  elsif c.status = 'open' and c.step = 7 and (select posting_enabled from settings) and not (
+      e.type in ('post.retry', 'card.resolved') and exists (   -- ADR-0030: a failed post again, once for each time the admin asks
+        select 1 from posts o where o.card_id = c.id and o.state = 'failed' and o.updated_at < e.created_at)) and not exists (
       select 1 from punches p, jsonb_array_elements_text(p.proof -> 'platforms') x where p.id = (
         select max(q.id) from punches q where q.card_id = c.id and q.version = c.current_version and q.step = 6 and q.result = 'pass')
         and not exists (select 1 from posts o where o.card_id = c.id and o.platform = x)) then

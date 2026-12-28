@@ -405,33 +405,18 @@ if said:
 
 
 class Results(Base):
-    WANT = {"tiktok": {"brandId": "1", "from": "a", "to": "b", "metrics": ["TKPO02"]}}
-
-    def stream(self, tools=(results.READ,), args=None, rows=(["20261223200435", "https://www.tiktok.com/@x/video/77?utm=1"],), count=1):
-        f = self.tmp / "s.jsonl"
-        answer = json.dumps({"headers": [{"columns": ["TKPO02", "TKPO03"], "rowCount": count}], "rows": list(rows)})
-        f.write_text("\n".join(json.dumps(e) for e in (
-            {"type": "system", "subtype": "init", "tools": list(tools)},
-            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "1", "name": results.READ, "input": args or self.WANT["tiktok"]}]}},
-            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "1", "content": [{"type": "text", "text": answer}]}]}},
-            {"type": "assistant", "message": {"content": [{"type": "text", "text": "The views are 1,000,000"}]}})))
-        return f
-
-    def test_numbers_come_from_the_servers_answer_only(self):
-        rows = results.answers(self.stream(), self.WANT)["tiktok"]
-        post, = results.posts("tiktok", rows, "America/New_York")
+    def test_an_answer_becomes_rows_and_an_incomplete_one_is_refused(self):
+        row = ["20261223200435", "https://www.tiktok.com/@x/video/77?utm=1"]
+        got = {"headers": [{"columns": ["TKPO02", "TKPO03"], "rowCount": 1}], "rows": [row]}
+        post, = results.posts("tiktok", results.table("tiktok", got), "America/New_York")
         self.assertEqual((post["posted_at"], post["numbers"]), ("2026-12-23T20:04:35-05:00", {}))
-
-    def test_anything_unexpected_is_refused(self):
-        for bad in ({"tools": (results.READ, "mcp__metricool__createScheduledPost")}, {"args": {**self.WANT["tiktok"], "brandId": "2"}}, {"count": 2}):
-            with self.assertRaises(ValueError):
-                results.answers(self.stream(**bad), self.WANT)
-        with self.assertRaisesRegex(ValueError, "no answer for: youtube"):
-            results.answers(self.stream(), {**self.WANT, "youtube": {}})
+        for bad in ({**got, "rows": []}, {**got, "rows": [row, row]}, {"rows": [row]}, {}):
+            with self.assertRaisesRegex(ValueError, "not complete"):
+                results.table("tiktok", bad)
 
     def test_the_newest_reported_follower_count_is_used(self):
         rows = [{"TKEV07": "1318.0", "TKEV16": None, "evdate": "20261223"}, {"TKEV07": None, "TKEV16": "0.0", "evdate": "20261224"}]
-        self.assertEqual(results.account("tiktok", rows), {"followers": 1318.0, "followers_on": "20261223", "gained": 0.0, "gained_on": "20261224"})
+        self.assertEqual(results.followers("tiktok", rows), {"followers": 1318.0, "followers_on": "20261223", "gained": 0.0, "gained_on": "20261224"})
 
 
 class Chores(Base):

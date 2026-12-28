@@ -201,6 +201,7 @@ whose lesson was posted lately (ADR-0019).
 
 While posting is on (`posting_enabled` in `settings`, which only the admin changes), an approval is scheduled in Metricool: per platform a draft, a
 comparison with what was approved, then the time (ADR-0020). Clips approved while it was off are never sent by themselves; `cards send 12` does.
+Sign in once with `cards metricool connect` (ADR-0030). `cards retry-post 12` sends a clip's failed platforms again after looking in the planner.
 The `results` job sees the posts live and closes the card.
 
 ## How the system learns (ADR-0015)
@@ -228,7 +229,7 @@ Switched on under `chores` in `agents.json`, in seconds between runs. Three fail
 |---|---|
 | `fetch` | Lists the Drive folders, brings in new videos once they are fully uploaded, checks their hash, transcribes and adds them. A photo in a B-roll folder (JPG, HEIC, PNG) comes in as a 10 s video that doesn't move. Never writes to Drive |
 | `label` | Looks at each new B-roll video or photo once and adds every stretch worth using to the library, with its kind (from the pack) and times (`agents/labeler.md`, Sonnet). Five per run. What it can't tell becomes a question in `cards status`; `cards label 41 "..."` answers it |
-| `results` | Reads each post's numbers from Metricool. A small Claude run makes the calls; the numbers are taken from the server's answer, not from what the model says |
+| `results` | Reads each post's numbers from Metricool, with plain code |
 | `backup` | Database and private files, the newest 14 kept, on this Mac. The password file is left out |
 | `tidy` | Deletes a finished clip and its rough cuts from this Mac once Drive has the identical file, and a live once every clip from it is decided. Never footage of a kind the pack keeps, and nothing in Drive. Logged in `logs/tidy.log`. Conversations of clips closed and labels made 14 days ago are compressed, never deleted |
 

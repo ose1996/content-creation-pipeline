@@ -166,10 +166,6 @@ def question_text(con, m: dict) -> tuple[str, dict]:
             buttons([[("Answer", f"m{m['id']}:answer"), ("No", f"m{m['id']}:no")]]))
 
 
-def lead_text(m: dict) -> tuple[str, dict]:
-    return m["reason"], buttons([[("Yes", f"m{m['id']}:yes"), ("No", f"m{m['id']}:no"), ("Answer", f"m{m['id']}:answer")]])
-
-
 def _quote(text: str, most: int = 700) -> str:
     text = text.strip()
     return f'"{text[:most]}…"' if len(text) > most else f'"{text}"'
@@ -244,8 +240,6 @@ def send_due(con, bot: Bot, chat: int) -> None:
                 text, keys = review_text(con, m), None
             elif m["kind"] == "question":
                 text, keys = question_text(con, m)
-            elif m["kind"] == "lead":
-                text, keys = lead_text(m)
             else:
                 m["link"] = m["link"] or watch(con, m)
                 text, keys = alert_text(con, m)
@@ -321,9 +315,6 @@ class Chat:
                 "redo": "Sent back to the Editor with your words", "drop": "Dropped", "answer": "Answered. It goes on", "others": f"{self.approved(m)}\nOnly on {_names(m['fits'] or [])}" if result == "others" else "",
                 "yes": "Accepted. It is written into the skill in a minute", "no": "It stays set aside" if m["kind"] == "question" else "Turned down", "keep": "Kept",
                 "rollback": "The old version goes back in a minute"}[result]
-        if m["kind"] == "lead":
-            self.say(chat, "Got it. Your answer is saved for the lead.")
-            return
         head = f"Skill change #{m['proposal_id']}" if m["kind"] == "proposal" else "Your answer" if m["kind"] == "question" else f"#{m['card_id']} v{r.get('version', m['version'])}"
         self.say(chat, f"{head}: {done}.")
 
@@ -344,9 +335,9 @@ class Chat:
         if not m:
             return
         if m["answered_at"]:
-            self.say(chat, (f"#{m['card_id']}: this" if m["card_id"] else "This") + " was already answered.")
+            self.say(chat, f"#{m['card_id']}: this was already answered.")
             return
-        if action in ("yes", "no", "rollback", "keep") and m["kind"] == "proposal" or action in ("yes", "no") and m["kind"] == "lead" or action == "no" and m["kind"] == "question":
+        if action in ("yes", "no", "rollback", "keep") and m["kind"] == "proposal" or action == "no" and m["kind"] == "question":
             self.answer(chat, m, action)
         elif action == "pass":
             self.answer(chat, m, "pass")
@@ -365,7 +356,7 @@ class Chat:
         elif action == "drop":
             self.ask(chat, m, {"for": "drop"}, f"#{m['card_id']}: why drop it? Your words are kept with the card.")
         elif action == "answer":
-            self.ask(chat, m, {"for": "answer"}, "Your answer:" if m["kind"] in ("question", "lead") else f"#{m['card_id']}: your answer:")
+            self.ask(chat, m, {"for": "answer"}, "Your answer:" if m["kind"] == "question" else f"#{m['card_id']}: your answer:")
 
     def words(self, chat: int, msg: dict) -> None:
         text, to = msg["text"], (msg.get("reply_to_message") or {}).get("message_id")
@@ -385,7 +376,7 @@ class Chat:
             self.con.execute("select note_rule(%s)", [text])
             self.say(chat, "Kept for the Strategist, exactly as you wrote it. It looks at it with the next clips.")
             return
-        waiting = m["waiting"] or ({"for": "answer"} if m["kind"] in ("alert", "question", "lead") else {})
+        waiting = m["waiting"] or ({"for": "answer"} if m["kind"] in ("alert", "question") else {})
         kind = waiting.get("for")
         if kind == "redo":
             self.answer(chat, m, "redo", scope=waiting["scope"], words=text)

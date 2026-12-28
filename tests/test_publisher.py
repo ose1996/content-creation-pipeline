@@ -2,14 +2,21 @@
 
 Run: .venv/bin/python -m unittest tests.test_publisher
 """
+import base64
 from datetime import datetime, timedelta
+import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
+import urllib.error
+import urllib.parse
+import urllib.request
 from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
@@ -19,7 +26,7 @@ from cards.agents import agent, publisher, timing, trial
 from cards.creator import skillbook, slots
 from cards.db import server
 from cards.interfaces import telegram
-from cards.media import metricool, share
+from cards.media import account, metricool, share
 from tests import test_telegram
 from tests.test_cards import setUpModule, sha, tearDownModule  # noqa: F401  (unittest runs these)
 
@@ -214,18 +221,21 @@ class Sending(Approved):
         super().setUp()
         f = self.home / "profile.json"
         f.write_text(json.dumps({**json.loads(f.read_text()), "metricool": {"timezone": "America/New_York", "brand": 1}}))
-        self.calls, self.spoil, self.fail = [], {}, {}
+        self.calls, self.spoil, self.fail, self.planner = [], {}, {}, []
 
-        def call(tool, wanted, name, model, provider, folder):
-            step, platform = name.split("-")
-            self.calls.append(name)
+        def call(tool, args):
+            if tool == "getScheduledPosts":
+                self.calls.append("look")
+                return {"data": self.planner}
+            info = json.loads(args["info"])
+            platform = info["providers"][0]["network"]
+            self.calls.append(name := f"{'draft' if tool == 'createScheduledPost' else 'release'}-{platform}")
             if name in self.fail:
                 raise self.fail[name]
-            info = json.loads(wanted["info"])
-            return {**info, "id": 7, "uuid": f"u-{platform}", "media": ["https://static/x.mp4"], **self.spoil.get(name, {})}, {}
-        p = mock.patch.object(metricool, "_call", call)
-        p.start()
-        self.addCleanup(p.stop)
+            return {"data": {**info, "id": 7, "uuid": f"u-{platform}", "media": ["https://static/x.mp4"], **self.spoil.get(name, {})}}
+        for p in (mock.patch.object(account, "call", call), mock.patch.object(account, "ready", lambda: "login")):
+            p.start()
+            self.addCleanup(p.stop)
 
     def states(self, card):
         return dict(self.sql("select platform, state from posts where card_id = %s", card))
@@ -259,6 +269,39 @@ class Sending(Approved):
         self.assertNotIn("release-tiktok", self.calls)
         self.assertIn("differs from what was approved in: text", self.sql("select reason from messages where card_id = %s order by id desc limit 1", card)[0][0])
         self.assertIsNone(self.job("publisher"))
+
+    def test_a_failed_post_goes_again_only_when_nothing_is_there(self):
+        self.fail = {"draft-youtube": account.NotSent("no")}
+        card = self.on()
+        self.publish(self.job("publisher"))
+        self.assertEqual(self.states(card), {"tiktok": "scheduled", "youtube": "failed"})
+        retry = lambda: self.call("cards_admin", "retry_post", card, "youtube")      # noqa: E731
+        self.fail, self.calls = {}, []
+        when = self.sql("select to_char(scheduled_time at time zone 'America/New_York', 'YYYY-MM-DD\"T\"HH24:MI:SS') from posts where card_id = %s limit 1", card)[0][0]
+        self.planner = [{"providers": [{"network": "youtube"}], "text": "Changed by hand", "publicationDate": {"dateTime": when}}]
+        retry()
+        self.publish(self.job("publisher"))
+        self.assertEqual((self.calls, self.states(card)["youtube"]), (["look"], "failed"))
+        self.assertIn("planner already", self.sql("select reason from messages where card_id = %s order by id desc limit 1", card)[0][0])
+        self.planner, self.calls = [{"providers": [{"network": "tiktok"}], "text": "x", "publicationDate": {"dateTime": when}}], []
+        self.sql("update deliveries set state = 'done', lease_expires_at = null returning 1")
+        retry()
+        self.publish(self.job("publisher"))
+        self.assertEqual((self.calls, self.states(card)), (["look", "draft-youtube", "release-youtube"], {"tiktok": "scheduled", "youtube": "scheduled"}))
+        self.assertIsNone(self.job("publisher"))
+
+    def test_signed_out_holds_the_clip_until_the_admin_tries_again(self):
+        card = self.on()
+        with mock.patch.object(account, "ready", side_effect=account.NotSent(account.AGAIN)):
+            self.publish(self.job("publisher"))
+        self.assertEqual((self.calls, self.states(card)), ([], {}))
+        self.round()
+        self.assertIn("sign in again", self.api.said()[-1]["text"])
+        self.assertNotIn("Post to the others", self.api.said()[-1]["text"])
+        m = self.sql("select id from messages where card_id = %s and kind = 'alert'", card)[0][0]
+        self.update(data=f"m{m}:again")
+        self.publish(self.job("publisher"))
+        self.assertEqual(set(self.states(card).values()), {"scheduled"})
 
     def test_a_fault_holds_the_whole_clip(self):
         self.posting(True)
@@ -324,38 +367,132 @@ class Sending(Approved):
             self.call("cards_admin", "send_approved", card)
 
 
-class Drafts(unittest.TestCase):
-    """A stand-in for Metricool: what the session's stream would hold."""
+class Metricool(http.server.BaseHTTPRequestHandler):
+    """A stand-in for Metricool's sign-in and its tools."""
 
+    def log_message(self, *a):
+        pass
+
+    def reply(self, code, body=None, kind="application/json", **headers):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        for k, v in {"Content-Type": kind, "Content-Length": len(data), **headers}.items():
+            self.send_header(k.replace("_", "-"), str(v))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        s, raw = self.server, self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/register":
+            s.registered = json.loads(raw)
+            return self.reply(201, {"client_id": "c1"})
+        if self.path == "/token":
+            q = dict(urllib.parse.parse_qsl(raw.decode()))
+            s.asked.append(q["grant_type"])
+            good = q.get("code") == "once" and s.challenge == base64.urlsafe_b64encode(hashlib.sha256(q["code_verifier"].encode()).digest()).rstrip(b"=").decode()
+            if not good and q.get("refresh_token") != s.refresh:
+                return self.reply(400, {"error": "invalid_grant"})
+            s.n += 1
+            s.access, s.refresh = f"a{s.n}", f"r{s.n}"
+            return self.reply(200, {"access_token": s.access, "refresh_token": s.refresh, "expires_in": 3600})
+        m = json.loads(raw)
+        if self.headers["Authorization"] != f"Bearer {s.access}":
+            return self.reply(401, {"error": "unauthorized"})
+        if m["method"] == "initialize":
+            if s.down:
+                s.down -= 1
+                return self.reply(503, {})
+            return self.reply(200, {"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2025-06-18"}}, Mcp_Session_Id="s1")
+        if m["method"] != "tools/call":
+            return self.reply(202, b"")
+        assert self.headers["Mcp-Session-Id"] == "s1"
+        s.calls.append(m["params"])
+        code, result = s.answer
+        if code != 200:
+            return self.reply(code, {})
+        stream = f"event: message\r\ndata: {json.dumps({'jsonrpc': '2.0', 'method': 'notifications/progress'})}\r\n\r\ndata: {json.dumps({'jsonrpc': '2.0', 'id': m['id'], **result})}\r\n\r\n"
+        self.reply(200, stream.encode(), "text/event-stream")
+
+
+class Account(unittest.TestCase):
     def setUp(self):
-        self.info = {"providers": [{"network": "tiktok"}], "text": "Keep the heel down. 💪", "media": ["https://d/x"], "draft": True, "autoPublish": False,
-                     "publicationDate": {"dateTime": "2027-01-05T07:30:00", "timezone": "America/New_York"}, "tiktokData": {"title": "Heel"}}
-        self.wanted = {"blogId": "1", "date": "2027-01-05T07:30:00-05:00", "info": json.dumps(self.info)}
+        self.s = s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Metricool)
+        s.registered, s.asked, s.calls, s.n, s.access, s.refresh, s.challenge, s.down = None, [], [], 0, None, None, None, 0
+        self.says({"id": 5})
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        home, at = tempfile.TemporaryDirectory(), f"http://127.0.0.1:{s.server_address[1]}"
+        for p in (mock.patch.object(server, "home", lambda: Path(home.name)), mock.patch.object(account, "URL", at + "/mcp"),
+                  mock.patch.object(account, "AUTH", at), mock.patch.object(account, "TRIES", (0, 0))):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(home.cleanup)
+        self.addCleanup(s.server_close)
+        self.addCleanup(s.shutdown)
+        self.addCleanup(account._session.clear)
+        account._session.clear()
 
-    def stream(self, args=None, result=None, error=False, calls=1):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        f = Path(folder.name) / "s.jsonl"
-        text = json.dumps({"data": {**self.info, "uuid": "9", "media": ["https://static/x.mp4"]}}) if result is None else result
-        use = [{"type": "tool_use", "id": str(n), "name": metricool.CREATE, "input": args or self.wanted} for n in range(calls)]
-        rows = [{"subtype": "init", "tools": [metricool.CREATE]}, {"message": {"content": use}}]
-        if result != "":
-            rows.append({"message": {"content": [{"type": "tool_result", "tool_use_id": "0", "is_error": error, "content": text}]}})
-        f.write_text("\n".join(json.dumps(r) for r in rows))
-        return f
+    def says(self, value, error=False):
+        self.s.answer = (200, {"result": {"isError": error, "content": [{"type": "text", "text": value if isinstance(value, str) else json.dumps(value)}]}})
+
+    def browse(self, address, state=None):
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(address).query))
+        self.s.challenge = q["code_challenge"]
+        back = q["redirect_uri"] + "?" + urllib.parse.urlencode({"code": "once", "state": state or q["state"]})
+
+        def visit():
+            try:
+                urllib.request.urlopen(back, timeout=5).read()
+            except urllib.error.HTTPError:
+                pass
+        threading.Thread(target=visit).start()
+
+    def test_one_sign_in_then_calls_as_given_and_a_login_that_renews_itself(self):
+        account.connect(self.browse)
+        self.assertEqual(oct(account.path().stat().st_mode & 0o777), "0o600")
+        self.assertEqual(account.call("t", {"a": "💪"}), {"id": 5})
+        self.assertEqual(self.s.calls, [{"name": "t", "arguments": {"a": "💪"}}])
+        account._save({**json.loads(account.path().read_text()), "until": 0})            # it ran out
+        self.assertEqual(account.call("t", {}), {"id": 5})
+        self.s.access = "ended early"                                                       # turned away once, renewed, made once
+        self.assertEqual(account.call("t", {"b": 1}), {"id": 5})
+        self.assertEqual((len(self.s.calls), self.s.asked), (3, ["authorization_code", "refresh_token", "refresh_token"]))
+
+    def test_a_page_with_the_wrong_state_connects_nothing(self):
+        with self.assertRaisesRegex(ValueError, "in time"):
+            account.connect(lambda a: self.browse(a, "other"), patience=1)
+        self.assertFalse(account.path().exists())
+
+    def test_what_is_certain_and_what_is_not(self):
+        with self.assertRaisesRegex(account.NotSent, "sign in again"):
+            account.call("t", {})
+        account.connect(self.browse)
+        self.s.down, self.s.calls = 1, []
+        account._session.clear()
+        self.assertEqual(account.call("t", {}), {"id": 5})                                  # it was down for a moment before the call
+        self.s.down = 9
+        account._session.clear()
+        with self.assertRaisesRegex(account.NotSent, "nothing was sent"):
+            account.call("t", {})
+        self.assertEqual(len(self.s.calls), 1)
+        self.s.down = 0
+        self.says("no such brand", error=True)
+        with self.assertRaisesRegex(account.Refused, "no such brand"):
+            account.call("t", {})
+        for answer in ((502, {}), (200, {"result": {"content": [{"type": "text", "text": "fine!"}]}})):
+            self.s.answer, before = answer, len(self.s.calls)
+            with self.assertRaises(account.Unclear):
+                account.call("t", {})
+            self.assertEqual(len(self.s.calls), before + 1)                               # never made a second time
+        self.s.access, self.s.refresh = "x", "y"                                            # the admin took the permission away
+        with self.assertRaisesRegex(account.NotSent, "sign in again"):
+            account.call("t", {})
 
     def test_the_servers_answer_is_compared_with_what_was_approved(self):
-        post = metricool.answer(self.stream(), self.wanted)
-        self.assertEqual(metricool.differences(post, self.info), [])
-        self.assertEqual(metricool.differences({**post, "text": "Other", "draft": False, "tiktokData": {}}, self.info), ["text", "draft", "tiktokData.title"])
-
-    def test_only_a_clear_no_may_be_tried_again(self):
-        for bad in ({"calls": 0}, {"result": "no such brand", "error": True}):
-            with self.assertRaises(ValueError):
-                metricool.answer(self.stream(**bad), self.wanted)
-        for unsure in ({"calls": 2}, {"result": ""}, {"result": "fine!"}, {"args": {**self.wanted, "info": "{}"}}):
-            with self.assertRaises(metricool.Unclear, msg=unsure):
-                metricool.answer(self.stream(**unsure), self.wanted)
+        info = {"providers": [{"network": "tiktok"}], "text": "Keep the heel down. 💪", "media": ["https://d/x"], "draft": True, "autoPublish": False,
+                "publicationDate": {"dateTime": "2027-01-05T07:30:00", "timezone": "America/New_York"}, "tiktokData": {"title": "Heel"}}
+        post = {**info, "uuid": "9", "media": ["https://static/x.mp4"]}
+        self.assertEqual(metricool.differences(post, info), [])
+        self.assertEqual(metricool.differences({**post, "text": "Other", "draft": False, "tiktokData": {}}, info), ["text", "draft", "tiktokData.title"])
 
 
 class Learning(Base):

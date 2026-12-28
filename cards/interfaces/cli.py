@@ -313,7 +313,25 @@ def cmd_post_by(a) -> None:
 
 
 def cmd_retry_post(a) -> None:
-    raise SystemExit("The Publisher can't look a post up yet, so it sends nothing twice. Look in Metricool, and schedule it there by hand (ADR-0020)")
+    with admin() as con:
+        failed = [r["platform"] for r in con.execute("select platform from posts where card_id = %s and state = 'failed' order by platform", [a.card]).fetchall()]
+        if not failed:
+            raise SystemExit(f"Card #{a.card} has no post that failed")
+        con.execute("select retry_post(%s, %s)", [a.card, failed[0]])
+    print(f"The Publisher looks in Metricool first, then sends card #{a.card} again to: {', '.join(failed)}")
+
+
+def cmd_metricool(a) -> None:
+    from cards.media import account
+    try:
+        if a.action == "connect":
+            print("Metricool opens in your browser. Sign in there and allow it; this waits up to 5 minutes")
+            account.connect()
+        else:
+            account.ready()
+    except (ValueError, OSError) as e:
+        raise SystemExit(str(e))
+    print("Connected to Metricool")
 
 
 def cmd_send(a) -> None:
@@ -632,17 +650,6 @@ def cmd_telegram(a) -> None:
           ", not connected to an account yet") + (f", {waiting} message(s) waiting to be sent" if waiting else ""))
 
 
-def cmd_question(a) -> None:
-    with admin() as con:
-        if a.words:
-            n = con.execute("select lead_ask(%s) id", [a.words]).fetchone()["id"]
-            print(f"Question {n} goes out with the next message the bot sends")
-            return
-        for m in con.execute("select id, reason, sent_at, answer from messages where kind = 'lead' order by id desc limit 10").fetchall():
-            said = m["answer"] and (m["answer"].get("words") or m["answer"].get("result"))
-            print(f"{m['id']}: {m['reason'].splitlines()[0]}\n    {said or ('no answer yet' if m['sent_at'] else 'not sent yet')}")
-
-
 def checks():
     """(name, True | False | None for not built or set up yet, detail)"""
     up = server.running()
@@ -696,6 +703,8 @@ def checks():
     yield "Claude updates", off, "automatic updates are off" if off else 'DISABLE_AUTOUPDATER is not "1" in ~/.claude/settings.json'
     yield "Producer", None, "not built yet (step 5)"
     yield "Publisher", None, "dry runs while posting is off, else schedules in Metricool (ADR-0018, ADR-0020)"
+    login = server.home() / "metricool.json"
+    yield "Metricool", login.exists() or None, "signed in; cards metricool status asks it" if login.exists() else "not signed in. Run: cards metricool connect"
     try:
         yield "Post times", bool(slots.load()) or None, ", ".join(slots.load().get("times", [])) or "no posting.json, so approving asks for a time"
     except (ValueError, TypeError) as e:
@@ -757,7 +766,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("date", type=date.fromisoformat, nargs="?", help="like 2027-01-03")
     s.add_argument("why", nargs="?")
     add("send", cmd_send, "Schedule a clip that was approved while posting was off", card=True)
-    s = add("retry-post", cmd_retry_post, "Send one failed platform again, after checking nothing is there", card=True)
+    s = add("retry-post", cmd_retry_post, "Send a clip's failed platforms again, after checking nothing is there", card=True)
     s.add_argument("platform", choices=list(profile.PLATFORMS))
     add("produce", cmd_produce, "Give a video from the library to the Producer").add_argument("source", type=int)
     add("resume", cmd_resume, "Try again now, after a pause")
@@ -796,7 +805,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("-f", "--follow", action="store_true", help="keep showing new log lines")
     add("doctor", cmd_doctor, "Check that everything is in order")
     add("setup", cmd_setup, "Create the database or bring it up to date")
-    add("question", cmd_question, "Ask the admin something on Telegram, or without words: the last questions and answers").add_argument("words", nargs="?")
+    add("metricool", cmd_metricool, "Sign in to Metricool, or check that it works").add_argument("action", choices=["connect", "status"])
     add("db", cmd_db, "Start, stop or check the database").add_argument("action", choices=["start", "stop", "status"])
 
     add("backup", cmd_backup, "Back up the database and the private files now")

@@ -19,7 +19,7 @@ from psycopg.types.json import Jsonb
 from cards.agents import publisher, runner, timing, trial
 from cards.creator import pack, profile, slots
 from cards.db import server
-from cards.media import clip, media, share
+from cards.media import account, clip, media, metricool, share
 
 NEAR = 300                                                       # seconds around the moment the Editor may use
 BUDGET = {"editor": 8, "critic": 3, "producer.second_look": 2, "strategist": 4, "strategist.platform": 0.5,     # dollars for one run, a stop for a run that went wrong
@@ -429,21 +429,32 @@ class Agent:
             if not on:
                 con.execute("select dry_run(%s, %s, %s, %s, %s)", [token, c["id"], v["version"], Jsonb(posts), publisher.told(posts, zone)])
                 return
-            sent = {r[0] for r in con.execute("select platform from posts where card_id = %s", [c["id"]])}
-            posts = {p: x for p, x in posts.items() if p not in sent}
+            sent = dict(con.execute("select platform, state from posts where card_id = %s", [c["id"]]).fetchall())
+            posts = {p: x for p, x in posts.items() if sent.get(p, "failed") == "failed"}      # one that failed only after a look that finds nothing
             faults = [f"{p.capitalize()}: {f}" for p, x in posts.items() for f in x["faults"]]
             if not cfg.get("brand"):
                 faults.append("profile.json has no Metricool brand")
+            fits = [p for p, x in posts.items() if not x["faults"]] if cfg.get("brand") else []
+            if not faults:
+                try:
+                    account.ready()
+                except ValueError as e:                           # nobody can post now, so it waits for the admin as a whole
+                    faults, fits = [str(e)], []
             if faults:                                            # nothing goes out while something is wrong anywhere
-                fits = [p for p, x in posts.items() if not x["faults"]] if cfg.get("brand") else []
                 con.execute("select post_held(%s, %s, %s, %s, %s)", [token, c["id"], v["version"], "Not posted:\n" + "\n".join(faults), Jsonb(fits)])
                 return
-            model, provider = con.execute("select current_model('results'), current_provider('results')").fetchone()
+
+            def begin(p: str) -> None:
+                if p in sent:
+                    if (found := metricool.look(posts[p]["send"], cfg["brand"]))["matches"]:
+                        raise ValueError("It is in Metricool's planner already, so look at it there")
+                    con.execute("select post_absent(%s, %s, %s, %s, %s)", [token, c["id"], v["version"], p, Jsonb(found)])
+                con.execute("select post_begin(%s, %s, %s, %s)", [token, c["id"], v["version"], p])
             told = publisher.send(
-                posts, lambda p: con.execute("select post_begin(%s, %s, %s, %s)", [token, c["id"], v["version"], p]),
+                posts, begin,
                 lambda p, state, uuid, said: con.execute("select post_update(%s, %s, %s, %s, %s, %s, null, null, %s)",
                                                          [token, c["id"], v["version"], p, state, uuid, said]),
-                cfg["brand"], model, provider, self.folder(c["id"], v["version"]) / "posts", lambda got: self.log_call(got, model, got.get("subtype") or "ok"))
+                cfg["brand"], self.folder(c["id"], v["version"]) / "posts")
             when = datetime.fromisoformat(approved["post_time"]).astimezone(ZoneInfo(zone))
             con.execute("select post_told(%s, %s, %s, %s)", [token, c["id"], v["version"], f"{c['label']}, {when:%a %d %b %H:%M}\n" + "\n".join(told)])
 

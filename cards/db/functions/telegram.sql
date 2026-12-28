@@ -19,9 +19,6 @@ begin
   elsif m.kind = 'clip' and p_result in ('pass', 'redo', 'drop') then
     r := decide(m.card_id, m.version, p_result, p_scope,
                 case when p_time is null then '{}'::jsonb else jsonb_build_object('post_time', p_time) end, p_words);
-  elsif m.kind = 'lead' and p_result in ('yes', 'no', 'answer') then
-    if p_result = 'answer' then perform need_text(p_words, 'words'); end if;
-    r := jsonb_build_object('result', p_result);                                   -- nothing starts by itself: the lead reads it
   elsif m.kind = 'question' and p_result = 'answer' then
     r := answer_shelf(m.shelf_id, p_words);
   elsif m.kind = 'question' and p_result = 'no' then
@@ -120,19 +117,6 @@ CREATE OR REPLACE FUNCTION cards.telegram_ask(p_shelf bigint, p_question text) R
 begin
   perform owner_via();
   perform question_shelf(p_shelf, p_question);
-end $$;
-
--- The lead's own question to the admin, about the system and not about one clip (ADR-0029).
-CREATE OR REPLACE FUNCTION cards.lead_ask(p_question text) RETURNS bigint
-    LANGUAGE plpgsql SECURITY DEFINER
-    SET search_path TO 'cards', 'pg_temp'
-    AS $$
-declare v_id bigint;
-begin
-  perform need_text(p_question, 'question');
-  if not exists (select 1 from telegram_owner) then perform refuse('no_telegram', 'Telegram is not connected: run cards telegram setup'); end if;
-  insert into messages (kind, reason) values ('lead', p_question) returning id into v_id;
-  return v_id;
 end $$;
 
 CREATE OR REPLACE FUNCTION cards.telegram_sent(p_msg bigint, p_chat_message bigint) RETURNS void

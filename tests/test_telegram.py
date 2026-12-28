@@ -311,21 +311,6 @@ class Alerts(Base):
         self.assertEqual(self.sql("select answer, answered_by from questions where card_id = %s", card), [("A Hoist chest press", "admin")])
         self.assertEqual(self.state(card)[0], "open")
 
-    def test_the_leads_question_is_answered_here_and_starts_nothing(self):
-        self.connect()
-        before = self.sql("select count(*) from events")
-        for q in ("Shall I?", "What is their @?"):
-            self.call("cards_admin", "lead_ask", q)
-        self.round()
-        yes, asked = self.api.said()[-2:]
-        self.assertEqual((yes["text"], asked["text"]), ("Shall I?", "What is their @?"))
-        self.assertEqual([k["text"] for k in yes["reply_markup"]["inline_keyboard"][0]], ["Yes", "No", "Answer"])
-        self.update(data=yes["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
-        self.update(text="@example", reply_to=self.api.next_id - 1)
-        self.assertIn("saved for the lead", self.api.said()[-1]["text"])
-        self.assertEqual(self.sql("select answer ->> 'result', answer ->> 'words' from messages where kind = 'lead' order by id"), [("yes", None), ("answer", "@example")])
-        self.assertEqual(self.sql("select count(*) from events"), before)
-
     def test_work_that_stops_for_everyone_is_one_message_without_buttons(self):
         self.connect()
         self.call("cards_listener", "tell_admin", "Claude is signed out")
