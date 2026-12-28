@@ -408,8 +408,8 @@ class Results(Base):
     def test_an_answer_becomes_rows_and_an_incomplete_one_is_refused(self):
         row = ["20261223200435", "https://www.tiktok.com/@x/video/77?utm=1"]
         got = {"headers": [{"columns": ["TKPO02", "TKPO03"], "rowCount": 1}], "rows": [row]}
-        post, = results.posts("tiktok", results.table("tiktok", got), "America/New_York")
-        self.assertEqual((post["posted_at"], post["numbers"]), ("2026-12-23T20:04:35-05:00", {}))
+        post, = results.posts("tiktok", results.table("tiktok", got))
+        self.assertEqual((post["posted_at"], post["numbers"]), ("2026-12-23T20:04:35+00:00", {}))
         for bad in ({**got, "rows": []}, {**got, "rows": [row, row]}, {"rows": [row]}, {}):
             with self.assertRaisesRegex(ValueError, "not complete"):
                 results.table("tiktok", bad)

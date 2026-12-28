@@ -40,3 +40,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0033](0033-shown-only-if-it-adds.md) | Lifting and physique go with an analogy only if they add to the point |
 | [0034](0034-a-redo-follows-the-rules-of-today.md) | A redo follows the rules of today, with or without a note |
 | [0035](0035-the-bot-listens-while-it-sends.md) | The Telegram bot listens while it sends |
+| [0036](0036-what-the-bot-can-be-told-and-asked.md) | Status on request, tags for people, true post times, holes in the sound |

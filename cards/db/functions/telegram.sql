@@ -40,6 +40,36 @@ begin
   return r;
 end $$;
 
+-- The admin's tags for someone in a clip: {"instagram": "name"}, or {} for none. They count for every clip of that video (ADR-0036).
+CREATE OR REPLACE FUNCTION cards.telegram_tag(p_msg bigint, p_who text, p_tags jsonb) RETURNS void
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+declare v_source bigint;
+begin
+  perform owner_via();
+  select c.source_id into v_source from messages m join cards c on c.id = m.card_id where m.id = p_msg;
+  if v_source is null then perform refuse('no_message', 'There is no such clip'); end if;
+  perform need_text(p_who, 'who');
+  delete from tags where source_id = v_source and who = lower(btrim(p_who));
+  insert into tags (source_id, who, platform, handle) select v_source, lower(btrim(p_who)), key, value from jsonb_each_text(p_tags);
+  if p_tags = '{}' then insert into tags (source_id, who) values (v_source, lower(btrim(p_who))); end if;
+  update messages set waiting = null where id = p_msg;
+end $$;
+
+-- The people a version shows, by the Editor, with their tags: {"people": [...], "tags": {"instagram": ["name"]}}
+CREATE OR REPLACE FUNCTION cards.clip_people(p_card bigint, p_version integer) RETURNS jsonb
+    LANGUAGE sql STABLE SECURITY DEFINER
+    SET search_path TO 'cards', 'pg_temp'
+    AS $$
+  with who as (select distinct lower(btrim(w)) as name from jsonb_array_elements_text(coalesce((select proof -> 'handover' -> 'with_them' from punches
+                  where card_id = p_card and version = p_version and step = 3 and result = 'pass' order by id desc limit 1), '[]')) w where btrim(w) <> ''),
+       t as (select t.* from tags t join cards c on c.source_id = t.source_id and c.id = p_card join who on who.name = t.who)
+  select jsonb_build_object('people', (select coalesce(jsonb_agg(jsonb_build_object('who', name, 'asked', exists (select 1 from t where t.who = name)) order by name), '[]') from who),
+                            'tags', (select coalesce(jsonb_object_agg(platform, handles), '{}') from (select platform, jsonb_agg(distinct handle) handles from t
+                                      where platform is not null group by platform) x))
+$$;
+
 CREATE OR REPLACE FUNCTION cards.telegram_claim(p_user bigint, p_chat bigint) RETURNS void
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'

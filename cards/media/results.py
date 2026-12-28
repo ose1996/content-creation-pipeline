@@ -1,7 +1,7 @@
 """A daily snapshot of every post's numbers, read from Metricool by plain code (ADR-0030). Only the brand number, dates and metric names
 are sent. Numbers are running totals; one that is missing stays missing, it is not zero.
 """
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 from zoneinfo import ZoneInfo
 
@@ -58,13 +58,14 @@ def number(value):
         return None
 
 
-def posts(platform: str, rows: list, zone: str) -> list:
+def posts(platform: str, rows: list) -> list:
+    """Metricool gives the times in UTC, whatever zone was asked for: the ids of TikTok and Instagram posts hold the real time (ADR-0036)."""
     out = []
     for row in rows:
         x = {name: row.get(metric) for metric, name in POSTS[platform].items()}
         if not x["url"]:
             continue
-        when = datetime.strptime(x["posted_at"], "%Y%m%d%H%M%S").replace(tzinfo=ZoneInfo(zone)).isoformat() if x["posted_at"] else None
+        when = datetime.strptime(x["posted_at"], "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).isoformat() if x["posted_at"] else None
         out.append({"url": x["url"], "title": x.get("title"), "caption": x.get("caption"), "posted_at": when, "duration_s": number(x.get("duration_s")),
                     "numbers": {k: number(v) for k, v in x.items() if k not in FACTS and number(v) is not None}})
     return out
@@ -90,7 +91,7 @@ def snapshot(con) -> str:
         raise ValueError(str(e)) from None
     told = []
     for platform in POSTS:
-        rows = posts(platform, read[platform], cfg.get("timezone", "UTC"))
+        rows = posts(platform, read[platform])
         about = followers(platform, read["account"])
         con.execute("select save_results(%s, %s::jsonb, %s::jsonb)", [platform, json.dumps(rows), about and json.dumps(about)])
         told.append(f"{platform} {len(rows)}")

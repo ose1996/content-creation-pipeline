@@ -483,6 +483,15 @@ class Tools(Base):
             with self.assertRaises(ValueError):
                 e.frames(**{"times": [2], **wrong})
 
+    def test_a_hole_in_the_sound_keeps_its_time(self):
+        live, out = self.dir / "live.mkv", self.dir / "live.wav"
+        media.ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-af", "asetpts=PTS+if(gte(T\\,2)\\,1.5\\,0)/TB", "-c:a", "pcm_s16le", live)
+        media.wav(live, 1, 4, out)
+        sound = media.pcm(out)
+        self.assertAlmostEqual(len(sound) / 16000, 4, delta=0.1)
+        loud = lambda at: max(abs(x) for x in sound[int(at * 16000):int((at + 0.2) * 16000)]) > 500
+        self.assertEqual([loud(at) for at in (0.3, 1.4, 2.1, 2.8)], [True, False, False, True])
+
     def test_a_copy_redo_offers_no_editing(self):
         self.card(keep_clip="/x/final-1.mp4")
         self.assertEqual([t[0] for t in editor_tools.tools(editor_tools.Editor(self.dir))], ["view", "clip_words", "submit", "stuck"])
@@ -498,7 +507,7 @@ class Tools(Base):
 
     def test_an_incomplete_handover_is_refused_while_the_editor_can_still_fix_it(self):
         schema = next(t[2] for t in editor_tools.tools(self.e) if t[0] == "submit")
-        good = {**{k: "x" for k in schema["required"]}, "facts": [], "copy": COPY}
+        good = {**{k: "x" for k in schema["required"]}, "with_them": [], "facts": [], "copy": COPY}
         self.assertIsNone(mcp.wrong(schema, good))
         less = {p: c for p, c in COPY.items() if p != "youtube"}
         self.assertEqual(mcp.wrong(schema, {**good, "copy": less}), "copy needs youtube")

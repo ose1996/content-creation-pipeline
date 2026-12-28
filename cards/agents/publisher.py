@@ -18,8 +18,8 @@ LIMITS = {
 }
 
 
-def text(copy: dict) -> str:
-    return "\n\n".join(filter(None, [copy["caption"].strip(), " ".join(copy.get("hashtags") or [])]))
+def text(copy: dict, tags: list = ()) -> str:
+    return "\n\n".join(filter(None, [copy["caption"].strip(), "With " + " and ".join(f"@{t}" for t in tags) if tags else "", " ".join(copy.get("hashtags") or [])]))
 
 
 def network(platform: str, copy: dict) -> dict:
@@ -31,13 +31,13 @@ def network(platform: str, copy: dict) -> dict:
     }[platform]
 
 
-def faults(platform: str, copy: dict, seconds: float, size: int, when: datetime, now: datetime) -> list[str]:
+def faults(platform: str, copy: dict, seconds: float, size: int, when: datetime, now: datetime, tags: list = ()) -> list[str]:
     most, out = LIMITS[platform], []
     low, high = most["seconds"]
     if not low <= seconds <= high:
         out.append(f"the clip is {seconds:.0f} s; it takes {low} to {high} s")
-    if len(text(copy)) > most["text"]:
-        out.append(f"the text is {len(text(copy))} characters, at most {most['text']}")
+    if len(text(copy, tags)) > most["text"]:
+        out.append(f"the text is {len(text(copy, tags))} characters, at most {most['text']}")
     if "title" in most and not 0 < len(copy["title"]) <= most["title"]:
         out.append(f"the title is {len(copy['title'])} characters; it needs 1 to {most['title']}")
     if len(copy.get("hashtags") or []) > most.get("tags", 1000):
@@ -54,10 +54,10 @@ def build(approved: dict, link: str, seconds: float, size: int, zone: str, now: 
     when = datetime.fromisoformat(approved["post_time"]).astimezone(ZoneInfo(zone))
     out = {}
     for p in approved["platforms"]:
-        copy = approved["copy"][p]
-        out[p] = {"send": {"providers": [{"network": p}], "text": text(copy), "media": [link] if link else [], "autoPublish": True, "draft": False,
+        copy, tags = approved["copy"][p], (approved.get("tags") or {}).get(p) or []
+        out[p] = {"send": {"providers": [{"network": p}], "text": text(copy, tags), "media": [link] if link else [], "autoPublish": True, "draft": False,
                            "publicationDate": {"dateTime": f"{when:%Y-%m-%dT%H:%M:%S}", "timezone": zone}, **network(p, copy)},
-                  "faults": [*wrong, *faults(p, copy, seconds, size, when, now)]}
+                  "faults": [*wrong, *faults(p, copy, seconds, size, when, now, tags)]}
     return out
 
 

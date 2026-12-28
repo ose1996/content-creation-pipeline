@@ -9,7 +9,7 @@ GRANT USAGE ON SCHEMA cards TO cards_admin, cards_agent, cards_listener, cards_p
 GRANT SELECT ON TABLE cards.account_results, cards.arrivals, cards.briefs, cards.card_stretches, cards.card_versions,
   cards.candidates, cards.cards, cards.chores, cards.consumers, cards.deliveries, cards.dry_runs, cards.events, cards.feedback, cards.footage, cards.footage_kinds, cards.inference, cards.lines, cards.logins,
   cards.listener_status, cards.passes_done, cards.pauses, cards.posts, cards.proposals, cards.published, cards.punches, cards.questions, cards.results,
-  cards.reversals, cards.role_models, cards.roles, cards.seen, cards.settings, cards.shelf, cards.sources, cards.steps, cards.topics, cards.uses,
+  cards.reversals, cards.role_models, cards.roles, cards.seen, cards.settings, cards.shelf, cards.sources, cards.steps, cards.tags, cards.topics, cards.uses,
   cards.verdicts, cards.video_types TO cards_admin, cards_listener, cards_publisher, cards_telegram;
 GRANT SELECT (agent, brief_id, card_id, cost_usd, ended_at, event_id, exit_status, expires_at, id, log_path, model, model_used, session_id, skills, source_id, started_at, step, turns, version) ON TABLE cards.runs
   TO cards_admin, cards_listener, cards_publisher, cards_telegram;
@@ -30,4 +30,5 @@ GRANT EXECUTE ON FUNCTION cards.beat, cards.chore_ended, cards.chore_started, ca
   cards.tell_admin, cards.offer_rollbacks, cards.review_timing, cards.skill_written TO cards_listener;
 GRANT EXECUTE ON FUNCTION cards.clip_uploaded, cards.dry_run, cards.post_told, cards.post_held, cards.post_absent, cards.post_begin, cards.post_update TO cards_publisher;
 GRANT EXECUTE ON FUNCTION cards.telegram_answer, cards.telegram_claim, cards.telegram_failed, cards.telegram_linked,
-  cards.telegram_sent, cards.telegram_skip, cards.telegram_take, cards.telegram_wait TO cards_telegram;
+  cards.telegram_sent, cards.telegram_skip, cards.telegram_tag, cards.telegram_take, cards.telegram_wait TO cards_telegram;
+GRANT EXECUTE ON FUNCTION cards.clip_people TO cards_admin, cards_agent, cards_telegram;

@@ -5,6 +5,7 @@ What was worked out about a video is saved once under its own SHA-256, in store/
   words-A-B.json     exact word times and sound stretches for seconds A to B
 """
 import array
+import fcntl
 import hashlib
 import json
 import math
@@ -117,7 +118,8 @@ def _track(text: str) -> int:
 
 
 def wav(source, start, seconds, out, rate=16000) -> None:
-    ffmpeg("-ss", start, "-i", source, "-t", seconds, "-vn", "-map", f"0:a:{_track(about(source))}", "-ac", 1, "-ar", rate, "-c:a", "pcm_s16le", "-f", "wav", out)
+    """A stretch of the sound. A live has holes where the stream dropped; they are filled with silence, or all that follows comes too early."""
+    ffmpeg("-ss", start, "-i", source, "-t", seconds, "-vn", "-map", f"0:a:{_track(about(source))}", "-af", "aresample=async=1:first_pts=0", "-ac", 1, "-ar", rate, "-c:a", "pcm_s16le", "-f", "wav", out)
 
 
 def pcm(path) -> array.array:
@@ -160,7 +162,10 @@ def transcribe(sound) -> list:
 def words(sound, offset=0.0, model=SMALL) -> list:
     """[start, end, word, confidence]. The starts come from Whisper's own alignment (-dtw) and are close to exact."""
     out = []
-    for s in _whisper(sound, "-ml", "1", "-sow", "-dtw", model.replace("-", "."), "-nfa", "-ojf", model=model)["transcription"]:
+    with open(server.home() / "hearing.lock", "w") as turn:       # the large model takes 2 GB: one at a time, however many clips are being made
+        fcntl.flock(turn, fcntl.LOCK_EX)
+        said = _whisper(sound, "-ml", "1", "-sow", "-dtw", model.replace("-", "."), "-nfa", "-ojf", model=model)["transcription"]
+    for s in said:
         tokens = [t for t in s.get("tokens", []) if not t["text"].startswith("[_")]
         text = s["text"].strip()
         if not tokens or text.startswith(("[", "(", ">>", "♪")) or not any(c.isalnum() for c in text):

@@ -160,7 +160,7 @@ CREATE OR REPLACE FUNCTION cards.confirm_posts() RETURNS integer
     LANGUAGE plpgsql SECURITY DEFINER
     SET search_path TO 'cards', 'pg_temp'
     AS $$
-declare v posts; p published; c cards; n int := 0; v_ids bigint[]; a jsonb;
+declare v posts; p published; c cards; n int := 0; v_ids bigint[]; a jsonb; v_live jsonb := '{}';
 begin
   for v in select * from posts where state in ('sending', 'unclear', 'scheduled') order by card_id, platform for update loop
     select array_agg(x.id) into v_ids from published x
@@ -172,7 +172,7 @@ begin
       select * into p from published where id = v_ids[1];
       update posts set state = 'live', live_url = p.url, updated_at = clock_timestamp() where card_id = v.card_id and platform = v.platform;
       update published set card_id = v.card_id where id = p.id;
-      insert into messages (kind, card_id, version, reason) values ('alert', v.card_id, v.version, format('Live on %s: %s', initcap(v.platform), p.url));
+      v_live := v_live || jsonb_build_object(v.card_id::text, concat_ws(E'\n', v_live ->> v.card_id::text, initcap(v.platform) || ': ' || p.url));
       n := n + 1;
     elsif v.scheduled_time < clock_timestamp() - interval '30 hours' and v.share_state is distinct from 'late' then
       update posts set share_state = 'late' where card_id = v.card_id and platform = v.platform;
@@ -181,6 +181,8 @@ begin
                                                     to_char(v.scheduled_time, 'DD Mon HH24:MI')));
     end if;
   end loop;
+  insert into messages (kind, card_id, version, reason)          -- one per clip, not one per platform
+  select 'alert', k.id, k.current_version, E'It is live\n' || l.value from jsonb_each_text(v_live) l join cards k on k.id = l.key::bigint order by k.id;
   for c in select * from cards where status = 'open' and step = 7 and id in (select card_id from posts where state = 'live') for update loop
     select proof into a from punches where card_id = c.id and version = c.current_version and step = 6 and result = 'pass' order by id desc limit 1;
     if not exists (select 1 from jsonb_array_elements_text(a -> 'platforms') x

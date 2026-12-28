@@ -240,6 +240,7 @@ begin
                     from candidates m where m.source_id = r.source_id),
       'passes', (select coalesce(jsonb_object_agg(d.pass, d.note), '{}') from passes_done d where d.source_id = r.source_id));
   elsif r.agent = 'editor' then                                -- what is seen around the moment
+    v := v || jsonb_build_object('known_people', (select coalesce(jsonb_agg(distinct t.who), '[]') from tags t join cards k on k.source_id = t.source_id where k.id = r.card_id));
     v := v || jsonb_build_object('seen', (select coalesce(jsonb_agg(to_jsonb(x) - 'run_id' order by x.source_id, x.start_s), '[]')
       from seen x join cards k on k.id = r.card_id
      where (x.source_id = k.source_id and x.end_s > k.start_s - 300 and x.start_s < k.end_s + 300)

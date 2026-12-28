@@ -277,7 +277,8 @@ begin
     end if;
     -- The database writes down exactly what was approved.
     v_proof := jsonb_build_object('version', c.current_version, 'video_sha256', ver.video_sha256, 'clip_path', ver.clip_path,
-      'copy', ver.copy, 'copy_hash', ver.copy_hash, 'platforms', v_proof -> 'platforms', 'post_time', v_time);
+      'copy', ver.copy, 'copy_hash', ver.copy_hash, 'platforms', v_proof -> 'platforms', 'post_time', v_time,
+      'tags', clip_people(c.id, c.current_version) -> 'tags');
   elsif p_step = 7 then
     select jsonb_build_object('urls', jsonb_object_agg(a.platform, p.live_url)) into v_proof
       from (select distinct jsonb_array_elements_text(x.proof -> 'platforms') platform

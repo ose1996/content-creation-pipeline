@@ -163,7 +163,7 @@ class Agent:
             card["keep_clip"] = before.get("keep_clip") or str(last / json.loads((last / "edit.json").read_text())["file"])
             share.bring_back(c["id"], Path(card["keep_clip"]))
             media.save(folder / "card.json", card)
-            answer = {"what_changed": f"nothing, it already keeps to your rules. {answer['unchanged']}", "copy": v["copy"]}
+            answer = {"what_changed": f"nothing, it already keeps to your rules. {answer['unchanged']}", "with_them": answer.get("with_them") or [], "copy": v["copy"]}
         material = clip.Material(folder)
         final = Path(material.card["keep_clip"]) if material.card.get("keep_clip") else None
         edit = json.loads(((final.parent if final else folder) / "edit.json").read_text())
@@ -230,7 +230,7 @@ class Agent:
             "speech": json.loads(old.read_text()).get("speech", media.SMALL) if same else media.speech_model(),
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
-            "opener": opener, "must_open": bool(opener), "inset": inset, "show": show, "judge": judge, "had": had, "note": note, "redo": v["version"] > 1, "rules": bool(v["version"] > 1 and (c.get("last_redo") or {}).get("rules")), "topics_free": self.job.get("topics_free") or [], "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
+            "opener": opener, "must_open": bool(opener), "inset": inset, "show": show, "judge": judge, "had": had, "note": note, "redo": v["version"] > 1, "rules": bool(v["version"] > 1 and (c.get("last_redo") or {}).get("rules")), "topics_free": self.job.get("topics_free") or [], "footage": library, "sources": sources, "seen": self.job.get("seen") or [], "known_people": self.job.get("known_people") or [],
             "question": plan.get("question"),
             "topics_allowed": [t["name"] for t in pack.topics() if any(t["found"].search(a["question"]) for a in c.get("answers") or [])],
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})
@@ -271,7 +271,7 @@ class Agent:
         if n > 1 and redo:
             t.append(f"This is a redo. {redo['by'].capitalize()} sent version {n - 1} back ({redo['scope']}): {redo['reason']}")
             held = (f"your skill and these notes as they are now: they may be newer than version {n - 1}. Look at its opening, ending, cuts, every shot from the library, "
-                    "titles and copy. Change what no longer keeps to them, and keep everything else as it was.")
+                    "titles, copy and hashtags. Change what no longer keeps to them, and keep everything else as it was.")
             if redo.get("rules"):
                 t.append(f"Hold it against {held} If all of it is still right, use already_right.")
             elif redo["by"] == "admin":

@@ -311,6 +311,49 @@ class Clips(Base):
             self.update(data=f"m{self.message(card)['id']}:pass")
         self.assertEqual(self.sql("select result from punches where card_id = %s and step = 6", card), [("pass",)])
 
+    def test_someone_in_the_clip_is_tagged_once_for_the_whole_video(self):
+        self.connect()
+        cards = [self.clip(), self.clip("other")]
+        self.sql("update cards set source_id = (select source_id from cards where id = %s) where id = %s returning 1", cards[0], cards[1])
+        con = self.con["postgres"]                                               # what the Editor handed over is history, which cannot change
+        con.execute("alter table punches disable trigger user")
+        self.addCleanup(con.execute, "alter table punches enable trigger user")
+        con.execute("""update punches set proof = proof || '{"handover": {"with_them": ["The barber"]}}' where step = 3 and card_id = any (%s)""", [cards])
+        self.round()
+        said = self.api.said()[0]
+        self.assertIn("With you: the barber", said["text"])
+        self.assertEqual(said["reply_markup"]["inline_keyboard"][2][0]["text"], "Tag the barber")
+        m = self.message(cards[0])
+        self.update(data=f"m{m['id']}:tag0")
+        prompt = self.api.next_id
+        self.update(text="who knows, ask them", reply_to=prompt)
+        self.assertIn("Send it like @name", self.api.said()[-1]["text"])
+        self.update(text="@cuts.by_joe, tiktok @joecuts", reply_to=prompt)
+        self.assertIn("@cuts.by_joe on Instagram, @joecuts on TikTok", self.api.said()[-1]["text"])
+        self.assertIsNone(self.message(cards[0])["answered_at"])                 # the clip still waits
+        for card in cards:
+            self.update(data=f"m{self.message(card)['id']}:pass")
+            self.assertEqual(self.sql("select proof -> 'tags' from punches where card_id = %s and step = 6", card),
+                             [({"instagram": ["cuts.by_joe"], "tiktok": ["joecuts"]},)])
+
+    def test_handles_are_read_as_people_write_them(self):
+        for text, want in (("@joe", {"instagram": "joe"}), ("joe.cuts", {"instagram": "joe.cuts"}), ("No", {}), ("no tag please", {}), ("TikTok: @a and IG @b.", {"tiktok": "a", "instagram": "b"}),
+                           ("I will ask them", None)):
+            self.assertEqual(telegram.handles(text), want, text)
+
+    def test_status_says_where_everything_is(self):
+        self.connect()
+        card = self.clip()
+        self.round()
+        for ask in ("status", "/status", "Where is the pipeline right now?"):
+            self.update(text=ask)
+            said = self.api.said()[-1]["text"]
+            self.assertRegex(said, r"Waiting for you: \d+ clip\(s\)\n(- .*\n)*- #%s " % card)
+            self.assertIn("Approved and planned", said)
+        before = self.sql("select count(*) from feedback")[0][0]
+        self.update(text="I like clips where the pose is steady")                  # a rule, not a question
+        self.assertEqual(self.sql("select count(*) from feedback"), [(before + 1,)])
+
     def test_drop_needs_a_reason_and_keeps_it(self):
         self.connect()
         card = self.clip()

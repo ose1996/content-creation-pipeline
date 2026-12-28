@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import sys
@@ -72,6 +73,10 @@ def buttons(rows) -> dict:
     return {"inline_keyboard": [[{"text": text, "callback_data": data} for text, data in row] for row in rows]}
 
 
+def clip_people(con, m: dict) -> dict:
+    return con.execute("select clip_people(%s, %s) p", [m["card_id"], m["version"]]).fetchone()["p"]
+
+
 def clip_text(con, m: dict) -> str | None:
     """None when the clip is no longer waiting for this decision."""
     c = con.execute("""select c.label, c.plan, c.post_by, c.post_by_why, c.status, c.step, c.current_version, v.copy, v.proposed_time, v.critic_not_satisfied, v.duration_s,
@@ -84,10 +89,14 @@ def clip_text(con, m: dict) -> str | None:
     lines = [f"#{m['card_id']} v{m['version']}: {c['label']}", m["link"], ""]
     if c["what_changed"]:
         lines += [f"What changed: {c['what_changed']}", ""]
+    for x in (about := clip_people(con, m))["people"]:
+        if not x["asked"]:
+            lines += [f"With you: {x['who']}. Tag lets you send their @.", ""]
     if c["plan"].get("made_for"):
         lines += [f"Made for {c['plan']['made_for'].capitalize()}: {c['plan']['made_for_why']}", ""]
     for platform, copy in sorted((c["copy"] or {}).items()):
         lines.append(f"{platform.capitalize()}: {copy['title']}\n{copy['caption']} {' '.join(copy.get('hashtags') or [])}".strip())
+    lines += [f"Tagged on {_names([p])}: {' '.join('@' + h for h in some)}" for p, some in sorted(about["tags"].items())]
     when = slots.for_card(con, m["card_id"], m["version"])
     lines += ["", f"Post time if you approve now: {when.astimezone(slots.zone()):%a %d %b %H:%M}" if when else "Post time: none planned yet"]
     if c["post_by"]:
@@ -128,7 +137,7 @@ def alert_text(con, m: dict) -> tuple[str, dict | None]:
         return m["reason"] or "Something needs you", None
     c = con.execute("""select c.label, c.status, c.step, c.stuck_owner, c.redo_limit_hit, (select reason from punches where card_id = c.id and version = c.current_version and result = 'stuck'
                          and proof ? 'wanted_scope' order by id desc limit 1) held from cards c where id = %s""", [m["card_id"]]).fetchone()
-    text = f"#{m['card_id']} needs you: {c['label']}\n\n{plain(m['reason'] or 'It is waiting for an answer')}"
+    text = f"#{m['card_id']}{' needs you' if c['status'] == 'stuck' else ''}: {c['label']}\n\n{plain(m['reason'] or 'It is waiting for an answer')}"
     if c["redo_limit_hit"] and c["held"] and plain(c["held"]) not in text:
         text += f"\n\nWhy it was held: {plain(c['held'])}. The Editor tried again and it still says so. The clip itself may be fine."
     if m["link"]:
@@ -145,6 +154,52 @@ def alert_text(con, m: dict) -> tuple[str, dict | None]:
             rows.insert(0, [("Post to the others", f"m{m['id']}:others")])
         return text + "\n\nTry again: only helps once the problem above is solved. Drop: it is not posted anywhere.", buttons(rows)
     return text + "\n\nAnswer: say if it is good or what is wrong, and it goes on with your words. Drop: it is not made.", buttons([[("Answer", f"m{m['id']}:answer"), ("Drop", f"m{m['id']}:drop")]])
+
+
+STATUS = re.compile(r"^\W*(status\b|where('?s| is| are)\b.*\b(pipeline|clips?)\b)", re.I)
+WORK = {"editor": "being edited", "checks": "in the automatic checks", "critic": "with the Critic", "publisher": "being scheduled", "strategist": "with the Strategist",
+        "producer": "being looked at by the Producer"}
+NAMES = {"instagram": "instagram", "insta": "instagram", "ig": "instagram", "tiktok": "tiktok", "facebook": "facebook", "fb": "facebook", "youtube": "youtube"}
+
+
+def handles(text: str) -> dict | None:
+    """{platform: handle} from what the admin wrote, {} for no tag, None when it can't be read. Without a platform it is Instagram."""
+    if re.fullmatch(r"\W*(no|none|nope|skip)\b.*", text.strip(), re.I | re.S):
+        return {}
+    found = re.findall(r"(?:\b(instagram|insta|ig|tiktok|facebook|fb|youtube)\b\W*)?@([A-Za-z0-9._-]{1,40})", text, re.I)
+    if not found and re.fullmatch(r"[A-Za-z0-9._-]{2,40}", text.strip()):
+        found = [("", text.strip())]
+    return {NAMES[(p or "instagram").lower()]: h.rstrip(".") for p, h in found} or None
+
+
+def status_text(con) -> str:
+    """Where everything is, read from the database: no agent, no cost (ADR-0036)."""
+    rows = lambda q: con.execute(q).fetchall()
+    day = lambda t: f"{t.astimezone(slots.zone()):%a %d %b %H:%M}"
+    now = datetime.now().astimezone()
+    lines = []
+    if (p := rows("select reason from pauses where ended_at is null limit 1")):
+        lines += [f"Paused: {p[0]['reason']}", ""]
+    work = rows("""select r.agent, coalesce(c.label, 'a new video') as what from runs r left join cards c on c.id = r.card_id where r.ended_at is null order by r.id""")
+    lines += ["Working on now:" if work else "Nothing is being worked on right now.", *(f"- {w['what']}: {WORK.get(w['agent'], w['agent'])}" for w in work)]
+    if rows("select 1 from chores where name = 'fetch' and started_at > coalesce(ok_at, 'epoch') and started_at > now() - interval '6 hours'"):
+        lines.append("- a new video is being fetched and written out")
+    if (later := rows("""select label from cards c where status = 'open' and step between 3 and 5
+                          and not exists (select 1 from runs where card_id = c.id and ended_at is null) order by id""")):
+        lines += ["", "Next in line:", *(f"- {x['label']}" for x in later)]
+    waiting = rows("""select c.id, c.label from cards c where c.status = 'open' and c.step = 6 and exists (select 1 from messages m
+                       where m.card_id = c.id and m.version = c.current_version and m.kind = 'clip' and m.sent_at is not null and m.answered_at is null) order by c.id""")
+    lines += ["", f"Waiting for you: {len(waiting)} clip(s)", *(f"- #{x['id']} {x['label']}" for x in waiting)]
+    lines += [f"- #{x['id']} {x['label']}: it needs an answer" for x in rows("select id, label from cards where status = 'stuck' and stuck_owner = 'admin' order by id")]
+    if (n := rows("select count(*) n from messages where kind in ('question', 'proposal') and sent_at is not null and answered_at is null")[0]["n"]):
+        lines.append(f"- {n} question(s) above")
+    ahead = [(t, label) for t, _, label, *_ in slots.planned(con) if t > now]
+    lines += ["", f"Approved and planned: {len(ahead)} clip(s)" + (f", the last on {day(ahead[-1][0])}" if ahead else ""), *(f"- {day(t)}: {label}" for t, label in ahead[:3])]
+    bad = rows("""select c.label, string_agg(p.platform, ',' order by p.platform) on_, p.state from posts p join cards c on c.id = p.card_id
+                   where p.state in ('failed', 'unclear') group by c.id, c.label, p.state order by c.id""")
+    lines += [f"- {b['label']}: {'not scheduled' if b['state'] == 'failed' else 'to be confirmed'} on {_names(b['on_'].split(','))}" for b in bad]
+    lines.append(f"Live so far: {rows('select count(distinct card_id) n from posts where state = $$live$$')[0]['n']} clip(s)")
+    return "\n".join(lines)
 
 
 def review_text(con, m: dict) -> str:
@@ -235,7 +290,8 @@ def send_due(con, bot: Bot, chat: int) -> None:
                     m["link"] = share.upload(m["card_id"], m["version"], Path(v["clip_path"]), v["video_sha256"])
                     con.execute("select telegram_linked(%s, %s)", [m["id"], m["link"]])
                 text, keys = clip_text(con, m), buttons([[("Approve", f"m{m['id']}:pass"), ("Another time", f"m{m['id']}:time")],
-                                                         [("Redo", f"m{m['id']}:redo"), ("Drop", f"m{m['id']}:drop")]])
+                                                         [("Redo", f"m{m['id']}:redo"), ("Drop", f"m{m['id']}:drop")],
+                                                         *([(f"Tag {x['who']}"[:40], f"m{m['id']}:tag{i}")] for i, x in enumerate(clip_people(con, m)["people"]))])
                 if text is None:
                     con.execute("select telegram_skip(%s, 'it moved on before it was sent')", [m["id"]])
                     continue
@@ -364,13 +420,22 @@ class Chat:
                                                                  "you write them.")
         elif action == "drop":
             self.ask(chat, m, {"for": "drop"}, f"#{m['card_id']}: why drop it? Your words are kept with the card.")
+        elif action.startswith("tag") and action[3:].isdigit() and m["kind"] == "clip":
+            people = clip_people(self.con, m)["people"]
+            if int(action[3:]) < len(people):
+                who = people[int(action[3:])]["who"]
+                self.ask(chat, m, {"for": "tag", "who": who}, f"What is the Instagram of {who}? Like @name. For another platform write it too, like: tiktok @name. "
+                                                              "Write no if they are not to be tagged.")
         elif action == "answer":
             self.ask(chat, m, {"for": "answer"}, "Your answer:" if m["kind"] == "question" else f"#{m['card_id']}: your answer:")
 
     def words(self, chat: int, msg: dict) -> None:
         text, to = msg["text"], (msg.get("reply_to_message") or {}).get("message_id")
+        if not to and STATUS.search(text):
+            self.say(chat, status_text(self.con)[:4000])
+            return
         if text.startswith("/"):
-            self.say(chat, "Use the buttons under a clip or a question. Anything else you write is kept for the Strategist.")
+            self.say(chat, "Use the buttons under a clip or a question, or write status. Anything else you write is kept for the Strategist.")
             return
         m = None
         if to and (p := self.con.execute("select * from messages where kind = 'proposal' and chat_message_id = %s", [to]).fetchone()):
@@ -391,6 +456,14 @@ class Chat:
             self.answer(chat, m, "redo", scope=waiting["scope"], words=text)
         elif kind == "drop":
             self.answer(chat, m, "drop", words=text)
+        elif kind == "tag":
+            tags = handles(text)
+            if tags is None:
+                self.say(chat, "Send it like @name, or write no.")
+                return
+            self.con.execute("select telegram_tag(%s, %s, %s)", [m["id"], waiting["who"], json.dumps(tags)])
+            self.say(chat, (f"Saved: {waiting['who']} is " + ", ".join(f"@{h} on {_names([p])}" for p, h in tags.items()) if tags else f"Saved: {waiting['who']} is not tagged")
+                     + ". It counts for every clip of this video that you approve from now on. The clip still waits for your decision.")
         elif kind == "answer":
             self.answer(chat, m, "answer", words=text)
         elif kind == "time":

@@ -254,8 +254,8 @@ class Editor(Look):
                 return int(d.name[1:])
         return None
 
-    def already_right(self, why) -> str:
-        media.save(self.dir / "submit.json", {"unchanged": why})
+    def already_right(self, why, with_them) -> str:
+        media.save(self.dir / "submit.json", {"unchanged": why, "with_them": with_them})
         return "recorded. The last version goes on as it is. You are done."
 
     def stuck(self, reason) -> str:
@@ -267,6 +267,9 @@ def tools(e: Editor) -> list:
     changed = {"what_changed": {**TEXT, "description": "what is different from the last version and why, in one or two short plain sentences for the admin"}} if e.m.card.get("redo") else {}
     copy = obj({"title": TEXT, "caption": TEXT, "hashtags": many(TEXT)})
     platforms = obj({p: copy for p in e.m.card["platforms"]})
+    known = ", ".join(e.m.card.get("known_people") or [])
+    people = {"with_them": {**many(TEXT), "description": "who else talks with them or is clearly in the picture with them in this clip, each in a few words, such as \"the "
+              "barber\", so the admin can tag them. A stranger passing by is not one. Empty if nobody" + (f". Already known, use the same words: {known}" if known else "")}}
     listed = "; ".join(f"{t['name']}: {t['facts']}" for t in pack.topics() if t.get("facts"))
     facts = {"facts": {**many(obj({"at": NUMBER, "fact": TEXT, "said_or_shown": one_of("said", "shown")})), "description": f"for each topic ({listed}) "
              "what the clip, its titles and its copy say or show, so it can be confirmed before posting. Only what was really said or shown. Empty if there is none"}} if listed else {}
@@ -276,7 +279,7 @@ def tools(e: Editor) -> list:
     stuck = ("stuck", "Say the footage cannot do what was asked: what is missing and what you need, in at most three short sentences, for reading on a phone. Ends the job.", obj({"reason": TEXT}), e.stuck)
     if e.m.card.get("keep_clip"):
         return [view, clip_words, ("submit", "Hand over the new copy. The video stays as it is. Ends the job.",
-                                   obj({"what_changed": TEXT, **facts, "copy": platforms}), e.submit), stuck]
+                                   obj({"what_changed": TEXT, **people, **facts, "copy": platforms}), e.submit), stuck]
     stretch = {"start": NUMBER, "end": NUMBER}
     source = {**NUMBER, "description": "source number; left out: the clip's own video"}
     shot = obj({"footage": {**NUMBER, "description": "a number from the footage list, for a shot from the library"}, "source": source, **stretch,
@@ -329,9 +332,9 @@ def tools(e: Editor) -> list:
              ["draft", "title", "subheader", "parts"]), e.finish),
         ("submit", "Hand over the finished clip and its copy. Ends the job.",
          obj({**changed, "point_in_one_sentence": TEXT, "openings_considered": TEXT, "opening_and_why": TEXT, "ending_and_why": TEXT, "footage_and_why": TEXT,
-              "left_out": TEXT, "doubts": TEXT, **facts, "copy": platforms}), e.submit),
+              "left_out": TEXT, "doubts": TEXT, **people, **facts, "copy": platforms}), e.submit),
         *([("already_right", "Everything in the last version keeps to the rules, so it goes on as it is. why: one short plain sentence for the admin. Ends the job.",
-            obj({"why": TEXT}), e.already_right)] if e.m.card.get("rules") else []),
+            obj({"why": TEXT, **people}), e.already_right)] if e.m.card.get("rules") else []),
         stuck]
 
 
