@@ -38,6 +38,9 @@
     "process",
     "tasting"
    ],
+   "away_from": [
+    "bake"
+   ],
    "voiceover": true,
    "facts": "every ingredient, amount and claim about nutrition",
    "plain": [
@@ -51,6 +54,10 @@
   "type": "first_vs_latest",
   "kind": "bake",
   "days": 180,
+  "inset": {
+   "words": "\\bheel\\s+down\\b",
+   "about": "how their loaf changed"
+  },
   "measurements": [
    {
     "name": "rise",
@@ -75,6 +82,11 @@
     "most": 5000
    }
   ]
+ },
+ "show": {
+  "words": "\\bpush\\s+up\\b",
+  "kind": "bake",
+  "about": "how a loaf rises"
  },
  "types": {
   "live_moment": {

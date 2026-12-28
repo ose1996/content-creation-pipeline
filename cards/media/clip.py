@@ -34,6 +34,8 @@ REAL_PAUSE = 1.5                           # seconds of quiet that end a thought
 JOINS = {"cut": 0, "dissolve": 8, "fade": 15}  # pictures
 SUBHEADER = 38                             # characters that fit on one line
 ALONE, PAIR = (3.0, 6.0), (4.5, 8.0)       # comparison: seconds each shot stays, and both beside each other
+INSET, NEAR_WORDS = (2.5, 6.0), 2.0        # the two side by side inside another clip: seconds they stay, and how long after the words they may come
+SHOWN = 2.0                                # seconds that footage a pack's words ask for is seen at least
 ZOOM = 1.06                                # how much a photo grows while it is shown, so that it never stands still
 TALK = 2.0                                 # comparison: seconds they talk to the camera at least before the first shot
 SINGLE, HALF = (1080, 1200), (534, 760)    # comparison: pixels of one shot alone, and of each beside the other
@@ -168,8 +170,8 @@ def _region(shot: dict, size: dict, shape: tuple = (9, 16)) -> tuple[int, int, i
 
 
 def _framed(m: Material, shot: dict) -> bool:
-    """In a comparison footage from the library stands on a black page, with the day above it."""
-    return is_comparison(m) and shot.get("footage") is not None
+    """In a comparison footage from the library stands on a black page, with the day above it. In another clip only the two side by side do."""
+    return shot.get("footage") is not None and (is_comparison(m) or bool(m.card.get("inset") and shot.get("beside")))
 
 
 def is_comparison(m: Material) -> bool:
@@ -425,7 +427,7 @@ def title_times(m: Material, edit: dict) -> tuple[float, float]:
     if opener and len(face + opener) < len(edit["shots"]):
         pictures = [sum(round((s["end"] - s["start"]) * FPS) for s in some) for some in (face, face + opener)]
         return pictures[0] / FPS, (pictures[1] + JOINS["fade"]) / FPS
-    if (dates := date_labels(m, edit["shots"])):                # then the compared shots have the screen to themselves
+    if is_comparison(m) and (dates := date_labels(m, edit["shots"])):              # then the compared shots have the screen to themselves
         return 0, dates[0]["from"]
     return 0, min(float(edit["title_seconds"]), edit["duration"])
 
@@ -555,11 +557,79 @@ def date_labels(m: Material, shots: list) -> list[dict]:
     return out
 
 
+def _apart(m: Material, old: dict, new: dict) -> list[str]:
+    """Why these two shots can't be compared: not the same view, a photo as the newer one, an unknown day, or too close in time."""
+    least_days, out, days = pack.comparison().get("days", 0), [], {}
+    a, b = _library(m, old), _library(m, new)
+    if (a["kind"], a.get("view")) != (b["kind"], b.get("view")):
+        out.append("both show the same kind of footage, from the same side")
+    if _still(m, new):
+        out.append("the newer one is a video, not a photo")
+    for s in (old, new):
+        days[s["footage"]] = filmed_on(m, s)
+        if not days[s["footage"]]:
+            out.append(f"nobody knows when footage {s['footage']} was filmed: the camera wrote no date in it. Say you are stuck and ask the admin for "
+                       f"the day; the admin saves it with: cards filmed {s['footage']} YYYY-MM-DD")
+    if all(days.values()) and not days[old["footage"]] < days[new["footage"]]:
+        out.append("the older one comes first")
+    elif all(days.values()) and (days[new["footage"]] - days[old["footage"]]).days < least_days:
+        out.append(f"they are {(days[new['footage']] - days[old['footage']]).days} days apart, and the older one is from {least_days} days or more before. "
+                   "If the library has none, say you are stuck and ask the admin for an older one")
+    return out
+
+
+def _when_said(m: Material, sound: list, total: float, found: re.Pattern) -> list[tuple[float, str]]:
+    """When the words a pack names are said in this edit: [(second, the words)]."""
+    said, text, starts = planned(m, sound, total), "", []
+    for w in said:
+        starts.append(len(text))
+        text += w[2] + " "
+    return [(said[max(i for i, x in enumerate(starts) if x <= f.start())][0], f[0]) for f in found.finditer(text)]
+
+
+def show_faults(m: Material, shots: list, sound: list) -> list[str]:
+    """A clip in which the pack's words are said also shows the footage that goes with them (ADR-0026)."""
+    want = pack.show()
+    if not (want and m.card.get("show")) or not (named := _when_said(m, sound, timeline(shots)[-1][1] / FPS, want["found"])):
+        return []
+    ours = {f["footage"] for f in m.card.get("footage", []) if f["kind"] == want["kind"]}
+    if (pack.opener() or {}).get("kind") == want["kind"]:
+        ours |= {f["footage"] for f in m.card.get("opener", [])}
+    shown = sum(s["end"] - s["start"] for s in shots if {s.get("footage"), (s.get("beside") or {}).get("footage")} & ours)
+    return [] if shown >= SHOWN - 0.05 else [f'at {named[0][0]:.1f} s they say "{named[0][1]}": also show recent {want["kind"]} footage in this clip, for {SHOWN:g} s or more']
+
+
+def inset_faults(m: Material, shots: list, sound: list) -> list[str]:
+    """In any other clip the two stand side by side while the words the pack names are said, and only then (ADR-0026)."""
+    kind, pairs = pack.comparison()["kind"], [i for i, s in enumerate(shots) if s.get("beside")]
+    times = timeline(shots)
+    named = _when_said(m, sound, times[-1][1] / FPS, pack.inset()["found"])
+    chosen = {f["footage"] for f in m.card.get("footage", []) if f["kind"] == kind and not f.get("for_this")}
+    out = [f"the {kind} footage is only for the two side by side"] if not m.card.get("show") and any(s.get("footage") in chosen and not s.get("beside") for s in shots) else []
+    if not named:
+        return out + (["the two side by side belong to words this edit doesn't have"] if pairs else [])
+    at, words_said = named[0]
+    if len(pairs) != 1:
+        return out + [f'at {at:.1f} s they say "{words_said}": show an older and a recent {kind} shot side by side there, once']
+    i, s = pairs[0], shots[pairs[0]]
+    if not _library(m, s) or not _library(m, s["beside"]) or {_library(m, s)["kind"], _library(m, s["beside"])["kind"]} != {kind}:
+        return out + [f"both are {kind} footage from the library"]
+    a, b = (x / FPS for x in times[i])
+    if not any(a <= t + NEAR_WORDS and b >= t + 0.5 for t, _ in named):
+        out.append(f'the two side by side are on screen when they say "{words_said}", at {at:.1f} s')
+    if not INSET[0] - 0.05 <= s["end"] - s["start"] <= INSET[1] + 0.05:
+        out.append(f"side by side for {s['end'] - s['start']:.1f} s, it is {INSET[0]:g} to {INSET[1]:g} s")
+    if any(x.get("join_to_next", "cut") != "cut" for x in shots[max(0, i - 1):i + 1]):
+        out.append("the two side by side come and go with a plain cut")
+    return out + _apart(m, s, s["beside"])
+
+
 def comparison_faults(m: Material, shots: list, sound: list) -> list[str]:
     """One point: they talk to the camera, the older shot, the newer one, then both beside each other. Nothing else."""
+    if not is_comparison(m) and m.card.get("inset") and pack.inset():
+        return inset_faults(m, shots, sound)
     if not is_comparison(m):
         return ["only a comparison puts two videos beside each other"] if any(s.get("beside") for s in shots) else []
-    least_days = pack.comparison().get("days", 0)
     talk, poses = shots[:-3], shots[-3:]
     if (len(poses) < 3 or not all(_library(m, s) for s in poses) or any(s.get("footage") is not None for s in talk)
             or [bool(s.get("beside")) for s in poses] != [False, False, True] or not _library(m, poses[2]["beside"])):
@@ -577,23 +647,7 @@ def comparison_faults(m: Material, shots: list, sound: list) -> list[str]:
     old, new, both = poses
     if (old["footage"], new["footage"]) != (both["footage"], both["beside"]["footage"]):
         out.append("the last picture shows the same two again: the older one on the left, the newer one under beside")
-    a, b = _library(m, old), _library(m, new)
-    if (a["kind"], a.get("view")) != (b["kind"], b.get("view")):
-        out.append("both show the same kind of footage, from the same side")
-    if _still(m, new):
-        out.append("the newer one is a video, not a photo")
-    days = {}
-    for s in (old, new):
-        days[s["footage"]] = filmed_on(m, s)
-        if not days[s["footage"]]:
-            out.append(f"nobody knows when footage {s['footage']} was filmed: the camera wrote no date in it. Say you are stuck and ask the admin for "
-                       f"the day; the admin saves it with: cards filmed {s['footage']} YYYY-MM-DD")
-    if all(days.values()) and not days[old["footage"]] < days[new["footage"]]:
-        out.append("the older one comes first")
-    elif all(days.values()) and (days[new["footage"]] - days[old["footage"]]).days < least_days:
-        out.append(f"they are {(days[new['footage']] - days[old['footage']]).days} days apart, and the older one is from {least_days} days or more before. "
-                   "If the library has none, say you are stuck and ask the admin for an older one")
-    return out
+    return out + _apart(m, old, new)
 
 
 MONTH_DAY = re.compile(r"\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?!\d)", re.I)
@@ -668,10 +722,11 @@ def topic_talk(m: Material, sound: list, total: float) -> list[dict]:
     for t in pack.topics():
         if t["name"] in allowed:
             continue
+        free = {x["source"] for x in m.card.get("topics_free") or [] if x["topic"] == t["name"]}
         over = [f for f in m.card.get("footage", []) if f["kind"] in t.get("kinds", [])]
         for source, a, b, at in speech(sound):
             number = int(source or m.card["source"])
-            if t.get("voiceover") and m.card["sources"][str(number)].get("kind") == "voiceover":
+            if number in free or t.get("voiceover") and m.card["sources"][str(number)].get("kind") == "voiceover":
                 continue
             for w in words(m.video(source), a, b)["words"]:
                 if (a - 0.05 <= w[0] < min(b, a + total - at) - 0.05 and t["found"].search(w[2])
@@ -756,7 +811,7 @@ def checks(m: Material, out: Path, edit: dict, copy: dict, sha: str) -> dict:
         int(s.get("source") or main) == int(x.get("source") or main) and s["start"] <= x["start"] + 0.05 and s["end"] >= x["end"] - 0.05
         for s in edit["shots"])]
     check("set_unbroken", not broken, "; ".join(f"the set {x['start']} to {x['end']} is not inside one shot" for x in broken))
-    wrong = opener_faults(m, edit["shots"])
+    wrong = opener_faults(m, edit["shots"]) + show_faults(m, edit["shots"], edit["sound"])
     check("opener_fade", not wrong, "; ".join(wrong))
     shown, (starts, until) = j.get("titles") or {}, title_times(m, edit)
     check("titles", (shown.get("title") or "").strip() and (shown.get("subheader") or "").strip() and shown.get("from", 0) <= starts + 0.01

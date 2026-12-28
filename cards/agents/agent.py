@@ -135,6 +135,13 @@ class Agent:
             out[n] = {"path": r["path"], "sha256": r["content_hash"], "origin": r["origin"], "kind": kinds[n]}
         return out
 
+    def transcript_of(self, stretch: dict) -> list:
+        """The stored transcript of a stretch's video: [[start, end, text]]."""
+        s = self.job["source"]
+        sha = stretch.get("content_hash") or s["content_hash"]
+        f = media.store(sha) / "transcript.json"
+        return json.loads(f.read_text()) if f.exists() else []
+
     def editor(self) -> None:
         c = self.card()
         v = c["version"]
@@ -173,11 +180,19 @@ class Agent:
         else:                                                     # a redo keeps the shots it had, and its note may ask for any of them
             had = {y.get("footage") for e in folder.parent.glob("v*/edit.json") for x in json.loads(e.read_text())["shots"] for y in (x, x.get("beside") or {})}
             opener.sort(key=lambda f: (f["footage"] not in had, f["times_used"] > 0))
-        opener = opener[:6]
+        # The transcript is rough and may miss a word, so what the Producer wrote down counts too. The checks go by the timed words.
+        said = " ".join([c.get("label") or "", c.get("point") or "", plan.get("hook") or "", *(x[2] for s in [c, *(s for s in c["stretches"] if s["use"] != "picture")] for x in self.transcript_of(s)
+                        if x[1] > float(s["start_s"]) - 5 and x[0] < float(s["end_s"]) + 5)]) if not keep else ""
+        plain = not (compare and c["type"] == compare["type"])     # ADR-0026: what the words in it ask to be shown
+        inset, show = (bool(plain and x and x["found"].search(said)) for x in (pack.inset(), pack.show()))
+        opener = [] if inset else opener[:6]                      # the two side by side already show it
         subject = p["types"].get(c["type"], {}).get("opener") == "subject"
         library = [] if keep else [f for f in self.ask("find_footage") if f["kind"] != opening or subject]
-        if compare and c["type"] == compare["type"] and not keep:  # asked for by itself, or the oldest would fall off the end of the list
+        if compare and (inset or c["type"] == compare["type"]) and not keep:  # asked for by itself, or the oldest would fall off the end of the list
             library = self.ask("find_footage", compare["kind"]) + [f for f in library if f["kind"] != compare["kind"]]
+        if show and not inset:                                    # how it is now, so no old photos
+            library = [f for f in self.ask("find_footage", pack.show()["kind"]) if not (f.get("details") or {}).get("photo")] + [
+                f for f in library if f["kind"] != pack.show()["kind"]]
         matched = {f["footage"]: f["use"] for f in plan.get("footage") or [] if f.get("footage") is not None}     # what the Producer's match pass chose (ADR-0016)
         for f in library:
             if f["footage"] in matched:
@@ -194,7 +209,7 @@ class Agent:
             "speech": json.loads(old.read_text()).get("speech", media.SMALL) if same else media.speech_model(),
             "source": c["source_id"], "near": [max(0, float(c["start_s"]) - NEAR), float(c["end_s"]) + NEAR], "type": c["type"], "keep_clip": keep,
             "stretches": [{"source": s["source_id"], **{k: s[k] for k in ("start_s", "end_s", "use", "note")}} for s in c["stretches"]],
-            "opener": opener, "must_open": bool(opener), "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
+            "opener": opener, "must_open": bool(opener), "inset": inset, "show": show, "topics_free": self.job.get("topics_free") or [], "footage": library, "sources": sources, "seen": self.job.get("seen") or [],
             "question": plan.get("question"),
             "topics_allowed": [t["name"] for t in pack.topics() if any(t["found"].search(a["question"]) for a in c.get("answers") or [])],
             "platforms": [p for p in profile.PLATFORMS if p not in copied]})
@@ -212,12 +227,20 @@ class Agent:
         if (compare := pack.comparison()) and c["type"] == compare["type"]:
             t.append(f"A comparison, one point and nothing else: they say it to the camera, then the older {compare['kind']} footage, then the newer one, then both "
                      "beside each other, while they keep talking. The day and measurements are written above for you, and the title leaves when the first one comes.")
+        card = json.loads((folder / "card.json").read_text())
+        inset = card.get("inset")
+        if card.get("show"):
+            t.append(f"They talk about {pack.show()['about']} here. Show it too: the newest {pack.show()['kind']} footage for {clip.SHOWN:g} s or more, near those words, "
+                     "and keep the rest of the picture on what the talk itself shows.")
+        if inset:
+            t.append(f"They talk about {pack.inset()['about']} here. If you keep those words, show an older and a recent {compare['kind']} shot side by side while they "
+                     "are said: one shot with beside. The days are written above them for you, and the voice carries on.")
         for s in c["stretches"]:
             t.append(f"Also use source {s['source_id']}, {s['start_s']} to {s['end_s']} s, for its {s['use']}. {s['note']}")
         kind = (pack.opener() or {}).get("kind", "opener")
         if json.loads((folder / "card.json").read_text())["must_open"]:
             t.append(f"Open on the {kind} footage: {plan.get('opener_why')}. Choose the stretch from the OPENER list, the first one listed unless the picture says otherwise.")
-        elif plan.get("opener"):
+        elif plan.get("opener") and not inset:
             t.append(f"This clip should open on {kind} footage, but there is none recent. Open on its strongest picture instead.")
         for a in c["answers"] or []:
             t.append(f"A question was asked: {a['question']}\nThe answer: {a['answer']}")

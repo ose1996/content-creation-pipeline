@@ -30,3 +30,4 @@ Code that follows a decision points here (`ADR-0001`), so the reason is written 
 | [0023](0023-what-the-admin-is-told.md) | A summary of each video, questions that are acted on, and alerts in plain words |
 | [0024](0024-post-to-the-others.md) | A clip one platform does not take can go to the others with one tap |
 | [0025](0025-post-by.md) | A clip that only makes sense for a while gets a last day, and a time before it |
+| [0026](0026-words-that-ask-for-a-picture.md) | Words that need a picture (side by side, or footage of one kind), and a topic that is free away from one place |

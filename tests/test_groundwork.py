@@ -134,6 +134,17 @@ class Moments(Base):
     def tasting(self, source, start, end):
         self.con["cards_listener"].execute("select add_footage(%s, 'tasting', %s, %s, 'a slice of rye', null, now())", [source, start, end])
 
+    def test_a_restricted_topic_is_free_in_a_video_without_what_keeps_it_out(self):
+        market, kitchen, unseen = self.source(), self.source(), self.source()
+        self.token("producer", market)
+        for source, kind in ((market, "other"), (kitchen, "other"), (kitchen, "bake")):
+            self.sql("insert into seen (source_id, start_s, end_s, kind, what, run_id) select %s, 400, 420, %s, 'x', max(id) from runs returning 1", source, kind)
+        self.sql("update runs set ended_at = now() where ended_at is null returning 1")
+        self.pick(market, at=100, kind="recipe")
+        for source in (kitchen, unseen):                          # seen anywhere in the video, or nobody looked yet
+            with self.refused("topic_source"):
+                self.pick(source, at=100, kind="recipe")
+
     def test_a_restricted_topic_comes_only_from_its_footage_or_a_voiceover(self):
         live, baking = self.source(), self.source()
         self.tasting(baking, 100, 150)

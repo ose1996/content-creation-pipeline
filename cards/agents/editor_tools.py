@@ -83,7 +83,7 @@ class Editor(Look):
         for s in sound:
             self.allowed(s.get("source"), float(s["start"]), float(s["end"]))
         self._opener(shots)
-        if (faults := clip.comparison_faults(self.m, shots, sound)):
+        if (faults := clip.comparison_faults(self.m, shots, sound) + clip.show_faults(self.m, shots, sound)):
             raise ValueError("; ".join(faults))
         length = sum(round((s["end"] - s["start"]) * clip.FPS) for s in shots) / clip.FPS
         if (talk := clip.topic_talk(self.m, sound, length)):
@@ -251,10 +251,10 @@ def tools(e: Editor) -> list:
     shot = obj({"footage": {**NUMBER, "description": "a number from the footage list, for a shot from the library"}, "source": source, **stretch,
                 "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER}), "join_to_next": one_of("cut", "dissolve", "fade"),
                 **({"beside": {**obj({"footage": NUMBER, "start": NUMBER, "crop": obj({"x": NUMBER, "y": NUMBER, "width": NUMBER})}, ["footage", "start"]),
-                               "description": "last shot only: the newer one, on the right; the shot itself is the older one, on the left. Both play from their own "
+                               "description": ("last shot only" if clip.is_comparison(e.m) else "only for the older and the recent one side by side") + ": the newer one, on the right; the shot itself is the older one, on the left. Both play from their own "
                                "start for as long as the shot lasts. Crop of one alone: height = width x "
                                f"{clip.SINGLE[1] / clip.SINGLE[0]:.3f}; of both beside each other: height = width x {clip.HALF[1] / clip.HALF[0]:.3f}"}}
-                   if clip.is_comparison(e.m) else {})}, ["start", "end"])
+                   if clip.is_comparison(e.m) or e.m.card.get("inset") else {})}, ["start", "end"])
     return [
         ("transcript", "Stored transcript between two times (seconds). Rough: times can be several seconds off.",
          obj({**stretch, "source": source}, ["start", "end"]), e.transcript),

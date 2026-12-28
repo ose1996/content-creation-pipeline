@@ -244,7 +244,10 @@ begin
       from seen x join cards k on k.id = r.card_id
      where (x.source_id = k.source_id and x.end_s > k.start_s - 300 and x.start_s < k.end_s + 300)
         or exists (select 1 from card_stretches y where y.card_id = k.id and y.source_id = x.source_id
-                     and x.end_s > y.start_s - 30 and x.start_s < y.end_s + 30)));
+                     and x.end_s > y.start_s - 30 and x.start_s < y.end_s + 30)),
+      'topics_free', (select coalesce(jsonb_agg(jsonb_build_object('source', s.id, 'topic', t.name)), '[]') from topics t, sources s
+         where (s.id = (select source_id from cards where id = r.card_id) or s.id in (select source_id from card_stretches where card_id = r.card_id))
+           and topic_free(t.name, s.id)));
   end if;
   if r.pass = 'second_look' then
     v := v || jsonb_build_object('shelved', (select to_jsonb(h) - 'run_id' from shelf h join events e on h.id = (e.payload ->> 'shelf')::bigint

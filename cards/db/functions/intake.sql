@@ -79,13 +79,25 @@ begin
      order by ts_rank(l.search, websearch_to_tsquery('english', p_words)) desc, l.id limit least(p_limit, 100)) x);
 end $$;
 
--- May a restricted topic be talked about here? In a voiceover if the topic allows it, or over footage of one of its kinds (ADR-0009).
+-- Is this video away from what keeps the topic out? Only known once the picture pass looked at it (ADR-0026).
+CREATE OR REPLACE FUNCTION cards.topic_free(p_topic text, p_source bigint) RETURNS boolean
+    LANGUAGE sql STABLE
+    AS $$
+  select exists (select 1 from cards.topics t where t.name = p_topic and cardinality(t.away_from) > 0
+                    and exists (select 1 from cards.seen x where x.source_id = p_source)
+                    and not exists (select 1 from cards.seen x where x.source_id = p_source and x.kind = any (t.away_from))
+                    and not exists (select 1 from cards.footage f where f.source_id = p_source and f.kind = any (t.away_from)))
+$$;
+
+-- May a restricted topic be talked about here? In a voiceover if the topic allows it, over footage of one of its kinds (ADR-0009), or in a
+-- video that is free for it.
 CREATE OR REPLACE FUNCTION cards.topic_source(p_topic text, p_source bigint, p_start numeric, p_end numeric) RETURNS boolean
     LANGUAGE sql STABLE
     AS $$
   select exists (select 1 from cards.sources s join cards.topics t on t.name = p_topic where s.id = p_source and s.kind = 'voiceover' and t.voiceover)
       or exists (select 1 from cards.footage f join cards.topics t on t.name = p_topic
                   where f.source_id = p_source and f.kind = any (t.kinds) and cards.same_moment(f.start_s, f.end_s, p_start, p_end))
+      or cards.topic_free(p_topic, p_source)
 $$;
 
 CREATE OR REPLACE FUNCTION cards.label_failed(p_source bigint, p_name text, p_reason text) RETURNS void

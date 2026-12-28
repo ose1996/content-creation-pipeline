@@ -362,7 +362,8 @@ begin
          and not topic_source(t.topic, coalesce((x ->> 'source')::bigint, s.id), (x ->> 'start_s')::numeric, (x ->> 'end_s')::numeric))) then
     perform refuse('topic_source', format('A %s clip needs its voice from %s. Talk about it from anywhere else is not used', t.name,
       (select concat_ws(' or ', case when cardinality(kinds) > 0 then 'footage of ' || array_to_string(kinds, ', ') end,
-                        case when voiceover then 'a voiceover they recorded' end) from topics where name = t.topic)));
+                        case when voiceover then 'a voiceover they recorded' end,
+                        case when cardinality(away_from) > 0 then 'a video without ' || array_to_string(away_from, ', ') || ' in it' end) from topics where name = t.topic)));
   end if;
   if t.opener = 'always' then
     v_plan := v_plan || '{"opener": true, "opener_why": "This type always opens on it"}';
